@@ -2,12 +2,6 @@
 /*
  * Cubot KingKong 11 (KINGKONG_11, device kingkong-11, internal codename mb017)
  * MediaTek MT6855 / Dimensity 7025 phone.
- *
- * Skeleton only. The SoC base `mt6855.dtsi` does not exist upstream and is
- * not yet written in this tree; the register layout is documented in the
- * archived stock DTB (see the README, Source section).
- *
- * Nothing in here is verified on hardware yet.
  */
 
 /dts-v1/;
@@ -20,20 +14,37 @@
 
 	aliases {
 		serial0 = &uart0;
+		serial1 = &uart1;
 	};
 
 	chosen {
-		stdout-path = "serial0:115200n8";
+		stdout-path = "serial0:921600n8";
 	};
 
-	/* Board RAM: 16 GB class, measured 15.2 GiB physical via adb 2026-12-12 */
+	/* Bootloader populates full RAM range (15.2 GiB measured on unit) */
 	memory@40000000 {
 		device_type = "memory";
-		/* 0 4 GiB + 0x40000000 base; real size is measured, not claimed here */
+		reg = <0 0x40000000 0 0x40000000>;
 	};
 };
 
 &uart0 {
-	/* Serial console; MTK 8250-compatible UART. Driver exists (SERIAL_8250_MT6577). */
+	status = "okay";
+};
+
+&uart1 {
+	status = "okay";
+};
+
+&u2phy {
+	status = "okay";
+};
+
+&u2port0 {
+	status = "okay";
+};
+
+&usb0 {
+	dr_mode = "peripheral";
 	status = "okay";
 };
