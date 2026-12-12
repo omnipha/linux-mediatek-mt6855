@@ -1,21 +1,17 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# Reproducible kernel, DTB, and Android Boot Image packaging for the
-# Cubot KingKong 11 (KINGKONG_11, kingkong-11, MT6855 / Dimensity 7025).
+# Reproducible kernel, DTB, minimal serial-console initramfs, and Android Boot
+# Image packaging for the Cubot KingKong 11 (KINGKONG_11, kingkong-11, MT6855).
 #
 # Produces in OUT_DIR (default: ./out) and packages into DIST_DIR (default: <out>/dist):
-#   - Image            (uncompressed arm64 Linux kernel packed into boot.img)
-#   - Image.gz         (gzip-compressed arm64 kernel)
-#   - mt6855-cubot-kingkong-11.dtb (packed into boot.img via --dtb, header v4)
+#   - Image                        (uncompressed arm64 Linux kernel packed into boot.img)
+#   - Image.gz                     (gzip-compressed arm64 kernel)
+#   - mt6855-cubot-kingkong-11.dtb (compiled MT6855 board DTB)
+#   - initramfs.cpio.lz4           (minimal BusyBox serial/fbcon bring-up initramfs)
 #   - modules + modules_install staging
-#   - boot.img         (Android Boot Image v4 matching stock layout)
+#   - boot.img                     (Android Boot Image v4 matching stock layout)
 #   - SHA256SUMS
-#
-# NOTE: until mt6855.dtsi exists and compiles, the DTS build will fail.
-# The script is ready and verified for the kernel+packaging path; DTB path
-# activates automatically once the dtsi lands. Use --skip-dtb to build
-# kernel + boot.img without a DTB (not flashable as-is, tool only).
 
 set -euo pipefail
 
@@ -30,39 +26,49 @@ OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out}"
 DIST_DIR="${DIST_DIR:-}"
 JOBS="${JOBS:-$(nproc)}"
 INITRAMFS="${INITRAMFS:-}"
-KERNEL_IMAGE="${KERNEL_IMAGE:-Image}"
+BUSYBOX="${BUSYBOX:-}"
+KERNEL_IMAGE="${KERNEL_IMAGE:-Image.gz}"
 CLEAN_BUILD=0
 SKIP_KERNEL=0
 SKIP_DTB=0
+NO_INITRAMFS=0
 WITH_MODULES=1
 SYNC_DEFCONFIG=0
 
-# Measured on stock CUBOT boot_a (Blatt 43, unpack_bootimg):
-# header v4, kernel 19,607,355 B, ramdisk 1,380,091 B (lz4), pagesize 4096 (stock default),
-# no separate recovery partition; A/B slots, current-slot a.
+# Measured on stock CUBOT boot_a (unpack_bootimg):
+# header v4, pagesize 4096, A/B slots (current-slot a), no separate recovery partition.
 BOOT_HEADER_VERSION="${BOOT_HEADER_VERSION:-4}"
 BOOT_PAGE_SIZE=4096
 
-# Stock cmdline reference lives in the device file (mb017). Bring-up default:
-DEFAULT_CMDLINE="console=tty0 earlycon=logbuf,0x11002000 console=tty0 loglevel=7 clk_ignore_unused panic=5 oops=panic"
+DEFAULT_CMDLINE="rdinit=/init.omnipha console=tty0 console=ttyS0,921600n8 earlycon=uart8250,mmio32,0x11001000 loglevel=7 printk.time=1 clk_ignore_unused pd_ignore_unused panic=10 oops=panic"
 CMDLINE="${CMDLINE:-${DEFAULT_CMDLINE}}"
+
+TMP_DIR=""
+cleanup() {
+	if [ -n "${TMP_DIR}" ] && [ -d "${TMP_DIR}" ]; then
+		rm -rf "${TMP_DIR}"
+	fi
+}
+trap cleanup EXIT
 
 usage() {
 	cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Builds Image, Image.gz, modules, ${DTB_BASENAME} and boot.img
+Builds Image, Image.gz, modules, ${DTB_BASENAME}, initramfs.cpio.lz4 and boot.img
 for the Cubot KingKong 11 (MT6855) into DIST_DIR.
 
 Options:
   --clean                    Remove OUT_DIR and DIST_DIR before building
   --skip-kernel              Skip kernel make step (repackage existing OUT_DIR outputs)
-  --skip-dtb                 Skip DTB build/packing (kernel + boot.img only)
+  --skip-dtb                 Skip DTB build/packing
   --sync-defconfig           Force re-applying DEFCONFIG before building kernel
   --no-modules               Skip building kernel modules
+  --no-initramfs             Do not bundle an initramfs in boot.img
+  --busybox PATH             Use an explicit aarch64 static busybox binary
   --header-version 2|3|4     Android boot header version (default: ${BOOT_HEADER_VERSION})
   --initramfs PATH           Use custom LZ4 cpio initramfs for boot.img
-  --kernel NAME              Kernel image to pack into boot.img: Image (default) or Image.gz
+  --kernel NAME              Kernel image to pack into boot.img: Image.gz (default) or Image
   --cmdline STR              Override kernel command line
   --out-dir PATH             Kbuild O= directory (default: ${REPO_ROOT}/out)
   --dist-dir PATH            Artifact output directory (default: <out-dir>/dist)
@@ -78,13 +84,15 @@ while [ "$#" -gt 0 ]; do
 		--skip-dtb) SKIP_DTB=1; shift ;;
 		--sync-defconfig) SYNC_DEFCONFIG=1; shift ;;
 		--no-modules) WITH_MODULES=0; shift ;;
+		--no-initramfs) NO_INITRAMFS=1; shift ;;
+		--busybox) BUSYBOX="$2"; shift 2 ;;
 		--header-version) BOOT_HEADER_VERSION="$2"; shift 2 ;;
-		--initramfs) INITRAMFS="$2"; shift ;;
-		--kernel) KERNEL_IMAGE="$2"; shift ;;
-		--cmdline) CMDLINE="$2"; shift ;;
-		--out-dir) OUT_DIR="$2"; shift ;;
-		--dist-dir) DIST_DIR="$2"; shift ;;
-		-j|--jobs) JOBS="$2"; shift ;;
+		--initramfs) INITRAMFS="$2"; shift 2 ;;
+		--kernel) KERNEL_IMAGE="$2"; shift 2 ;;
+		--cmdline) CMDLINE="$2"; shift 2 ;;
+		--out-dir) OUT_DIR="$2"; shift 2 ;;
+		--dist-dir) DIST_DIR="$2"; shift 2 ;;
+		-j|--jobs) JOBS="$2"; shift 2 ;;
 		-h|--help) usage; exit 0 ;;
 		*) echo "ERROR: unknown option: $1" >&2; usage >&2; exit 1 ;;
 	esac
@@ -101,7 +109,7 @@ fi
 
 require_tools() {
 	local missing=0
-	for tool in make clang ld.lld llvm-objcopy mkbootimg dtc cpio gzip lz4 sha256sum find sort; do
+	for tool in make clang ld.lld llvm-objcopy mkbootimg unpack_bootimg dtc cpio gzip lz4 sha256sum find sort; do
 		if ! command -v "${tool}" >/dev/null 2>&1; then
 			echo "ERROR: required tool not found in PATH: ${tool}" >&2
 			missing=1
@@ -125,12 +133,190 @@ setup_reproducibility_env() {
 	export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-mt6855}"
 }
 
+verify_busybox_aarch64() {
+	local bb="$1"
+	[ -x "${bb}" ] || { echo "ERROR: busybox not executable: ${bb}" >&2; exit 1; }
+	if command -v file >/dev/null 2>&1; then
+		local desc
+		desc="$(file -b "${bb}")"
+		case "${desc}" in
+			*aarch64*|*ARM\ aarch64*) ;;
+			*) echo "ERROR: busybox is not aarch64: ${desc}" >&2; exit 1 ;;
+		esac
+		case "${desc}" in
+			*statically\ linked*) ;;
+			*) echo "ERROR: busybox must be statically linked: ${desc}" >&2; exit 1 ;;
+		esac
+	fi
+}
+
+resolve_busybox_aarch64() {
+	if [ -n "${BUSYBOX}" ]; then
+		verify_busybox_aarch64 "${BUSYBOX}"
+		printf '%s\n' "${BUSYBOX}"
+		return 0
+	fi
+
+	local cached_bb="${OUT_DIR}/tools/busybox-aarch64"
+	if [ -x "${cached_bb}" ]; then
+		verify_busybox_aarch64 "${cached_bb}"
+		printf '%s\n' "${cached_bb}"
+		return 0
+	fi
+
+	for tool in apt-get ar tar; do
+		if ! command -v "${tool}" >/dev/null 2>&1; then
+			echo "ERROR: ${tool} required to fetch busybox-static:arm64 (or pass --busybox PATH)" >&2
+			exit 1
+		fi
+	done
+
+	local fetch_dir="${TMP_DIR}/busybox-fetch"
+	mkdir -p "${fetch_dir}" "${OUT_DIR}/tools"
+	echo "Fetching busybox-static:arm64 via apt-get download..." >&2
+	(
+		cd "${fetch_dir}"
+		apt-get download busybox-static:arm64 >/dev/null
+		local deb_file
+		deb_file="$(find . -maxdepth 1 -name 'busybox-static_*_arm64.deb' | head -n 1)"
+		[ -n "${deb_file}" ] || { echo "ERROR: busybox-static arm64 .deb not downloaded" >&2; exit 1; }
+		ar x "${deb_file}"
+		local data_tar
+		data_tar="$(find . -maxdepth 1 -name 'data.tar.*' | head -n 1)"
+		[ -n "${data_tar}" ] || { echo "ERROR: data.tar.* missing" >&2; exit 1; }
+		tar -xf "${data_tar}" ./usr/bin/busybox
+	)
+	verify_busybox_aarch64 "${fetch_dir}/usr/bin/busybox"
+	install -m 0755 "${fetch_dir}/usr/bin/busybox" "${cached_bb}"
+	printf '%s\n' "${cached_bb}"
+}
+
+prepare_initramfs() {
+	local out_cpio_lz4="$1"
+	if [ -n "${INITRAMFS}" ]; then
+		[ -f "${INITRAMFS}" ] || { echo "ERROR: initramfs not found: ${INITRAMFS}" >&2; exit 1; }
+		cp "${INITRAMFS}" "${out_cpio_lz4}"
+		return 0
+	fi
+
+	local busybox_bin
+	busybox_bin="$(resolve_busybox_aarch64)"
+
+	local stage="${TMP_DIR}/initramfs_root"
+	mkdir -p "${stage}/bin" "${stage}/sbin" "${stage}/usr/bin" "${stage}/usr/sbin" \
+		"${stage}/dev" "${stage}/dev/pts" "${stage}/proc" "${stage}/sys" \
+		"${stage}/run" "${stage}/tmp" "${stage}/etc"
+
+	install -m 0755 "${busybox_bin}" "${stage}/bin/busybox"
+	for applet in \
+		sh ash mount umount mkdir rmdir mdev setsid stty tty \
+		cat ls cp mv rm ln chmod touch head tail grep sed awk cut tr wc \
+		dmesg uname id ps kill sleep usleep sync reboot poweroff \
+		lsmod modprobe insmod rmmod find sort xargs hexdump od xxd dd; do
+		ln -sf busybox "${stage}/bin/${applet}"
+	done
+
+	cat > "${stage}/init.omnipha" <<'EOF'
+#!/bin/sh
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts /run /sys/kernel/config
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t configfs none /sys/kernel/config 2>/dev/null || true
+
+log_msg() {
+	echo "$1" > /dev/kmsg 2>/dev/null || true
+	[ -c /dev/tty0 ] && echo "$1" > /dev/tty0 2>/dev/null || true
+}
+
+log_msg "=== Omnipha MT6855 mainline bring-up initramfs ==="
+log_msg "Kernel: $(uname -a)"
+log_msg "Cmdline: $(cat /proc/cmdline 2>/dev/null)"
+
+# Bring up USB CDC-ACM serial gadget (/dev/ttyGS0 -> host /dev/ttyACM0)
+setup_usb_serial() {
+	G=/sys/kernel/config/usb_gadget/g1
+	[ -d /sys/kernel/config/usb_gadget ] || return 1
+	UDC=""
+	i=0
+	while [ -z "${UDC}" ] && [ "${i}" -lt 20 ]; do
+		UDC="$(ls /sys/class/udc 2>/dev/null | head -n 1)"
+		[ -n "${UDC}" ] && break
+		sleep 1
+		i=$((i + 1))
+	done
+	if [ -z "${UDC}" ]; then
+		log_msg "initramfs: no UDC found in /sys/class/udc"
+		return 1
+	fi
+	log_msg "initramfs: binding CDC-ACM serial gadget on UDC ${UDC}"
+	mkdir -p "${G}" "${G}/strings/0x409" "${G}/configs/c.1/strings/0x409" "${G}/functions/acm.GS0"
+	echo 0x18d1 > "${G}/idVendor"
+	echo 0x4ee7 > "${G}/idProduct"
+	echo 0x0100 > "${G}/bcdDevice"
+	echo 0x0200 > "${G}/bcdUSB"
+	echo "Omnipha" > "${G}/strings/0x409/manufacturer"
+	echo "MT6855 Serial Console" > "${G}/strings/0x409/product"
+	echo "mt6855-bringup" > "${G}/strings/0x409/serialnumber"
+	echo "CDC-ACM Serial" > "${G}/configs/c.1/strings/0x409/configuration"
+	echo 250 > "${G}/configs/c.1/MaxPower"
+	ln -sf "${G}/functions/acm.GS0" "${G}/configs/c.1/"
+	echo "${UDC}" > "${G}/UDC"
+	return 0
+}
+
+if setup_usb_serial; then
+	log_msg "initramfs: USB CDC-ACM gadget bound OK"
+else
+	log_msg "initramfs: USB CDC-ACM gadget setup failed"
+fi
+
+waited=0
+while [ ! -c /dev/ttyGS0 ] && [ "${waited}" -lt 5 ]; do
+	sleep 1
+	waited=$((waited + 1))
+done
+
+if [ -c /dev/ttyGS0 ]; then
+	log_msg "initramfs: starting serial console shell on /dev/ttyGS0"
+	while :; do
+		setsid /bin/sh -c 'exec /bin/sh </dev/ttyGS0 >/dev/ttyGS0 2>&1' || sleep 1
+	done
+fi
+
+log_msg "initramfs: /dev/ttyGS0 unavailable; keeping /dev/tty0 log visible for 60s before reboot"
+if [ -c /dev/tty0 ]; then
+	dmesg | tail -n 40 > /dev/tty0 2>/dev/null || true
+fi
+sleep 60
+log_msg "initramfs: no USB serial console; rebooting via preloader"
+sync
+reboot -f
+while :; do
+	sleep 60
+done
+EOF
+	chmod 0755 "${stage}/init.omnipha"
+	ln -sf init.omnipha "${stage}/init"
+
+	find "${stage}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} + 2>/dev/null || true
+	(
+		cd "${stage}"
+		find . -print0 | LC_ALL=C sort -z | \
+			cpio --null -o -H newc --reproducible -R 0:0 2>/dev/null | \
+			lz4 -l -9 -f > "${out_cpio_lz4}"
+	)
+}
+
 build_kernel() {
 	mkdir -p "${OUT_DIR}"
 	if [ ! -f "${OUT_DIR}/.config" ] || [ "${SYNC_DEFCONFIG}" = "1" ]; then
 		make O="${OUT_DIR}" ARCH=arm64 LLVM=1 "${DEFCONFIG}"
 	fi
-	make -j"${JOBS}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 "${KERNEL_IMAGE}" Image.gz
+	make -j"${JOBS}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 Image Image.gz
 }
 
 build_dtb() {
@@ -150,12 +336,13 @@ pack_boot_img() {
 	local kernel="${OUT_DIR}/arch/arm64/boot/${KERNEL_IMAGE}"
 	[ -f "${kernel}" ] || { echo "ERROR: kernel image missing: ${kernel}" >&2; exit 1; }
 	local ramdisk_args=()
-	if [ -n "${INITRAMFS}" ]; then
-		[ -f "${INITRAMFS}" ] || { echo "ERROR: initramfs not found: ${INITRAMFS}" >&2; exit 1; }
-		ramdisk_args=(--ramdisk "${INITRAMFS}")
+	if [ "${NO_INITRAMFS}" != "1" ]; then
+		local ramdisk_path="${DIST_DIR}/initramfs.cpio.lz4"
+		prepare_initramfs "${ramdisk_path}"
+		ramdisk_args=(--ramdisk "${ramdisk_path}")
 	fi
 	local dtb_args=()
-	if [ "${SKIP_DTB}" != "1" ]; then
+	if [ "${SKIP_DTB}" != "1" ] && [ "${BOOT_HEADER_VERSION}" = "2" ]; then
 		dtb_args=(--dtb "${OUT_DIR}/arch/arm64/boot/dts/${DTB_REL}")
 	fi
 	rm -f "${DIST_DIR}/boot.img"
@@ -164,6 +351,8 @@ pack_boot_img() {
 		"${ramdisk_args[@]}" \
 		"${dtb_args[@]}" \
 		--cmdline "${CMDLINE}" \
+		--os_version 12.0.0 \
+		--os_patch_level 2099-12 \
 		--header_version "${BOOT_HEADER_VERSION}" \
 		--pagesize "${BOOT_PAGE_SIZE}" \
 		--output "${DIST_DIR}/boot.img"
@@ -173,6 +362,7 @@ pack_boot_img() {
 main() {
 	require_tools
 	setup_reproducibility_env
+	TMP_DIR="$(mktemp -d)"
 	mkdir -p "${DIST_DIR}"
 
 	if [ "${CLEAN_BUILD}" = "1" ]; then
@@ -191,7 +381,6 @@ main() {
 	fi
 	pack_boot_img
 
-	# Dist artifacts
 	cp -f "${OUT_DIR}/arch/arm64/boot/Image" "${DIST_DIR}/Image" 2>/dev/null || true
 	cp -f "${OUT_DIR}/arch/arm64/boot/Image.gz" "${DIST_DIR}/Image.gz" 2>/dev/null || true
 	if [ "${SKIP_DTB}" != "1" ]; then
