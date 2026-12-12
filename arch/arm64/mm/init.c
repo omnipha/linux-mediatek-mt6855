@@ -22,6 +22,7 @@
 #include <linux/sort.h>
 #include <linux/of.h>
 #include <linux/of_fdt.h>
+#include <linux/libfdt.h>
 #include <linux/dma-direct.h>
 #include <linux/dma-map-ops.h>
 #include <linux/efi.h>
@@ -298,6 +299,33 @@ void __init arm64_memblock_init(void)
 	}
 
 	early_init_fdt_scan_reserved_mem();
+
+	if (IS_ENABLED(CONFIG_MTK_VIDEOLFB_SIMPLEFB) && initial_boot_params) {
+		int chosen = fdt_path_offset(initial_boot_params, "/chosen");
+
+		if (chosen >= 0) {
+			const __be32 *p_lo, *p_hi, *p_sz;
+			int len;
+
+			p_lo = fdt_getprop(initial_boot_params, chosen,
+					   "atag,videolfb-fb_base_l", &len);
+			p_sz = fdt_getprop(initial_boot_params, chosen,
+					   "atag,videolfb-vramSize", &len);
+			p_hi = fdt_getprop(initial_boot_params, chosen,
+					   "atag,videolfb-fb_base_h", &len);
+			if (p_lo && p_sz) {
+				u64 fb_base = be32_to_cpu(*p_lo);
+				u64 fb_size = be32_to_cpu(*p_sz);
+
+				if (p_hi)
+					fb_base |= (u64)be32_to_cpu(*p_hi) << 32;
+				if (fb_base && fb_size) {
+					memblock_reserve(fb_base, fb_size);
+					memblock_mark_nomap(fb_base, fb_size);
+				}
+			}
+		}
+	}
 }
 
 void __init bootmem_init(void)

@@ -2,9 +2,9 @@
 /*
  * MediaTek MT6855 (Dimensity 7025) SoC device tree include.
  *
- * Register map, interrupt numbers, CPU topology and clock gate IDs derived
- * from the archived stock MT6855 DTB (Cubot KingKong 11, vendor_boot_a).
- * Structure follows upstream MediaTek DynamIQ A78/A55 SoC dtsi conventions.
+ * Register map, interrupt numbers, CPU topology (6x A55 Aff1=0..5 + 2x A78
+ * Aff1=6..7) and clock gate IDs verified against the archived stock MT6855 DTB
+ * (Cubot KingKong 11, vendor_boot_a) and MT6855 mainline bring-up references.
  */
 
 #include <dt-bindings/clock/mediatek,mt6855-clk.h>
@@ -21,102 +21,6 @@
 	cpus {
 		#address-cells = <1>;
 		#size-cells = <0>;
-
-		cpu0: cpu@0 {
-			device_type = "cpu";
-			compatible = "arm,cortex-a55";
-			reg = <0x000>;
-			enable-method = "psci";
-			clock-frequency = <2000000000>;
-			capacity-dmips-mhz = <407>;
-			cpu-idle-states = <&cpuoff_l &mcusysoff &system_mem
-					   &system_pll &system_bus &s2idle>;
-			#cooling-cells = <2>;
-		};
-
-		cpu1: cpu@100 {
-			device_type = "cpu";
-			compatible = "arm,cortex-a55";
-			reg = <0x100>;
-			enable-method = "psci";
-			clock-frequency = <2000000000>;
-			capacity-dmips-mhz = <407>;
-			cpu-idle-states = <&cpuoff_l &mcusysoff &system_mem
-					   &system_pll &system_bus &s2idle>;
-			#cooling-cells = <2>;
-		};
-
-		cpu2: cpu@200 {
-			device_type = "cpu";
-			compatible = "arm,cortex-a55";
-			reg = <0x200>;
-			enable-method = "psci";
-			clock-frequency = <2000000000>;
-			capacity-dmips-mhz = <407>;
-			cpu-idle-states = <&cpuoff_l &mcusysoff &system_mem
-					   &system_pll &system_bus &s2idle>;
-			#cooling-cells = <2>;
-		};
-
-		cpu3: cpu@300 {
-			device_type = "cpu";
-			compatible = "arm,cortex-a55";
-			reg = <0x300>;
-			enable-method = "psci";
-			clock-frequency = <2000000000>;
-			capacity-dmips-mhz = <407>;
-			cpu-idle-states = <&cpuoff_l &mcusysoff &system_mem
-					   &system_pll &system_bus &s2idle>;
-			#cooling-cells = <2>;
-		};
-
-		cpu4: cpu@400 {
-			device_type = "cpu";
-			compatible = "arm,cortex-a55";
-			reg = <0x400>;
-			enable-method = "psci";
-			clock-frequency = <2000000000>;
-			capacity-dmips-mhz = <407>;
-			cpu-idle-states = <&cpuoff_l &mcusysoff &system_mem
-					   &system_pll &system_bus &s2idle>;
-			#cooling-cells = <2>;
-		};
-
-		cpu5: cpu@500 {
-			device_type = "cpu";
-			compatible = "arm,cortex-a55";
-			reg = <0x500>;
-			enable-method = "psci";
-			clock-frequency = <2000000000>;
-			capacity-dmips-mhz = <407>;
-			cpu-idle-states = <&cpuoff_l &mcusysoff &system_mem
-					   &system_pll &system_bus &s2idle>;
-			#cooling-cells = <2>;
-		};
-
-		cpu6: cpu@600 {
-			device_type = "cpu";
-			compatible = "arm,cortex-a78";
-			reg = <0x600>;
-			enable-method = "psci";
-			clock-frequency = <2200000000>;
-			capacity-dmips-mhz = <1024>;
-			cpu-idle-states = <&cpuoff_b &mcusysoff &system_mem
-					   &system_pll &system_bus &s2idle>;
-			#cooling-cells = <2>;
-		};
-
-		cpu7: cpu@700 {
-			device_type = "cpu";
-			compatible = "arm,cortex-a78";
-			reg = <0x700>;
-			enable-method = "psci";
-			clock-frequency = <2200000000>;
-			capacity-dmips-mhz = <1024>;
-			cpu-idle-states = <&cpuoff_b &mcusysoff &system_mem
-					   &system_pll &system_bus &s2idle>;
-			#cooling-cells = <2>;
-		};
 
 		cpu-map {
 			cluster0 {
@@ -150,71 +54,86 @@
 			};
 		};
 
-		idle-states {
-			entry-method = "arm,psci";
+		/* 6x ARM Cortex-A55 (little cores, MPIDR Aff1 = 0..5, Aff0 = 0) */
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55";
+			reg = <0x000>;
+			enable-method = "psci";
+			clock-frequency = <2000000000>;
+			capacity-dmips-mhz = <407>;
+			#cooling-cells = <2>;
+		};
 
-			cpuoff_l: cpuoff-l {
-				compatible = "arm,idle-state";
-				arm,psci-suspend-param = <0x00010001>;
-				local-timer-stop;
-				entry-latency-us = <50>;
-				exit-latency-us = <100>;
-				min-residency-us = <1600>;
-			};
+		cpu1: cpu@100 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55";
+			reg = <0x100>;
+			enable-method = "psci";
+			clock-frequency = <2000000000>;
+			capacity-dmips-mhz = <407>;
+			#cooling-cells = <2>;
+		};
 
-			cpuoff_b: cpuoff-b {
-				compatible = "arm,idle-state";
-				arm,psci-suspend-param = <0x00010002>;
-				local-timer-stop;
-				entry-latency-us = <50>;
-				exit-latency-us = <100>;
-				min-residency-us = <1400>;
-			};
+		cpu2: cpu@200 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55";
+			reg = <0x200>;
+			enable-method = "psci";
+			clock-frequency = <2000000000>;
+			capacity-dmips-mhz = <407>;
+			#cooling-cells = <2>;
+		};
 
-			mcusysoff: mcusysoff {
-				compatible = "arm,idle-state";
-				arm,psci-suspend-param = <0x01010701>;
-				local-timer-stop;
-				entry-latency-us = <450>;
-				exit-latency-us = <600>;
-				min-residency-us = <4000>;
-			};
+		cpu3: cpu@300 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55";
+			reg = <0x300>;
+			enable-method = "psci";
+			clock-frequency = <2000000000>;
+			capacity-dmips-mhz = <407>;
+			#cooling-cells = <2>;
+		};
 
-			system_mem: system-mem {
-				compatible = "arm,idle-state";
-				arm,psci-suspend-param = <0x01010f01>;
-				local-timer-stop;
-				entry-latency-us = <700>;
-				exit-latency-us = <850>;
-				min-residency-us = <4000>;
-			};
+		cpu4: cpu@400 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55";
+			reg = <0x400>;
+			enable-method = "psci";
+			clock-frequency = <2000000000>;
+			capacity-dmips-mhz = <407>;
+			#cooling-cells = <2>;
+		};
 
-			system_pll: system-pll {
-				compatible = "arm,idle-state";
-				arm,psci-suspend-param = <0x01010f02>;
-				local-timer-stop;
-				entry-latency-us = <800>;
-				exit-latency-us = <950>;
-				min-residency-us = <4000>;
-			};
+		cpu5: cpu@500 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55";
+			reg = <0x500>;
+			enable-method = "psci";
+			clock-frequency = <2000000000>;
+			capacity-dmips-mhz = <407>;
+			#cooling-cells = <2>;
+		};
 
-			system_bus: system-bus {
-				compatible = "arm,idle-state";
-				arm,psci-suspend-param = <0x01010f03>;
-				local-timer-stop;
-				entry-latency-us = <1300>;
-				exit-latency-us = <2800>;
-				min-residency-us = <4000>;
-			};
+		/* 2x ARM Cortex-A78 (big cores, MPIDR Aff1 = 6..7, Aff0 = 0) */
+		cpu6: cpu@600 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a78";
+			reg = <0x600>;
+			enable-method = "psci";
+			clock-frequency = <2200000000>;
+			capacity-dmips-mhz = <1024>;
+			#cooling-cells = <2>;
+		};
 
-			s2idle: s2idle {
-				compatible = "arm,idle-state";
-				arm,psci-suspend-param = <0x01011f01>;
-				local-timer-stop;
-				entry-latency-us = <10000>;
-				exit-latency-us = <10000>;
-				min-residency-us = <0xffffffff>;
-			};
+		cpu7: cpu@700 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a78";
+			reg = <0x700>;
+			enable-method = "psci";
+			clock-frequency = <2200000000>;
+			capacity-dmips-mhz = <1024>;
+			#cooling-cells = <2>;
 		};
 	};
 
@@ -226,10 +145,10 @@
 	timer {
 		compatible = "arm,armv8-timer";
 		interrupt-parent = <&gic>;
-		interrupts = <GIC_PPI 13 IRQ_TYPE_LEVEL_HIGH 0>,
-			     <GIC_PPI 14 IRQ_TYPE_LEVEL_HIGH 0>,
-			     <GIC_PPI 11 IRQ_TYPE_LEVEL_HIGH 0>,
-			     <GIC_PPI 10 IRQ_TYPE_LEVEL_HIGH 0>;
+		interrupts = <GIC_PPI 13 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_PPI 14 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_PPI 11 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_PPI 10 IRQ_TYPE_LEVEL_HIGH>;
 		clock-frequency = <13000000>;
 	};
 
@@ -240,18 +159,18 @@
 		clock-output-names = "clk32k";
 	};
 
-	clk26m: oscillator-26m {
-		compatible = "fixed-clock";
-		#clock-cells = <0>;
-		clock-frequency = <26000000>;
-		clock-output-names = "clk26m";
-	};
-
 	clk13m: oscillator-13m {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
 		clock-frequency = <13000000>;
 		clock-output-names = "clk13m";
+	};
+
+	clk26m: oscillator-26m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <26000000>;
+		clock-output-names = "clk26m";
 	};
 
 	ulposc: oscillator-ulposc {
@@ -269,15 +188,14 @@
 
 		gic: interrupt-controller@c000000 {
 			compatible = "arm,gic-v3";
-			#interrupt-cells = <4>;
+			#interrupt-cells = <3>;
 			#address-cells = <2>;
 			#size-cells = <2>;
 			#redistributor-regions = <1>;
-			interrupt-parent = <&gic>;
 			interrupt-controller;
 			reg = <0 0x0c000000 0 0x40000>,
 			      <0 0x0c040000 0 0x200000>;
-			interrupts = <GIC_PPI 9 IRQ_TYPE_LEVEL_HIGH 0>;
+			interrupts = <GIC_PPI 9 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
 		topckgen: syscon@10000000 {
@@ -321,18 +239,18 @@
 		};
 
 		uart0: serial@11001000 {
-			compatible = "mediatek,mt6577-uart";
+			compatible = "mediatek,mt6855-uart", "mediatek,mt6577-uart";
 			reg = <0 0x11001000 0 0x1000>;
-			interrupts = <GIC_SPI 397 IRQ_TYPE_LEVEL_HIGH 0>;
+			interrupts = <GIC_SPI 397 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&clk26m>, <&pericfg_ao CLK_PERAO_UART0>;
 			clock-names = "baud", "bus";
 			status = "disabled";
 		};
 
 		uart1: serial@11002000 {
-			compatible = "mediatek,mt6577-uart";
+			compatible = "mediatek,mt6855-uart", "mediatek,mt6577-uart";
 			reg = <0 0x11002000 0 0x1000>;
-			interrupts = <GIC_SPI 398 IRQ_TYPE_LEVEL_HIGH 0>;
+			interrupts = <GIC_SPI 398 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&clk26m>, <&pericfg_ao CLK_PERAO_UART1>;
 			clock-names = "baud", "bus";
 			status = "disabled";
@@ -347,7 +265,7 @@
 		usb0: usb@11210000 {
 			compatible = "mediatek,mt6855-usb20", "mediatek,mtk-musb";
 			reg = <0 0x11210000 0 0x10000>;
-			interrupts = <GIC_SPI 384 IRQ_TYPE_LEVEL_HIGH 0>;
+			interrupts = <GIC_SPI 384 IRQ_TYPE_LEVEL_HIGH>;
 			interrupt-names = "mc";
 			clocks = <&pericfg_ao CLK_PERAO_USB_SYS>,
 				 <&pericfg_ao CLK_PERAO_USB_PHY>,
@@ -363,7 +281,7 @@
 			compatible = "mediatek,mt6855-mmc", "mediatek,mt8183-mmc";
 			reg = <0 0x11230000 0 0x2000>,
 			      <0 0x11e70000 0 0x1000>;
-			interrupts = <GIC_SPI 387 IRQ_TYPE_LEVEL_HIGH 0>;
+			interrupts = <GIC_SPI 387 IRQ_TYPE_LEVEL_HIGH>;
 			status = "disabled";
 		};
 
@@ -371,19 +289,26 @@
 			compatible = "mediatek,mt6855-mmc", "mediatek,mt8183-mmc";
 			reg = <0 0x11240000 0 0x1000>,
 			      <0 0x11c00000 0 0x1000>;
-			interrupts = <GIC_SPI 388 IRQ_TYPE_LEVEL_HIGH 0>;
+			interrupts = <GIC_SPI 388 IRQ_TYPE_LEVEL_HIGH>;
 			status = "disabled";
 		};
 
 		ufs: ufshci@112b0000 {
 			compatible = "mediatek,mt8183-ufshci";
 			reg = <0 0x112b0000 0 0x2300>;
-			interrupts = <GIC_SPI 393 IRQ_TYPE_LEVEL_HIGH 0>;
+			interrupts = <GIC_SPI 393 IRQ_TYPE_LEVEL_HIGH>;
 			status = "disabled";
 		};
 
+		efuse: efuse@11c10000 {
+			compatible = "mediatek,mt6855-efuse", "mediatek,efuse";
+			reg = <0 0x11c10000 0 0x10000>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+		};
+
 		u2phy: t-phy@11e40000 {
-			compatible = "mediatek,generic-tphy-v2";
+			compatible = "mediatek,mt6855-tphy", "mediatek,generic-tphy-v2";
 			#address-cells = <2>;
 			#size-cells = <2>;
 			ranges;
@@ -405,7 +330,7 @@
 			      <0 0x11de0000 0 0x1000>,
 			      <0 0x1c01e000 0 0x1000>;
 			reg-names = "eint-w", "eint-e", "eint-s", "eint-c";
-			interrupts = <GIC_SPI 239 IRQ_TYPE_LEVEL_HIGH 0>;
+			interrupts = <GIC_SPI 239 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
 		scpsys: power-controller@1c001000 {
@@ -418,6 +343,7 @@
 			compatible = "mediatek,mt6855-wdt", "mediatek,mt6589-wdt",
 				     "syscon", "simple-mfd";
 			reg = <0 0x1c007000 0 0x100>;
+			status = "disabled";
 
 			reboot-mode {
 				compatible = "syscon-reboot-mode";
@@ -437,6 +363,14 @@
 		vlpcfg_bus: syscon@1c00c000 {
 			compatible = "mediatek,mt6855-vlpcfg_bus", "syscon";
 			reg = <0 0x1c00c000 0 0x1000>;
+		};
+
+		systimer: timer@1c011000 {
+			compatible = "mediatek,mt6855-timer", "mediatek,mt6765-timer";
+			reg = <0 0x1c011000 0 0x1000>;
+			interrupts = <GIC_SPI 249 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clk13m>;
+			status = "disabled";
 		};
 
 		vlp_cksys: syscon@1c013000 {

@@ -40,7 +40,9 @@ SYNC_DEFCONFIG=0
 BOOT_HEADER_VERSION="${BOOT_HEADER_VERSION:-4}"
 BOOT_PAGE_SIZE=4096
 
-DEFAULT_CMDLINE="rdinit=/init.omnipha console=tty0 console=ttyS0,921600n8 earlycon=uart8250,mmio32,0x11001000 loglevel=7 printk.time=1 clk_ignore_unused pd_ignore_unused panic=10 oops=panic"
+# Do not pass earlycon=uart8250,mmio32,0x11001000: MT6855 LK gates UART0 clocks
+# and early MMIO access triggers a synchronous SError before console/USB init.
+DEFAULT_CMDLINE="rdinit=/init.omnipha console=tty0 loglevel=7 ignore_loglevel printk.time=1 clk_ignore_unused pd_ignore_unused panic=10 oops=panic"
 CMDLINE="${CMDLINE:-${DEFAULT_CMDLINE}}"
 
 TMP_DIR=""

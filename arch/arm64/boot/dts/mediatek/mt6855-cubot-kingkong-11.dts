@@ -2,6 +2,12 @@
 /*
  * Cubot KingKong 11 (KINGKONG_11, device kingkong-11, internal codename mb017)
  * MediaTek MT6855 / Dimensity 7025 phone.
+ *
+ * Early-boot notes:
+ * - Do not set earlycon/stdout-path on uart0: MT6855 LK gates UART0 clocks
+ *   and early MMIO access to 0x11001000 triggers a synchronous SError.
+ * - /memory matches the stock DTB node path expected by MediaTek LK so it
+ *   patches the full installed DRAM size (15.2 GiB measured on unit).
  */
 
 /dts-v1/;
@@ -10,7 +16,7 @@
 
 / {
 	model = "Cubot KingKong 11 (KINGKONG_11)";
-	compatible = "cubot,kingkong-11", "mediatek,mt6855";
+	compatible = "cubot,kingkong-11", "mediatek,mt6855", "mediatek,MT6855";
 
 	aliases {
 		serial0 = &uart0;
@@ -18,22 +24,19 @@
 	};
 
 	chosen {
-		stdout-path = "serial0:921600n8";
+		bootargs = "console=tty0 clk_ignore_unused pd_ignore_unused";
 	};
 
-	/* Bootloader populates full RAM range (15.2 GiB measured on unit) */
-	memory@40000000 {
+	memory {
 		device_type = "memory";
 		reg = <0 0x40000000 0 0x40000000>;
 	};
-};
 
-&uart0 {
-	status = "okay";
-};
-
-&uart1 {
-	status = "okay";
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+	};
 };
 
 &u2phy {

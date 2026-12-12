@@ -864,6 +864,17 @@ static void u2_phy_instance_init(struct mtk_tphy *tphy,
 	dev_dbg(tphy->dev, "%s(%d)\n", __func__, index);
 }
 
+/*
+ * MT6855 phone-product USB2 PHY requires a wake toggle and forced B-device
+ * VBUS/BVALID/AVALID/IDDIG state before MUSB gadget enumeration succeeds.
+ */
+static bool u2_phy_needs_mt6855_quirk(struct mtk_tphy *tphy)
+{
+	return of_device_is_compatible(tphy->dev->of_node, "mediatek,mt6855-tphy") ||
+	       of_machine_is_compatible("mediatek,mt6855") ||
+	       of_machine_is_compatible("mediatek,MT6855");
+}
+
 static void u2_phy_instance_power_on(struct mtk_tphy *tphy,
 	struct mtk_phy_instance *instance)
 {
@@ -871,8 +882,26 @@ static void u2_phy_instance_power_on(struct mtk_tphy *tphy,
 	void __iomem *com = u2_banks->com;
 	u32 index = instance->index;
 
+	if (u2_phy_needs_mt6855_quirk(tphy)) {
+		mtk_phy_set_bits(com + U3P_U2PHYDTM0, P2C_FORCE_SUSPENDM);
+		mtk_phy_clear_bits(com + U3P_U2PHYDTM0, P2C_RG_SUSPENDM);
+		mtk_phy_set_bits(com + U3P_U2PHYDTM0, P2C_RG_SUSPENDM);
+		udelay(30);
+		mtk_phy_clear_bits(com + U3P_U2PHYDTM0,
+				   P2C_FORCE_SUSPENDM | P2C_RG_SUSPENDM);
+	}
+
 	/* OTG Enable */
 	mtk_phy_set_bits(com + U3P_USBPHYACR6, PA6_RG_U2_OTG_VBUSCMP_EN);
+
+	if (u2_phy_needs_mt6855_quirk(tphy)) {
+		mtk_phy_set_bits(com + U3P_U2PHYDTM1,
+				 BIT(13) | BIT(12) | BIT(11) | BIT(10) |
+				 BIT(9) | BIT(8) | BIT(5) | BIT(3) |
+				 BIT(2) | BIT(1));
+		mtk_phy_clear_bits(com + U3P_U2PHYDTM1, BIT(4));
+		udelay(800);
+	}
 
 	mtk_phy_set_bits(com + U3P_U2PHYDTM1, P2C_RG_VBUSVALID | P2C_RG_AVALID);
 
@@ -1558,6 +1587,7 @@ static const struct of_device_id mtk_tphy_id_table[] = {
 	{ .compatible = "mediatek,mt2712-u3phy", .data = &tphy_v2_pdata },
 	{ .compatible = "mediatek,mt8173-u3phy", .data = &mt8173_pdata },
 	{ .compatible = "mediatek,mt8195-tphy", .data = &mt8195_pdata },
+	{ .compatible = "mediatek,mt6855-tphy", .data = &tphy_v2_pdata },
 	{ .compatible = "mediatek,generic-tphy-v1", .data = &tphy_v1_pdata },
 	{ .compatible = "mediatek,generic-tphy-v2", .data = &tphy_v2_pdata },
 	{ .compatible = "mediatek,generic-tphy-v3", .data = &tphy_v3_pdata },
