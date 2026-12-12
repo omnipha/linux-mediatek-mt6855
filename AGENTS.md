@@ -1,0 +1,51 @@
+# AGENTS.md — linux-mediatek-mt6855
+
+Kernel source tree for the MediaTek MT6855 platform (Dimensity 7025). Measured target: Cubot KingKong 11 (`KINGKONG_11`, device `kingkong-11`, internal codename `mb017`). This is source, not a bootable image.
+
+## Source policy
+
+- Changes that apply to all MT6855 devices belong in shared files: `arch/arm64/boot/dts/mediatek/mt6855.dtsi`, a shared defconfig `arch/arm64/configs/omnipha_mt6855_defconfig`, and shared drivers.
+- Device-specific device-tree wiring belongs only in the device or device-family device tree (KingKong 11: `mt6855-cubot-*`), never in SoC-wide files.
+- Check upstream precedent first: if upstream Linux keeps something device-specific in the device DT or family DT, keep it there here too.
+- Upstream carries no MT6855 support (verified 2026-12-12 against `v7.4-rc6` and `linux-next`). The SoC base, pinctrl, clocks and eint wiring are written in this tree; use `mt6893.dtsi` (same DynamIQ A78/A55 generation) as the closest structural reference and the stock DTB for register values.
+- Base is vanilla `v7.3.8` from kernel.org, imported without upstream history. Do not re-import or rebase onto other bases without an explicit owner decision.
+- Reuse what the sister trees already solved: check [linux-qualcomm-sm8350](https://github.com/omnipha/linux-qualcomm-sm8350), [linux-qualcomm-sm8450](https://github.com/omnipha/linux-qualcomm-sm8450) and [linux-qualcomm-sm8250](https://github.com/omnipha/linux-qualcomm-sm8250) (defconfig layout, USB gadget, packaging, fastboot return path) before building something new.
+
+## Device facts (do not re-measure, use these)
+
+- SoC: MT6855 (Dimensity 7025), 6x 2.0 GHz + 2x 2.5 GHz, arm64
+- Device: Cubot KingKong 11, `KINGKONG_11` / `KINGKONG_11_EEA`
+- Bootloader: unlocked (2026-12-12; `ro.boot.flash.locked=0`, `verifiedbootstate=orange`, `vbmeta.device_state=unlocked`, fastbootd `unlocked: yes`)
+- Stock OS: Android 15 `CUBOT_F041_KINGKONG_11_V1.0_20250724`, stock kernel `5.10.218-android12-9` (GKI)
+- Fastboot: only userspace fastboot (fastbootd) is reachable over USB (`18d1:4ee0`). `adb reboot bootloader` reaches the LK fastboot menu on screen but the device does not enumerate as a USB fastboot device. `adb reboot fastboot` works and reaches fastbootd after ~18 s, passing through `0e8d:2000` (preloader).
+- Slot layout: A/B (`current-slot = a`, `slot-count 2`), `super` partition present, boot chain has **no separate recovery partition**; recovery lives in the boot/vendor-boot ramdisk.
+- Never relock the bootloader. The worker may flash, boot and run recovery experiments itself (owner decision 2026-12-12). Calibration/modem partitions (`persist`, `nvcfg`, `nvdata`, `protect1/2`, `seccfg`, `otp`, `frp`, `para`) and the boot-chain partitions are backed up on the build host with SHA-256 sums; keep a way back to fastboot before every flash.
+- Do not run `Clear Storage` in factory mode and do not run `wipe data/factory reset` in recovery.
+
+## Reporting results
+
+- Claim measurements only for the exact device and unit they were measured on, and state model, kernel version, commit and date. Never present untested hardware as working.
+- Keep a `Documentation/<device>/STATUS.md` per device once first boot data exists.
+- A device tree does not prove working hardware. Mark DT present, built and measured separately.
+
+## Device access
+
+- The Cubot KingKong 11 test unit runs Android 15 with USB debugging; adb is authorized to the VMWARE007 host.
+- Stock DT sources, DTB, module set and kernel config: `phone-second-life` repository, `devices/mb017/kernel-dev/` (private).
+- After every Antumbra run the device needs a power reset (hold power 10 s); one operation per power cycle.
+
+## Contributing
+
+- Follow the organization-wide [CONTRIBUTING](https://github.com/omnipha/.github/blob/main/CONTRIBUTING.md).
+- Sign commits (`git commit -s`), English commit messages.
+- Never commit or log secrets.
+
+## Branches
+
+- Develop directly on `main`. No long-lived branches.
+- A short-lived feature branch only for a larger, separate issue; merge it into `main` and delete it.
+
+## UI stack naming
+
+- The UI is Omnipha `deck` (shell), `keel` (compositor), `rudder` (on-screen keyboard); repos `omnipha/deck`, `omnipha/keel`, `omnipha/rudder`. Never call it Phosh/Phoc/Stevia/squeekboard in docs, issues or commits; never install Debian `phosh`/`phoc`/`squeekboard`.
+- Upstream names only for origin/credits and kept ABI IDs (`mobi.phosh.*`, `sm.puri.OSK0`).
