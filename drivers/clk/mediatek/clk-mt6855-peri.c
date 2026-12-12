@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (c) 2026 Omnipha
+ * MediaTek MT6855 PERICFG_AO (0x11036000) clock gate driver.
+ * Register offsets and bit shifts derived from stock MT6855 clk-mt6855-peri.
+ */
+
+#include <dt-bindings/clock/mediatek,mt6855-clk.h>
+#include <linux/clk-provider.h>
+#include <linux/platform_device.h>
+
+#include "clk-gate.h"
+#include "clk-mtk.h"
+
+static const struct mtk_gate_regs perao0_cg_regs = {
+	.sta_ofs = 0x10,
+	.clr_ofs = 0x2c,
+	.set_ofs = 0x28,
+};
+
+static const struct mtk_gate_regs perao1_cg_regs = {
+	.sta_ofs = 0x14,
+	.clr_ofs = 0x34,
+	.set_ofs = 0x30,
+};
+
+#define GATE_PERAO0(_id, _name, _parent, _shift)			\
+	GATE_MTK(_id, _name, _parent, &perao0_cg_regs, _shift, &mtk_clk_gate_ops_setclr)
+
+#define GATE_PERAO1(_id, _name, _parent, _shift)			\
+	GATE_MTK(_id, _name, _parent, &perao1_cg_regs, _shift, &mtk_clk_gate_ops_setclr)
+
+static const struct mtk_gate perao_clks[] = {
+	GATE_PERAO0(CLK_PERAO_UART0, "peraop_uart0", "clk26m", 0),
+	GATE_PERAO0(CLK_PERAO_UART1, "peraop_uart1", "clk26m", 1),
+	GATE_PERAO0(CLK_PERAO_PWM_HCLK, "peraop_pwm_hclk", "clk26m", 3),
+	GATE_PERAO0(CLK_PERAO_PWM_BCLK, "peraop_pwm_bclk", "clk26m", 4),
+	GATE_PERAO0(CLK_PERAO_PWM_FBCLK1, "peraop_pwm_fbclk1", "clk26m", 5),
+	GATE_PERAO0(CLK_PERAO_PWM_FBCLK2, "peraop_pwm_fbclk2", "clk26m", 6),
+	GATE_PERAO0(CLK_PERAO_PWM_FBCLK3, "peraop_pwm_fbclk3", "clk26m", 7),
+	GATE_PERAO0(CLK_PERAO_PWM_FBCLK4, "peraop_pwm_fbclk4", "clk26m", 8),
+	GATE_PERAO0(CLK_PERAO_BTIF_BCLK, "peraop_btif_bclk", "clk26m", 9),
+	GATE_PERAO0(CLK_PERAO_DISP_PWM0, "peraop_disp_pwm0", "clk26m", 10),
+	GATE_PERAO0(CLK_PERAO_SPI0_BCLK, "peraop_spi0_bclk", "clk26m", 11),
+	GATE_PERAO0(CLK_PERAO_SPI1_BCLK, "peraop_spi1_bclk", "clk26m", 12),
+	GATE_PERAO0(CLK_PERAO_SPI2_BCLK, "peraop_spi2_bclk", "clk26m", 13),
+	GATE_PERAO0(CLK_PERAO_SPI3_BCLK, "peraop_spi3_bclk", "clk26m", 14),
+	GATE_PERAO0(CLK_PERAO_SPI4_BCLK, "peraop_spi4_bclk", "clk26m", 15),
+	GATE_PERAO0(CLK_PERAO_SPI5_BCLK, "peraop_spi5_bclk", "clk26m", 16),
+	GATE_PERAO0(CLK_PERAO_SPI6_BCLK, "peraop_spi6_bclk", "clk26m", 17),
+	GATE_PERAO0(CLK_PERAO_SPI7_BCLK, "peraop_spi7_bclk", "clk26m", 18),
+	GATE_PERAO0(CLK_PERAO_APDMA, "peraop_apdma", "clk26m", 28),
+	GATE_PERAO0(CLK_PERAO_USB_PHY, "peraop_usb_phy", "clk26m", 30),
+	GATE_PERAO0(CLK_PERAO_USB_SYS, "peraop_usb_sys", "clk26m", 31),
+	GATE_PERAO1(CLK_PERAO_USB_DMA_BUS, "peraop_usb_dma_bus", "clk26m", 0),
+	GATE_PERAO1(CLK_PERAO_USB_MCU_BUS, "peraop_usb_mcu_bus", "clk26m", 1),
+	GATE_PERAO1(CLK_PERAO_MSDC1, "peraop_msdc1", "clk26m", 10),
+	GATE_PERAO1(CLK_PERAO_MSDC1_HCLK, "peraop_msdc1_hclk", "clk26m", 11),
+	GATE_PERAO1(CLK_PERAO_FMSDC50, "peraop_fmsdc50", "clk26m", 13),
+	GATE_PERAO1(CLK_PERAO_FMSDC50_HCLK, "peraop_fmsdc50_hclk", "clk26m", 14),
+	GATE_PERAO1(CLK_PERAO_FAES_MSDCFDE, "peraop_faes_msdcfde", "clk26m", 15),
+	GATE_PERAO1(CLK_PERAO_MSDC50_XCLK, "peraop_msdc50_xclk", "clk26m", 16),
+	GATE_PERAO1(CLK_PERAO_MSDC50_HCLK, "peraop_msdc50_hclk", "clk26m", 17),
+	GATE_PERAO1(CLK_PERAO_AUDIO_SLV_PERI, "perao_audio_slv_peri", "clk26m", 29),
+	GATE_PERAO1(CLK_PERAO_AUDIO_MST_PERI, "perao_audio_mst_peri", "clk26m", 30),
+	GATE_PERAO1(CLK_PERAO_INTBUS_PERI, "perao_intbus_peri", "clk26m", 31),
+};
+
+static const struct mtk_clk_desc perao_desc = {
+	.clks = perao_clks,
+	.num_clks = ARRAY_SIZE(perao_clks),
+};
+
+static const struct of_device_id of_match_clk_mt6855_peri[] = {
+	{ .compatible = "mediatek,mt6855-pericfg_ao", .data = &perao_desc },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, of_match_clk_mt6855_peri);
+
+static struct platform_driver clk_mt6855_peri_drv = {
+	.probe = mtk_clk_simple_probe,
+	.remove = mtk_clk_simple_remove,
+	.driver = {
+		.name = "clk-mt6855-peri",
+		.of_match_table = of_match_clk_mt6855_peri,
+	},
+};
+module_platform_driver(clk_mt6855_peri_drv);
+
+MODULE_DESCRIPTION("MediaTek MT6855 pericfg_ao clock gate driver");
+MODULE_LICENSE("GPL");

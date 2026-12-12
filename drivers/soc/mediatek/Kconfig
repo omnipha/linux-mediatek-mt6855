@@ -89,4 +89,13 @@ config MTK_SOCINFO
 	  information about the SoC to the userspace including the
 	  manufacturer name, marketing name and soc name.
 
+config MTK_VIDEOLFB_SIMPLEFB
+	bool "MediaTek LK atag,videolfb simple-framebuffer bridge"
+	depends on ARCH_MEDIATEK && OF && FB_SIMPLE
+	default ARCH_MEDIATEK
+	help
+	  Reads MediaTek LK /chosen atag,videolfb-fb_base_* properties and
+	  registers a simple-framebuffer platform device for early fbcon
+	  console output on the bootloader-initialized display.
+
 endmenu

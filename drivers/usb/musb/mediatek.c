@@ -47,7 +47,9 @@ struct mtk_glue {
 	struct phy *phy;
 	struct usb_phy *xceiv;
 	enum phy_mode phy_mode;
-	struct clk_bulk_data clks[MTK_MUSB_CLKS_NUM];
+	struct clk_bulk_data *clks;
+	int num_clks;
+	struct clk_bulk_data legacy_clks[MTK_MUSB_CLKS_NUM];
 	enum usb_role role;
 	struct usb_role_switch *role_sw;
 };
@@ -56,11 +58,22 @@ static int mtk_musb_clks_get(struct mtk_glue *glue)
 {
 	struct device *dev = glue->dev;
 
-	glue->clks[0].id = "main";
-	glue->clks[1].id = "mcu";
-	glue->clks[2].id = "univpll";
+	if (of_device_is_compatible(dev->of_node, "mediatek,mt6855-usb20")) {
+		int n = devm_clk_bulk_get_all(dev, &glue->clks);
 
-	return devm_clk_bulk_get(dev, MTK_MUSB_CLKS_NUM, glue->clks);
+		if (n < 0)
+			return n;
+		glue->num_clks = n;
+		return 0;
+	}
+
+	glue->legacy_clks[0].id = "main";
+	glue->legacy_clks[1].id = "mcu";
+	glue->legacy_clks[2].id = "univpll";
+	glue->clks = glue->legacy_clks;
+	glue->num_clks = MTK_MUSB_CLKS_NUM;
+
+	return devm_clk_bulk_get(dev, glue->num_clks, glue->clks);
 }
 
 static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
@@ -339,7 +352,7 @@ static int mtk_musb_exit(struct musb *musb)
 	mtk_otg_switch_exit(glue);
 	phy_power_off(glue->phy);
 	phy_exit(glue->phy);
-	clk_bulk_disable_unprepare(MTK_MUSB_CLKS_NUM, glue->clks);
+	clk_bulk_disable_unprepare(glue->num_clks, glue->clks);
 
 	pm_runtime_put_sync(dev);
 	pm_runtime_disable(dev);
@@ -472,20 +485,38 @@ static int mtk_musb_probe(struct platform_device *pdev)
 	pm_runtime_enable(dev);
 	pm_runtime_get_sync(dev);
 
-	ret = clk_bulk_prepare_enable(MTK_MUSB_CLKS_NUM, glue->clks);
+	ret = clk_bulk_prepare_enable(glue->num_clks, glue->clks);
 	if (ret)
 		goto err_enable_clk;
 
 	pinfo = mtk_dev_info;
 	pinfo.parent = dev;
-	pinfo.res = pdev->resource;
-	pinfo.num_res = pdev->num_resources;
-	pinfo.data = pdata;
-	pinfo.size_data = sizeof(*pdata);
-	pinfo.fwnode = of_fwnode_handle(np);
-	pinfo.of_node_reused = true;
+	if (of_device_is_compatible(np, "mediatek,mt6855-usb20")) {
+		struct resource musb_res[2];
+		struct resource *mem_res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+		struct resource *irq_res = platform_get_resource(pdev, IORESOURCE_IRQ, 0);
+		unsigned int nres = 0;
 
-	glue->musb_pdev = platform_device_register_full(&pinfo);
+		if (mem_res)
+			musb_res[nres++] = *mem_res;
+		if (irq_res)
+			musb_res[nres++] = *irq_res;
+		pinfo.res = musb_res;
+		pinfo.num_res = nres;
+		pinfo.data = pdata;
+		pinfo.size_data = sizeof(*pdata);
+		pinfo.fwnode = of_fwnode_handle(np);
+		pinfo.of_node_reused = true;
+		glue->musb_pdev = platform_device_register_full(&pinfo);
+	} else {
+		pinfo.res = pdev->resource;
+		pinfo.num_res = pdev->num_resources;
+		pinfo.data = pdata;
+		pinfo.size_data = sizeof(*pdata);
+		pinfo.fwnode = of_fwnode_handle(np);
+		pinfo.of_node_reused = true;
+		glue->musb_pdev = platform_device_register_full(&pinfo);
+	}
 	if (IS_ERR(glue->musb_pdev)) {
 		ret = PTR_ERR(glue->musb_pdev);
 		dev_err(dev, "failed to register musb device: %d\n", ret);
@@ -495,7 +526,7 @@ static int mtk_musb_probe(struct platform_device *pdev)
 	return 0;
 
 err_device_register:
-	clk_bulk_disable_unprepare(MTK_MUSB_CLKS_NUM, glue->clks);
+	clk_bulk_disable_unprepare(glue->num_clks, glue->clks);
 err_enable_clk:
 	pm_runtime_put_sync(dev);
 	pm_runtime_disable(dev);
@@ -516,6 +547,7 @@ static void mtk_musb_remove(struct platform_device *pdev)
 #ifdef CONFIG_OF
 static const struct of_device_id mtk_musb_match[] = {
 	{.compatible = "mediatek,mtk-musb",},
+	{.compatible = "mediatek,mt6855-usb20",},
 	{},
 };
 MODULE_DEVICE_TABLE(of, mtk_musb_match);

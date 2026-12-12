@@ -341,6 +341,14 @@ config COMMON_CLK_MT6795_VENCSYS
 	help
 	  This driver supports MediaTek MT6795 vencsys clocks.
 
+config COMMON_CLK_MT6855
+	tristate "Clock driver for MediaTek MT6855"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	select COMMON_CLK_MEDIATEK
+	default ARCH_MEDIATEK
+	help
+	  This driver supports MediaTek MT6855 peripheral clock gates.
+
 config COMMON_CLK_MT6797
 	bool "Clock driver for MediaTek MT6797"
 	depends on (ARCH_MEDIATEK && ARM64) || COMPILE_TEST

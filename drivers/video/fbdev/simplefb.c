@@ -74,6 +74,7 @@ struct simplefb_par {
 	resource_size_t base;
 	resource_size_t size;
 	struct resource *mem;
+	bool memremapped;
 #if defined CONFIG_OF && defined CONFIG_COMMON_CLK
 	bool clks_enabled;
 	unsigned int clk_count;
@@ -107,8 +108,12 @@ static void simplefb_destroy(struct fb_info *info)
 	simplefb_regulators_destroy(info->par);
 	simplefb_clocks_destroy(info->par);
 	simplefb_detach_genpds(info->par);
-	if (info->screen_base)
-		iounmap(info->screen_base);
+	if (info->screen_base) {
+		if (par->memremapped)
+			memunmap((__force void *)info->screen_base);
+		else
+			iounmap(info->screen_base);
+	}
 
 	framebuffer_release(info);
 
@@ -602,6 +607,12 @@ static int simplefb_probe(struct platform_device *pdev)
 	info->screen_base = ioremap_wc(info->fix.smem_start,
 				       info->fix.smem_len);
 	if (!info->screen_base) {
+		info->screen_base = (__force void __iomem *)memremap(
+			info->fix.smem_start, info->fix.smem_len, MEMREMAP_WC);
+		if (info->screen_base)
+			par->memremapped = true;
+	}
+	if (!info->screen_base) {
 		ret = -ENOMEM;
 		goto error_fb_release;
 	}
@@ -654,7 +665,10 @@ error_regulators:
 error_clocks:
 	simplefb_clocks_destroy(par);
 error_unmap:
-	iounmap(info->screen_base);
+	if (par->memremapped)
+		memunmap((__force void *)info->screen_base);
+	else
+		iounmap(info->screen_base);
 error_fb_release:
 	framebuffer_release(info);
 error_release_mem_region:
