@@ -80,9 +80,12 @@
 #define PACKED_PS_24BIT_RGB888		3
 /*
  * Not part of mainline's 2-bit DSI_PS_SEL: MediaTek encodes the
- * DSC-compressed pixel stream as 5 in PSCTRL[19:16].
+ * DSC-compressed pixel stream as 5 in PSCTRL[19:16], and the MIPI DSI
+ * compressed pixel stream data type (0x0b) in CUSTOM_HEADER PSCTRL[31:26]
+ * (LK verified on MT6855: DSI_PSCTRL = 0x2c050438 for 1080-byte chunks).
  */
 #define PS_SEL_COMPRESSED		5
+#define DSI_PS_CUSTOM_HEADER		GENMASK(31, 26)
 
 #define DSI_VSA_NL		0x20
 #define DSI_VBP_NL		0x24
@@ -442,7 +445,10 @@ static void mtk_dsi_ps_control(struct mtk_dsi *dsi, bool config_vact)
 		 * the compressed stream.
 		 */
 		ps_wc = FIELD_PREP(DSI_PS_WC, mtk_dsi_dsc_line_bytes(dsi));
-		ps_val = ps_wc | FIELD_PREP(GENMASK(19, 16), PS_SEL_COMPRESSED);
+		ps_val = ps_wc |
+			 FIELD_PREP(GENMASK(19, 16), PS_SEL_COMPRESSED) |
+			 FIELD_PREP(DSI_PS_CUSTOM_HEADER,
+				    MIPI_DSI_COMPRESSED_PIXEL_STREAM);
 		if (config_vact) {
 			vact_nl = FIELD_PREP(VACT_NL, dsi->vm.vactive);
 			writel(vact_nl, dsi->regs + DSI_VACT_NL);

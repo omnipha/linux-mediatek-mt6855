@@ -33,7 +33,7 @@
 /* Vendor: MT6855_DISP_DSC_* (mediatek_v2/mtk_disp_dsc.h) */
 #define DSC_REG_CON			0x0000
 #define DSC_CON_EN			BIT(0)
-#define DSC_CON_VER1			BIT(7)	/* ver != 2 */
+#define DSC_CON_EMPTY_FLAG_SEL		BIT(14)	/* LK verified: 0x00014001 */
 #define DSC_CON_UFOE_SEL		BIT(16)
 
 #define DSC_REG_PIC_W			0x0018
@@ -140,8 +140,12 @@ static void mtk_dsc_mt6855_config(void __iomem *regs,
 	shadow_version = dsc->dsc_version_minor == 2 ? DSC_SHADOW_VERSION_2 :
 						       DSC_SHADOW_VERSION_1;
 
-	/* video mode: the vendor's init delay height is one line */
-	mtk_ddp_write_relaxed(cmdq_pkt, DSC_CON_VER1 | DSC_CON_UFOE_SEL,
+	/*
+	 * Match LK-verified MT6855 DISP_DSC0_CON (0x00014001 once DSC_EN is set):
+	 * UFOE_SEL | EMPTY_FLAG_SEL. Setting BIT(7) corrupts DSC output on KK11;
+	 * DSC version 1.1 vs 1.2 is selected in DSC_REG_SHADOW[6:5].
+	 */
+	mtk_ddp_write_relaxed(cmdq_pkt, DSC_CON_EMPTY_FLAG_SEL | DSC_CON_UFOE_SEL,
 			      cmdq_reg, regs, DSC_REG_CON);
 
 	mtk_ddp_write_relaxed(cmdq_pkt,

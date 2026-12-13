@@ -337,6 +337,11 @@ static int icnl9922c_prepare(struct drm_panel *panel)
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	msleep(20);
 
+	/*
+	 * All ICNL9922C init entries (including cmd2 unlock 0xf0 and DSC
+	 * registers 0x71..0x73, 0xd2) are sent as MIPI DCS writes in stock
+	 * lk_a.bin and panel-hl-icnl9922c-vdo-hf.ko.
+	 */
 	for (i = 0; i < ARRAY_SIZE(icnl9922c_init_seq); i++) {
 		const struct icnl9922c_cmd *c = &icnl9922c_init_seq[i];
 
@@ -346,10 +351,7 @@ static int icnl9922c_prepare(struct drm_panel *panel)
 		}
 		tx[0] = c->cmd & 0xff;
 		memcpy(&tx[1], c->data, c->len);
-		if (tx[0] <= 0xaf)
-			ret = mipi_dsi_dcs_write_buffer(ctx->dsi, tx, c->len + 1);
-		else
-			ret = mipi_dsi_generic_write(ctx->dsi, tx, c->len + 1);
+		ret = mipi_dsi_dcs_write_buffer(ctx->dsi, tx, c->len + 1);
 		if (ret < 0)
 			return ret;
 	}
@@ -433,8 +435,9 @@ static int icnl9922c_probe(struct mipi_dsi_device *dsi)
 
 	dsi->lanes = 4;
 	dsi->format = MIPI_DSI_FMT_RGB888;
+	/* Match LK-verified DSI_TXRX_CTRL = 0x0001003c (HSTX_CKLP_EN, EoTp on) */
 	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_SYNC_PULSE |
-			  MIPI_DSI_MODE_NO_EOT_PACKET | MIPI_DSI_MODE_LPM;
+			  MIPI_DSI_CLOCK_NON_CONTINUOUS | MIPI_DSI_MODE_LPM;
 	dsi->hs_rate = 850000000;
 
 	ctx->dsc = icnl9922c_dsc_config;
