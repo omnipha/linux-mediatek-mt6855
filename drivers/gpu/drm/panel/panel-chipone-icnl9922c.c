@@ -338,9 +338,11 @@ static int icnl9922c_prepare(struct drm_panel *panel)
 	msleep(20);
 
 	/*
-	 * All ICNL9922C init entries (including cmd2 unlock 0xf0 and DSC
-	 * registers 0x71..0x73, 0xd2) are sent as MIPI DCS writes in stock
-	 * lk_a.bin and panel-hl-icnl9922c-vdo-hf.ko.
+	 * Dispatch rule binary-verified from lk_a.bin (dsi_set_cmdq_V2 at
+	 * text+0x35f20..0x36244) and panel-hl-icnl9922c-vdo-hf.ko
+	 * (lcm_prepare+0xfd0): commands <= 0xaf use MIPI DCS writes
+	 * (0x05/0x15/0x39), while commands > 0xaf (including 0xf0 cmd2 unlock
+	 * and 0xd2 DSC enable) use MIPI Generic writes (0x13/0x23/0x29).
 	 */
 	for (i = 0; i < ARRAY_SIZE(icnl9922c_init_seq); i++) {
 		const struct icnl9922c_cmd *c = &icnl9922c_init_seq[i];
@@ -351,7 +353,10 @@ static int icnl9922c_prepare(struct drm_panel *panel)
 		}
 		tx[0] = c->cmd & 0xff;
 		memcpy(&tx[1], c->data, c->len);
-		ret = mipi_dsi_dcs_write_buffer(ctx->dsi, tx, c->len + 1);
+		if (tx[0] <= 0xaf)
+			ret = mipi_dsi_dcs_write_buffer(ctx->dsi, tx, c->len + 1);
+		else
+			ret = mipi_dsi_generic_write(ctx->dsi, tx, c->len + 1);
 		if (ret < 0)
 			return ret;
 	}

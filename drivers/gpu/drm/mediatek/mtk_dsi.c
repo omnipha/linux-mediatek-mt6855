@@ -107,6 +107,7 @@
 
 #define DSI_HSTX_CKL_WC		0x64
 #define HSTX_CKL_WC			GENMASK(15, 2)
+#define HSTX_CKL_WC_AUTO		BIT(16)
 
 #define DSI_RX_DATA0		0x74
 #define DSI_RX_DATA1		0x78
@@ -210,6 +211,7 @@ struct mtk_dsi_driver_data {
 	bool has_size_ctl;
 	bool cmdq_long_packet_ctl;
 	bool support_per_frame_lp;
+	bool lk_phy_timing;
 	u32 max_data_rate_khz;
 };
 
@@ -302,6 +304,25 @@ static void mtk_dsi_phy_timconfig(struct mtk_dsi *dsi)
 	timing->clk_hs_zero = timing->clk_hs_trail * 4;
 	timing->clk_hs_exit = 2 * timing->clk_hs_trail;
 
+	if (dsi->driver_data->lk_phy_timing) {
+		/*
+		 * Match MT6855 LK D-PHY timing margins (at 850 Mbps/lane:
+		 * LPX=10, HS_PREP=8, HS_ZERO=15, HS_TRAIL=9, CLK_ZERO=31,
+		 * CLK_TRAIL=8, CONT_DET=3).
+		 */
+		timing->lpx = (85 * data_rate_mhz / (8 * 1000)) + 1;
+		timing->da_hs_prepare = (72 * data_rate_mhz + 4 * 1000) / 8000;
+		timing->da_hs_zero = (210 * data_rate_mhz + 10 * 1000) / 8000 -
+				     timing->da_hs_prepare;
+		timing->da_hs_trail = timing->da_hs_prepare + 1;
+		timing->ta_go = 4 * timing->lpx - 4;
+		timing->ta_sure = timing->lpx + 3;
+		timing->ta_get = 4 * timing->lpx + 5;
+		timing->da_hs_exit = (135 * data_rate_mhz / (8 * 1000)) + 1;
+		timing->clk_hs_trail = timing->clk_hs_prepare + 1;
+		timing->clk_hs_zero = timing->clk_hs_trail * 4 - 1;
+	}
+
 	timcon0 = FIELD_PREP(LPX, timing->lpx) |
 		  FIELD_PREP(HS_PREP, timing->da_hs_prepare) |
 		  FIELD_PREP(HS_ZERO, timing->da_hs_zero) |
@@ -312,7 +333,8 @@ static void mtk_dsi_phy_timconfig(struct mtk_dsi *dsi)
 		  FIELD_PREP(TA_GET, timing->ta_get) |
 		  FIELD_PREP(DA_HS_EXIT, timing->da_hs_exit);
 
-	timcon2 = FIELD_PREP(DA_HS_SYNC, 1) |
+	timcon2 = FIELD_PREP(CONT_DET, dsi->driver_data->lk_phy_timing ? 3 : 0) |
+		  FIELD_PREP(DA_HS_SYNC, 1) |
 		  FIELD_PREP(CLK_ZERO, timing->clk_hs_zero) |
 		  FIELD_PREP(CLK_TRAIL, timing->clk_hs_trail);
 
@@ -452,7 +474,11 @@ static void mtk_dsi_ps_control(struct mtk_dsi *dsi, bool config_vact)
 		if (config_vact) {
 			vact_nl = FIELD_PREP(VACT_NL, dsi->vm.vactive);
 			writel(vact_nl, dsi->regs + DSI_VACT_NL);
-			writel(ps_wc, dsi->regs + DSI_HSTX_CKL_WC);
+			if (dsi->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS)
+				writel(HSTX_CKL_WC_AUTO,
+				       dsi->regs + DSI_HSTX_CKL_WC);
+			else
+				writel(ps_wc, dsi->regs + DSI_HSTX_CKL_WC);
 		}
 		writel(ps_val, dsi->regs + DSI_PSCTRL);
 		return;
@@ -597,7 +623,20 @@ static void mtk_dsi_config_vdo_timing_per_line_lp(struct mtk_dsi *dsi)
 	horizontal_front_back_byte = horizontal_frontporch_byte + horizontal_backporch_byte;
 	data_phy_cycles_byte = data_phy_cycles * dsi->lanes + delta;
 
-	if (horizontal_front_back_byte > data_phy_cycles_byte) {
+	if (dsi->dsc) {
+		/*
+		 * In VDO+DSC mode (MT6855 LK verified: HSA=0x04, HBP=0x34,
+		 * HFP=0x48 for 4/20/28 porches), horizontal porches are
+		 * already sized for the compressed link; subtract only the
+		 * packet overhead and lane-align HSA/HBP.
+		 */
+		horizontal_sync_active_byte =
+			max_t(u32, horizontal_sync_active_byte, dsi->lanes);
+		horizontal_backporch_byte =
+			roundup(horizontal_backporch_byte, dsi->lanes);
+		horizontal_frontporch_byte =
+			vm->hfront_porch * dsi_tmp_buf_bpp - 12;
+	} else if (horizontal_front_back_byte > data_phy_cycles_byte) {
 		horizontal_frontporch_byte -= data_phy_cycles_byte *
 					      horizontal_frontporch_byte /
 					      horizontal_front_back_byte;
@@ -1515,6 +1554,8 @@ static const struct mtk_dsi_driver_data mt6855_dsi_driver_data = {
 	.reg_shadow_dbg_off = 0xc00,
 	.has_shadow_ctl = false,
 	.has_size_ctl = true,
+	.cmdq_long_packet_ctl = true,
+	.lk_phy_timing = true,
 	.max_data_rate_khz = 2500000,
 };
 
