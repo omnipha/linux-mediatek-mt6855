@@ -23,21 +23,21 @@ Measured on one unit, kernel `7.3.8-gf7a03601f820` and earlier. Results do not t
 |---|---|---|---|
 | ✅ | Boot | Mainline boots from `boot_a`, returns to Preloader for recovery | |
 | ✅ | Storage | UFS 3.1, 256 GB, 6 LUNs, logs persist in `expdb` | |
-| ✅ | Persistent rootfs | Debian `forky` ext4, grown to 208 GiB, survives reboot | |
+| ✅ | Persistent rootfs | Debian `forky` ext4, 208 GiB, `deck` session survives reboot | |
 | 🟡 | Watchdog | `mtk_wdt` present, disarmed for the session | Long-term use |
 
 ## 🖥️ Display and input
 
 | | Area | State | Open |
 |---|---|---|---|
-| ✅ | Display | Native DRM/KMS/DSI/DSC 1080×2400 @ 60 Hz, clean output | PWM backlight, DPMS |
-| ✅ | Touch | ICNL9922C, drives deck and rudder on screen | 2-finger multitouch |
+| ✅ | Display | Native DRM/KMS/DSI/DSC 1080×2400 @ 60 Hz, clean output ([lockscreen](images/panel-clean-deck-lockscreen-2026-12-13.jpg)) | PWM backlight, DPMS |
+| ✅ | Touch | ICNL9922C (`event0`, 1080×2400, 10 slots), drives deck/rudder | Corner coords, 2-finger MT |
 
 ## 📡 Connectivity
 
 | | Area | State | Open |
 |---|---|---|---|
-| ✅ | Wi-Fi | MT6631, 5 GHz association, DHCP, internet | |
+| ✅ | Wi-Fi | MT6631, 5 GHz auto-reconnect, DHCP, internet | |
 | ✅ | USB | CDC-ECM and CDC-ACM gadget, key-only SSH | |
 | ⚪ | Bluetooth | Deferred | |
 | ⚪ | Modem, GPS, NFC | Not measured | |
