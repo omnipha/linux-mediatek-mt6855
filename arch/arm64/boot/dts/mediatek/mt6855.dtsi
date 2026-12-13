@@ -625,6 +625,20 @@
 		};
 
 		/*
+		 * IMG BXM-8-256 (Volcanic, BVNC 35.3.408.101) render-only node
+		 * matching stock rgx@13000000 (GIC SPI 269, MFG1/MFG2 domains).
+		 * Kept disabled until MFG clocks/power-domains are wired.
+		 */
+		gpu: gpu@13000000 {
+			compatible = "mediatek,mt6855-gpu", "img,img-rogue";
+			reg = <0 0x13000000 0 0x100000>;
+			interrupts = <GIC_SPI 269 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&scpsys 16>, <&scpsys 17>;
+			power-domain-names = "a", "b";
+			status = "disabled";
+		};
+
+		/*
 		 * Only MM_INFRA(13), DISP(12), MFG1(16), and MFG2(17) are exposed;
 		 * MD(0), CONN(1), and UFS0(2) stay untouched (beryl scpsys fragment).
 		 */

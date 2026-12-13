@@ -98,4 +98,12 @@ config MTK_VIDEOLFB_SIMPLEFB
 	  registers a simple-framebuffer platform device for early fbcon
 	  console output on the bootloader-initialized display.
 
+config MTK_MT6855_MFG_PWR
+	tristate "MediaTek MT6855 MFG/GPU power-on bring-up helper"
+	depends on ARCH_MEDIATEK && ARM64
+	help
+	  Manually loaded helper module that executes the MT6855 MFG1/MFG2
+	  MTCMOS, bus-protection, MFG_RPC, HWAPM, and TF-A SMC power-on
+	  sequence for IMG BXM-8-256 GPU bring-up.
+
 endmenu

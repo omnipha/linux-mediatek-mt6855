@@ -169,3 +169,11 @@
 	dr_mode = "peripheral";
 	status = "okay";
 };
+
+/*
+ * Render-only GPU node (IMG BXM-8-256, 35.3.408.101) — stays disabled until
+ * MFG1/MFG2 clocks and power-on sequence are integrated into mainline DT.
+ */
+&gpu {
+	status = "disabled";
+};

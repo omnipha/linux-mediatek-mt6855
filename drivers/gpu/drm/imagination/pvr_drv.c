@@ -32,6 +32,7 @@
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
+#include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -1407,6 +1408,10 @@ pvr_probe(struct platform_device *plat_dev)
 	struct drm_device *drm_dev;
 	int err;
 
+	if (of_device_is_compatible(plat_dev->dev.of_node, "mediatek,rgx") &&
+	    !pvr_exp_hw_support)
+		return -ENODEV;
+
 	pvr_dev = devm_drm_dev_alloc(&plat_dev->dev, &pvr_drm_driver,
 				     struct pvr_device, base);
 	if (IS_ERR(pvr_dev))
@@ -1496,6 +1501,10 @@ static const struct of_device_id dt_match[] = {
 	{
 		.compatible = "thead,th1520-gpu",
 		.data = &pvr_device_data_pwrseq,
+	},
+	{
+		.compatible = "mediatek,rgx",
+		.data = &pvr_device_data_manual,
 	},
 	{
 		.compatible = "img,img-rogue",

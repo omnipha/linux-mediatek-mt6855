@@ -101,7 +101,11 @@ static int pvr_device_clk_init(struct pvr_device *pvr_dev)
 	struct clk *sys_clk;
 	struct clk *mem_clk;
 
-	core_clk = devm_clk_get(drm_dev->dev, "core");
+	if (of_device_is_compatible(drm_dev->dev->of_node, "mediatek,rgx") ||
+	    of_device_is_compatible(drm_dev->dev->of_node, "mediatek,mt6855-gpu"))
+		core_clk = devm_clk_get_optional(drm_dev->dev, "core");
+	else
+		core_clk = devm_clk_get(drm_dev->dev, "core");
 	if (IS_ERR(core_clk))
 		return dev_err_probe(drm_dev->dev, PTR_ERR(core_clk),
 				     "failed to get core clock\n");
@@ -508,7 +512,7 @@ pvr_gpuid_decode_string(const struct pvr_device *pvr_dev,
 }
 EXPORT_SYMBOL_IF_KUNIT(pvr_gpuid_decode_string);
 
-static bool pvr_exp_hw_support;
+bool pvr_exp_hw_support;
 module_param_named(exp_hw_support, pvr_exp_hw_support, bool, 0600);
 MODULE_PARM_DESC(exp_hw_support, "Bypass runtime checks for fully supported GPU cores. WARNING: enabling this option may result in a buggy, insecure, or otherwise unusable driver.");
 
@@ -534,6 +538,9 @@ pvr_gpu_support_level(const struct pvr_gpu_id *gpu_id)
 	case PVR_PACKED_BVNC(36, 52, 104, 182):
 	case PVR_PACKED_BVNC(36, 53, 104, 796):
 		return PVR_GPU_SUPPORTED;
+
+	case PVR_PACKED_BVNC(35, 3, 408, 101):
+		return PVR_GPU_EXPERIMENTAL;
 
 	default:
 		return PVR_GPU_UNKNOWN;
