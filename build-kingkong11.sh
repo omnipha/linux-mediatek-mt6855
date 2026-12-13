@@ -27,6 +27,9 @@ DIST_DIR="${DIST_DIR:-}"
 JOBS="${JOBS:-$(nproc)}"
 INITRAMFS="${INITRAMFS:-}"
 BUSYBOX="${BUSYBOX:-}"
+DROPBEAR_DIR="${DROPBEAR_DIR:-}"
+SSH_AUTHORIZED_KEYS="${SSH_AUTHORIZED_KEYS:-}"
+WITH_DROPBEAR=1
 KERNEL_IMAGE="${KERNEL_IMAGE:-Image.gz}"
 CLEAN_BUILD=0
 SKIP_KERNEL=0
@@ -73,6 +76,9 @@ Options:
   --no-modules               Skip building kernel modules
   --no-initramfs             Do not bundle an initramfs in boot.img
   --busybox PATH             Use an explicit aarch64 static busybox binary
+  --dropbear-dir PATH        Use an explicit aarch64 Dropbear sysroot overlay
+  --no-dropbear              Skip bundling Dropbear SSH in the initramfs
+  --authorized-keys PATH     Install SSH public key into /root/.ssh/authorized_keys
   --header-version 2|3|4     Android boot header version (default: ${BOOT_HEADER_VERSION})
   --avb-key PATH             RSA-2048 PEM key for AVB hash footer (default: generated in OUT_DIR/tools)
   --no-avb-footer            Skip appending the 64 MiB AVB 1.0 hash footer (not bootable on stock vbmeta_a)
@@ -95,6 +101,9 @@ while [ "$#" -gt 0 ]; do
 		--no-modules) WITH_MODULES=0; shift ;;
 		--no-initramfs) NO_INITRAMFS=1; shift ;;
 		--busybox) BUSYBOX="$2"; shift 2 ;;
+		--dropbear-dir) DROPBEAR_DIR="$2"; shift 2 ;;
+		--no-dropbear) WITH_DROPBEAR=0; shift ;;
+		--authorized-keys) SSH_AUTHORIZED_KEYS="$2"; shift 2 ;;
 		--header-version) BOOT_HEADER_VERSION="$2"; shift 2 ;;
 		--avb-key) AVB_KEY="$2"; shift 2 ;;
 		--no-avb-footer) AVB_FOOTER=0; shift ;;
@@ -202,6 +211,118 @@ resolve_busybox_aarch64() {
 	printf '%s\n' "${cached_bb}"
 }
 
+verify_dropbear_overlay() {
+	local dir="$1"
+	local db="${dir}/usr/sbin/dropbear"
+	[ -x "${db}" ] || { echo "ERROR: dropbear binary missing in overlay: ${db}" >&2; exit 1; }
+	[ -x "${dir}/lib/ld-linux-aarch64.so.1" ] || {
+		echo "ERROR: /lib/ld-linux-aarch64.so.1 missing in overlay: ${dir}" >&2
+		exit 1
+	}
+	if command -v readelf >/dev/null 2>&1; then
+		local bin lib
+		for bin in "${db}" "${dir}"/usr/lib/aarch64-linux-gnu/*.so.*; do
+			[ -e "${bin}" ] || continue
+			[ -L "${bin}" ] && continue
+			while IFS= read -r lib; do
+				[ -n "${lib}" ] || continue
+				if [ ! -e "${dir}/usr/lib/aarch64-linux-gnu/${lib}" ] && \
+				   [ ! -e "${dir}/lib/${lib}" ]; then
+					echo "ERROR: dropbear overlay missing NEEDED lib ${lib} (for $(basename "${bin}"))" >&2
+					exit 1
+				fi
+			done < <(LC_ALL=C readelf -d "${bin}" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+		done
+	fi
+}
+
+resolve_dropbear_aarch64() {
+	if [ -n "${DROPBEAR_DIR}" ]; then
+		verify_dropbear_overlay "${DROPBEAR_DIR}"
+		printf '%s\n' "${DROPBEAR_DIR}"
+		return 0
+	fi
+
+	local cached_db="${OUT_DIR}/tools/dropbear-overlay"
+	if [ -x "${cached_db}/usr/sbin/dropbear" ] && [ -x "${cached_db}/lib/ld-linux-aarch64.so.1" ]; then
+		verify_dropbear_overlay "${cached_db}"
+		printf '%s\n' "${cached_db}"
+		return 0
+	fi
+
+	for tool in apt-get ar tar; do
+		if ! command -v "${tool}" >/dev/null 2>&1; then
+			echo "ERROR: ${tool} required to fetch dropbear-bin:arm64 (or pass --dropbear-dir PATH / --no-dropbear)" >&2
+			exit 1
+		fi
+	done
+
+	local fetch_dir="${TMP_DIR}/dropbear-fetch"
+	local unpack_dir="${TMP_DIR}/dropbear-unpack"
+	local overlay="${TMP_DIR}/dropbear-overlay"
+	mkdir -p "${fetch_dir}" "${unpack_dir}" "${overlay}/usr/sbin" \
+		"${overlay}/usr/lib/aarch64-linux-gnu" "${overlay}/lib" "${OUT_DIR}/tools"
+
+	echo "Fetching dropbear-bin:arm64 and runtime libraries via apt-get download..." >&2
+	(
+		cd "${fetch_dir}"
+		apt-get download \
+			dropbear-bin:arm64 \
+			libc6:arm64 \
+			libcrypt1:arm64 \
+			libtomcrypt1:arm64 \
+			libtommath1:arm64 \
+			libgmp10:arm64 \
+			zlib1g:arm64 >/dev/null
+		for deb in ./*.deb; do
+			[ -f "${deb}" ] || continue
+			rm -f control.tar.* data.tar.* debian-binary
+			ar x "${deb}"
+			local data_tar
+			data_tar="$(find . -maxdepth 1 -name 'data.tar.*' | head -n 1)"
+			[ -n "${data_tar}" ] || { echo "ERROR: data.tar.* missing from ${deb}" >&2; exit 1; }
+			tar -xf "${data_tar}" -C "${unpack_dir}"
+		done
+	)
+
+	install -m 0755 "${unpack_dir}/usr/sbin/dropbear" "${overlay}/usr/sbin/dropbear"
+	if [ -f "${unpack_dir}/usr/sbin/dropbearkey" ]; then
+		install -m 0755 "${unpack_dir}/usr/sbin/dropbearkey" "${overlay}/usr/sbin/dropbearkey"
+	fi
+
+	local libdir="${unpack_dir}/usr/lib/aarch64-linux-gnu"
+	if [ ! -d "${libdir}" ]; then
+		libdir="${unpack_dir}/lib/aarch64-linux-gnu"
+	fi
+	for pat in \
+		'ld-linux-aarch64.so.1' \
+		'libc.so.6' \
+		'libm.so.6' \
+		'libutil.so.1' \
+		'libnss_files.so.2' \
+		'libcrypt.so.1*' \
+		'libtomcrypt.so.1*' \
+		'libtommath.so.1*' \
+		'libgmp.so.10*' \
+		'libz.so.1*'; do
+		for f in "${libdir}"/${pat}; do
+			[ -e "${f}" ] || [ -L "${f}" ] || continue
+			cp -a "${f}" "${overlay}/usr/lib/aarch64-linux-gnu/"
+		done
+	done
+
+	chmod 0755 "${overlay}" "${overlay}/usr" "${overlay}/usr/sbin" \
+		"${overlay}/usr/lib" "${overlay}/usr/lib/aarch64-linux-gnu" "${overlay}/lib"
+	chmod 0755 "${overlay}/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
+	ln -sf ../usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 "${overlay}/lib/ld-linux-aarch64.so.1"
+	ln -sf ../usr/lib/aarch64-linux-gnu "${overlay}/lib/aarch64-linux-gnu"
+
+	verify_dropbear_overlay "${overlay}"
+	rm -rf "${cached_db}"
+	cp -a "${overlay}" "${cached_db}"
+	printf '%s\n' "${cached_db}"
+}
+
 prepare_initramfs() {
 	local out_cpio_lz4="$1"
 	if [ -n "${INITRAMFS}" ]; then
@@ -216,28 +337,74 @@ prepare_initramfs() {
 	local stage="${TMP_DIR}/initramfs_root"
 	mkdir -p "${stage}/bin" "${stage}/sbin" "${stage}/usr/bin" "${stage}/usr/sbin" \
 		"${stage}/dev" "${stage}/dev/pts" "${stage}/proc" "${stage}/sys" \
-		"${stage}/run" "${stage}/tmp" "${stage}/etc"
+		"${stage}/run" "${stage}/tmp" "${stage}/etc" "${stage}/etc/dropbear" \
+		"${stage}/root"
+	chmod 0755 "${stage}" "${stage}/bin" "${stage}/sbin" "${stage}/usr" \
+		"${stage}/usr/bin" "${stage}/usr/sbin" "${stage}/dev" "${stage}/dev/pts" \
+		"${stage}/proc" "${stage}/sys" "${stage}/run" "${stage}/etc" \
+		"${stage}/etc/dropbear" "${stage}/root"
+	chmod 1777 "${stage}/tmp"
 
 	install -m 0755 "${busybox_bin}" "${stage}/bin/busybox"
 	for applet in \
-		sh ash mount umount mkdir rmdir mdev setsid stty tty \
-		cat ls cp mv rm ln chmod touch head tail grep sed awk cut tr wc \
+		sh ash mount umount mkdir rmdir mdev setsid stty tty hostname \
+		cat ls cp mv rm ln chmod chown touch head tail grep sed awk cut tr wc \
 		dmesg uname id ps kill sleep usleep sync reboot poweroff \
-		lsmod modprobe insmod rmmod find sort xargs hexdump od xxd dd; do
+		lsmod modprobe insmod rmmod find sort xargs hexdump od xxd dd \
+		ip ifconfig route ping udhcpd netstat tee stat readlink vi less \
+		strings free df top sha256sum printf env which base64 tar gzip; do
 		ln -sf busybox "${stage}/bin/${applet}"
 	done
+
+	local gadget_src="${REPO_ROOT}/Documentation/kingkong-11/gadget-setup.sh"
+	[ -f "${gadget_src}" ] || { echo "ERROR: missing ${gadget_src}" >&2; exit 1; }
+	install -m 0755 "${gadget_src}" "${stage}/sbin/gadget-setup.sh"
+
+	cat > "${stage}/etc/passwd" <<'EOF'
+root::0:0:root:/root:/bin/sh
+EOF
+	cat > "${stage}/etc/group" <<'EOF'
+root:x:0:
+EOF
+	cat > "${stage}/etc/shells" <<'EOF'
+/bin/sh
+EOF
+	cat > "${stage}/etc/nsswitch.conf" <<'EOF'
+passwd: files
+group: files
+EOF
+	echo "kingkong-11" > "${stage}/etc/hostname"
+
+	if [ "${WITH_DROPBEAR}" = "1" ]; then
+		local dropbear_overlay
+		dropbear_overlay="$(resolve_dropbear_aarch64)"
+		cp -a "${dropbear_overlay}/." "${stage}/"
+	fi
+
+	if [ -n "${SSH_AUTHORIZED_KEYS}" ]; then
+		[ -f "${SSH_AUTHORIZED_KEYS}" ] || {
+			echo "ERROR: SSH authorized_keys not found: ${SSH_AUTHORIZED_KEYS}" >&2
+			exit 1
+		}
+		mkdir -p "${stage}/root/.ssh"
+		chmod 0700 "${stage}/root/.ssh"
+		install -m 0600 "${SSH_AUTHORIZED_KEYS}" "${stage}/root/.ssh/authorized_keys"
+	fi
 
 	cat > "${stage}/init.omnipha" <<'EOF'
 #!/bin/sh
 export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+export HOME=/root
+export TERM=vt100
 
 mount -t proc proc /proc 2>/dev/null || true
 mount -t sysfs sysfs /sys 2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-mkdir -p /dev/pts /run /sys/kernel/config /sys/fs/pstore
+mkdir -p /dev/pts /run /tmp /sys/kernel/config /sys/fs/pstore /etc/dropbear
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 mount -t configfs none /sys/kernel/config 2>/dev/null || true
 mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
+hostname kingkong-11 2>/dev/null || true
 
 log_msg() {
 	echo "$1" > /dev/kmsg 2>/dev/null || true
@@ -270,11 +437,10 @@ dump_boot_snapshot() {
 		echo "Kernel: $(uname -a)"
 		echo "Cmdline: $(cat /proc/cmdline 2>/dev/null)"
 		echo "UDC: $(ls /sys/class/udc 2>/dev/null)"
+		echo "Net: $(ip -brief addr 2>/dev/null | tr '\n' '; ')"
 		echo "Watchdog: $(ls /dev/watchdog* 2>/dev/null)"
 		echo "Serial: $(ls /dev/ttyS* /dev/ttyGS* 2>/dev/null)"
-	} > "$out" 2>/dev/null || true
-	dump_pstore_content "$out"
-	{
+		dump_pstore_content /dev/stdout
 		echo "--- dmesg (tail 120) ---"
 		dmesg 2>/dev/null | tail -n 120 || true
 		echo "=== end boot snapshot ==="
@@ -312,7 +478,7 @@ dump_to_expdb() {
 paint_rgbw_fb0() {
 	# Display milestone (issue #6): paint 4 solid full-screen quadrants
 	# (top-left Red, top-right Green, bottom-left Blue, bottom-right White)
-	# onto /dev/fb0 (1080x2400x32 a8r8g8b8, stride 4352 = 1088*4) for owner photo.
+	# onto /dev/fb0 (1080x2400x32 a8r8g8b8, stride 4352 = 1088*4).
 	[ -c /dev/fb0 ] || return 0
 	for vc in /sys/class/vtconsole/vtcon*; do
 		if grep -qi 'frame buffer' "$vc/name" 2>/dev/null; then
@@ -363,42 +529,39 @@ fi
 dump_to_expdb
 paint_rgbw_fb0
 
-# Bring up USB CDC-ACM serial gadget (/dev/ttyGS0 -> host /dev/ttyACM0)
-setup_usb_serial() {
-	G=/sys/kernel/config/usb_gadget/g1
-	[ -d /sys/kernel/config/usb_gadget ] || return 1
-	UDC=""
-	i=0
-	while [ -z "${UDC}" ] && [ "${i}" -lt 20 ]; do
-		UDC="$(ls /sys/class/udc 2>/dev/null | head -n 1)"
-		[ -n "${UDC}" ] && break
-		sleep 1
-		i=$((i + 1))
-	done
-	if [ -z "${UDC}" ]; then
-		log_msg "initramfs: no UDC found in /sys/class/udc"
-		return 1
-	fi
-	log_msg "initramfs: binding CDC-ACM serial gadget on UDC ${UDC}"
-	mkdir -p "${G}" "${G}/strings/0x409" "${G}/configs/c.1/strings/0x409" "${G}/functions/acm.GS0"
-	echo 0x18d1 > "${G}/idVendor"
-	echo 0x4ee7 > "${G}/idProduct"
-	echo 0x0100 > "${G}/bcdDevice"
-	echo 0x0200 > "${G}/bcdUSB"
-	echo "Omnipha" > "${G}/strings/0x409/manufacturer"
-	echo "MT6855 Serial Console" > "${G}/strings/0x409/product"
-	echo "mt6855-bringup" > "${G}/strings/0x409/serialnumber"
-	echo "CDC-ACM Serial" > "${G}/configs/c.1/strings/0x409/configuration"
-	echo 250 > "${G}/configs/c.1/MaxPower"
-	ln -sf "${G}/functions/acm.GS0" "${G}/configs/c.1/"
-	echo "${UDC}" > "${G}/UDC"
-	return 0
-}
-
-if setup_usb_serial; then
-	log_msg "initramfs: USB CDC-ACM gadget bound OK"
+# Bring up composite USB-C gadget (CDC-ECM usb0 + CDC-ACM ttyGS0)
+if /sbin/gadget-setup.sh >/tmp/gadget-setup.log 2>&1; then
+	log_msg "initramfs: $(cat /tmp/gadget-setup.log | tail -n 1)"
 else
-	log_msg "initramfs: USB CDC-ACM gadget setup failed"
+	log_msg "initramfs: USB gadget setup failed: $(cat /tmp/gadget-setup.log 2>/dev/null)"
+fi
+
+# Start DHCP server on usb0 (no router/DNS pushed, so host routing is untouched)
+USB_NET_UP=0
+if [ -d /sys/class/net/usb0 ]; then
+	USB_NET_UP=1
+	cat > /tmp/udhcpd.conf <<'UDEOF'
+start 172.16.42.2
+end 172.16.42.20
+interface usb0
+lease_file /tmp/udhcpd.leases
+opt subnet 255.255.255.0
+opt lease 86400
+UDEOF
+	touch /tmp/udhcpd.leases
+	udhcpd /tmp/udhcpd.conf 2>/tmp/udhcpd.log || true
+	log_msg "initramfs: udhcpd started on usb0 (172.16.42.1/24 -> .2..20)"
+fi
+
+# Start Dropbear SSH on usb0 (172.16.42.1:22)
+if [ "${USB_NET_UP}" -eq 1 ] && [ -x /usr/sbin/dropbear ]; then
+	if [ -s /root/.ssh/authorized_keys ]; then
+		/usr/sbin/dropbear -F -R -s -E -p 172.16.42.1:22 >/tmp/dropbear.log 2>&1 &
+		log_msg "initramfs: dropbear SSH started on 172.16.42.1:22 (key-only)"
+	else
+		/usr/sbin/dropbear -F -R -B -E -p 172.16.42.1:22 >/tmp/dropbear.log 2>&1 &
+		log_msg "initramfs: dropbear SSH started on 172.16.42.1:22 (empty-password USB bring-up)"
+	fi
 fi
 
 waited=0
@@ -407,20 +570,21 @@ while [ ! -c /dev/ttyGS0 ] && [ "${waited}" -lt 5 ]; do
 	waited=$((waited + 1))
 done
 
+dump_boot_snapshot /tmp/boot-snapshot.txt
+
 if [ -c /dev/ttyGS0 ]; then
-	log_msg "initramfs: starting serial console output + shell on /dev/ttyGS0"
-	(
-		while :; do
-			dump_boot_snapshot /dev/ttyGS0
-			sleep 15
-		done
-	) &
+	log_msg "initramfs: starting interactive shell on /dev/ttyGS0"
 	while :; do
 		setsid /bin/sh -c 'exec /bin/sh </dev/ttyGS0 >/dev/ttyGS0 2>&1' || sleep 1
 	done
+elif [ "${USB_NET_UP}" -eq 1 ]; then
+	log_msg "initramfs: usb0 SSH active (no ttyGS0); staying up"
+	while :; do
+		sleep 60
+	done
 fi
 
-log_msg "initramfs: /dev/ttyGS0 unavailable; arming 600s hardware watchdog safety net"
+log_msg "initramfs: no USB console or usb0 net; arming 600s hardware watchdog safety net"
 WDT_DEV=""
 for w in /dev/watchdog /dev/watchdog0; do
 	if [ -c "$w" ]; then
@@ -447,7 +611,7 @@ elif [ -c /dev/fb0 ]; then
 fi
 [ -c /dev/ttyS0 ] && dump_pstore_content /dev/ttyS0
 sleep 60
-log_msg "initramfs: no USB serial console; attempting fast reboot -f (watchdog fd 9 remains armed as 600s safety net)"
+log_msg "initramfs: no USB gadget; attempting fast reboot -f (watchdog fd 9 remains armed as 600s safety net)"
 sync
 reboot -f
 while :; do
