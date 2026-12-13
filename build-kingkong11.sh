@@ -42,7 +42,8 @@ BOOT_PAGE_SIZE=4096
 
 # Do not pass earlycon=uart8250,mmio32,0x11001000: MT6855 LK gates UART0 clocks
 # and early MMIO access triggers a synchronous SError before console/USB init.
-DEFAULT_CMDLINE="rdinit=/init.omnipha console=ttyS0,921600n8 console=ttyGS0,115200n8 console=tty0 loglevel=7 ignore_loglevel printk.time=1 clk_ignore_unused pd_ignore_unused panic=10 oops=panic"
+# mtk_wdt.timeout=600 arms the 10-minute watchdog safety net when /dev/watchdog is opened.
+DEFAULT_CMDLINE="rdinit=/init.omnipha console=ttyS0,921600n8 console=ttyGS0,115200n8 console=tty0 loglevel=7 ignore_loglevel printk.time=1 clk_ignore_unused pd_ignore_unused panic=10 oops=panic mtk_wdt.timeout=600"
 CMDLINE="${CMDLINE:-${DEFAULT_CMDLINE}}"
 
 TMP_DIR=""
@@ -322,12 +323,30 @@ if [ -c /dev/ttyGS0 ]; then
 	done
 fi
 
-log_msg "initramfs: /dev/ttyGS0 unavailable; keeping /dev/tty0 log visible for 60s before reboot"
+log_msg "initramfs: /dev/ttyGS0 unavailable; arming 600s hardware watchdog safety net"
+WDT_DEV=""
+for w in /dev/watchdog /dev/watchdog0; do
+	if [ -c "$w" ]; then
+		WDT_DEV="$w"
+		break
+	fi
+done
+if [ -n "${WDT_DEV}" ]; then
+	# Open watchdog fd 9 and intentionally do NOT feed it: mtk_wdt (timeout=600s)
+	# will hard-reset the SoC into Preloader after 10 minutes if reboot -f stalls.
+	exec 9>"${WDT_DEV}"
+	WDT_TO="$(cat /sys/class/watchdog/watchdog0/timeout 2>/dev/null || echo 600)"
+	log_msg "initramfs: armed ${WDT_DEV} (timeout=${WDT_TO}s, unfed hard-reset safety net)"
+else
+	log_msg "initramfs: WARNING /dev/watchdog not found; relying on reboot -f only"
+fi
+
+log_msg "initramfs: keeping /dev/tty0 log visible for 60s before fast reboot -f"
 if [ -c /dev/tty0 ]; then
 	dmesg | tail -n 40 > /dev/tty0 2>/dev/null || true
 fi
 sleep 60
-log_msg "initramfs: no USB serial console; rebooting via preloader"
+log_msg "initramfs: no USB serial console; attempting fast reboot -f (watchdog fd 9 remains armed as 600s safety net)"
 sync
 reboot -f
 while :; do
