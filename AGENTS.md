@@ -40,7 +40,9 @@ End goal: persistent Debian arm64 rootfs on UFS (`PARTLABEL=linux`), systemd ses
 
 - Reference implementation: sister tree `linux-qualcomm-sm8350`, `Documentation/oneplus-lemonadep/ROOTFS.md` (persistent UFS layout, switch_root initramfs, seatd session, OTA kernel update). Reuse its structure; write `Documentation/kingkong-11/ROOTFS.md` in this repo.
 - UI-stack repos are cloned locally and current: `~/github_repos/deck` (`0598b9f`), `~/github_repos/keel` (`59e110d`), `~/github_repos/rudder` (`1e1107e`). All three build Debian packages through their `debian/` trees (`dpkg-buildpackage`).
-- Kernel-side prerequisites already met or in flight: UFS block device (#9 done), USB gadget with SSH (#2 done), fbcon (#11 done), native DRM modeset for keel (#10 in progress). Touch input, WiFi, BT, camera, sensors are later work; file them as separate issues.
+- Kernel-side prerequisites already met or in flight: UFS block device (#9 done), USB gadget with SSH (#2 done), fbcon (#11 done), native DRM modeset for keel (#10 in progress).
+- Owner priority (2026-12-13): **WiFi and touch input are part of the first usable Debian session** (file as their own issues; they gate #12 acceptance). Bluetooth, camera and sensors are explicitly deferred by the owner; file them only when someone needs them.
+- Beryl reference (`~/github_repos/beryl-mainline-linux`, read-only) has the same MT6855 WiFi hardware working: MT6631 CONNAC 1.x via `wmt_drv` + `wlan_drv_gen4m_6855` ported to 7.4-rc6, NVRAM from the stock `nvram` partition, NetworkManager-managed wlan0. See `docs/WIFI_L1_PROGRESS.md` in that repo. KK11 touch controller must be identified from the KK11 stock DTB/modules first (beryl uses FocalTech FT3519 on I2C0 0x38, KK11 may differ).
 - Never wipe userdata or relock; the full 66-partition backup with SHA-256 sums is on the build host.
 
 ## Issue hygiene
