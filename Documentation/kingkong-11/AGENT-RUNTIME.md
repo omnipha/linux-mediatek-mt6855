@@ -4,29 +4,30 @@ Target: run a self-hosted agent (Node.js/OpenClaw class) on the device itself, o
 the Debian arm64 rootfs on `PARTLABEL=linux`. Owner installs and runs the agent;
 this document + the helper scripts only prepare the device.
 
-## Measured device state (2026-12-13, post-prep & cold-boot verified)
+## Measured device state (2026-12-13 20:23 UTC, read-only verification)
 
-Measured on Cubot KingKong 11 (`KINGKONG_11`), kernel `7.3.8-g464777ed4dd6` (`boot_a`), after deploying and executing `/usr/local/sbin/kingkong11-agent-prep` twice and rebooting:
+Measured read-only on Cubot KingKong 11 (`KINGKONG_11`), kernel `7.3.8-g464777ed4dd6` (`boot_a`, `up 2 minutes`). Owner owns any further package, runtime, or agent installation; this section records the measured baseline only.
 
 | Item | Value |
 |---|---|
 | OS | Debian GNU/Linux forky/sid, arm64, systemd 262 |
 | Kernel | `7.3.8-g464777ed4dd6` (`boot_a`) |
-| RAM | 15.4 GiB total (`free -h`: 14 GiB), ~14 GiB available |
-| CPU | 8 cores |
-| Root FS | `/dev/sdc66` ext4, 205 GiB total, 11 GiB used, 184 GiB free (6%) |
-| Swap | `/swapfile`, 8 GiB active (`swapon --show`: `file 8G 0B -1`, single `/etc/fstab` entry, persisted across cold boot at `t=3.97s`) |
-| Python | 3.14.10 |
-| Node.js | `v24.22.2` (`nodejs 24.22.2+dfsg+~cs24.19.2-1`) |
-| git | `git version 2.53.0` (`git 1:2.53.0-1`) |
-| curl / ca-certificates | `curl 8.24.0-rc2` (`8.24.0~rc2-1`), `ca-certificates 20261130` |
-| User linger | `Linger=yes` (`UID=1000`, `State=active`), `user@1000.service` `running` (26 active user services) |
+| CPU (`nproc`) | `8` |
+| RAM (`free -m`) | `15569` MiB total, `460` MiB used, `14633` MiB free, `670` MiB buff/cache, `15109` MiB available |
+| Swap (`swapon --show` / `free -m`) | `/swapfile` `file 8G 0B -1` (`8191` MiB total, `0` MiB used; single `/etc/fstab` entry, mounted at `t=3.97s` on cold boot) |
+| Root FS (`df -h /`) | `/dev/sdc66` ext4, `205G` size, `11G` used, `184G` avail (`6%`) |
+| Python | `3.14.10` |
+| Node.js (`node -v`) | `v24.22.2` (`nodejs 24.22.2+dfsg+~cs24.19.2-1`) |
+| git (`git --version`) | `git version 2.53.0` (`git 1:2.53.0-1`) |
+| curl (`curl --version`) | `curl 8.24.0-rc2` (`8.24.0~rc2-1`, `ca-certificates 20261130`) |
+| User linger (`loginctl show-user user`) | `Linger=yes` (`UID=1000`, `State=active`) |
+| User systemd (`systemctl --user`) | `user@1000.service` `running` (26 active user services). Plain `su - user -c 'systemctl --user list-units --no-pager'` exits `1` because `su -` unsets `XDG_RUNTIME_DIR`; works without an interactive session via `su - user -c 'XDG_RUNTIME_DIR=/run/user/1000 systemctl --user list-units --no-pager'`, `systemctl --machine=user@.host --user list-units`, or `ssh user@<wlan-ip>` |
 | Workspace | `/home/user/agent` and `/home/user/.config/systemd/user` (`user:user`, empty; no agent installed) |
 | Unit template | `/usr/local/share/kingkong11-agent.service` (mode `0644`, template only; not enabled or copied to user config) |
-| SSH | `openssh-server` active, key-only SSH verified over USB gadget and WLAN DHCP IP (both `root` and `user`) |
-| WLAN (cold boot) | `wlan0` auto-connected on 5 GHz (`5580 MHz`, `-77 dBm`), DHCP IPv4 assigned, internet ping 0% loss (`1.1.1.1` avg `19.4 ms`, `deb.debian.org` avg `27.4 ms`) |
-| Time / apt TLS | no RTC; `kingkong11-time-sync.service` succeeded (`Europe/Berlin`), `apt-get update` over HTTPS succeeded pre- and post-reboot |
-| Display session | `deck` / `keel` / `rudder` live on `tty7` (`/run/user/1000/wayland-0`), 0 user-unit restarts, 0 PAM/logind errors (one early-boot `deck.service` retry when `mediatek-drm` bound at `t=18.66s`, then stable with no crashloop) |
+| WLAN (`wlan0`) | `connected` on 5 GHz (`5580 MHz`, `-77 dBm`, rx `195.0` / tx `87.5 MBit/s`), DHCP IPv4 assigned, internet ping `0%` loss (`1.1.1.1`: 3/3 avg `17.4 ms`; `deb.debian.org`: 2/2 avg `21.2 ms`) |
+| SSH | `openssh-server` active; key-only SSH verified over USB gadget and WLAN DHCP IP for both `root` and `user` (`systemctl --user is-system-running` → `running`) |
+| Time / apt TLS | no RTC; `kingkong11-time-sync.service` succeeded (`Europe/Berlin`), `apt-get update` over HTTPS succeeded |
+| Display session (`deck.service`) | `active (running)` (`MainPID=1063`, `tty7`, `/run/user/1000/wayland-0`); user `deck.service` and `rudder` `active (running)` with `NRestarts=0`, `0` user-unit errors, `0` `systemd-logind`/PAM errors (system `deck.service` had `NRestarts=1` / `1` journal err line at early boot before `mediatek-drm` bound `/dev/dri/card0` at `t=18.66s`, then 0 errors and no crashloop) |
 | User `user` | uid 1000, groups incl. `sudo`, `video`, `render`, `netdev`, `input` |
 
 ## Gaps resolved vs remaining
