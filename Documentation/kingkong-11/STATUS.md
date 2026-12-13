@@ -13,7 +13,7 @@
 
 ✅ works · 🟡 partial · ⚪ not measured · 🔴 blocked
 
-Measured on one unit, kernel `7.3.8-gf7a03601f820` and earlier. Results do not transfer to other units or models.
+Measured on one unit, kernel `7.3.8-g464777ed4dd6` and earlier. Results do not transfer to other units or models.
 
 **Breakthrough (2026-12-13, ~19:00):** owner confirmed the native Debian session works end-to-end on the panel — crisp lockscreen, touch unlock, correct clock. Screenshots: `images/screen-lockscreen-time-correct-2026-12-13.png`, `images/screen-unlocked-session-2026-12-13.png` (grim, unlocked app grid). Lock/PIN disabled by owner request (dconf `require-unlock`/`lock-screen` = false, see ROOTFS.md).
 
@@ -30,7 +30,7 @@ Measured on one unit, kernel `7.3.8-gf7a03601f820` and earlier. Results do not t
 
 | | Area | State | Open |
 |---|---|---|---|
-| ✅ | Display | Native DRM/KMS/DSI/DSC 1080×2400 @ 60 Hz, clean output ([lockscreen](images/panel-clean-deck-lockscreen-2026-12-13.jpg)) | PWM backlight, DPMS |
+| ✅ | Display | Native DRM/KMS/DSI/DSC 1080×2400 @ 60 Hz, PWM backlight (`0..1023`), DPMS ([dim](images/panel-backlight-dim-64-2026-12-13.jpg), [max](images/panel-backlight-max-1023-2026-12-13.jpg), [DPMS](images/panel-dpms-resume-2026-12-13.jpg)) | |
 | ✅ | Touch | ICNL9922C (`event0`, 1080×2400, 10 slots), drives deck/rudder | Corner coords, 2-finger MT |
 
 ## 📡 Connectivity
