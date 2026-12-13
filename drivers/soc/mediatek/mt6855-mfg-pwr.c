@@ -20,6 +20,22 @@
 #include <linux/iopoll.h>
 #include <linux/module.h>
 
+#define MT6855_PMIF_BASE		0x1c804000UL
+#define MT6855_PMIF_SIZE		0x1000UL
+#define PMIF_SWINF_2_ACC		0x0880
+#define PMIF_SWINF_2_WDATA		0x0884
+#define PMIF_SWINF_2_RDATA		0x0894
+#define PMIF_SWINF_2_VLD_CLR		0x08a4
+#define PMIF_SWINF_2_STA		0x08a8
+#define PMIF_SWINF_IDLE			0x0
+#define PMIF_SWINF_WFVLDCLR		0x6
+#define PMIF_CMD_EXT_REG_LONG		3U
+#define MT6363_SID			4U
+#define MT6363_RG_BUCK0_EN		0x0240U
+#define MT6363_RG_BUCK0_EN_SET		0x0241U
+#define MT6363_RG_VBUCK5_VOSEL		0x0251U
+#define MT6363_VBUCK5_EN_BIT		BIT(5)
+
 #define MT6855_SLEEP_BASE		0x1c001000UL
 #define MT6855_SLEEP_SIZE		0x1000UL
 #define SLEEP_AOC_REQ			0x06ac
@@ -69,6 +85,65 @@ static bool do_rgx_read = true;
 module_param(do_rgx_read, bool, 0444);
 MODULE_PARM_DESC(do_rgx_read, "Read RGX CORE_ID__PBVNC at 0x13000020 after power-on");
 
+static int mt6855_pmif_wait_idle(void __iomem *pmif)
+{
+	u32 sta;
+	int i;
+
+	for (i = 0; i < 1000; i++) {
+		sta = readl(pmif + PMIF_SWINF_2_STA);
+		switch ((sta >> 1) & 0x7) {
+		case PMIF_SWINF_WFVLDCLR:
+			writel(1, pmif + PMIF_SWINF_2_VLD_CLR);
+			break;
+		case PMIF_SWINF_IDLE:
+			return 0;
+		default:
+			break;
+		}
+		udelay(10);
+	}
+	return -ETIMEDOUT;
+}
+
+static int mt6855_spmi_read8(void __iomem *pmif, u8 sid, u16 addr, u8 *val)
+{
+	u32 sta, cmd;
+	int ret;
+
+	ret = mt6855_pmif_wait_idle(pmif);
+	if (ret)
+		return ret;
+
+	cmd = (PMIF_CMD_EXT_REG_LONG << 30) | ((u32)sid << 24) | addr;
+	writel(cmd, pmif + PMIF_SWINF_2_ACC);
+
+	ret = readl_poll_timeout(pmif + PMIF_SWINF_2_STA, sta,
+				 ((sta >> 1) & 0x7) == PMIF_SWINF_WFVLDCLR,
+				 10, 10000);
+	if (ret)
+		return ret;
+
+	*val = readl(pmif + PMIF_SWINF_2_RDATA) & 0xff;
+	writel(1, pmif + PMIF_SWINF_2_VLD_CLR);
+	return 0;
+}
+
+static int mt6855_spmi_write8(void __iomem *pmif, u8 sid, u16 addr, u8 val)
+{
+	u32 cmd;
+	int ret;
+
+	ret = mt6855_pmif_wait_idle(pmif);
+	if (ret)
+		return ret;
+
+	writel(val, pmif + PMIF_SWINF_2_WDATA);
+	cmd = (PMIF_CMD_EXT_REG_LONG << 30) | BIT(29) | ((u32)sid << 24) | addr;
+	writel(cmd, pmif + PMIF_SWINF_2_ACC);
+	return mt6855_pmif_wait_idle(pmif);
+}
+
 static int mt6855_mtcmos_on(void __iomem *sleep, u32 offs, const char *name)
 {
 	u32 val;
@@ -114,22 +189,47 @@ static int mt6855_mtcmos_on(void __iomem *sleep, u32 offs, const char *name)
 
 static int __init mt6855_mfg_pwr_init(void)
 {
+	void __iomem *pmif = NULL;
 	void __iomem *sleep = NULL;
 	void __iomem *infra = NULL;
 	void __iomem *rpc = NULL;
 	void __iomem *top = NULL;
 	void __iomem *rgx = NULL;
 	struct arm_smccc_res smc_res;
+	u8 buck_en = 0, vosel = 0;
 	u32 val;
 	int ret = 0;
 
+	pmif = ioremap(MT6855_PMIF_BASE, MT6855_PMIF_SIZE);
 	sleep = ioremap(MT6855_SLEEP_BASE, MT6855_SLEEP_SIZE);
 	infra = ioremap(MT6855_INFRACFG_AO_BASE, MT6855_INFRACFG_AO_SIZE);
 	rpc = ioremap(MT6855_MFG_RPC_BASE, MT6855_MFG_RPC_SIZE);
 	top = ioremap(MT6855_MFG_TOP_BASE, MT6855_MFG_TOP_SIZE);
-	if (!sleep || !infra || !rpc || !top) {
+	if (!pmif || !sleep || !infra || !rpc || !top) {
 		ret = -ENOMEM;
 		goto out;
+	}
+
+	/* Step 0: Enable MT6363 VBUCK5 (VGPU) over SPMI PMIF SWINF2 */
+	ret = mt6855_spmi_read8(pmif, MT6363_SID, MT6363_RG_BUCK0_EN, &buck_en);
+	if (!ret)
+		ret = mt6855_spmi_read8(pmif, MT6363_SID, MT6363_RG_VBUCK5_VOSEL, &vosel);
+	if (ret) {
+		pr_err("mt6855-mfg-pwr: step0 SPMI read failed: %d\n", ret);
+		goto out;
+	}
+	pr_info("mt6855-mfg-pwr: step0 MT6363 BUCK0_EN=0x%02x VBUCK5_VOSEL=0x%02x (%u.%02u mV)\n",
+		buck_en, vosel, (vosel * 625) / 100, (vosel * 625) % 100);
+	if (!(buck_en & MT6363_VBUCK5_EN_BIT)) {
+		ret = mt6855_spmi_write8(pmif, MT6363_SID, MT6363_RG_BUCK0_EN_SET,
+					 MT6363_VBUCK5_EN_BIT);
+		if (ret) {
+			pr_err("mt6855-mfg-pwr: step0 VBUCK5 enable failed: %d\n", ret);
+			goto out;
+		}
+		usleep_range(1000, 2000);
+		mt6855_spmi_read8(pmif, MT6363_SID, MT6363_RG_BUCK0_EN, &buck_en);
+		pr_info("mt6855-mfg-pwr: step0 MT6363 BUCK0_EN after=0x%02x\n", buck_en);
 	}
 
 	/* Step 1: AOC infra handshake (SLEEP + 0x6ac bit 0) */
@@ -137,12 +237,14 @@ static int __init mt6855_mfg_pwr_init(void)
 		val = readl(sleep + SLEEP_AOC_REQ);
 		pr_info("mt6855-mfg-pwr: step1 AOC before=0x%08x pwr_sta=0x%08x\n",
 			val, readl(sleep + SLEEP_PWR_STA_MFG));
-		writel(val | BIT(0), sleep + SLEEP_AOC_REQ);
-		ret = readl_poll_timeout(sleep + SLEEP_AOC_REQ, val,
-					 val & BIT(0), 10, 50000);
-		if (ret) {
-			pr_err("mt6855-mfg-pwr: step1 AOC timeout (val=0x%08x)\n", val);
-			goto out;
+		if (!(val & BIT(0))) {
+			writel(val | BIT(0), sleep + SLEEP_AOC_REQ);
+			ret = readl_poll_timeout(sleep + SLEEP_AOC_REQ, val,
+						 val & BIT(0), 10, 50000);
+			if (ret) {
+				pr_err("mt6855-mfg-pwr: step1 AOC timeout (val=0x%08x)\n", val);
+				goto out;
+			}
 		}
 		pr_info("mt6855-mfg-pwr: step1 AOC after=0x%08x\n", val);
 	}
@@ -166,11 +268,21 @@ static int __init mt6855_mfg_pwr_init(void)
 			readl(sleep + SLEEP_PWR_STA_MFG01));
 	}
 
-	/* Step 3: MTCMOS MFG2 */
+	/*
+	 * Step 3: MTCMOS MFG2 — only power on manually if still in cold reset
+	 * (PWR_ISO=1, PWR_RST_B=0). Once HWAPM (Step 6) is armed, HWAPM owns
+	 * MFG2 shader-core auto-sleep and software must not fight it.
+	 */
 	if (step_limit >= 3) {
-		ret = mt6855_mtcmos_on(sleep, SLEEP_MFG2_PWR_CON, "MFG2");
-		if (ret)
-			goto out;
+		val = readl(sleep + SLEEP_MFG2_PWR_CON);
+		if (val & PWR_ISO_BIT) {
+			ret = mt6855_mtcmos_on(sleep, SLEEP_MFG2_PWR_CON, "MFG2");
+			if (ret)
+				goto out;
+		} else {
+			pr_info("mt6855-mfg-pwr: step3 MFG2 already released to HWAPM (0x%08x)\n",
+				val);
+		}
 		pr_info("mt6855-mfg-pwr: step3 MFG01_STA=0x%08x\n",
 			readl(sleep + SLEEP_PWR_STA_MFG01));
 	}
@@ -277,6 +389,8 @@ out:
 		iounmap(infra);
 	if (sleep)
 		iounmap(sleep);
+	if (pmif)
+		iounmap(pmif);
 	return ret;
 }
 

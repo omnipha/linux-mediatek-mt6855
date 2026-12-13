@@ -635,6 +635,9 @@ int pvr_power_domains_init(struct pvr_device *pvr_dev)
 
 	domain_count = of_count_phandle_with_args(dev->of_node, "power-domains",
 						  "#power-domain-cells");
+	if (domain_count == -ENOENT &&
+	    of_device_is_compatible(dev->of_node, "mediatek,rgx"))
+		return 0;
 	if (domain_count < 0) {
 		err = domain_count;
 		goto out;

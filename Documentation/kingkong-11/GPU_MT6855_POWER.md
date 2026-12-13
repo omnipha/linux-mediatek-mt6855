@@ -46,54 +46,38 @@ Read-only `/dev/mem` inspection on mainline `7.3.8-g464777ed4dd6` (never touchin
 
 **Verified conclusion:** LK does **not** power on `MFG1` or `MFG2`. Reading `0x13000000` (`ROGUE_CR_CORE_ID__PBVNC`) before running the sequence below will fault/SError on the AXI fabric.
 
-## 3. Exact Power-On Sequence (`mtk_gpufreq_mt6855.ko`)
+## 3. Exact Power-On Sequence (`mtk_gpufreq_mt6855.ko` & Live Verification)
 
-Disassembled directly from `__gpufreq_power_control()` and its callees in KingKong 11's `mtk_gpufreq_mt6855.ko` (`sha256: 7229a9a2...`) and `gpueb.ko` (`sha256: 7b11a12d...`):
+Disassembled directly from `__gpufreq_power_control()` and its callees in KingKong 11's `mtk_gpufreq_mt6855.ko` (`sha256: 7229a9a2...`), `gpueb.ko` (`sha256: 7b11a12d...`), and `mt6363-regulator.ko`, and **verified live on Cubot KingKong 11 silicon** (`7.3.8-ge3f6dd581a68`, `drivers/soc/mediatek/mt6855-mfg-pwr.c`, 2026-12-13):
 
+0. **PMIC Buck Enable (`MT6363 VBUCK5` = `VGPU`, SPMI PMIF `0x1c804000`, SWINF2 `0x0880..0x08a8`, slave ID `4`):**
+   - **Critical hardware finding:** Even though stock DTS marks `mt6363_vbuck5` `regulator-always-on`, preloader/LK leaves **`VBUCK5` OFF at boot** (`MT6363[0x0240] = 0xdf`, bit 5 = `0`, the only disabled buck; `VBUCK5_VOSEL[0x0251] = 0x60` = `600.00 mV`). Without `VBUCK5` enabled, `MFG1_PWR_CON` accepts `PWR_ON|PWR_ON_2ND` (`0x0000111e`) but `PWR_ACK[31:30]` times out at `00`.
+   - **Critical register offset finding:** Stock `mt6363-regulator.ko` uses `enable_reg = 0x0240` (`SET = 0x0241`, `CLR = 0x0242`, `mask = 0x20`) and `vsel_reg = 0x0251` — shifted **`+0x30`** relative to mainline `include/linux/regulator/mt6363-regulator.h` (`0x0210`/`0x0221`).
+   - Writing `0x20` to `MT6363[0x0241]` transitions `MT6363[0x0240]` from `0xdf` → `0xff` and immediately allows `MFG1` `PWR_ACK[31:30]` to assert `11`.
 1. **AOC / SPM Infra Handshake (`__gpufreq_aoc_control(POWER_ON)`):**
-   - Set bit 0 (`0x1`) in `SLEEP + 0x6ac` (`0x1c0016ac`).
-   - Poll with `udelay(10)` up to `5001` iterations (`~50 ms` timeout); cross-check `SLEEP + 0xf30`.
-2. **PMIC Buck Enable (`_vgpu-supply`):**
-   - Enable `mt6363_vbuck5` (`regulator_enable(g_pmic->reg_vgpu)`). Stock `gpufreq_wrapper` sets `dual-buck = <0>` (single VGPU buck tracked against `mt6369_vsram_core`).
-   - *Bring-up note:* requires SPMI/MT6363 regulator enablement (or verifying whether `vbuck5` stays enabled at default OPP by preloader/PMIC before touching MTCMOS).
-3. **MTCMOS `MFG1` Power-On (`__gpufreq_mtcmos_control(POWER_ON)`):**
+   - Set bit 0 (`0x1`) in `SLEEP + 0x6ac` (`0x1c0016ac`) if not already set; poll with `udelay(10)` (up to `50 ms`). Verified: `0x00000000 → 0x00000001` in `< 10 µs`.
+2. **MTCMOS `MFG1` Power-On (`__gpufreq_mtcmos_control(POWER_ON)`):**
    - Enable `MT6855_POWER_DOMAIN_MFG1` (ID 16, `0x1c001ebc`, `PWR_ACK = BIT(30)`, `PWR_ACK_2ND = BIT(31)`, `SRAM_PDN = BIT(8)`, `SRAM_PDN_ACK = BIT(12)`) and clear `INFRACFG_AO` (`0x10001000`) bus protection:
-     - `MD0` (`SET 0x0ca4`, `CLR 0x0ca8`, `STA 0x0cac`): `BIT(0)`, `BIT(1)`, `BIT(2)`, `BIT(3)`
+     - `MD0` (`SET 0x0ca4`, `CLR 0x0ca8`, `STA 0x0cac`): `BIT(3)`, `BIT(2)`, `BIT(1)`, `BIT(0)`
      - `EMISYS0` (`SET 0x0c64`, `CLR 0x0c68`, `STA 0x0c6c`): `BIT(18) | BIT(19)`
-   - Verify `SLEEP + 0xf3c` (`0x1c001f3c`) MFG0-1 status bits.
-   - Note: `mt6855-pm-domains.h` in beryl's `0012-pmdomain-mediatek-scpsys-mt6855.patch` already encodes the exact `MFG1` (16) and `MFG2` (17) register offsets and bus-protect masks verbatim.
-4. **MFG_RPC Handshake & Clocks (`0x13f90000` + `0x13fa0000`):**
-   - Read-modify-write `MFG_RPC + 0x1034` (`0x13f91034`): first `|= BIT(5)` (`0x20`), then `|= BIT(4)` (`0x10`).
-   - Prepare/enable `MFG` reference & PLL clocks (`MFG_PLL` at `0x13fa0000`, stock default `480 MHz`, plus `mfg_top_config` gate at `0x13fbf000`).
+   - Verified live: `MFG1` `0x00001112 → 0xc000000d`, `EMISYS0_STA` `0xff8c1038 → 0xff801038`, `MFG01_STA (0x1c001f3c)` `0x000ffe03 → 0x000ffe07`.
+3. **MTCMOS `MFG2` (`0x1c001ec0`):**
+   - Verified live: `0x00001112 → 0xc000000d`, `MFG01_STA` `0x000ffe07 → 0x000ffe0f`. Once HWAPM (step 5) is armed, HWAPM takes ownership of `MFG2` auto-sleep when idle (`0x0000100d`).
+4. **MFG_RPC Handshake & Clocks (`0x13f90000` + `0x13fbf000`):**
+   - Read-modify-write `MFG_RPC + 0x1034` (`0x13f91034`): `|= BIT(5)` (`0x20`), then `|= BIT(4)` (`0x10`). Verified live: `0x00000040 → 0x00000070`.
+   - Ungate `MFG_TOP_CONFIG` `BG3D` (`0x13fbf008 = BIT(0)`): `MFG_CG_STA (0x13fbf000) = 0x00000000`.
 5. **HWAPM Core-Switch Table (`__gpufreq_hwapm_control()` on `MFG_TOP_CONFIG 0x13fbf000`):**
-   - Programs hardware automatic power management for `MFG2` (shader core domain):
-     - `0x13fbfc10` = `0x01a80000`
-     - `0x13fbfc14` = `0x00080010`
-     - `0x13fbfc18` = `0x00100008`
-     - `0x13fbfc1c` = `0x00b800c8`
-     - `0x13fbfc20` = `0x00b000c0`
-     - `0x13fbfc24` = `0x00c000c8`
-     - `0x13fbfc28` = `0x00b000b8`
-     - `0x13fbfc2c` = `0x00d000d0`
-     - `0x13fbfc30` = `0x00d000d0`
-     - `0x13fbfc34` = `0x00d00000`
-     - `0x13fbfc00` = `0x9004001b`, then `0x8004001b` (arm/trigger HWAPM)
+   - `0x13fbfc10..0x13fbfc34`: `0x01a80000`, `0x00080010`, `0x00100008`, `0x00b800c8`, `0x00b000c0`, `0x00c000c8`, `0x00b000b8`, `0x00d000d0`, `0x00d000d0`, `0x00d00000`.
+   - `0x13fbfc00 = 0x9004001b`, then `0x8004001b` (verified readback `0x8004001b`).
 6. **HW DCM (`__gpufreq_hw_dcm_control()`):**
-   - `0x13fbf010`: RMW `0x803f`
-   - `0x13fbf020`: RMW `0x02800000`
-   - `0x13fbf0b0`: `(val & 0xffdf9aff) | 0x6000`
-   - `0x13f91034`: RMW `BIT(5)` (`0x20`)
+   - `0x13fbf010 |= 0x803f`, `0x13fbf020 |= 0x02800000`, `0x13fbf0b0 = (val & 0xffdf9aff) | 0x6000`.
 7. **AXI Transaction / QoS (`__gpufreq_transaction_control()` on `0x13fbf000`):**
-   - `0x13fbf8a0` = `0x1818f783`, `0x13fbf8b0` = `0x1818f783`
-   - `0x13fbf700` = `0x00000000`
-   - `0x13fbf704` = `0xa0000020`, `0x13fbf708` = `0xa0000020`
-   - `0x13fbf70c` = `0x00400400`
-   - `0x13fbf710`..`0x13fbf724` = `0x00000000`
+   - `0x13fbf8a0 = 0x1818f783`, `0x13fbf8b0 = 0x1818f783`, `0x13fbf700 = 0`, `0x13fbf704 = 0xa0000020`, `0x13fbf708 = 0xa0000020`, `0x13fbf70c = 0x00400400`, `0x13fbf710..0x13fbf724 = 0`.
 8. **RGX Bus Security SMC (`gpu_set_rgx_bus_secure()` in `gpueb.ko`):**
-   - Executes a single TF-A SiP SMC call:
-     ```c
-     arm_smccc_smc(0xc2000530, 1, 0, 0, 0, 0, 0, 0, &res);
-     ```
+   - `arm_smccc_smc(0xc2000530, 1, 0, 0, 0, 0, 0, 0, &res)` → verified live: **`a0 = 0x0, a1 = 0x0`**.
+9. **Live GPU Core Identification (`0x13000000`):**
+   - `ROGUE_CR_CORE_ID (0x13000018)` = **`0x08470000`**
+   - `ROGUE_CR_CORE_ID__PBVNC (0x13000020)` = **`0x0023000301980065` (`35.3.408.101`)** — total power-on + readback time **`272 µs`**, zero SError, `deck`/`keel` untouched.
 
 ## 4. GPUEB Handoff (`gpueb@13c00000` / `gpueb_a`)
 
