@@ -82,6 +82,21 @@ Rule: only measured results land here, with model, kernel version, commit and da
     3. `CONFIG_SCSI_UFS_MEDIATEK=y` and `CONFIG_CPUFREQ_DT=y` bound to stock DTB nodes without `topckgen`/`scpsys`/PMIC prerequisites.
     4. `console=` cmdline only listed `tty0` (omitted `ttyS0,921600n8` and `ttyGS0,115200n8`), `clk-mt6855-peri` registered at `device_initcall` instead of `arch_initcall`, `8250_mtk` had `SERIAL_8250_DMA=y` against missing `mt6779-uart-dma`, and `/init.omnipha` did not mount `/sys/fs/pstore` or actively stream `dmesg`/pstore on `/dev/ttyGS0`.
 
+## Stage 2 prep (compile-only, not flashed)
+
+- **2026-12-13, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g7264ffab8d0d` (`7264ffab8`) — Stage 2 native DRM/KMS/DSI/DSC groundwork (issue `#10`, compile-only, NOT flashed or tested on-device; device remains untouched on `436aadeb5` awaiting `#11` owner photo):**
+  - Ported SoC-wide MT6855 display pipeline from `No-22-Github/beryl-mainline-linux` (`57ec1af`, patches `0026`–`0031`, `0034`, `0037`, `0039`; skipped `wip/0003` CG_SET trap): `mt6855-mmsys.h`/`mtk-mmsys.c` (`OVL0 -> DSC0 -> DSI0`, `bypass_mux_shadow=0xf00`), `mtk-mutex.c` (added `DDP_COMPONENT_DSC0` bit 19), `mtk_drm_drv.c` (OF-graph DDP matching), `mtk_disp_ovl.c`, `mtk_disp_rdma.c`, `mtk_disp_dsc_mt6855.c` + `mtk_crtc.c`/`mtk_ddp_comp.c` (MT6855 `DISP_DSC0` encoder driven by panel `drm_dsc_config`), and `mtk_dsi.c` (cold-init sequence, bounded `DSI_BUSY` IRQ retry, VM-cmd write while enabled preserving `DSI_INTEN`, and DSC `PS_WC`/`PS_SEL`/`SIZE_CON` + `mtk_dsi_get_dsc()`).
+  - Updated `drivers/gpu/drm/panel/panel-chipone-icnl9922c.c` (`CONFIG_DRM_PANEL_CHIPONE_ICNL9922C=y`) to publish the binary-verified KingKong 11 `ICNL9922C` VESA DSC 1.1 `drm_dsc_config` (`1080x2400`, 8 bpc, 8 bpp, 2 slices/line `540x12`, chunk 540, `scale_increment_interval=287`, `nfl_bpg_offset=2235`, `slice_bpg_offset=2170`) and 60 Hz `168034 kHz` mode (`~1008 Mbps/lane`).
+  - Wired 435 MHz DISP0 fixed-clock stubs and `dispsys_config -> disp_ovl0 -> disp_dsc_wrap0 -> dsi0 (port@2)` DDP graph in `mt6855.dtsi`, enabled `dispsys_config`/`disp_mutex0`/`disp_ovl0`/`disp_dsc_wrap0` + `dsi0 port@0` panel link in `mt6855-cubot-kingkong-11.dts`, and enabled `CONFIG_CMA=y`, `CONFIG_DMA_CMA=y`, `CONFIG_CMA_SIZE_MBYTES=64`, `CONFIG_MTK_MMSYS=y`, `CONFIG_DRM_MEDIATEK=y`, `CONFIG_DRM_FBDEV_EMULATION=y`, `CONFIG_DRM_PANEL_CHIPONE_ICNL9922C=y` in `omnipha_mt6855_defconfig`.
+  - **Build verification (`./build-kingkong11.sh --sync-defconfig`, Clang/LLD `LLVM=1`, zero C warnings, zero `dtc` warnings):**
+    - Kernel release: `7.3.8-g7264ffab8d0d` (commit `7264ffab8`)
+    - `out/vmlinux` (`179 MiB`): SHA-256 `d55fc2c28a476d161ab56a7c12cf4729c6562703eab4ced7772ca21ccb64ffb7`
+    - `out/dist/Image` (`15,738,888 B`): SHA-256 `c3625beabc8775a77b220e6924df550c51bb615101f7c558e29175c52593e8dc`
+    - `out/dist/Image.gz` (`6,777,701 B`): SHA-256 `c5ba9763f206af40b875407b35f595e6e6096eca4a7711339bfc78e0dd449d5d`
+    - `out/dist/mt6855-cubot-kingkong-11.dtb` (`13,773 B`): SHA-256 `4c81edc45a11e753a54718008a042dca8ff74b634ed3fc6efda0d604dcf69c54`
+    - `out/dist/boot.img` (`67,108,864 B`, 64 MiB AVB 1.0): SHA-256 `e994cb84670e760e9810af4127c5074e7d2f38c6cb872b52b23df921eb722e66`
+    - Linked symbols verified in `out/vmlinux` via `llvm-nm`: `mt6855_mmsys_driver_data`, `mt6855_mutex_driver_data`, `mt6855_ovl_driver_data`, `mt6855_rdma_driver_data`, `mtk_dsc_mt6855_variant`, `mt6855_dsi_driver_data`, `mtk_dsi_get_dsc`, `icnl9922c_dsc_config`.
+
 ## Verified off-device
 
 - Stock DTB extracted from `vendor_boot_a` (`dt_table` magic `0xd7b7ab1e`, 64-byte header + 233,283-byte FDT) and decompiled; MT6855 SoC register map (6x A55 `0x000..0x500` + 2x A78 `0x600..0x700`, GICv3 `#interrupt-cells = <3>`, 13 MHz arch timer, systimer `0x1c011000`, UART0/1, UFSHCI `0x112b0000`, MUSB `0x11210000` + T-PHY `0x11e40000`, efuse `0x11c10000`, `pericfg_ao` clock gates) verified against stock KK11 DTB, stock `clk-mt6855-peri.ko`/`clk-common.ko`/`mtk_wdt.ko`, and `lk_a.bin`.
