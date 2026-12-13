@@ -3,10 +3,17 @@
 Target: Cubot KingKong 11 (`KINGKONG_11`, `mb017`), MediaTek MT6855 / Dimensity 7025.
 Milestone: first visible mainline output = **4 solid color rectangles (Red, Green, Blue, White)** painted onto the panel for owner visual/photo verification, before fbcon/text bring-up.
 
-> All register maps, panel timings, GPIOs, I2C bias writes, and DCS sequences below are **binary-verified off-device** from this unit's backed-up `lk_a.bin`, `vendor_boot_a` DTB, `dtbo_a`, and stock `panel-hl-icnl9922c-vdo-hf.ko`, plus SoC driver reference from `mt6855-beryl-mainline` patches `0022`/`0023`. Implementation status as of commit `61ef633ea` (`7.3.8-g61ef633eada4`, 2026-12-13):
-> - **Implemented & built:** `drivers/phy/mediatek/phy-mtk-mipi-dsi-mt6855.c`, `drivers/gpu/drm/mediatek/mtk_dsi.c` (`mt6855_dsi_driver_data` + `lk-handover`), `drivers/gpu/drm/panel/panel-chipone-icnl9922c.c` (with `mediatek,i2c_lcd_bias` `@0x3e`), `mt6855.dtsi` + `mt6855-cubot-kingkong-11.dts` (`disp_pwm0`, `i2c6`, `mipi_tx0`, `dsi0`, `panel@0`), and automatic `paint_rgbw_fb0()` in `build-kingkong11.sh`.
-> - **Measured on-device (`7.3.8-g61ef633eada4`):** `11e50000.mipi_tx_config` (`mediatek-mipi-tx`) probed OK (`93 usecs`); `14017000.dsi` (`mtk-dsi`) matched and deferred (`-EPROBE_DEFER` awaiting `dispsys` clocks); `/dev/fb0` (`simplefb` at `0xfe0d0000`, `1080x2400x32`, `stride=4352`, `a8r8g8b8`) registered, `vtcon1` unbound, 4 RGBW quadrants written at `0.894 s` and verified by pixel readback (`TL_RED=00 00 ff ff`, `TR_GRN=00 ff 00 ff`, `BL_BLU=ff 00 00 ff`, `BR_WHT=ff ff ff ff`).
-> - **Visual display output: MEASURED & CONFIRMED BY OWNER PHOTO (`335fe4326`, issue `#6` closed):** full-screen `fbcon` terminal output was visibly readable first, followed by crisp 4-quadrant Red/Green/Blue/White blocks on the physical `ICNL9922C` panel (`Documentation/kingkong-11/images/rgbw-color-blocks-2026-12-13.jpg`). Stage 2 native DRM/DSI modeset (`dispsys` clocks + MMSYS/OVL/RDMA) remains future work.
+> All register maps, panel timings, GPIOs, I2C bias writes, and DCS sequences below are **binary-verified off-device** from this unit's backed-up `lk_a.bin`, `vendor_boot_a` DTB, `dtbo_a`, and stock `panel-hl-icnl9922c-vdo-hf.ko`, plus SoC driver reference from `No-22-Github/beryl-mainline-linux` (`commit 57ec1af`, patches `0022`/`0023`; see `BERYL-TRACEABILITY.md`).
+>
+> ### Measured vs Untested (2026-12-13, Cubot KingKong 11 `KINGKONG_11`)
+> - **Measured (confirmed on-device & by owner photo `335fe4326`, issue `#6` closed):**
+>   - Boot image that produced the photographed output: commit `61ef633ea` (`7.3.8-g61ef633eada4`); identical `/dev/fb0` RGBW paint path also active on currently flashed `boot_a` commit `5206272bb` (`7.3.8-g5206272bb18c`, `boot.img` SHA-256 `43d59b7176318572283b239708483940e8b76651ecb99e9e4c3d482b2b3881d5`).
+>   - Panel `ICNL9922C` (`1080x2400`, LK-handover 4-lane DSI VDO/DSC stream kept alive across mainline boot) + `simple-framebuffer.0` (`/dev/fb0` at `0xfe0d0000`, `stride=4352`, `a8r8g8b8`) + `11e50000.mipi_tx_config` (`phy-mtk-mipi-dsi-mt6855.c`, probed OK in `93 usecs`).
+>   - Owner observed a full readable `fbcon` terminal screen during early boot followed by four crisp solid quadrants (Red, Green, Blue, White) painted by `/init.omnipha` (`paint_rgbw_fb0()` at `0.894 s`, verified by pixel readback `TL_RED=00 00 ff ff`, `TR_GRN=00 ff 00 ff`, `BL_BLU=ff 00 00 ff`, `BR_WHT=ff ff ff ff`). Photo: `Documentation/kingkong-11/images/rgbw-color-blocks-2026-12-13.jpg`.
+> - **Untested / next milestones:**
+>   - Persistent readable `fbcon` text console on the panel (currently `paint_rgbw_fb0()` unbinds `vtcon1` and paints RGBW blocks over `fbcon`; tracked in issue `#11`).
+>   - Stage 2 native kernel-owned DRM/KMS/MMSYS/OVL0/DSC0/DSI0 modeset without LK handover (`14017000.dsi` currently defers `-517` awaiting `dispsys` clocks/MMSYS/Mutex/OVL/DSC; tracked in issue `#10`, `beryl` patches `0026`–`0039`).
+>   - Runtime PWM backlight dimming (`disp_pwm0@1100e000`), `i2c_lcd_bias@3e` runtime toggling on I2C6, panel power-off/re-init cycle, and touchscreen input.
 
 ## 1. Hardware Inventory (Verified from Stock Binaries)
 
