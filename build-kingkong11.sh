@@ -39,6 +39,9 @@ SYNC_DEFCONFIG=0
 # header v4, pagesize 4096, A/B slots (current-slot a), no separate recovery partition.
 BOOT_HEADER_VERSION="${BOOT_HEADER_VERSION:-4}"
 BOOT_PAGE_SIZE=4096
+BOOT_PARTITION_SIZE="${BOOT_PARTITION_SIZE:-67108864}"
+AVB_FOOTER="${AVB_FOOTER:-1}"
+AVB_KEY="${AVB_KEY:-}"
 
 # Do not pass earlycon=uart8250,mmio32,0x11001000: MT6855 LK gates UART0 clocks
 # and early MMIO access triggers a synchronous SError before console/USB init.
@@ -71,6 +74,8 @@ Options:
   --no-initramfs             Do not bundle an initramfs in boot.img
   --busybox PATH             Use an explicit aarch64 static busybox binary
   --header-version 2|3|4     Android boot header version (default: ${BOOT_HEADER_VERSION})
+  --avb-key PATH             RSA-2048 PEM key for AVB hash footer (default: generated in OUT_DIR/tools)
+  --no-avb-footer            Skip appending the 64 MiB AVB 1.0 hash footer (not bootable on stock vbmeta_a)
   --initramfs PATH           Use custom LZ4 cpio initramfs for boot.img
   --kernel NAME              Kernel image to pack into boot.img: Image.gz (default) or Image
   --cmdline STR              Override kernel command line
@@ -91,6 +96,8 @@ while [ "$#" -gt 0 ]; do
 		--no-initramfs) NO_INITRAMFS=1; shift ;;
 		--busybox) BUSYBOX="$2"; shift 2 ;;
 		--header-version) BOOT_HEADER_VERSION="$2"; shift 2 ;;
+		--avb-key) AVB_KEY="$2"; shift 2 ;;
+		--no-avb-footer) AVB_FOOTER=0; shift ;;
 		--initramfs) INITRAMFS="$2"; shift 2 ;;
 		--kernel) KERNEL_IMAGE="$2"; shift 2 ;;
 		--cmdline) CMDLINE="$2"; shift 2 ;;
@@ -113,7 +120,7 @@ fi
 
 require_tools() {
 	local missing=0
-	for tool in make clang ld.lld llvm-objcopy mkbootimg unpack_bootimg dtc cpio gzip lz4 sha256sum find sort; do
+	for tool in make clang ld.lld llvm-objcopy mkbootimg unpack_bootimg dtc cpio gzip lz4 sha256sum find sort python3 openssl; do
 		if ! command -v "${tool}" >/dev/null 2>&1; then
 			echo "ERROR: required tool not found in PATH: ${tool}" >&2
 			missing=1
@@ -274,6 +281,34 @@ dump_boot_snapshot() {
 	} > "$out" 2>/dev/null || true
 }
 
+dump_to_expdb() {
+	# Channel 2 (UFS storage feedback): if UFS is active and expdb is visible,
+	# write a bounded snapshot at offset 127 MiB (0x7f00000) of the 128 MiB
+	# expdb partition so LK AEE kedump at offset 0 is never clobbered.
+	# Host readback: antumbra -b libusb read-offset 0x8008000 0x100000 /tmp/expdb-omnipha.log
+	expdb_dev=""
+	for ue in /sys/class/block/*/uevent; do
+		[ -r "$ue" ] || continue
+		if grep -qx 'PARTNAME=expdb' "$ue" 2>/dev/null; then
+			devname="$(sed -n 's/^DEVNAME=//p' "$ue" | head -n 1)"
+			if [ -n "$devname" ] && [ -b "/dev/${devname}" ]; then
+				expdb_dev="/dev/${devname}"
+				break
+			fi
+		fi
+	done
+	[ -n "${expdb_dev}" ] || return 0
+	snap="/tmp/omnipha-expdb-snap.txt"
+	{
+		echo "=== OMNIPHA_EXPDB_LOG_V1 ==="
+		dump_boot_snapshot /dev/stdout
+		echo "=== OMNIPHA_EXPDB_LOG_END ==="
+	} > "${snap}" 2>/dev/null || return 0
+	dd if="${snap}" of="${expdb_dev}" bs=4096 seek=32512 count=256 conv=notrunc 2>/dev/null || true
+	sync
+	log_msg "initramfs: wrote boot snapshot to ${expdb_dev} @ 127MiB"
+}
+
 log_msg "=== Omnipha MT6855 mainline bring-up initramfs ==="
 log_msg "Kernel: $(uname -a)"
 log_msg "Cmdline: $(cat /proc/cmdline 2>/dev/null)"
@@ -283,6 +318,7 @@ if [ -d /sys/fs/pstore ]; then
 	[ -c /dev/ttyS0 ] && dump_pstore_content /dev/ttyS0
 	[ -c /dev/tty0 ] && dump_pstore_content /dev/tty0
 fi
+dump_to_expdb
 
 # Bring up USB CDC-ACM serial gadget (/dev/ttyGS0 -> host /dev/ttyACM0)
 setup_usb_serial() {
@@ -433,6 +469,27 @@ pack_boot_img() {
 		--pagesize "${BOOT_PAGE_SIZE}" \
 		--output "${DIST_DIR}/boot.img"
 	unpack_bootimg --boot_img "${DIST_DIR}/boot.img" --out "${OUT_DIR}/boot-verify" >/dev/null
+
+	if [ "${AVB_FOOTER}" = "1" ]; then
+		local key_path="${AVB_KEY}"
+		if [ -z "${key_path}" ]; then
+			mkdir -p "${OUT_DIR}/tools"
+			key_path="${OUT_DIR}/tools/avb-dev-key.pem"
+			if [ ! -f "${key_path}" ]; then
+				openssl genrsa -out "${key_path}" 2048 2>/dev/null
+				chmod 0600 "${key_path}"
+			fi
+		fi
+		python3 "${REPO_ROOT}/scripts/add-avb-hash-footer.py" \
+			--image "${DIST_DIR}/boot.img" \
+			--partition-name boot \
+			--partition-size "${BOOT_PARTITION_SIZE}" \
+			--key "${key_path}" \
+			--rollback-index 0 \
+			--prop com.android.build.boot.os_version:12 \
+			--prop com.android.build.boot.security_patch:2024-04-05 \
+			--prop com.android.build.boot.fingerprint:CUBOT/KINGKONG_11_EEA/KINGKONG_11:15/AP3A.240905.015.A2/2025294:user/release-keys
+	fi
 }
 
 main() {

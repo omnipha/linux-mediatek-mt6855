@@ -6,6 +6,22 @@ Rule: only measured results land here, with model, kernel version, commit and da
 
 ## Measured
 
+- **2026-12-13 `13:14`–`13:21`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gd13b368d8f76` (`d13b368d8` + AVB 1.0 hash footer) — FIRST MAINLINE BOOT TO USERSPACE + LIVE SERIAL CONSOLE:**
+  - **Feedback channel #1 (DA RAM `peek`/`poke` + `expdb` readback, issues `#7` & `#5`) verified on-device:**
+    - `antumbra -b libusb peek 0x40000000 0x100 /tmp/ram.bin`: returned live DA2 ARM vector table (`07 00 00 ea 7a 01 00 ea ...`), confirming DA extensions (`0x68000000`) and direct DRAM readback work on MT6855 (`HW 0x1129`, `SBC=false`) and allow chaining multiple commands in a single DA2 session.
+    - `antumbra -b libusb poke 0x48090000` + immediate `peek 0x48090000 0x40`: confirmed round-trip DRAM write/readback (`OMNIPHA_DRAM_PERSIST_TEST_CNT=00000001...`) and verified it persisted across subsequent `antumbra` reconnections on the same session.
+    - `antumbra -b libusb read-offset 0x108000 0x400000` & `0x708000 0x100000` (`expdb` on `UFS-LUA2`): extracted MTK AEE `kedump` (`0xaee0dead`), including `SYS_PSTORE_RAW` (`0x48090000`, `0xe0000`), `TFA_DEBUG_BUF` (`0xbfe00000`), `SYS_CUR_PLLK` (`0x7ffbf400`, 1,076 lines), and `ZAEE_LOG` (`rst from: lk`).
+    - `antumbra -b libusb peek 0xbfe00000 0x40000` (`TFA_DEBUG_BUF`) + `peek 0x511d0e00 0x1000` (LK stack) + `peek 0x50fd2350 0x1000` (`g_boot_info`) directly root-caused all prior boot loops: BL31 fired WDT timeout at `t=15.659s` with CPU0 halted inside LK (`pc=0xffff000050f1656c`, `HALT: spinning forever...`), stack showing `ASSERT FAILED at (app/mt_boot/boot_info.c:179): g_boot_info.hdr_loaded` and `g_boot_info` all zero. Stock `vbmeta_a` uses a `CHAIN_PARTITION` descriptor for `boot` (`SHA256_RSA2048`), so flashing an unpadded `boot.img` without a 64 MiB `AVBf`/`AVB0` hash footer caused `avb_slot_verify()` to return `ERROR_INVALID_METADATA` even on an unlocked bootloader; Linux had never been started.
+  - **Boot result after appending 64 MiB AVB 1.0 `SHA256_RSA2048` hash footer to `boot_a` (`d13b368d8`, `7.3.8-gd13b368d8f76`):**
+    - LK booted mainline Linux `7.3.8-gd13b368d8f76` cleanly; full sanitized boot capture saved in `Documentation/kingkong-11/boot-7.3.8.log` (426 kernel log lines).
+    - **CPUs (measured):** all 8 cores online (`0-7`: 6x Cortex-A55 `0x000..0x500` + 2x Cortex-A78 `0x600..0x700`, GICv3 redistributors `0x0c040000..0x0c120000`, `SMP: Total of 8 processors activated`, `0.009563 s`).
+    - **Memory (measured):** `MemTotal: 15615232 kB` (~15.6 GiB).
+    - **pstore / ramoops (measured):** `OF: reserved mem: 0x0000000048090000..0x000000004816ffff (896 KiB) nomap non-reusable mblock-10-pstore`; `ramoops: using 0xe0000@0x48090000, ecc: 0`; `printk: legacy console [ramoops-1] enabled`.
+    - **Framebuffer (measured):** LK dynamically injected `/chosen/atag,videolfb` (`icnl9922c_fhdplus2400_dsi_vdo_boe_hf`, `fb_base=0xfe0d0000`, `vramSize=0x1df0000`); `mtk-videolfb` registered `/dev/fb0` (`simple-framebuffer.0: format=a8r8g8b8, mode=1080x2400x32, linelength=4352`).
+    - **UART (measured):** `11001000.serial: ttyS0` (`irq=14`, `base_baud=1625000`, `printk: console [ttyS0] enabled`) and `11002000.serial: ttyS1` (`irq=15`) probed without SError.
+    - **USB gadget serial console (measured):** `mtk-tphy` (`11e40000`) + `musb-mtk` (`11210000`) + `musb-hdrc.1.auto` probed cleanly; `/init` reached userspace at `0.639 s`, bound CDC-ACM `18d1:4ee7` (`Omnipha` / `MT6855 Serial Console`), enabled live kernel `printk: legacy console [ttyGS0] enabled` at `0.842 s`, and served an interactive BusyBox `ash` root shell over USB.
+    - **Watchdog (measured):** `mtk-wdt 1c007000.watchdog: Watchdog enabled (timeout=600 sec, nowayout=0)`.
+  - Automated the AVB 1.0 hash footer generation in `scripts/add-avb-hash-footer.py` + `build-kingkong11.sh` (verified with `avbtool.py verify_image`) and added a non-blocking `dump_to_expdb()` helper in `/init.omnipha` (writes to offset 127 MiB of `expdb` when UFS is enabled, preserving LK `kedump` at offset 0).
 - **2026-12-12, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8` bring-up test #1:**
   - Flashed header v4 `boot.img` (`Image.gz` + BusyBox LZ4 initramfs) to `boot_a` via `fastbootd` (`18d1:4ee0`, `unlocked: yes`, `current-slot: a`).
   - Device passed Preloader (`0e8d:2000`) and stayed silent on USB (no reboot/enumeration).
