@@ -328,6 +328,7 @@ MODULE_DEVICE_TABLE(of, icnl9922c_of_match);
 static const struct spi_device_id icnl9922c_spi_id[] = {
 	{ "icnl9922c", 0 },
 	{ "touch", 0 },
+	{ "spi", 0 },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(spi, icnl9922c_spi_id);

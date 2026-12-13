@@ -369,7 +369,8 @@ static const struct mtk_eint_xt mtk_eint_xt = {
 int mtk_build_eint(struct mtk_pinctrl *hw, struct platform_device *pdev)
 {
 	struct device_node *np = pdev->dev.of_node;
-	int ret, i, j, count_reg_names;
+	struct device_node *eint_np = NULL;
+	int ret, i, j, count_reg_names, base_start;
 
 	if (!IS_ENABLED(CONFIG_EINT_MTK))
 		return 0;
@@ -386,25 +387,49 @@ int mtk_build_eint(struct mtk_pinctrl *hw, struct platform_device *pdev)
 		return -EINVAL;
 
 	hw->eint->nbase = count_reg_names - (int)hw->soc->nbase_names;
-	if (hw->eint->nbase <= 0)
-		return -EINVAL;
+	base_start = hw->soc->nbase_names;
+
+	if (hw->eint->nbase <= 0) {
+		u32 inst_num = 0;
+
+		/*
+		 * Stock MediaTek Android DTBs place the EINT register banks and
+		 * parent GIC interrupt in a separate node referenced by the
+		 * pinctrl node's "mediatek,eint" phandle.
+		 */
+		eint_np = of_parse_phandle(np, "mediatek,eint", 0);
+		if (!eint_np) {
+			ret = -EINVAL;
+			goto err_free_base;
+		}
+		if (of_property_read_u32(eint_np, "mediatek,instance-num", &inst_num) ||
+		    !inst_num)
+			inst_num = of_property_count_strings(eint_np, "reg-name");
+		if ((int)inst_num <= 0) {
+			ret = -EINVAL;
+			goto err_put_eint_np;
+		}
+		hw->eint->nbase = inst_num;
+		base_start = 0;
+	}
 
 	hw->eint->base = devm_kmalloc_array(&pdev->dev, hw->eint->nbase,
 					    sizeof(*hw->eint->base), GFP_KERNEL | __GFP_ZERO);
 	if (!hw->eint->base) {
 		ret = -ENOMEM;
-		goto err_free_base;
+		goto err_put_eint_np;
 	}
 
-	for (i = hw->soc->nbase_names, j = 0; i < count_reg_names; i++, j++) {
-		hw->eint->base[j] = of_iomap(np, i);
-		if (IS_ERR(hw->eint->base[j])) {
-			ret = PTR_ERR(hw->eint->base[j]);
+	for (i = base_start, j = 0; j < hw->eint->nbase; i++, j++) {
+		hw->eint->base[j] = of_iomap(eint_np ? eint_np : np, i);
+		if (IS_ERR_OR_NULL(hw->eint->base[j])) {
+			ret = hw->eint->base[j] ? PTR_ERR(hw->eint->base[j]) : -ENOMEM;
+			hw->eint->base[j] = NULL;
 			goto err_free_eint;
 		}
 	}
 
-	hw->eint->irq = irq_of_parse_and_map(np, 0);
+	hw->eint->irq = irq_of_parse_and_map(eint_np ? eint_np : np, 0);
 	if (!hw->eint->irq) {
 		ret = -EINVAL;
 		goto err_free_eint;
@@ -424,6 +449,7 @@ int mtk_build_eint(struct mtk_pinctrl *hw, struct platform_device *pdev)
 	if (ret)
 		goto err_free_eint;
 
+	of_node_put(eint_np);
 	return 0;
 
 err_free_eint:
@@ -432,6 +458,8 @@ err_free_eint:
 			iounmap(hw->eint->base[j]);
 	}
 	devm_kfree(hw->dev, hw->eint->base);
+err_put_eint_np:
+	of_node_put(eint_np);
 err_free_base:
 	devm_kfree(hw->dev, hw->eint);
 	hw->eint = NULL;
