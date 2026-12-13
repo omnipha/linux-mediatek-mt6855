@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""Local or HTTP on-device OTA kernel updater for Cubot KingKong 11 (MT6855).
+
+Modeled on linux-qualcomm-sm8350/Documentation/oneplus-lemonadep/lemonadep-kernel-update.
+Verifies SHA-256 checksums, Android boot image header v4, exact 64 MiB AVB 1.0
+hash footer (required by stock vbmeta_a), and panic=/mtk_wdt recovery safety;
+backs up prior boot_<slot>; installs optional modules.tar.gz + depmod; writes
+ONLY boot_<slot> to UFS; reads back and verifies the written SHA-256; and
+optionally triggers a clean reboot. Stock vendor_boot_a and dtbo_a are never
+touched.
+"""
+
+import argparse
+import hashlib
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.parse
+import urllib.request
+
+BOOT_MAGIC = b"ANDROID!"
+AVB_FOOTER_MAGIC = b"AVBf"
+AVB_META_MAGIC = b"AVB0"
+BOOT_V4 = struct.Struct("<8s9I1536sI")
+BOOT_PARTITION_SIZE = 64 * 1024 * 1024
+CHUNK_SIZE = 1024 * 1024
+
+
+def active_slot() -> str:
+    cmdline = open("/proc/cmdline", "r", encoding="utf-8").read()
+    m = re.search(r"(?:^|\s)androidboot\.slot_suffix=_?([ab])(?:\s|$)", cmdline)
+    return m.group(1) if m else "a"
+
+
+def find_part_dev(partlabel: str) -> str:
+    p = f"/dev/disk/by-partlabel/{partlabel}"
+    if os.path.exists(p):
+        return os.path.realpath(p)
+    for name in os.listdir("/sys/class/block"):
+        uev = f"/sys/class/block/{name}/uevent"
+        if not os.path.isfile(uev):
+            continue
+        txt = open(uev, "r", encoding="utf-8", errors="ignore").read()
+        if f"PARTNAME={partlabel}\n" in txt:
+            return f"/dev/{name}"
+    raise RuntimeError(f"Partition PARTLABEL={partlabel} not found")
+
+
+def sha256_file(path: str, limit: int | None = None) -> str:
+    h = hashlib.sha256()
+    rem = limit
+    with open(path, "rb") as f:
+        while True:
+            to_read = CHUNK_SIZE if rem is None else min(CHUNK_SIZE, rem)
+            if to_read <= 0:
+                break
+            buf = f.read(to_read)
+            if not buf:
+                break
+            h.update(buf)
+            if rem is not None:
+                rem -= len(buf)
+    return h.hexdigest()
+
+
+def fetch_to_file(src: str, dst: str) -> str:
+    scheme = urllib.parse.urlparse(src).scheme
+    if scheme in ("http", "https"):
+        h = hashlib.sha256()
+        with urllib.request.urlopen(src, timeout=120) as resp, open(dst, "wb") as out:
+            while True:
+                buf = resp.read(65536)
+                if not buf:
+                    break
+                out.write(buf)
+                h.update(buf)
+        return h.hexdigest()
+    shutil.copyfile(src, dst)
+    return sha256_file(dst)
+
+
+def validate_boot_v4_avb(path: str, require_panic: bool) -> str:
+    size = os.path.getsize(path)
+    if size != BOOT_PARTITION_SIZE:
+        raise ValueError(
+            f"{path}: expected {BOOT_PARTITION_SIZE} B (64 MiB AVB image), got {size} B"
+        )
+    with open(path, "rb") as f:
+        raw = f.read(4096)
+        f.seek(size - 64)
+        footer = f.read(64)
+
+    fields = BOOT_V4.unpack_from(raw, 0)
+    magic, ksz, rsz = fields[0], fields[1], fields[2]
+    hdr_ver = fields[9]
+    cmdline_b = fields[10]
+    if magic != BOOT_MAGIC:
+        raise ValueError(f"{path}: bad ANDROID! magic")
+    if hdr_ver != 4:
+        raise ValueError(f"{path}: expected header_version 4, got {hdr_ver}")
+    if ksz == 0 or rsz == 0:
+        raise ValueError(f"{path}: empty kernel or ramdisk")
+
+    if footer[:4] != AVB_FOOTER_MAGIC:
+        raise ValueError(f"{path}: missing AVBf footer (required by stock vbmeta_a)")
+    # AvbFooter (big-endian): 4s magic, II ver_maj/min, Q orig_size, Q vbmeta_off, Q vbmeta_size
+    vbmeta_off = struct.unpack_from(">Q", footer, 20)[0]
+    if vbmeta_off == 0 or vbmeta_off >= size - 64:
+        raise ValueError(f"{path}: invalid AVB vbmeta offset {vbmeta_off}")
+    with open(path, "rb") as f:
+        f.seek(vbmeta_off)
+        if f.read(4) != AVB_META_MAGIC:
+            raise ValueError(f"{path}: missing AVB0 header at offset {vbmeta_off}")
+
+    cmdline = cmdline_b.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+    if require_panic and "panic=" not in cmdline:
+        raise ValueError(f"{path}: cmdline missing panic= recovery safety")
+    return cmdline
+
+
+def flash_and_verify(img_path: str, blk_dev: str, expected_sha: str) -> None:
+    size = os.path.getsize(img_path)
+    with open(img_path, "rb") as src, open(blk_dev, "r+b", buffering=0) as dst:
+        written = 0
+        while True:
+            buf = src.read(CHUNK_SIZE)
+            if not buf:
+                break
+            dst.write(buf)
+            written += len(buf)
+        dst.flush()
+        os.fsync(dst.fileno())
+    if written != size:
+        raise RuntimeError(f"short write to {blk_dev}: {written} != {size}")
+    got = sha256_file(blk_dev, limit=size)
+    if got != expected_sha:
+        raise RuntimeError(
+            f"readback SHA-256 mismatch on {blk_dev}: {got} != {expected_sha}"
+        )
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Safe on-device OTA boot_a updater for Cubot KingKong 11 (MT6855)"
+    )
+    ap.add_argument("--boot", required=True, help="Path or HTTP(S) URL to 64 MiB AVB boot.img (v4)")
+    ap.add_argument("--modules", help="Optional path or HTTP(S) URL to modules.tar.gz")
+    ap.add_argument("--sha256sums", help="Optional path or HTTP(S) URL to SHA256SUMS manifest")
+    ap.add_argument(
+        "--slot",
+        choices=["a"],
+        default="a",
+        help="Target slot (locked to 'a' per KingKong 11 safety policy)",
+    )
+    ap.add_argument(
+        "--backup-dir",
+        default="/var/backups/kingkong11-ota",
+        help="Backup directory for prior boot_a image",
+    )
+    ap.add_argument(
+        "--allow-no-panic",
+        action="store_true",
+        help="Allow boot.img without panic= cmdline",
+    )
+    ap.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate and stage without writing to UFS",
+    )
+    ap.add_argument("--reboot", action="store_true", help="Reboot cleanly after verified write")
+    args = ap.parse_args()
+
+    boot_dev = find_part_dev(f"boot_{args.slot}")
+
+    with tempfile.TemporaryDirectory(prefix="kingkong11-ota-") as work:
+        sums: dict[str, str] = {}
+        if args.sha256sums:
+            sfile = os.path.join(work, "SHA256SUMS")
+            fetch_to_file(args.sha256sums, sfile)
+            for line in open(sfile, "r", encoding="utf-8"):
+                parts = line.strip().split()
+                if len(parts) == 2:
+                    sums[os.path.basename(parts[1])] = parts[0].lower()
+
+        boot_img = os.path.join(work, "boot.img")
+        boot_sha = fetch_to_file(args.boot, boot_img)
+        if "boot.img" in sums and sums["boot.img"] != boot_sha:
+            raise RuntimeError(f"boot.img SHA-256 mismatch: {boot_sha} != {sums['boot.img']}")
+        cmdline = validate_boot_v4_avb(boot_img, require_panic=not args.allow_no_panic)
+        print(f"Verified boot.img ({os.path.getsize(boot_img)} B, v4+AVB1) sha256={boot_sha}")
+        print(f"Cmdline: {cmdline}")
+
+        if args.dry_run:
+            print(f"DRY-RUN OK: would write ONLY {boot_dev} (PARTLABEL=boot_{args.slot})")
+            return 0
+
+        os.makedirs(args.backup_dir, exist_ok=True)
+        backup_path = os.path.join(args.backup_dir, f"boot_{args.slot}.prev.img")
+        shutil.copyfile(boot_dev, backup_path)
+        print(f"Backed up {boot_dev} -> {backup_path}")
+
+        if args.modules:
+            mod_tar = os.path.join(work, "modules.tar.gz")
+            fetch_to_file(args.modules, mod_tar)
+            krels: set[str] = set()
+            with tarfile.open(mod_tar, "r:gz") as tf:
+                for m in tf.getmembers():
+                    parts = [p for p in m.name.lstrip("./").split("/") if p]
+                    if len(parts) >= 3 and parts[0] in ("lib", "usr") and "modules" in parts:
+                        idx = parts.index("modules")
+                        if idx + 1 < len(parts):
+                            krels.add(parts[idx + 1])
+                        if len(parts) == idx + 3 and parts[-1] in ("build", "source") and m.issym():
+                            continue
+                    tf.extract(m, "/", filter="fully_trusted")
+            for krel in sorted(krels) or [""]:
+                cmd = ["depmod", "-a"] + ([krel] if krel else [])
+                subprocess.run(cmd, check=False)
+            print(f"Installed kernel modules and updated depmod ({', '.join(sorted(krels)) or 'current'}).")
+
+        flash_and_verify(boot_img, boot_dev, boot_sha)
+        print(f"Flashed and verified {boot_dev} (sha256={boot_sha})")
+
+        os.makedirs("/boot", exist_ok=True)
+        with open("/boot/SHA256SUMS", "w", encoding="utf-8") as sf:
+            sf.write(f"{boot_sha}  boot.img\n")
+        os.sync()
+
+    if args.reboot:
+        subprocess.run(["systemctl", "reboot"], check=False)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

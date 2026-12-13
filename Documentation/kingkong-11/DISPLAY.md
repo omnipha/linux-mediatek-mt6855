@@ -6,13 +6,13 @@ Milestone: first visible mainline output = **4 solid color rectangles (Red, Gree
 > All register maps, panel timings, GPIOs, I2C bias writes, and DCS sequences below are **binary-verified off-device** from this unit's backed-up `lk_a.bin`, `vendor_boot_a` DTB, `dtbo_a`, and stock `panel-hl-icnl9922c-vdo-hf.ko`, plus SoC driver reference from `No-22-Github/beryl-mainline-linux` (`commit 57ec1af`, patches `0022`/`0023`; see `BERYL-TRACEABILITY.md`).
 >
 > ### Measured vs Untested (2026-12-13, Cubot KingKong 11 `KINGKONG_11`)
-> - **Measured (confirmed on-device & by owner, issues `#6` and `#11` closed; `#10` live awaiting owner visual/photo confirmation):**
+> - **Measured (confirmed on-device & by owner, issues `#6` and `#11` closed; `#10` live awaiting owner visual/photo confirmation on `6fe0154f3`):**
 >   - Stage 1 RGBW photo (`#6` closed): commit `61ef633ea` (`7.3.8-g61ef633eada4`, photo `Documentation/kingkong-11/images/rgbw-color-blocks-2026-12-13.jpg`).
 >   - Stage 1 persistent `TER16x32` `fbcon` terminal (`#11` closed): commit `436aadeb5` (`7.3.8-g436aadeb5af6`, confirmed by owner).
->   - **Currently flashed on `boot_a` (Stage 2 native DRM/KMS/DSI/DSC, `#10` live):** commit `2eb08f0b1` (`7.3.8-g2eb08f0b12c0`, `boot.img` SHA-256 `60d60c41f3ecadd49b1add37ff688148b8db48269342091991cbf70a33cf3862`) — `/dev/dri/card0` (`mediatek-drm`), `card0-DSI-1` (`connected`, `enabled`, `1080x2400@60`), `fb0 = mediatekdrmfb` (`stride=4320`, CMA `0xF9500000`, `vtcon1 bind=1`, `TER16x32` banner rendered), steady `~60 Hz` `OVL0` vblank IRQs (`61/s`, zero timeouts, zero underflows), `DSC0_CON=0x00010081`, `DSI0_PSCTRL=0x00050438`, `DSI0_SIZE_CON=0x09600168`, `DSI0_VFP=0x000009D0` (`2512`), `850 Mbps/lane` (`pll_clk=425 MHz`). `simplefb`/`fbcon` remains active at `0.088 s` as automatic fallback if DRM fails to bind or `nomodeset` is passed.
+>   - **Currently flashed on `boot_a` (Stage 2 native DRM/KMS/DSI/DSC, `#10` live):** commit `6fe0154f3` (`7.3.8-g6fe0154f3170`, `boot.img` SHA-256 `6644dd229600076c0f5be542449389c80cf564a918a348d98d9a842b5a07221e`) — `/dev/dri/card0` (`mediatek-drm`), `card0-DSI-1` (`connected`, `enabled`, `1080x2400@60`), `keel` Wayland compositor + `deck` + `rudder` active, steady `~60 Hz` `OVL0` vblank IRQs, zero `HFP + HBP` warnings, zero timeouts/underflows. All `DSC0` (`DSC0_CON=0x00014001`, PPS0..19), `DSI0` (`TXRX_CTRL=0x0001003c`, `PSCTRL=0x2c050438`, `SIZE_CON=0x09600168`, `HSA/HBP/HFP=0x04/0x34/0x48`, `HSTX_CKL_WC=0x00010000`, `AUTO_RESULT=0x00000087`, `TIMECON0..3=0x090f080a/0x0f2d0d24/0x081f0103/0x000e0f07`), `MIPITX0` (`850 Mbps/lane`), and `ICNL9922C` init (`cmd <= 0xaf` DCS vs `> 0xaf` Generic, 0 byte diffs vs `lk.img`) match working LK bit-for-bit. `simplefb`/`fbcon` remains active at `0.094 s` as automatic fallback if DRM fails to bind or `nomodeset` is passed.
 > - **Untested / next milestones:**
->   - Owner visual/photo confirmation of the live Stage 2 `mediatekdrmfb` screen output running on `2eb08f0b1` (closes issue `#10`).
->   - Runtime PWM backlight dimming (`disp_pwm0@1100e000`), `i2c_lcd_bias@3e` runtime toggling on I2C6, panel power-off/re-init (DPMS) cycle, and touchscreen input (`#14`).
+>   - Owner visual/photo confirmation of crisp panel output on `6fe0154f3` (closes issue `#10`).
+>   - Runtime PWM backlight dimming (`disp_pwm0@1100e000`), `i2c_lcd_bias@3e` runtime toggling on I2C6, and DPMS power-off/re-init cycle.
 
 ## 1. Hardware Inventory (Verified from Stock Binaries)
 

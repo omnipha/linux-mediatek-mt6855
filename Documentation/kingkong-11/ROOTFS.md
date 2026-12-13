@@ -89,30 +89,85 @@ explicitly ignores).
   - `deck` (`deck.service` running as uid `1000` user `user` on `tty7` via
     `seatd`).
   - `rudder` (on-screen keyboard).
-  - Because MT6855 currently has no mainline 3D GPU driver and touchscreen bring-up
-    (`#14`) is in progress, `deck.service` runs with `WLR_RENDERER=pixman`,
-    `WLR_NO_HARDWARE_CURSORS=1`, `WLR_LIBINPUT_NO_DEVICES=1`,
+  - Because MT6855 currently has no mainline 3D GPU driver, `deck.service` runs
+    with `WLR_RENDERER=pixman`, `WLR_NO_HARDWARE_CURSORS=1`,
     `LIBGL_ALWAYS_SOFTWARE=1`, and `GSK_RENDERER=cairo` on top of the native
-    `mediatek-drm` `/dev/dri/card0` KMS output.
-- Reconciler script: [kingkong-11-rootfs-sync](kingkong-11-rootfs-sync) (copied
-  into `/usr/local/sbin/kingkong-11-rootfs-sync` in the rootfs).
+    `mediatek-drm` `/dev/dri/card0` KMS output (`WLR_LIBINPUT_NO_DEVICES=1` is
+    kept as a headless-boot fallback; with `chipone_icnl9922c` loaded, `keel`
+    opens `/dev/input/event0` directly for live touch input).
+- Onboard WiFi & touch (staged in `/vendor/firmware/` outside git):
+  - MT6631 CONNAC 1.x (`#13`, closed): 5 out-of-tree modules built via
+    `scripts/build-mt6855-wifi.sh`, auto-loaded at boot via
+    `/etc/modules-load.d/kingkong11-wifi.conf` with board NVRAM from stock
+    `nvram` (`WIFI_NVRAM.bin`), managed by `NetworkManager` + `wpa_supplicant`
+    (`usb0`/`p2p0`/`p2p1` unmanaged, `wifi.scan-rand-mac-address=no`,
+    `wifi.powersave=2`).
+  - Chipone `ICNL9922C` TDDI touchscreen (`#14`): in-tree `chipone_icnl9922c.ko`
+    uploads `/vendor/firmware/chipone_firmware.bin` (`72,816 B`) over SPI3 on
+    cold boot and exposes `/dev/input/event0` (`1080x2400`, 10 MT-B slots).
+- Reconciler & verification helpers:
+  - [kingkong-11-rootfs-sync](kingkong-11-rootfs-sync) (reconciles rootfs
+    config, installs helpers into `/usr/local/sbin/`).
+  - [kingkong-11-kernel-update](kingkong-11-kernel-update) (on-device OTA
+    `boot_a` updater with header v4 + 64 MiB AVB 1.0 verification).
+  - [kingkong-11-ufs-verify](kingkong-11-ufs-verify) (read-only session, UFS,
+    watchdog, RNG, display, touch, WiFi, and `journald` verification).
+
+## On-Device OTA Kernel Updates (`kingkong-11-kernel-update`)
+
+Once running from `PARTLABEL=linux`, kernel updates can be applied directly
+on-device over USB-C (`usb0`) or WLAN (`wlan0`) without entering Preloader:
+
+```sh
+sudo /usr/local/sbin/kingkong-11-kernel-update \
+  --boot /tmp/boot.img \
+  --modules /tmp/modules.tar.gz \
+  --sha256sums /tmp/SHA256SUMS \
+  --reboot
+```
+
+`kingkong-11-kernel-update`:
+
+1. Verifies SHA-256 against `SHA256SUMS`, validates Android Boot Image header
+   v4, exact 64 MiB AVB 1.0 `AVBf`/`AVB0` hash footer (required by stock
+   `vbmeta_a`), and `panic=` recovery safety (unless `--allow-no-panic`).
+2. Backs up prior `boot_a` to `/var/backups/kingkong11-ota/boot_a.prev.img`.
+3. Installs `/usr/lib/modules/<krel>` (including `extra/mtk-wifi/*.ko`) and
+   runs `depmod -a <krel>` when `--modules` is supplied.
+4. Writes **ONLY `boot_a`** (`/dev/disk/by-partlabel/boot_a`, leaving stock
+   `vendor_boot_a` and `dtbo_a` untouched), verifies readback SHA-256 directly
+   from UFS, records `/boot/SHA256SUMS`, and reboots cleanly when `--reboot` is
+   set.
+
+Verify persistent rootfs, watchdog, entropy, display, touch, WiFi, `journald`
+boots, and `deck.service` state at any time with:
+
+```sh
+/usr/local/sbin/kingkong-11-ufs-verify
+```
 
 ## Measured Bring-Up Status (2026-12-13, Cubot KingKong 11)
 
-- Kernel/initramfs: `7.3.8-gb6846008e786` (`bd05c569d`), flashed to `boot_a`
-  only (`--root PARTLABEL=linux`).
+- Kernel/initramfs: `7.3.8-g6fe0154f3170` (`6fe0154f3`, building on `bd05c569d`
+  initramfs and `8118fca64` touch), flashed to `boot_a` only (`--root PARTLABEL=linux`,
+  SHA-256 `6644dd229600076c0f5be542449389c80cf564a918a348d98d9a842b5a07221e`).
 - Failed-mount fallback verified on-device twice prior to rootfs sync (missing
   `PARTLABEL=linux` on `b6846008e`, unformatted `/dev/sdc66` on `bd05c569d` with
   `/dev/watchdog0` disarmed to `state=inactive` and Dropbear SSH live in
   `2.69 s`).
 - Cold-boot verified on-device via `systemctl reboot`: `PID 1 = systemd`,
-  `/ = /dev/sdc66` (`ext4 rw,noatime`), `watchdog0 = inactive`, `usb0`
-  `172.16.42.1/24` up across `switch_root`, OpenSSH active for `root` and
-  `user` (uid `1000`), and `seatd` + `deck.service` (`keel` + `deck` + `rudder`)
-  auto-started on `/dev/dri/card0` (`DSI-1` `1080x2400 @ 60 Hz`, `scale = 2`).
+  `/ = /dev/sdc66` (`ext4 rw,noatime`), `watchdog0 = inactive`, `crng`
+  initialized (`entropy_avail = 256`; stock DTB exposes no HW RNG node and TF-A
+  does not expose SMCCC TRNG), `usb0` `172.16.42.1/24` up across `switch_root`,
+  OpenSSH active for `root` and `user` (uid `1000`), `0` failed systemd units,
+  persistent `journald` boots across reboots, `seatd` + `deck.service`
+  (`keel` + `deck` + `rudder`) auto-started on `/dev/dri/card0` (`DSI-1`
+  `1080x2400 @ 60 Hz`, `scale = 2`), `wlan0` auto-associated (`#13` closed),
+  and `ICNL9922C` `/dev/input/event0` opened by `keel`.
 - Wayland capture verified via `grim` (`images/deck-wayland-grim-2026-12-13.png`).
-  Physical panel pixel output after DRM takeover is still tracked in `#10`;
-  WiFi (`#13`) and touch input (`#14`) remain open and gate `#12` closure.
+  Remaining owner checks gating `#12` closure: visual confirmation of crisp
+  panel output on `6fe0154f3` (`#10`) and 2-finger multitouch slot verification
+  (`#14`).
 
 ## Flashing & Recovery
 

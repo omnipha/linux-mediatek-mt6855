@@ -1,0 +1,59 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+# Read-only UFS partition inventory, persistent rootfs, watchdog, RNG,
+# display, touch, WiFi, journald, and Omnipha deck session check for
+# Cubot KingKong 11 (KINGKONG_11, mb017, MT6855).
+set -u
+
+echo "=== uname ==="
+uname -a
+
+echo "=== pid1 ==="
+cat /proc/1/comm 2>/dev/null || true
+
+echo "=== root mount ==="
+if command -v findmnt >/dev/null 2>&1; then
+	findmnt -no TARGET,SOURCE,FSTYPE,OPTIONS / 2>/dev/null || true
+else
+	grep ' / ' /proc/mounts || true
+fi
+
+echo "=== /dev/disk/by-partlabel (linux / boot_a / userdata) ==="
+ls -la /dev/disk/by-partlabel/linux /dev/disk/by-partlabel/boot_a /dev/disk/by-partlabel/userdata 2>/dev/null || true
+
+echo "=== watchdog & entropy ==="
+echo "watchdog0: $(cat /sys/class/watchdog/watchdog0/state 2>/dev/null || echo n/a)"
+echo "entropy_avail: $(cat /proc/sys/kernel/random/entropy_avail 2>/dev/null || echo n/a)"
+
+echo "=== display & touch ==="
+echo "drm: $(cat /sys/class/drm/card0-DSI-1/status 2>/dev/null || echo n/a) $(cat /sys/class/drm/card0-DSI-1/enabled 2>/dev/null || true) $(head -n1 /sys/class/drm/card0-DSI-1/modes 2>/dev/null || true)"
+echo "event0: $(cat /sys/class/input/event0/device/name 2>/dev/null || echo none)"
+
+echo "=== networking (usb0 / wlan0) ==="
+for iface in usb0 wlan0; do
+	if [ -d "/sys/class/net/${iface}" ]; then
+		echo "${iface}: operstate=$(cat /sys/class/net/${iface}/operstate 2>/dev/null || echo unknown)"
+	else
+		echo "${iface}: absent"
+	fi
+done
+
+echo "=== systemd services ==="
+if command -v systemctl >/dev/null 2>&1; then
+	for svc in systemd-journald systemd-networkd NetworkManager seatd ssh kingkong-11-early-setup deck; do
+		printf "%-26s %s\n" "${svc}" "$(systemctl is-active "${svc}.service" 2>&1 || true)"
+	done
+	echo "failed units: $(systemctl --failed --no-legend --no-pager 2>/dev/null | wc -l)"
+fi
+
+echo "=== journald boots ==="
+if command -v journalctl >/dev/null 2>&1; then
+	journalctl --list-boots --no-pager 2>&1 | tail -n 8 || true
+fi
+
+echo "=== /boot ==="
+if [ -f /boot/SHA256SUMS ]; then
+	cat /boot/SHA256SUMS
+else
+	echo "no /boot/SHA256SUMS yet"
+fi

@@ -11,6 +11,15 @@
 set -eu
 
 ROOT="${ROOT:-}"
+SRC_DIR="${SRC_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}"
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--root) ROOT="$2"; shift 2 ;;
+		--src) SRC_DIR="$2"; shift 2 ;;
+		*) echo "Usage: $0 [--root PATH] [--src DIR]" >&2; exit 1 ;;
+	esac
+done
 
 mkdir -p \
 	"${ROOT}/etc/deck" \
@@ -210,6 +219,17 @@ PasswordAuthentication no
 PubkeyAuthentication yes
 EOF
 chmod 0644 "${ROOT}/etc/ssh/sshd_config.d/99-kingkong11-ssh.conf"
+
+for helper in kingkong-11-kernel-update kingkong-11-ufs-verify; do
+	src="${SRC_DIR}/${helper}"
+	dst="${ROOT}/usr/local/sbin/${helper}"
+	if [ -f "${src}" ]; then
+		if [ ! "${src}" -ef "${dst}" ]; then
+			cp "${src}" "${dst}"
+		fi
+		chmod 0755 "${dst}"
+	fi
+done
 
 if [ -z "${ROOT}" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
 	systemctl daemon-reload >/dev/null 2>&1 || true
