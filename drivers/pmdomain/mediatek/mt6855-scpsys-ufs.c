@@ -18,6 +18,7 @@
 #include <linux/pm_domain.h>
 #include <linux/slab.h>
 
+#define MT6855_POWER_DOMAIN_CONN		1
 #define MT6855_POWER_DOMAIN_UFS0_SHUTDOWN	2
 #define MT6855_POWER_DOMAIN_DISP		12
 #define MT6855_SCPSYS_MIN_DOMAINS		13
@@ -26,6 +27,13 @@ static int mt6855_ufs0_noop(struct generic_pm_domain *genpd)
 {
 	return 0;
 }
+
+static struct generic_pm_domain mt6855_conn_pd = {
+	.name = "mt6855-conn",
+	.flags = GENPD_FLAG_ALWAYS_ON,
+	.power_on = mt6855_ufs0_noop,
+	.power_off = mt6855_ufs0_noop,
+};
 
 static struct generic_pm_domain mt6855_ufs0_pd = {
 	.name = "mt6855-ufs0",
@@ -42,6 +50,7 @@ static struct generic_pm_domain mt6855_disp_pd = {
 };
 
 static struct generic_pm_domain *mt6855_scpsys_domains[MT6855_SCPSYS_MIN_DOMAINS] = {
+	[MT6855_POWER_DOMAIN_CONN] = &mt6855_conn_pd,
 	[MT6855_POWER_DOMAIN_UFS0_SHUTDOWN] = &mt6855_ufs0_pd,
 	[MT6855_POWER_DOMAIN_DISP] = &mt6855_disp_pd,
 };
@@ -66,6 +75,12 @@ static int __init mt6855_scpsys_ufs_init(void)
 		return 0;
 	}
 
+	ret = pm_genpd_init(&mt6855_conn_pd, NULL, false);
+	if (ret) {
+		of_node_put(np);
+		return ret;
+	}
+
 	ret = pm_genpd_init(&mt6855_ufs0_pd, NULL, false);
 	if (ret) {
 		of_node_put(np);
@@ -82,7 +97,8 @@ static int __init mt6855_scpsys_ufs_init(void)
 	if (ret)
 		pr_err("mt6855-scpsys-ufs: failed to add genpd provider: %d\n", ret);
 	else
-		pr_info("mt6855-scpsys-ufs: registered always-on UFS0 (id=%d) and DISP (id=%d) domains\n",
+		pr_info("mt6855-scpsys-ufs: registered always-on CONN (id=%d), UFS0 (id=%d) and DISP (id=%d) domains\n",
+			MT6855_POWER_DOMAIN_CONN,
 			MT6855_POWER_DOMAIN_UFS0_SHUTDOWN,
 			MT6855_POWER_DOMAIN_DISP);
 
@@ -131,6 +147,20 @@ static int __init mt6855_scpsys_ufs_init(void)
 					}
 				}
 			}
+		}
+	}
+
+	/*
+	 * Stock vendor_boot_a consys@18002000 references infracfg_ao's ccif
+	 * clock (optional in wmt_drv; wmt_drv ungates CCIF4 directly).  Mark
+	 * infracfg_ao initialized so fw_devlink does not defer consys@18002000.
+	 */
+	{
+		struct device_node *infra_np =
+			of_find_compatible_node(NULL, NULL, "mediatek,mt6855-infracfg_ao");
+		if (infra_np) {
+			fwnode_dev_initialized(of_fwnode_handle(infra_np), true);
+			of_node_put(infra_np);
 		}
 	}
 
