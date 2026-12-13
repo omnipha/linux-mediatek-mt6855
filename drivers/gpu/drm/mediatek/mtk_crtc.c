@@ -490,10 +490,27 @@ static void mtk_crtc_ddp_hw_fini(struct mtk_crtc *mtk_crtc)
 	unsigned long flags;
 	int i;
 
+	/*
+	 * Quiesce DSI outputs at frame end before stopping upstream OVL/DSC
+	 * blocks so DISP_DSC0 finishes the active frame cleanly and does not
+	 * wedge its output FIFO across DPMS off/on cycles.
+	 */
 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
-		mtk_ddp_comp_stop(mtk_crtc->ddp_comp[i]);
+		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+
+		if (comp->id == DDP_COMPONENT_DSI0 ||
+		    comp->id == DDP_COMPONENT_DSI1)
+			mtk_ddp_comp_stop(comp);
+	}
+
+	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+
+		if (comp->id != DDP_COMPONENT_DSI0 &&
+		    comp->id != DDP_COMPONENT_DSI1)
+			mtk_ddp_comp_stop(comp);
 		if (i == 1)
-			mtk_ddp_comp_bgclr_in_off(mtk_crtc->ddp_comp[i]);
+			mtk_ddp_comp_bgclr_in_off(comp);
 	}
 
 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)

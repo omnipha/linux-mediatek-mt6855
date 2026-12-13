@@ -818,6 +818,31 @@ static void mtk_dsi_lane_ready(struct mtk_dsi *dsi)
 	}
 }
 
+static void mtk_dsi_quiesce_vdo(struct mtk_dsi *dsi)
+{
+	u32 val;
+
+	if (!(readl(dsi->regs + DSI_MODE_CTRL) & MODE))
+		return;
+
+	if (readl(dsi->regs + DSI_INTEN) & VM_DONE_INT_FLAG) {
+		mtk_dsi_stop(dsi);
+		mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
+		return;
+	}
+
+	mtk_dsi_mask(dsi, DSI_INTSTA, VM_DONE_INT_FLAG, 0);
+	mtk_dsi_stop(dsi);
+	mtk_dsi_set_cmd_mode(dsi);
+	readl_poll_timeout(dsi->regs + DSI_INTSTA, val,
+			   (val & VM_DONE_INT_FLAG) ||
+			   !(val & DSI_BUSY), 500, 100000);
+	mtk_dsi_mask(dsi, DSI_RACK, RACK, RACK);
+	mtk_dsi_mask(dsi, DSI_INTSTA, VM_DONE_INT_FLAG, 0);
+	readl_poll_timeout(dsi->regs + DSI_INTSTA, val,
+			   !(val & DSI_BUSY), 100, 10000);
+}
+
 static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 {
 	struct device *dev = dsi->host.dev;
@@ -861,18 +886,7 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	 * offset, producing permanent vertical-stripe DSC corruption.
 	 */
 	if (readl(dsi->regs + DSI_MODE_CTRL) & MODE) {
-		u32 val;
-
-		mtk_dsi_mask(dsi, DSI_INTSTA, VM_DONE_INT_FLAG, 0);
-		mtk_dsi_stop(dsi);
-		mtk_dsi_set_cmd_mode(dsi);
-		readl_poll_timeout(dsi->regs + DSI_INTSTA, val,
-				   (val & VM_DONE_INT_FLAG) ||
-				   !(val & DSI_BUSY), 500, 100000);
-		mtk_dsi_mask(dsi, DSI_RACK, RACK, RACK);
-		mtk_dsi_mask(dsi, DSI_INTSTA, VM_DONE_INT_FLAG, 0);
-		readl_poll_timeout(dsi->regs + DSI_INTSTA, val,
-				   !(val & DSI_BUSY), 100, 10000);
+		mtk_dsi_quiesce_vdo(dsi);
 	} else {
 		mtk_dsi_stop(dsi);
 		mtk_dsi_set_cmd_mode(dsi);
@@ -928,9 +942,8 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
 	 * mtk_dsi_start() needs to be called in mtk_output_dsi_enable(),
 	 * after dsi is fully set.
 	 */
+	mtk_dsi_quiesce_vdo(dsi);
 	mtk_dsi_stop(dsi);
-
-	mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
 	mtk_dsi_reset_engine(dsi);
 	mtk_dsi_lane0_ulp_mode_enter(dsi);
 	mtk_dsi_clk_ulp_mode_enter(dsi);
@@ -1080,6 +1093,7 @@ void mtk_dsi_ddp_stop(struct device *dev)
 {
 	struct mtk_dsi *dsi = dev_get_drvdata(dev);
 
+	mtk_dsi_quiesce_vdo(dsi);
 	mtk_dsi_poweroff(dsi);
 }
 
