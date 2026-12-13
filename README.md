@@ -1,54 +1,79 @@
-# Linux on MediaTek MT6855
+<div align="center">
 
-Mainline-based Linux kernel tree for devices using the MediaTek MT6855 platform (Dimensity 7025, MT6855). First measured target: Cubot KingKong 11 (`KINGKONG_11`, device `kingkong-11`, internal codename `mb017`).
+# 🐧 Linux for MediaTek MT6855
 
-This is a kernel source tree, not a bootable image and not an installer.
+**Mainline Linux on the Dimensity 7025. Developed on the phone, for the phone.**
 
-## Source
+![Kernel](https://img.shields.io/badge/Linux-7.3.8-FCC624?logo=linux&logoColor=black)
+![SoC](https://img.shields.io/badge/SoC-Dimensity%207025-F47920?logo=mediatek&logoColor=white)
+![Arch](https://img.shields.io/badge/arch-arm64-0091BD?logo=arm&logoColor=white)
+![Status](https://img.shields.io/badge/status-experimental-orange)
+![Dev](https://img.shields.io/badge/developed%20on-the%20phone-brightgreen)
 
-- Upstream: [kernel.org stable Linux](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git)
-- Base tag: `v7.3.8`
-- Linux version: 7.3.8
-- Branch `main`: base plus measured device changes
-- History note: imported shallow (no upstream commit history), developed forward from here
+[📱 Devices](#-devices) · [🧭 What this is](#-what-this-is) · [🤖 On the phone](#-developed-on-the-phone) · [🚀 Try it](#-try-it) · [🤝 Join in](#-join-in)
 
-Upstream carries **no MT6855 support** (verified against `v7.4-rc6` and `linux-next`, 2026-12-12): no `mt6855.dtsi`, no MT6855 pinctrl, no MT6855 clocks, no MT6855 SoC helpers. The SoC base (`mt6855.dtsi`, pinctrl, clocks, eint wiring) must be written in this tree from the vendor sources and the stock DTB. The first device tree, `mt6855-cubot-kingkong-11.dts`, is the planned first board file.
+</div>
 
-## Devices
+---
 
-The table lists every device tree in this tree. A device tree does not by itself prove working hardware support.
+## 🧭 What this is
 
-| Device tree | Model | DT present | Measured |
-|---|---|---|---|
-| `mt6855-cubot-kingkong-11.dts` | `Cubot KingKong 11 (KINGKONG_11, kingkong-11)` | Planned (SoC base must be written first) | Not yet; stock kernel `5.10.218-android12-9` (GKI) |
+A kernel tree that boots real Linux on MediaTek MT6855 phones: **Linux 7.3.8 with Dimensity 7025 support**, one device tree per phone. Upstream Linux has no MT6855 support at all, so the SoC base, pinctrl, clocks and device trees are written here.
 
-SoC facts (measured on the KingKong 11 via adb, 2026-12-12):
+The kernel does not lock you into an operating system. **We run Debian on the phones**, with our own interface: [deck](https://github.com/omnipha/deck) (shell), [keel](https://github.com/omnipha/keel) (Wayland compositor) and [rudder](https://github.com/omnipha/rudder) (on-screen keyboard). That is our choice, not a requirement. Boot whatever you like on top of this kernel.
 
-- `ro.board.platform = mt6855`, CPU ABI `arm64-v8a`
-- Stock OS: Android 15 `CUBOT_F041_KINGKONG_11_V1.0_20250724`, stock kernel `5.10.218-android12-9` (GKI)
-- Bootloader: unlocked (`ro.boot.flash.locked = 0`, `verifiedbootstate = orange`, `vbmeta.device_state = unlocked`)
-- Slot layout: A/B (`current-slot = a`), `super` partition present; boot chain has no separate recovery partition
+- 🧬 **One kernel per SoC.** MT6855 code lives once in the shared tree. Each phone adds its own device tree and wiring, so most work carries over.
+- 🔬 **Honest status.** Every result names the phone, the kernel build and the evidence. Nothing is claimed that was not measured.
+- 📦 **Source, not an installer.** You get a buildable kernel and the notes to run it. There is no one-click image yet.
 
-## Status
+The base is vanilla Linux `v7.3.8` from kernel.org, imported without upstream history and developed forward from here.
 
-Hardware bring-up status for the Cubot KingKong 11 (`kingkong-11`) will be tracked in `Documentation/kingkong-11/STATUS.md` once first boot data exists. Only results measured on the unit are reported (with model, kernel version, commit, and date).
+## 📱 Devices
 
-Summary (`Cubot KingKong 11`, stock `5.10.218-android12-9`, 2026-12-12):
+| | Device | Model | SoC | Codename | Status |
+|---|---|---|---|---|---|
+| 🟢 | **Cubot KingKong 11** | KINGKONG 11 | Dimensity 7025 | `kingkong-11` | [KingKong 11 status](Documentation/kingkong-11/STATUS.md) |
 
-- SoC base not yet written. No mainline image has been built or flashed yet.
-- Stock DTB extracted from `vendor_boot` and archived in `phone-second-life` (`devices/mb017/kernel-dev/`) as reference for the `mt6855.dtsi` work.
-- Bootloader unlock done via `penumbra` / `antumbra` (unfused DA exploit, no token, no waiting); see the [XDA guide](https://xdaforums.com/t/guide-bootloader-unlock-cubot-kingkong-11-kk11-mt6855-android-15-no-token-no-waiting-unfused-da-exploit.4812587/).
-- Full partition backup with SHA-256 sums exists (66 partitions, `phone-second-life`, `devices/mb017/`).
-- Boot path for tests: `adb reboot fastboot` (fastbootd, USB `18d1:4ee0`); `adb reboot bootloader` shows the LK fastboot menu but enumerates no USB device.
+Another phone on the same SoC mostly needs a device tree, not a new kernel. Own an MT6855 phone? [Open an issue](https://github.com/omnipha/linux-mediatek-mt6855/issues) and help us test.
 
-## Related
+## 🤖 Developed on the phone
 
-- Device file (Geräteakte): `phone-second-life` repository, `devices/mb017/`
-- Sister trees: [linux-qualcomm-sm8350](https://github.com/omnipha/linux-qualcomm-sm8350) (SM8350/lahaina), [linux-qualcomm-sm8450](https://github.com/omnipha/linux-qualcomm-sm8450) (SM8450/taro), [linux-qualcomm-sm8250](https://github.com/omnipha/linux-qualcomm-sm8250) (SM8250/kona), [linux-qualcomm-sm7635](https://github.com/omnipha/linux-qualcomm-sm7635), [linux-qualcomm-sm61x5](https://github.com/omnipha/linux-sm61x5)
-- Unlock tool: [penumbra](https://github.com/shomykohai/penumbra) / [hacc](https://github.com/shomykohai/hacc), [mtkclient](https://github.com/bkerler/mtkclient)
+This tree is **developed directly on the phones**. The KingKong 11 runs Debian from its UFS, builds its own kernel and flashes it to its own boot slot. The phone is dev machine, test bench and target at once. Humans and agents work on it together.
 
-## Contributing
+- 🔁 Edit, build, flash, measure, all against the real device
+- 🛟 A broken boot returns to the Preloader, where the phone can be reflashed
+- 📝 Findings go into issues and the status page as they happen
+- ♻️ The phone updates its own kernel with an on-device OTA helper
 
-- Follow the organization-wide [CONTRIBUTING](https://github.com/omnipha/.github/blob/main/CONTRIBUTING.md).
-- Sign commits (`git commit -s`), English commit messages.
-- Never commit or log secrets.
+## 🚀 Try it
+
+```sh
+git clone https://github.com/omnipha/linux-mediatek-mt6855.git
+cd linux-mediatek-mt6855
+./build-kingkong11.sh --authorized-keys ~/.ssh/id_ed25519.pub --root PARTLABEL=linux
+```
+
+The script builds the kernel, modules and device tree from `omnipha_mt6855_defconfig` and packs an Android `boot.img` with checksums. Debian root filesystem on UFS and the deck, keel and rudder session: [Rootfs guide](Documentation/kingkong-11/ROOTFS.md).
+
+> ⚠️ **Not an installer.** Flashing boot partitions can brick the phone or erase data. Unlock the bootloader only if you accept that, back up calibration and modem partitions first, and keep a way back to the Preloader and stock.
+
+## 🤝 Join in
+
+The fastest way to help is to use the thing. Install this kernel on your phone, install a coding agent on the phone and clone this repo onto it. When something is missing, fix it right there on the device and send it back. The next person gets it for free.
+
+- 🐛 [Open issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
+- 📋 Report results with exact model, kernel build, config and logs. Strip serials, IMEIs, MACs, IPs and credentials.
+- 🔀 Contributions welcome: [organization contribution guide](https://github.com/omnipha/.github/blob/main/CONTRIBUTING.md).
+
+## 📚 Docs
+
+- [KingKong 11 status](Documentation/kingkong-11/STATUS.md) and [full measurements](Documentation/kingkong-11/status-details.md)
+- [Debian rootfs and OTA updates](Documentation/kingkong-11/ROOTFS.md)
+- [Display bring-up](Documentation/kingkong-11/DISPLAY.md)
+- [General Linux kernel README](README)
+
+## 🙏 Credits and license
+
+Built on Linux from [kernel.org](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git). The MT6855 SoC base and drivers build on [No-22-Github/beryl-mainline-linux](https://github.com/No-22-Github/beryl-mainline-linux), the mainline port for the Redmi Note 14 5G, which uses the same SoC. Authorship, SPDX identifiers and license terms are retained.
+
+Kernel licensing: [COPYING](COPYING).
