@@ -146,6 +146,82 @@ static struct platform_driver clk_mt6855_topckgen_drv = {
 	},
 };
 
+/*
+ * Stock vendor_boot_a DTBs point all display block clocks (dispsys_config,
+ * disp_ovl0, disp_dsc_wrap0, dsi0 engine/digital) at /syscon@14000000
+ * ("mediatek,mt6855-dispsys").  Provide nominal 435 MHz (DISP0 OPP2)
+ * fixed-rate stub clocks without claiming or writing 0x14000000 MMIO so
+ * mtk-mmsys keeps exclusive MMIO ownership and LK's live CG gates remain
+ * untouched.
+ */
+#define MT6855_DISPSYS_NR_CLK	64
+#define MT6855_DISPSYS_RATE_HZ	435000000UL
+
+static int clk_mt6855_dispsys_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct clk_hw_onecell_data *clk_data;
+	int i, r;
+
+	clk_data = mtk_alloc_clk_data(MT6855_DISPSYS_NR_CLK);
+	if (!clk_data)
+		return -ENOMEM;
+
+	for (i = 0; i < MT6855_DISPSYS_NR_CLK; i++) {
+		char *name = devm_kasprintf(dev, GFP_KERNEL, "mm_disp_clk_%d", i);
+		struct clk_hw *hw;
+
+		if (!name) {
+			r = -ENOMEM;
+			goto err_unreg;
+		}
+		hw = devm_clk_hw_register_fixed_rate(dev, name, NULL, 0,
+						     MT6855_DISPSYS_RATE_HZ);
+		if (IS_ERR(hw)) {
+			r = PTR_ERR(hw);
+			goto err_unreg;
+		}
+		clk_data->hws[i] = hw;
+	}
+
+	r = of_clk_add_hw_provider(dev->of_node, of_clk_hw_onecell_get,
+				   clk_data);
+	if (r)
+		goto err_unreg;
+
+	platform_set_drvdata(pdev, clk_data);
+	dev_info(dev, "registered %d nominal %lu MHz dispsys stub clocks\n",
+		 MT6855_DISPSYS_NR_CLK, MT6855_DISPSYS_RATE_HZ / 1000000UL);
+	return 0;
+
+err_unreg:
+	mtk_free_clk_data(clk_data);
+	return r;
+}
+
+static void clk_mt6855_dispsys_remove(struct platform_device *pdev)
+{
+	struct clk_hw_onecell_data *clk_data = platform_get_drvdata(pdev);
+
+	of_clk_del_provider(pdev->dev.of_node);
+	mtk_free_clk_data(clk_data);
+}
+
+static const struct of_device_id of_match_clk_mt6855_dispsys[] = {
+	{ .compatible = "mediatek,mt6855-dispsys" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, of_match_clk_mt6855_dispsys);
+
+static struct platform_driver clk_mt6855_dispsys_drv = {
+	.probe = clk_mt6855_dispsys_probe,
+	.remove = clk_mt6855_dispsys_remove,
+	.driver = {
+		.name = "clk-mt6855-dispsys",
+		.of_match_table = of_match_clk_mt6855_dispsys,
+	},
+};
+
 static int __init clk_mt6855_peri_init(void)
 {
 	int ret;
@@ -155,8 +231,16 @@ static int __init clk_mt6855_peri_init(void)
 		return ret;
 
 	ret = platform_driver_register(&clk_mt6855_topckgen_drv);
-	if (ret)
+	if (ret) {
 		platform_driver_unregister(&clk_mt6855_peri_drv);
+		return ret;
+	}
+
+	ret = platform_driver_register(&clk_mt6855_dispsys_drv);
+	if (ret) {
+		platform_driver_unregister(&clk_mt6855_topckgen_drv);
+		platform_driver_unregister(&clk_mt6855_peri_drv);
+	}
 
 	return ret;
 }
@@ -164,6 +248,7 @@ arch_initcall(clk_mt6855_peri_init);
 
 static void __exit clk_mt6855_peri_exit(void)
 {
+	platform_driver_unregister(&clk_mt6855_dispsys_drv);
 	platform_driver_unregister(&clk_mt6855_topckgen_drv);
 	platform_driver_unregister(&clk_mt6855_peri_drv);
 }

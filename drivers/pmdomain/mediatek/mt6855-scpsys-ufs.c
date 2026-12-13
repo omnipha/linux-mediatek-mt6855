@@ -19,7 +19,8 @@
 #include <linux/slab.h>
 
 #define MT6855_POWER_DOMAIN_UFS0_SHUTDOWN	2
-#define MT6855_SCPSYS_MIN_DOMAINS		3
+#define MT6855_POWER_DOMAIN_DISP		12
+#define MT6855_SCPSYS_MIN_DOMAINS		13
 
 static int mt6855_ufs0_noop(struct generic_pm_domain *genpd)
 {
@@ -33,8 +34,16 @@ static struct generic_pm_domain mt6855_ufs0_pd = {
 	.power_off = mt6855_ufs0_noop,
 };
 
+static struct generic_pm_domain mt6855_disp_pd = {
+	.name = "mt6855-disp",
+	.flags = GENPD_FLAG_ALWAYS_ON,
+	.power_on = mt6855_ufs0_noop,
+	.power_off = mt6855_ufs0_noop,
+};
+
 static struct generic_pm_domain *mt6855_scpsys_domains[MT6855_SCPSYS_MIN_DOMAINS] = {
 	[MT6855_POWER_DOMAIN_UFS0_SHUTDOWN] = &mt6855_ufs0_pd,
+	[MT6855_POWER_DOMAIN_DISP] = &mt6855_disp_pd,
 };
 
 static struct genpd_onecell_data mt6855_scpsys_pd_data = {
@@ -63,14 +72,67 @@ static int __init mt6855_scpsys_ufs_init(void)
 		return ret;
 	}
 
+	ret = pm_genpd_init(&mt6855_disp_pd, NULL, false);
+	if (ret) {
+		of_node_put(np);
+		return ret;
+	}
+
 	ret = of_genpd_add_provider_onecell(np, &mt6855_scpsys_pd_data);
 	if (ret)
 		pr_err("mt6855-scpsys-ufs: failed to add genpd provider: %d\n", ret);
 	else
-		pr_info("mt6855-scpsys-ufs: registered always-on UFS0 domain (id=%d)\n",
-			MT6855_POWER_DOMAIN_UFS0_SHUTDOWN);
+		pr_info("mt6855-scpsys-ufs: registered always-on UFS0 (id=%d) and DISP (id=%d) domains\n",
+			MT6855_POWER_DOMAIN_UFS0_SHUTDOWN,
+			MT6855_POWER_DOMAIN_DISP);
 
 	of_node_put(np);
+
+	/*
+	 * Stock vendor_boot_a dispsys_config/disp_ovl0 nodes reference vendor
+	 * DVFSRC vcore, DISP IOMMU, GCE mailbox, and interconnects that have no
+	 * mainline drivers yet (mediatek-drm falls back to CPU writes and CMA).
+	 * Mark those unbound supplier fwnodes initialized so fw_devlink does
+	 * not defer dispsys_config or disp_ovl0 indefinitely.
+	 */
+	{
+		static const char *const disp_nodes[] = {
+			"mediatek,mt6855-mmsys",
+			"mediatek,mt6855-disp-ovl",
+		};
+		static const struct {
+			const char *prop;
+			const char *cells;
+		} disp_props[] = {
+			{ "dvfsrc-vcore-supply", NULL },
+			{ "mmdvfs-dvfsrc-vcore-supply", NULL },
+			{ "iommus", "#iommu-cells" },
+			{ "mboxes", "#mbox-cells" },
+			{ "interconnects", "#interconnect-cells" },
+		};
+		int d, p;
+
+		for (d = 0; d < ARRAY_SIZE(disp_nodes); d++) {
+			struct device_node *dnp = NULL;
+
+			for_each_compatible_node(dnp, NULL, disp_nodes[d]) {
+				for (p = 0; p < ARRAY_SIZE(disp_props); p++) {
+					struct of_phandle_iterator it;
+					int err;
+
+					of_for_each_phandle(&it, err, dnp,
+							    disp_props[p].prop,
+							    disp_props[p].cells,
+							    0) {
+						if (it.node)
+							fwnode_dev_initialized(
+								of_fwnode_handle(it.node),
+								true);
+					}
+				}
+			}
+		}
+	}
 
 	/*
 	 * Before MT6363 SPMI regulators are enabled, mark the LK-powered UFS

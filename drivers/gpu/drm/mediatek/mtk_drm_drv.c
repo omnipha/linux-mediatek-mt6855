@@ -332,11 +332,19 @@ static const struct mtk_mmsys_driver_data mt8365_mmsys_driver_data = {
 };
 
 /*
- * MT6855: main/ext paths are built from the OF graph (the mmsys node has a
- * port with endpoint@0 for the main path), like MT8365.  No main_path is
- * hardcoded here on purpose.
+ * MT6855: main/ext paths are built from the OF graph when present (mainline
+ * DTB).  When booting on stock vendor_boot_a DTBs without an OF graph, fall
+ * back to the verified OVL0 -> DSC0 -> DSI0 pipeline.
  */
+static const unsigned int mt6855_mtk_ddp_main[] = {
+	DDP_COMPONENT_OVL0,
+	DDP_COMPONENT_DSC0,
+	DDP_COMPONENT_DSI0,
+};
+
 static const struct mtk_mmsys_driver_data mt6855_mmsys_driver_data = {
+	.main_path = mt6855_mtk_ddp_main,
+	.main_len = ARRAY_SIZE(mt6855_mtk_ddp_main),
 	.mmsys_dev_num = 1,
 	.max_width = 4096,
 	.min_width = 1,
@@ -792,6 +800,8 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	  .data = (void *)MTK_DISP_OVL },
 	{ .compatible = "mediatek,mt8195-disp-ovl",
 	  .data = (void *)MTK_DISP_OVL },
+	{ .compatible = "mediatek,disp_ovl1_2l",
+	  .data = (void *)MTK_DISP_OVL_2L },
 	{ .compatible = "mediatek,mt6855-disp-ovl",
 	  .data = (void *)MTK_DISP_OVL },
 	{ .compatible = "mediatek,mt8183-disp-ovl-2l",
