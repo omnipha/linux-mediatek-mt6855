@@ -724,7 +724,14 @@ if [ -n "${ROOT_SPEC}" ]; then
 	fi
 fi
 
-# Rescue / bring-up path: start DHCP server and Dropbear SSH on usb0
+# Rescue / bring-up path: disarm the failsafe watchdog BEFORE spawning
+# background daemons (udhcpd/dropbear) so child processes never inherit fd 9
+# and pin /dev/watchdog0 active.
+if [ "${USB_NET_UP}" -eq 1 ] || [ -c /dev/ttyGS0 ]; then
+	disarm_watchdog
+fi
+
+# Start DHCP server and Dropbear SSH on usb0
 if [ "${USB_NET_UP}" -eq 1 ]; then
 	cat > /tmp/udhcpd.conf <<'UDEOF'
 start 172.16.42.2
@@ -735,16 +742,16 @@ opt subnet 255.255.255.0
 opt lease 86400
 UDEOF
 	touch /tmp/udhcpd.leases
-	udhcpd /tmp/udhcpd.conf 2>/tmp/udhcpd.log || true
+	udhcpd /tmp/udhcpd.conf 9>&- 2>/tmp/udhcpd.log || true
 	log_msg "initramfs: udhcpd started on usb0 (172.16.42.1/24 -> .2..20)"
 fi
 
 if [ "${USB_NET_UP}" -eq 1 ] && [ -x /usr/sbin/dropbear ]; then
 	if [ -s /root/.ssh/authorized_keys ]; then
-		/usr/sbin/dropbear -F -R -s -E -p 172.16.42.1:22 >/tmp/dropbear.log 2>&1 &
+		/usr/sbin/dropbear -F -R -s -E -p 172.16.42.1:22 9>&- >/tmp/dropbear.log 2>&1 &
 		log_msg "initramfs: dropbear SSH started on 172.16.42.1:22 (key-only)"
 	else
-		/usr/sbin/dropbear -F -R -B -E -p 172.16.42.1:22 >/tmp/dropbear.log 2>&1 &
+		/usr/sbin/dropbear -F -R -B -E -p 172.16.42.1:22 9>&- >/tmp/dropbear.log 2>&1 &
 		log_msg "initramfs: dropbear SSH started on 172.16.42.1:22 (empty-password USB bring-up)"
 	fi
 fi
@@ -755,9 +762,7 @@ while [ ! -c /dev/ttyGS0 ] && [ "${waited}" -lt 5 ]; do
 	waited=$((waited + 1))
 done
 
-# If interactive rescue USB networking or serial is available, disarm the failsafe
-# watchdog so the rescue shell stays alive indefinitely for inspection/recovery.
-if [ "${USB_NET_UP}" -eq 1 ] || [ -c /dev/ttyGS0 ]; then
+if [ -c /dev/ttyGS0 ]; then
 	disarm_watchdog
 fi
 
