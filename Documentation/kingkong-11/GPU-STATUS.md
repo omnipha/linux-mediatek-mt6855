@@ -2,8 +2,8 @@
 
 - **Hardware:** MediaTek MT6855 (Dimensity 7025) — **IMG BXM-8-256** (Volcanic architecture, **BVNC `35.3.408.101`**, `0x0023000301980065`)
 - **MMIO / IRQ (stock DTB `rgx@13000000`):** `0x13000000` (`0x100000`), GIC SPI 269 (`IRQ_TYPE_LEVEL_HIGH`), default `480 MHz`
-- **Measured on:** Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gb43e534ab6aa` (commit `b43e534ab`, `boot_a`), 2026-12-13
-- **Current state:** 🟡 **KERNEL DRIVER + META FIRMWARE + `/dev/dri/renderD128` + KCCB + GICv3 IRQs LIVE ON SILICON (`HWR Event Count: 0`)**! Route C1 (`mt6855-mfg-pwr`) + Route B2 (`pvrsrvkm_mt6855.ko`, exact `m1.15RTM26133109` / `1.15@6133110` built via [`scripts/build-mt6855-gpu.sh`](../../scripts/build-mt6855-gpu.sh)) boot KK11's own `rgx.fw` + `rgx.sh` cleanly on cold boot (`Driver Status: OK`, `Firmware Status: OK`, `HWR=0`, userspace `DRM_IOCTL_PVR_SRVKM_CMD` KCCB round-trip verified). Remaining open gap for 3D/Vulkan rendering: **userspace driver** (Mesa `26.2.8` `pvr` Vulkan ICD currently only lists Rogue GPUs, not Volcanic `35.3.408.101`). Display session (`deck`/`keel`/`rudder`) and Wi-Fi verified healthy (`NRestarts=0`, `grim` pre/post-GPU `22K`).
+- **Measured on:** Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gb43e534ab6aa` (commit `b43e534ab` + `pvrsrvkm_mt6855.ko` `VM_MAYWRITE` fix, `boot_a`), 2026-12-14
+- **Current state:** 🟡 **HARDWARE 3D (EGL 1.5 / OpenGL ES 3.2) + VULKAN 1.1.170 LIVE ON SILICON (`HWR Event Count: 0`)**! Route C1 (`mt6855-mfg-pwr`) + Route B2 (`pvrsrvkm_mt6855.ko`, `1.15@6133110`) + minimal Bionic-to-glibc shim ([`tools/mt6855-pvr-shim/`](../../tools/mt6855-pvr-shim/)) bind KK11's own stock DDK `1.15@6133110` userspace blobs (staged out-of-git in `/opt/pvr-ddk-1.15/`) directly to `/dev/dri/renderD128`: unmodified Debian `eglinfo -B` reports **`PowerVR B-Series BXM-8-256 / OpenGL ES 3.2 build 1.15@6133110`**, unmodified Debian `vulkaninfo --summary` enumerates **`GPU0: PowerVR BXM-8-256` (Vulkan `1.1.170`, `conformanceVersion 1.2.6.0`)**, and live 800×800 GLSL ES shader triangle rendering hits **`2,143.1 FPS`** (`glGetError=0x0`, `GPU Utilisation: 31%`, `1,889` GICv3 IRQs, `HWR=0`, [rendered frame](images/gpu-bxm8-256-gles32-triangle-2026-12-14.png)). Remaining open gaps: Wayland WSI integration (`deck`/`keel`) and long-term open-source Mesa `pvr` Volcanic driver. Display session (`deck`/`keel`/`rudder`) and Wi-Fi verified healthy post-3D (`NRestarts=0`, `grim` `22K`).
 - **Power/clock reference:** [GPU_MT6855_POWER.md](GPU_MT6855_POWER.md)
 
 ---
@@ -93,6 +93,7 @@ Filing a community firmware request at `https://gitlab.freedesktop.org/imaginati
   - `physmem_osmem_linux.c`: dynamic `shrinker_alloc`/`shrinker_register`/`shrinker_free`.
   - `pvr_fence.c` / `pvr_sw_fence.c` / `pvr_sync_file.c` / `pvr_counting_timeline.c`: `dma_fence_enable_signaling`, drop removed `fence_value_str`/`timeline_value_str`.
   - `pvr_debug.c`: `#include <linux/pid.h>` for `task_tgid_nr`.
+  - **`pvr_bridge_k.c` (`VM_MAYWRITE` fix for Linux `6.12+/7.x`):** Stock DDK `1.15` unconditionally cleared `VM_MAYWRITE` in `PVRSRV_MMap()`. On ARM64 Linux `7.3.8`, `PAGE_SHARED` starts with `PTE_RDONLY | PTE_WRITE` for dirty tracking; the first userspace write to any `rw-s` `/dev/dri/renderD128` PMR VMA triggers a write fault where `sanitize_fault_flags()` (`mm/memory.c:6878`) returns `VM_FAULT_SIGSEGV` if `VM_MAYWRITE` is clear. Restricting `vm_flags_clear(ps_vma, VM_MAYWRITE)` to read-only VMAs (`!(ps_vma->vm_flags & VM_WRITE)`) makes all userspace GPU PMR CPU mappings writable without fault.
 
 ### Clean Cold-Boot Measurement (`7.3.8-gb43e534ab6aa`, `b43e534ab`, 2026-12-13)
 
@@ -129,11 +130,87 @@ PVR_K: Shader binary image 'rgx.sh' loaded
 
 ---
 
-## 4. Route B3 — Userspace Smoke Tests & Remaining 3D/Vulkan Gap
+## 4. Route B3 — Live Userspace 3D (EGL 1.5 / GLES 3.2) & Vulkan 1.1.170 via Stock DDK `1.15@6133110`
 
-### Live `/dev/dri/renderD128` Bridge + META FW KCCB Verification (`7.3.8-gb43e534ab6aa`)
+### 4.1 Stock DDK `1.15@6133110` Userspace Blobs (Out-of-Git Provenance & SHA-256)
 
-Verified end-to-end from userspace (`python3` `ioctl` client on `/dev/dri/renderD128`):
+Extracted read-only on-device from KK11's own UFS `/dev/sdc63` (`super` LP v10.2: `vendor_a` @ sector `10364928` and `system_a` @ sector `5515264`) into `/opt/pvr-ddk-1.15/`. Per `AGENTS.md`, **no proprietary blobs are committed to git**.
+
+| Artifact | Source Partition & Path | Size | SHA-256 | Role |
+|---|---|---|---|---|
+| `libEGL_mtk.so` | `vendor_a:/lib64/egl/mt6855/libEGL_mtk.so` | `12,216` B | `49a721ea298fbb5444c92473b05cd61f16081c4af1e4744dde749a3d8eb063ce` | EGL 1.5 entry-point dispatcher |
+| `libGLESv1_CM_mtk.so` | `vendor_a:/lib64/egl/mt6855/libGLESv1_CM_mtk.so` | `770,544` B | `922a8e05de2c09c3c6b297eda8d21ff75371e08dfc5d06f6305bf1c4cc2f87cb` | OpenGL ES 1.1 CM driver |
+| `libGLESv2_mtk.so` | `vendor_a:/lib64/egl/mt6855/libGLESv2_mtk.so` | `1,912,672` B | `35ecbb3055b125b9142664793132ba4a80c9861c150fb729fae570a3ad0bcacd` | OpenGL ES 3.2 driver |
+| `vulkan.mtk.so` | `vendor_a:/lib64/hw/mt6855/vulkan.mtk.so` | `845,448` B | `245d2d96629784f8a82f1502feb37501c9911b9c6a41c84b75186e74c847b69e` | Android `hwvulkan` HAL (`vk0`, Vulkan 1.1.170) |
+| `gralloc.rogue.so` | `vendor_a:/lib64/hw/mt6855/gralloc.rogue.so` | `157,880` B | `17151eec099ccc430f7b7fff420ac0807ec88521fa4c41e22fd36c0d8cf4f856` | IMG Gralloc1 module (`HMI`, pixel format table + `PVRSRVConnect`) |
+| `libIMGegl.so` | `vendor_a:/lib64/mt6855/libIMGegl.so` | `385,936` B | `579f4d2a1c5c286094b84072bdc2ecc95486cea63f5438547163b06cd2dcc63b` | IMG EGL core implementation |
+| `libsrv_um.so` | `vendor_a:/lib64/mt6855/libsrv_um.so` | `2,613,968` B | `24e0a554f291ad5f73f0e3dd076066ddc2ab052e80291f018b5dc42d0fc99a07` | PVR Services UM (`1.15@6133110` bridge client for `/dev/dri/renderD128` + `/dev/pvr_sync`) |
+| `libusc.so` | `vendor_a:/lib64/mt6855/libusc.so` | `2,147,584` B | `da2407b359be2e3918c3b7ee3988f8d2d113d44b5d448150b4153eacdb492de7` | PowerVR Volcanic USC shader compiler backend |
+| `libufwriter.so` | `vendor_a:/lib64/mt6855/libufwriter.so` | `14,180,848` B | `31dee70bbe269e9cdc1259bdb90ec9dea074617ed028d6dc366b579d1674c2f2` | GLSL / SPIR-V to UniFlex compiler frontend |
+| `libmpvr.so` | `vendor_a:/lib64/mt6855/libmpvr.so` | `7,184` B | `867cfdffb0792bd0968eec98c8bf86dfd4eceea497a204fd58b7cb00c4e63902` | MTK PVR helper |
+| `libc++.so` | `system_a:/system/lib64/libc++.so` | `1,083,168` B | `794eb8fafd7be35da3725e9ec0b15189c6f4f2544f5b78afd8a647dde5b69195` | LLVM `libc++` (`std::__1::`) runtime needed by `libufwriter.so` |
+
+### 4.2 `DT_NEEDED` Mapping & Minimal Bionic-to-glibc Shim (`tools/mt6855-pvr-shim/`)
+
+ELF inspection showed all 11 blobs use standard `DT_RELA` relocations (no `ANDROID_RELA`/`RELR` patching needed) and bind cleanly to glibc's `ld.so` via `dlopen(..., RTLD_DEEPBIND)` once Bionic symbol versions and ABI differences are bridged by [`tools/mt6855-pvr-shim/`](../../tools/mt6855-pvr-shim/):
+
+| Bionic `DT_NEEDED` | Required `VERNEED` | Debian arm64 Mapping / Shim Implementation |
+|---|---|---|
+| `libc.so` | `LIBC`, `LIBC_N`, `LIBC_O`, `LIBC_P`, `LIBC_R` | `shim/libc.so`: 226 AArch64 `x16` tail-call trampolines to `libc.so.6`/`libm.so.6`/`libgcc_s.so.1`; custom ABI wrappers for `__errno`, 4-byte-aligned Bionic `pthread_mutex_t`/`pthread_cond_t`/`pthread_rwlock_t` (40B/48B/56B), 8-byte Bionic `sigset_t` (`sigaction`/`pthread_sigmask`), Bionic `sysconf()` (`_SC_PAGESIZE=39`→`30`, `_SC_NPROCESSORS_ONLN=97`→`84`), 176-byte AArch64 `setjmp`/`longjmp`, fortify `__*_chk`, `__system_property_get`, `stdout`/`stderr`/`stdin`/`environ` |
+| `libm.so` | `LIBC` | `shim/libm.so`: 22 AArch64 tail-call trampolines to `libm.so.6` |
+| `libdl.so` | `LIBC` | `shim/libdl.so`: redirects `/system/vendor/lib64/egl/*` and `/vendor/lib64/*` to `/opt/pvr-ddk-1.15/*`, adds `RTLD_DEEPBIND` |
+| `libz.so` | *(unversioned)* | `shim/libz.so`: 3 trampolines to `libz.so.1` |
+| `liblog.so` | `LIBLOG` | `shim/liblog.so`: `__android_log_print` |
+| `libsync.so` | *(unversioned)* | Real Linux `poll()` + `SYNC_IOC_MERGE` + `SYNC_IOC_FILE_INFO` |
+| `libdmabufheap.so` | *(unversioned)* | Real `/dev/dma_heap/system` `DMA_HEAP_IOCTL_ALLOC` |
+| `libPVRMtkutils.so`, `libhardware.so` | *(unversioned)* | `mtk_gralloc_get_module()` / `hw_get_module("gralloc")` load `gralloc.rogue.so` `HMI` |
+| `libged.so`, `libgpud.so`, `libgpu_aux.so`, `libgralloc_extra.so`, `libcutils.so`, `libnativewindow.so`, `libion*.so`, `libdrm.so` | `LIBNATIVEWINDOW` (nativewindow) | Minimal no-op/default stubs (MTK perf/debug/Android SurfaceFlinger hooks not needed for render-node EGL/GLES/Vulkan) |
+| **Debian tool bridges** | — | `glibc-gl/libEGL.so.1` (for unmodified Debian `eglinfo`), `libvulkan_pvr_ddk115.so` + `pvr_ddk115_icd.json` (Khronos ICD v5 wrapper over `vulkan.mtk.so` `HMI`/`vk0`, for unmodified Debian `vulkaninfo`) |
+
+### 4.3 Live Hardware 3D & Vulkan Verification (`7.3.8-gb43e534ab6aa`, 2026-12-14)
+
+1. **Unmodified Debian `eglinfo.aarch64-linux-gnu -B` (`mesa-utils-bin 9.0.0-2+b3`, `EXIT=0`):**
+   ```text
+   Android platform:
+   EGL API version: 1.5
+   EGL vendor string: Imagination Technologies
+   EGL version string: 1.5 build 1.15@6133110
+   EGL client APIs: OpenGL_ES
+   OpenGL ES profile vendor: Imagination Technologies
+   OpenGL ES profile renderer: PowerVR B-Series BXM-8-256
+   OpenGL ES profile version: OpenGL ES 3.2 build 1.15@6133110
+   OpenGL ES profile shading language version: OpenGL ES GLSL ES 3.20 build 1.15@6133110
+   ```
+2. **Unmodified Debian `vulkaninfo --summary` (`vulkan-tools 1.4.341.0`, Khronos Loader `1.4.363`, `EXIT=0`):**
+   ```text
+   Devices:
+   ========
+   GPU0:
+   	apiVersion         = 1.1.170
+   	driverVersion      = 1.473.1398
+   	vendorID           = 0x1010
+   	deviceID           = 0x35010101
+   	deviceType         = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+   	deviceName         = PowerVR BXM-8-256
+   	driverID           = DRIVER_ID_IMAGINATION_PROPRIETARY
+   	driverName         = PowerVR B-Series Vulkan Driver
+   	driverInfo         = 1.15@6133110
+   	conformanceVersion = 1.2.6.0
+   ```
+3. **First REAL Hardware-Rendered 3D Frame + Benchmark (`pvr_3d_test`, 800×800 Pbuffer, GLSL ES vertex+fragment shaders compiled by `libufwriter.so` + `libusc.so`, `EXIT=0`):**
+   - `glFinish()` complete, `glGetError=0x0`
+   - Verified `glReadPixels()` samples across framebuffer:
+     - `bg(10,10) = RGBA(20, 31, 61, 255)` (navy clear color)
+     - `center = RGBA(131, 115, 108, 255)` (interpolated triangle interior)
+     - `top(red) = RGBA(242, 46, 45, 255)`, `bot-left(green) = RGBA(48, 237, 72, 255)`, `bot-right(blue) = RGBA(48, 95, 236, 255)`
+   - **Benchmark:** `240 frames (800×800, glFinish each) in 0.112 s = 2,143.1 FPS`
+   - **Kernel/HW telemetry during & after 3D rendering:** `Driver Status: OK`, `Firmware Status: OK`, **`HWR Event Count: 0`**, `GPU Utilisation: 31%` (during burst) → `0%` (idle), GICv3 IRQ 184 (`pvrsrvkm`) incremented cleanly to `1,889`.
+   - **Direct GPU framebuffer proof (800×800 PNG):** [`images/gpu-bxm8-256-gles32-triangle-2026-12-14.png`](images/gpu-bxm8-256-gles32-triangle-2026-12-14.png)
+   - **Post-3D session regression check:** `deck.service` `active (running)`, `NRestarts=0`, `grim` screenshot `22K`, `wlan0 UP`.
+
+### 4.4 Low-Level `/dev/dri/renderD128` Bridge + META FW KCCB Verification (`7.3.8-gb43e534ab6aa`)
+
+Verified directly from userspace (`python3` `ioctl` client on `/dev/dri/renderD128`):
 
 | Call | Result | Notes |
 |---|---|---|
@@ -144,21 +221,25 @@ Verified end-to-end from userspace (`python3` `ioctl` client on `/dev/dri/render
 | `PVRSRV_BRIDGE_RGXFWDBG_RGXCURRENTTIME` | `e0=0`, `e1=0`, `dt=100102462 ns` (`100.10 ms` over `100 ms` sleep) | Live monotonic RGX timer |
 | `PVRSRV_BRIDGE_RGXFWDBG_RGXFWDEBUGSETFWLOG` | `eError=0`, IRQ 184 `2 -> 4`, `/proc/pvr/firmware_trace`: `T0-MAIN> Host Sync Partition marker: 1` | Real KCCB command submitted to & executed by META FW with hardware IRQ completion, `HWR Event Count: 0` |
 
-### Mesa `26.2.8` Vulkan ICD Probe (`mesa-vulkan-drivers_26.2.8-2_arm64.deb`)
+---
 
-- Tested in `/tmp` (not installed): `libvulkan_powervr_mesa.so` includes the `pvrsrvkm` winsys backend, **but** its hardcoded BVNC device table only supports Rogue GPUs (`AXE-1-16M`, `BXE-2-32`, `BXE-4-32`, `BXM-4-64`, `GX6110`/`GX6250`/`GX6650`), not Volcanic `35.3.408.101`.
-- Against live `/dev/dri/renderD128`: `vkCreateInstance = 0`, `vkEnumeratePhysicalDevices = -3 (VK_ERROR_INITIALIZATION_FAILED), count = 0`.
+## 5. Long-Term Open-Source Path — Mesa `pvr` Volcanic (`35.3.408.101`) Scope
 
-### Remaining Open Path to 3D / Vulkan Rendering
+Checked live against `gitlab.freedesktop.org/mesa/mesa` (2026-12-14) and Debian `forky` (`mesa-vulkan-drivers 26.2.8-2`):
 
-With the kernel driver, MFG power/clock/AXI fabric, META firmware, KCCB, and GICv3 IRQs 100% live and verified with zero HWR faults, the sole remaining gap for userspace 3D/Vulkan rendering is the **userspace driver**:
-
-1. **Upstream Mesa `pvr` (open-source long-term path):** Add Volcanic `35.3.408.101` device info + DDK `1.15` `pvrsrvkm` winsys compatibility (or upgrade to DDK `25.1` if a DDK `25.1` `rgx.fw` for `35.3.408.101` becomes available to match Mesa MR `!45578`).
-2. **Stock Android DDK `1.15@6133110` userspace libs (short-term GLES/Vulkan test path):** Bridge KK11's own `vendor_a` `libGLESv2_powervr_mtk.so` / `vulkan.mt6855.so` (matching `1.15@6133110` ABI) via `libhybris`/bionic shim.
+1. **Debian `26.2.8` baseline probe (already measured):** `libvulkan_powervr_mesa.so` includes `winsys/pvrsrvkm`, but its compiled BVNC table only lists Rogue cores (`AXE-1-16M`, `BXE-2-32`, `BXE-4-32`, `BXM-4-64`, `GX6110`/`GX6250`/`GX6650`), returning `vkEnumeratePhysicalDevices = -3 (VK_ERROR_INITIALIZATION_FAILED), count = 0`.
+2. **Upstream Mesa device-info status — ALREADY MERGED (`MR !46720`, 2026-12-01):** Imagination merged [`src/imagination/common/device_info/bxm-8-256.h`](https://gitlab.freedesktop.org/mesa/mesa/-/raw/main/src/imagination/common/device_info/bxm-8-256.h) into Mesa `main` (`.device_id = 0x35010101`, `.public_name = "BXM-8-256"`, `.arch = PVR_DEVICE_ARCH_VOLCANIC`, BVNC `35.V.408.101`). No upstream device-info patch is needed; it will land in Mesa `26.3+` (or via a source build of Mesa `main`), though Vulkan conformance for Volcanic is still `N/A` (gated behind `PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1`) and Mesa `pvr` is **Vulkan-only** (GLES/EGL requires Zink on top of Vulkan).
+3. **What Mesa `MR !45578` (`bxm-ddk25-offline`, `closed` unmerged) required — and its hard blocker on KK11:**
+   - `MR !45578` patched `winsys/pvrsrvkm` for **DDK `25.1` (`m25.1RTM6715691`)** PMR bridge ABI (`PVR_SRV_BRIDGE_MM_PMRUNREFPMR_V25` Func 7; `PHYSMEMNEWRAMBACKEDPMR` Func 8 with 56-byte in / 20-byte out structs).
+   - **First blocker on KK11:** KingKong 11's own stock `vendor_a` ships **DDK `1.15@6133110` (`m1.15RTM26133109`)** `rgx.fw`, **not** DDK `25.1`. A DDK `25.1` `rgx.fw` for `35.3.408.101` does not exist on KK11's partitions (and cannot be borrowed from another phone such as `beryl` under repo provenance rules).
+4. **Concrete long-term plan (two tracks):**
+   - **Track L1 (near-term open-source experiment, zero firmware blocker):** Build Mesa `main` (containing `MR !46720`'s `bxm-8-256.h`) with `-Dvulkan-drivers=imagination` and run with `PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1` directly against our live **DDK `1.15@6133110`** `pvrsrvkm_mt6855.ko` `/dev/dri/renderD128` via Mesa's existing DDK `1.15` `winsys/pvrsrvkm`. **First blocker to measure:** Volcanic CSB/USC shader compiler completeness in Mesa `main` and any Volcanic bridge deltas in `winsys/pvrsrvkm` for `1.15@6133110`.
+   - **Track L2 (pure mainline `drivers/gpu/drm/imagination` + Mesa `winsys/powervr`):** Blocked externally on (a) Imagination publishing OSDDK v3 firmware `powervr/rogue_35.3.408.101_v1.fw` (owner GitLab issue on `imagination/linux-firmware`) and (b) upstream Linux kernel Volcanic support in `drivers/gpu/drm/imagination`.
+   - **Short-term Wayland WSI next step (on live DDK `1.15` stack):** Add a Wayland `wl_egl_window` / `ANativeWindow` + DMA-BUF (`zwp_linux_dmabuf_v1`) adapter on top of `tools/mt6855-pvr-shim/` so `glmark2-es2-wayland` and Wayland apps can present GPU-rendered frames directly to `keel`/`deck`.
 
 ---
 
-## 5. Route C1 & Regression Verification Summary
+## 6. Route C1 & Regression Verification Summary
 
 Full register-level power/clock/AXI sequence and live readbacks are documented in [GPU_MT6855_POWER.md](GPU_MT6855_POWER.md):
 
