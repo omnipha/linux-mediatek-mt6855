@@ -254,19 +254,44 @@ Verified directly from userspace (`python3` `ioctl` client on `/dev/dri/renderD1
 
 ---
 
-## 5. Long-Term Open-Source Path — Mesa `pvr` Volcanic (`35.3.408.101`) Scope
+## 5. Long-Term Open-Source Path — Mesa `pvr` Volcanic (`35.3.408.101`) Scope & Track L1 Live Probe
 
-Checked live against `gitlab.freedesktop.org/mesa/mesa` (2026-12-14) and Debian `forky` (`mesa-vulkan-drivers 26.2.8-2`):
+Checked live against `gitlab.freedesktop.org/mesa/mesa` `main` (commit `dbfb907`, `27.0.0-devel`, built natively on KK11 on 2026-12-14) and Debian `forky` (`mesa-vulkan-drivers 26.2.8-2`):
 
 1. **Debian `26.2.8` baseline probe (already measured):** `libvulkan_powervr_mesa.so` includes `winsys/pvrsrvkm`, but its compiled BVNC table only lists Rogue cores (`AXE-1-16M`, `BXE-2-32`, `BXE-4-32`, `BXM-4-64`, `GX6110`/`GX6250`/`GX6650`), returning `vkEnumeratePhysicalDevices = -3 (VK_ERROR_INITIALIZATION_FAILED), count = 0`.
-2. **Upstream Mesa device-info status — ALREADY MERGED (`MR !46720`, 2026-12-01):** Imagination merged [`src/imagination/common/device_info/bxm-8-256.h`](https://gitlab.freedesktop.org/mesa/mesa/-/raw/main/src/imagination/common/device_info/bxm-8-256.h) into Mesa `main` (`.device_id = 0x35010101`, `.public_name = "BXM-8-256"`, `.arch = PVR_DEVICE_ARCH_VOLCANIC`, BVNC `35.V.408.101`). No upstream device-info patch is needed; it will land in Mesa `26.3+` (or via a source build of Mesa `main`), though Vulkan conformance for Volcanic is still `N/A` (gated behind `PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1`) and Mesa `pvr` is **Vulkan-only** (GLES/EGL requires Zink on top of Vulkan).
-3. **What Mesa `MR !45578` (`bxm-ddk25-offline`, `closed` unmerged) required — and its hard blocker on KK11:**
+2. **Upstream Mesa device-info status — MERGED (`MR !46720`, 2026-12-01):** Imagination merged [`src/imagination/common/device_info/bxm-8-256.h`](https://gitlab.freedesktop.org/mesa/mesa/-/raw/main/src/imagination/common/device_info/bxm-8-256.h) into Mesa `main` (`.device_id = 0x35010101`, `.public_name = "BXM-8-256"`, `.arch = PVR_DEVICE_ARCH_VOLCANIC`, BVNC `35.3.408.101`, wired in `pvr_device_info.c:97`).
+3. **Track L1 — Live Mesa `main` (`dbfb907`, `27.0.0-devel`) Build & Probe Against Live `pvrsrvkm_mt6855.ko` (2026-12-14):**
+   - **Reproducible native arm64 build recipe (on KK11 Debian `forky`, `5m06s`, `690/690` targets, produces `libvulkan_powervr_mesa.so` `59 MiB`):**
+     ```sh
+     apt-get install -y meson ninja-build pkg-config bison flex g++ cmake \
+       python3-mako python3-yaml python3-packaging libdrm-dev libudev-dev \
+       libexpat1-dev zlib1g-dev libzstd-dev libelf-dev libvulkan-dev \
+       glslang-tools spirv-tools spirv-tools-dev spirv-tools-headers \
+       spirv-headers libwayland-dev wayland-protocols libwayland-egl-backend-dev \
+       llvm-22-dev libclang-22-dev libclc-22-dev libllvmspirvlib-22-dev clang-22
+     git clone --depth 1 https://gitlab.freedesktop.org/mesa/mesa.git /root/mesa-pvr-l1/mesa
+     PATH="/usr/lib/llvm-22/bin:$PATH" meson setup /root/mesa-pvr-l1/build /root/mesa-pvr-l1/mesa \
+       -Dbuildtype=debugoptimized -Dvulkan-drivers=imagination -Dimagination-srv=true \
+       -Dgallium-drivers= -Dplatforms=wayland -Dglx=disabled -Degl=disabled \
+       -Dgles1=disabled -Dgles2=disabled -Dllvm=enabled -Dintel-rt=disabled \
+       -Dmesa-clc=enabled -Dprecomp-compiler=enabled
+     ninja -C /root/mesa-pvr-l1/build -j6
+     ```
+   - **Live probe results (`VK_ICD_FILENAMES=.../powervr_mesa_devenv_icd.aarch64.json PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1`):**
+     - **Device enumeration:** ❌ `vkCreateInstance = 0`, `vkEnumeratePhysicalDevices = -3 (VK_ERROR_INITIALIZATION_FAILED), cnt = 0` (`vulkaninfo --summary` reports `Failed to detect any valid GPUs in the current config`). Shader compilation was not reached.
+     - **Measured 4-layer blocker chain (verified live + source audit of `dbfb907`):**
+       1. **First concrete blocker (unmodified Mesa `main`):** `src/imagination/vulkan/winsys/pvrsrvkm/pvr_srv.c:695` (`pvr_is_driver_compatible()`) hard-requires downstream DDK **`1.17@6256262`** (`PVR_SRV_VERSION_MAJ=1, PVR_SRV_VERSION_MIN=17`). Live trace on `/dev/dri/renderD128`: `drm version=pvr 1.15 (Mesa expects 1.17.6256262)` → returns `VK_ERROR_INCOMPATIBLE_DRIVER`.
+       2. **Second concrete blocker (patching ONLY `pvr_srv_bridge.h` to `1.15@6133110`):** `src/imagination/vulkan/winsys/pvrsrvkm/pvr_srv_bridge.c:79` (`pvr_srv_init_module()`) issues `DRM_IOCTL_SRVKM_INIT` (a DDK `1.17` render-node ioctl absent in DDK `1.15@6133110` `pvrsrvkm_mt6855.ko`), failing immediately with `pvr_srv_init_module -> -3 (VK_ERROR_INITIALIZATION_FAILED)`.
+       3. **Third hard blocker (architecture gate):** Even past any DDK `1.15` bridge port, `pvr_srv.c:749` only defines `SRV_WINSYS(rogue)` and explicitly rejects `PVR_DEVICE_ARCH_VOLCANIC` with `VK_ERROR_INCOMPATIBLE_DRIVER: "Unsupported architecture: Volcanic"`. `src/imagination/vulkan/meson.build:147` compiles only `foreach arch : ['rogue']` (`libpowervr_rogue.a`, no `volcanic/` backend, and `pvr_arch_queue.c:175` stubs non-Rogue queues with `pvr_finishme`).
+       4. **Fourth hard blocker (compiler & CSB packet completeness):** `src/imagination/pco/` (Mesa PowerVR shader compiler) has **zero** Volcanic ISA support (`Rogue` only); `src/imagination/csbgen/volcanic/` has only 6 partial XMLs (`cdm`, `ipf`, `lls`, `pbestate`, `pds`, `texstate`) and is **missing `cr.xml`, `kmd_stream.xml`, `ppp.xml`, and `vdm.xml`** required for graphics rendering; `pvr_hw_utils.h:50` asserts `arch <= PVR_DEVICE_ARCH_ROGUE`.
+   - **Track L1 verdict:** 🔴 **Cannot reach a triangle on our live DDK `1.15` KM (or any KM) with current Mesa `main` (`dbfb907`).** `MR !46720` landed device-info identification for `BXM-8-256` (`35.3.408.101`), but upstream Mesa `pvr` still lacks a Volcanic `pco` compiler backend, complete Volcanic CSB definitions (`vdm`/`ppp`/`cr`/`kmd_stream`), Volcanic Vulkan arch library, and DDK `1.15` `pvrsrvkm` bridge support. Post-probe health verified unchanged (`deck.service` `active`, `NRestarts=0`, `/proc/pvr/status` `OK`, `HWR=0`).
+4. **What Mesa `MR !45578` (`bxm-ddk25-offline`, `closed` unmerged) required — and its hard blocker on KK11:**
    - `MR !45578` patched `winsys/pvrsrvkm` for **DDK `25.1` (`m25.1RTM6715691`)** PMR bridge ABI (`PVR_SRV_BRIDGE_MM_PMRUNREFPMR_V25` Func 7; `PHYSMEMNEWRAMBACKEDPMR` Func 8 with 56-byte in / 20-byte out structs).
-   - **First blocker on KK11:** KingKong 11's own stock `vendor_a` ships **DDK `1.15@6133110` (`m1.15RTM26133109`)** `rgx.fw`, **not** DDK `25.1`. A DDK `25.1` `rgx.fw` for `35.3.408.101` does not exist on KK11's partitions (and cannot be borrowed from another phone such as `beryl` under repo provenance rules).
-4. **Concrete long-term plan (two tracks):**
-   - **Track L1 (near-term open-source experiment, zero firmware blocker):** Build Mesa `main` (containing `MR !46720`'s `bxm-8-256.h`) with `-Dvulkan-drivers=imagination` and run with `PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1` directly against our live **DDK `1.15@6133110`** `pvrsrvkm_mt6855.ko` `/dev/dri/renderD128` via Mesa's existing DDK `1.15` `winsys/pvrsrvkm`. **First blocker to measure:** Volcanic CSB/USC shader compiler completeness in Mesa `main` and any Volcanic bridge deltas in `winsys/pvrsrvkm` for `1.15@6133110`.
-   - **Track L2 (pure mainline `drivers/gpu/drm/imagination` + Mesa `winsys/powervr`):** Blocked externally on (a) Imagination publishing OSDDK v3 firmware `powervr/rogue_35.3.408.101_v1.fw` (owner GitLab issue on `imagination/linux-firmware`) and (b) upstream Linux kernel Volcanic support in `drivers/gpu/drm/imagination`.
-   - **Wayland WSI (on live DDK `1.15` stack):** ✅ **Live on panel** via `tools/mt6855-pvr-shim/` `EGL_KHR_platform_wayland` + `wl_shm` (`glmark2-es2-wayland` @ `1080×2306`, see §4.4). Zero-copy `zwp_linux_dmabuf_v1` awaits moving `keel` off `WLR_RENDERER=pixman`.
+   - **Hard blocker on KK11:** KingKong 11's own stock `vendor_a` ships **DDK `1.15@6133110` (`m1.15RTM26133109`)** `rgx.fw`, **not** DDK `25.1`. A DDK `25.1` `rgx.fw` for `35.3.408.101` does not exist on KK11's partitions (and cannot be borrowed from another phone such as `beryl` under repo provenance rules).
+5. **Summary of tracks going forward:**
+   - **Live usable GPU stack (DDK `1.15` + `tools/mt6855-pvr-shim/`):** ✅ **Live on panel** via `EGL_KHR_platform_wayland` + `wl_shm` (`glmark2-es2-wayland` @ `1080×2306`, see §4.4) + Vulkan `1.1.170`. Zero-copy `zwp_linux_dmabuf_v1` awaits moving `keel` off `WLR_RENDERER=pixman`.
+   - **Track L1 (Mesa `main` `pvr` + live DDK `1.15` KM):** 🔴 **Measured & blocked upstream** (DDK `1.17` vs `1.15` bridge mismatch + no Volcanic compiler/CSB/Vulkan backend in Mesa `main` `dbfb907`).
+   - **Track L2 (pure mainline `drivers/gpu/drm/imagination` + Mesa `winsys/powervr`):** 🔴 **Blocked externally** on (a) Imagination publishing OSDDK v3 firmware `powervr/rogue_35.3.408.101_v1.fw` (owner GitLab issue on `imagination/linux-firmware`), (b) upstream Linux kernel Volcanic support in `drivers/gpu/drm/imagination`, and (c) upstream Mesa Volcanic `pco`/CSB/Vulkan backend completion.
 
 ---
 
