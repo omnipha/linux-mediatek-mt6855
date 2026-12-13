@@ -120,6 +120,46 @@ explicitly ignores).
     rootfs grower with primary/backup GPT backup, disjoint SHA-256 verified
     relocation, `e2fsck`, and `resize2fs`).
 
+### Unlock & Lockscreen (2026-12-13, no lock, no PIN)
+
+- Owner policy: no lock, no PIN for development. Achieved by two dconf keys
+  (no `deck -U` needed, `GDMSESSION=phosh` in `deck.service` makes
+  `phosh_shell_started_by_display_manager()` return true at startup, skipping
+  `phosh_shell_lock()`):
+  - `/mobi/phosh/shell/lockscreen/require-unlock` = `false`
+  - `/mobi/phosh/shell/lock-screen` = `false`
+- Persisted via `/etc/systemd/system/deck.service.d/20-unlocked.conf`
+  (`Environment=GDMSESSION=phosh`) + `~/.local/share/applications/
+  mobi.phosh.Shell.desktop` (`Exec=/usr/libexec/deck -U`) so both the service
+  start path and the gnome-session `mobi.phosh.Shell.desktop` path launch
+  unlocked.
+- Note: `phosh-pin-tool` requires `org.freedesktop.home1` (systemd-homed,
+  not installed); direct `dconf write` under
+  `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus` is the working
+  route.
+- Verified: screenshot `images/screen-unlocked-session-2026-12-13.png`
+  (grim `WAYLAND_DISPLAY=wayland-0` as `user`) shows the app-grid home, no
+  lockscreen, no PIN pad. Preceded by `images/screen-lockscreen-time-correct-
+  2026-12-13.png` (slide-up lockscreen only, no PIN, correct clock).
+
+### Time Sync (no RTC: NTP from build host)
+
+- MT6855 exposes no `/dev/rtc` and stock has no `hwclock`; boot time defaults
+  to kernel build time (38 days off). Fixed by:
+  - On device: `/usr/local/sbin/kingkong11-time-sync` (SNTP client, Python) +
+    `kingkong11-time-sync.service` (oneshot, enabled, starts after network):
+    servers `172.16.42.18:12323`, `192.168.178.173:12323`, fallback
+    `pool.ntp.org:123`; cache `/var/lib/kingkong11/last-epoch` for
+    no-network boots.
+  - On build host: `~/bin/kingkong11-ntp-server.py` as user systemd unit
+    `kingkong11-ntp-server.service`, listens on `0.0.0.0:12323` (UDP 123
+    needs root).
+  - Timezone set to `Europe/Berlin` via `timedatectl` (device runs systemd,
+    host `CET +0100` matches).
+- Verified: `date` after sync = `Sun Dec 13 19:22:36 CET 2026`, wall clock
+  on panel matches (`images/screen-lockscreen-time-correct-2026-12-13.png`),
+  `apt` TLS works again (was failing on 38-day-old clock).
+
 ## On-Device OTA Kernel Updates (`kingkong-11-kernel-update`)
 
 Once running from `PARTLABEL=linux`, kernel updates can be applied directly

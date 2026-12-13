@@ -15,6 +15,8 @@
 
 Measured on one unit, kernel `7.3.8-gf7a03601f820` and earlier. Results do not transfer to other units or models.
 
+**Breakthrough (2026-12-13, ~19:00):** owner confirmed the native Debian session works end-to-end on the panel — crisp lockscreen, touch unlock, correct clock. Screenshots: `images/screen-lockscreen-time-correct-2026-12-13.png`, `images/screen-unlocked-session-2026-12-13.png` (grim, unlocked app grid). Lock/PIN disabled by owner request (dconf `require-unlock`/`lock-screen` = false, see ROOTFS.md).
+
 ## 🧱 Core
 
 | | Area | State | Open |
