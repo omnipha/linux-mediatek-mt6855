@@ -15,7 +15,7 @@
 
 Measured on one unit, kernel `7.3.8-gb43e534ab6aa` and earlier. Results do not transfer to other units or models.
 
-state: 2026-12-14 Debian `deck` session live on clean 1080×2400 panel (`NRestarts=0`, Wi-Fi, touch, backlight/DPMS); #17 GPU 3D + Vulkan LIVE ON SILICON (`7.3.8-gb43e534ab6aa`: `mt6855-mfg-pwr` + `pvrsrvkm_mt6855.ko` + META FW `1.15@6133110` + `tools/mt6855-pvr-shim`: `eglinfo` OpenGL ES 3.2, `vulkaninfo` Vulkan 1.1.170, 800×800 shader triangle @ `2143.1 FPS`, `HWR=0`); open: Wayland WSI / open-source Mesa `pvr` Volcanic path.
+state: 2026-12-14 Debian `deck` session live on clean 1080×2400 panel (`NRestarts=0`, Wi-Fi, touch, backlight/DPMS); #17 GPU 3D + Wayland WSI + Vulkan LIVE ON SILICON (`7.3.8-gb43e534ab6aa`, cold-boot persistent: `mt6855-mfg-pwr` + `pvrsrvkm_mt6855.ko` + META FW `1.15@6133110` + `tools/mt6855-pvr-shim`: `glmark2-es2-wayland` live on `keel` panel @ `1080×2306` 30 FPS `phong`/`bump`/`ideas`, 14–16 FPS `terrain` vs 1 FPS `llvmpipe`, `vulkaninfo` Vulkan 1.1.170, `HWR=0`); open: zero-copy `zwp_linux_dmabuf_v1` (`keel` pixman) & open-source Mesa `pvr` Volcanic path.
 
 **Breakthrough (2026-12-13, ~19:00):** owner confirmed the native Debian session works end-to-end on the panel — crisp lockscreen, touch unlock, correct clock. Screenshots: `images/screen-lockscreen-time-correct-2026-12-13.png`, `images/screen-unlocked-session-2026-12-13.png` (grim, unlocked app grid). Lock/PIN disabled by owner request (dconf `require-unlock`/`lock-screen` = false, see ROOTFS.md).
 
@@ -34,7 +34,7 @@ state: 2026-12-14 Debian `deck` session live on clean 1080×2400 panel (`NRestar
 | | Area | State | Open |
 |---|---|---|---|
 | ✅ | Display | Native DRM/KMS/DSI/DSC 1080×2400 @ 60 Hz, PWM backlight (`0..1023`), DPMS ([dim](images/panel-backlight-dim-64-2026-12-13.jpg), [max](images/panel-backlight-max-1023-2026-12-13.jpg), [DPMS](images/panel-dpms-resume-2026-12-13.jpg)) | |
-| 🟡 | GPU | IMG BXM-8-256 (`35.3.408.101`); KM `pvrsrvkm_mt6855` + META FW `1.15@6133110` + Bionic shim LIVE: `eglinfo` GLES 3.2, `vulkaninfo` Vulkan 1.1.170, 800×800 triangle @ `2143 FPS` (`HWR=0`, `480 MHz`, [proof](images/gpu-bxm8-256-gles32-triangle-2026-12-14.png), [details](GPU-STATUS.md), [power](GPU_MT6855_POWER.md)) | Wayland WSI / open-source Mesa `pvr` Volcanic (#17) |
+| 🟡 | GPU | IMG BXM-8-256 (`35.3.408.101`); KM `pvrsrvkm_mt6855` + META FW `1.15@6133110` + Wayland WSI LIVE (cold-boot): `glmark2-es2-wayland` on `keel` panel @ `1080×2306` (`30 FPS` phong/bump/ideas, `14–16 FPS` terrain vs `1 FPS` llvmpipe, `p50=33.5 ms`, `HWR=0`, [`phong`](images/gpu-glmark2-keel-phong-2026-12-14.png), [`build`](images/gpu-glmark2-keel-build-2026-12-14.png), [`terrain`](images/gpu-glmark2-keel-terrain-2026-12-14.jpg), [details](GPU-STATUS.md), [power](GPU_MT6855_POWER.md)) | Zero-copy `zwp_linux_dmabuf_v1` (`keel` pixman); Mesa `pvr` Volcanic (#17) |
 | ✅ | Touch | ICNL9922C (`event0`, 1080×2400, 10 slots), drives deck/rudder | Corner coords, 2-finger MT |
 
 ## 📡 Connectivity

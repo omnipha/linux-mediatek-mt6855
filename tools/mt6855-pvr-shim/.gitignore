@@ -4,5 +4,6 @@ gen_libz*
 gen_libdl*
 gen_liblog*
 gen_libnativewindow*
+gen_gles2*
 gen_empty.c
 out/

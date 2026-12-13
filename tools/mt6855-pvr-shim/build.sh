@@ -149,14 +149,34 @@ cat > "$OUT/pvr_ddk115_icd.json" << EOF
 }
 EOF
 
-# 9. Build glibc-side libEGL.so.1 bridge (for Debian eglinfo)
+# 9. Build glibc-side libEGL.so.1 (with Wayland WSI) & libGLESv2.so.2 bridges
 mkdir -p "$OUT/glibc-gl"
 $CC $CFLAGS -shared \
     -Wl,-soname,libEGL.so.1 \
     "$DIR/pvr_egl_bridge.c" \
-    -o "$OUT/glibc-gl/libEGL.so.1" -ldl
+    -o "$OUT/glibc-gl/libEGL.so.1" -ldl -lpthread
+ln -sf libEGL.so.1 "$OUT/glibc-gl/libEGL.so"
 
-# 10. Build test harness (EGL/GLES2 triangle + Vulkan physical device probe)
+$CC $CFLAGS -shared \
+    -Wl,-soname,libGLESv2.so.2 \
+    "$DIR/pvr_gles2_bridge.c" "$DIR/gen_gles2_tramp.S" \
+    -o "$OUT/glibc-gl/libGLESv2.so.2" -ldl
+ln -sf libGLESv2.so.2 "$OUT/glibc-gl/libGLESv2.so"
+
+# 10. Helper launcher for Wayland EGL/GLES2 & Vulkan apps on PowerVR DDK 1.15
+cat > "$OUT/pvr-wayland-run" << 'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="${PVR_DDK_ROOT:-/opt/pvr-ddk-1.15}"
+SHIM="$ROOT/shim"
+export PVR_DDK_ROOT="$ROOT"
+export LD_LIBRARY_PATH="$SHIM/glibc-gl:$SHIM:$ROOT/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export VK_ICD_FILENAMES="$SHIM/pvr_ddk115_icd.json"
+exec "$@"
+EOF
+chmod +x "$OUT/pvr-wayland-run"
+
+# 11. Build test harness (EGL/GLES2 triangle + Vulkan physical device probe)
 $CC -O2 -Wall -Wextra "$DIR/pvr_3d_test.c" -o "$OUT/pvr_3d_test" -ldl -lm
 
 echo "Built MT6855 PowerVR bionic shim in $OUT:"
