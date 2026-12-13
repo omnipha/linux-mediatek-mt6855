@@ -186,6 +186,15 @@
 		compatible = "simple-bus";
 		ranges;
 
+		performance: performance-controller@11bc00 {
+			compatible = "mediatek,mt6855-cpufreq-hw", "mediatek,cpufreq-hw";
+			reg = <0 0x0011bc10 0 0x120>,
+			      <0 0x0011bd30 0 0x120>;
+			reg-names = "performance-domain0", "performance-domain1";
+			#performance-domain-cells = <1>;
+			status = "disabled";
+		};
+
 		gic: interrupt-controller@c000000 {
 			compatible = "arm,gic-v3";
 			#interrupt-cells = <3>;
@@ -236,6 +245,20 @@
 			compatible = "mediatek,mt6855-apmixedsys", "syscon";
 			reg = <0 0x1000c000 0 0x1000>;
 			#clock-cells = <1>;
+		};
+
+		lvts: thermal-sensor@10315000 {
+			compatible = "mediatek,mt6855-lvts";
+			reg = <0 0x10315000 0 0x1000>,
+			      <0 0x10316000 0 0x1000>;
+			interrupts = <GIC_SPI 218 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 219 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clk26m>;
+			clock-names = "lvts_clk";
+			nvmem-cells = <&lvts_calib_data1>, <&lvts_calib_data2>;
+			nvmem-cell-names = "lvts-calib-data-1", "lvts-calib-data-2";
+			#thermal-sensor-cells = <1>;
+			status = "disabled";
 		};
 
 		uart0: serial@11001000 {
@@ -313,6 +336,14 @@
 			reg = <0 0x11c10000 0 0x10000>;
 			#address-cells = <1>;
 			#size-cells = <1>;
+
+			lvts_calib_data1: calib@1d0 {
+				reg = <0x1d0 0x10>;
+			};
+
+			lvts_calib_data2: calib@2f8 {
+				reg = <0x2f8 0x50>;
+			};
 		};
 
 		i2c6: i2c@11db1000 {
@@ -362,6 +393,41 @@
 			interrupts = <GIC_SPI 239 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
+		dispsys_config: syscon@14000000 {
+			compatible = "mediatek,mt6855-mmsys", "syscon";
+			reg = <0 0x14000000 0 0x1000>;
+			#clock-cells = <1>;
+			status = "disabled";
+		};
+
+		disp_mutex0: mutex@14001000 {
+			compatible = "mediatek,mt6855-disp-mutex";
+			reg = <0 0x14001000 0 0x1000>;
+			interrupts = <GIC_SPI 302 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
+		};
+
+		disp_ovl0: ovl@14002000 {
+			compatible = "mediatek,mt6855-disp-ovl";
+			reg = <0 0x14002000 0 0x1000>;
+			interrupts = <GIC_SPI 304 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
+		};
+
+		disp_rdma0: rdma@14006000 {
+			compatible = "mediatek,mt6855-disp-rdma";
+			reg = <0 0x14006000 0 0x1000>;
+			interrupts = <GIC_SPI 308 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
+		};
+
+		disp_dsc_wrap0: dsc@14015000 {
+			compatible = "mediatek,mt6855-disp-dsc";
+			reg = <0 0x14015000 0 0x1000>;
+			interrupts = <GIC_SPI 323 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
+		};
+
 		dsi0: dsi@14017000 {
 			compatible = "mediatek,mt6855-dsi";
 			reg = <0 0x14017000 0 0x1000>;
@@ -373,10 +439,48 @@
 			status = "disabled";
 		};
 
+		disp_wdma0: wdma@14018000 {
+			compatible = "mediatek,mt6855-disp-wdma";
+			reg = <0 0x14018000 0 0x1000>;
+			interrupts = <GIC_SPI 326 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
+		};
+
+		/*
+		 * Only MM_INFRA(13), DISP(12), MFG1(16), and MFG2(17) are exposed;
+		 * MD(0), CONN(1), and UFS0(2) stay untouched (beryl scpsys fragment).
+		 */
 		scpsys: power-controller@1c001000 {
 			compatible = "mediatek,mt6855-scpsys", "syscon";
 			reg = <0 0x1c001000 0 0x1000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
 			#power-domain-cells = <1>;
+
+			power-domain@d {
+				reg = <13>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				#power-domain-cells = <1>;
+				mediatek,infracfg = <&infracfg_ao>;
+
+				power-domain@c {
+					reg = <12>;
+					#power-domain-cells = <0>;
+					mediatek,infracfg = <&infracfg_ao>;
+				};
+			};
+
+			power-domain@10 {
+				reg = <16>;
+				#power-domain-cells = <0>;
+				mediatek,infracfg = <&infracfg_ao>;
+			};
+
+			power-domain@11 {
+				reg = <17>;
+				#power-domain-cells = <0>;
+			};
 		};
 
 		watchdog: watchdog@1c007000 {
