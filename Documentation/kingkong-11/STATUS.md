@@ -6,6 +6,24 @@ Rule: only measured results land here, with model, kernel version, commit and da
 
 ## Measured
 
+- **2026-12-13 `17:52`–`18:07`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g6fe0154f3170` (`6fe0154f3`) — Persistent Debian rootfs (`sdc66` / `PARTLABEL=linux`) grown from `16 GiB` to `208 GiB` (`#15` CLOSED):**
+  - **Currently flashed on `boot_a`:** unchanged commit `6fe0154f3` (`7.3.8-g6fe0154f3170`, `boot_a` SHA-256 `6644dd229600076c0f5be542449389c80cf564a918a348d98d9a842b5a07221e`, 64 MiB AVB 1.0 hash footer, `--root PARTLABEL=linux`, stock `vendor_boot_a` + `dtbo_a` untouched).
+  - **Geometry & helper (`Documentation/kingkong-11/kingkong-11-rootfs-grow`):**
+    - Verified zero unallocated LBAs exist on `/dev/sdc` (`62,480,384 × 4 KiB = 238.344 GiB`): `sdc65` (`flashinfo`, 16 MiB, `LBA 62476280..62480375`) sits directly after `sdc66` (`linux`).
+    - Created fresh pre-grow primary + backup GPT backup on build host with SHA-256 sums (`sdc-gpt-primary.bin` `1bfb1671a4d0...`, `sdc-gpt-backup.bin` `cc294779c0a9...`).
+    - Booted offline into Dropbear rescue initramfs (exact `6fe0154f3` kernel without `--root`, zero `/dev/sdc*` mounts), staged tools into RAM chroot `/tmp/grow-root`, and ran `kingkong-11-rootfs-grow --apply --backup-dir /backup`:
+      - Pre-move `e2fsck -f -p /dev/sdc66`: clean (`29879/1050576 files`, `570144/4195320 blocks`).
+      - Disjoint raw copy (`17,184,030,720 B` from `LBA 58280960` -> `LBA 7949312`): `164.6 s` (`99.6 MiB/s`), true UFS readback SHA-256 verified bit-identical in `135.1 s` (`9d89042aaa58416ce3788d3e865928586e9b6b19942dbef0c4a720bec73b7296`) before any GPT modification.
+      - Updated primary + backup GPT atomically (`ent_crc 0xe5ed8bab -> 0xeaa43dfc`, primary `hdr_crc 0xb28b8606`, backup `hdr_crc 0x7f7e49af`, `Primary == Backup entry array: True`): shrunk `sdc64` (`userdata`) tail from `208.957 GiB` (`LBA 3504128..58280959`) to `16.957 GiB` (`LBA 3504128..7949311`, non-zero, 4 MiB aligned, untouched head), grew `sdc66` (`linux`) from `16.004 GiB` (`LBA 58280960..62476279`) to `208.004 GiB` (`LBA 7949312..62476279`, 4 MiB aligned), left `sdc65` (`flashinfo`) untouched.
+      - `resize2fs /dev/sdc66` expanded ext4 from `4,195,320` to `54,526,968` (4 KiB) blocks; post-resize `e2fsck -f -p /dev/sdc66` clean (`29879/13559760 files`, `1359152/54526968 blocks`, `Filesystem state: clean`).
+      - Verified MBR (`86cd90375b9b4066`), `userdata` first 1 MiB (`8c417903cf0a0f57`), and `flashinfo` full 16 MiB (`e47890d6c0c1ec0d`) SHA-256 sums bit-identical before and after.
+  - **Cold-boot verification after restoring `boot_a` (`6644dd229600...`):**
+    - `partx -s /dev/sdc64`: `64 28033024 63594495 35561472 17G userdata`; `partx -s /dev/sdc66`: `66 63594496 499810239 436215744 208G linux`; `partx -s /dev/sdc65`: `65 499810240 499843007 32768 16M flashinfo`.
+    - `df -h /`: `/dev/sdc66 205G 1.8G 193G 1% /` (up from `16G 1.7G 14G 12% /`); `EXT4-fs (sdc66)` mounted cleanly with zero errors.
+    - `/usr/local/sbin/kingkong-11-ufs-verify`: `PID 1 = systemd`, `watchdog0 = inactive`, `entropy_avail = 256`, `drm = connected enabled 1080x2400`, `event0 = Chipone ICNL9922C Touchscreen`, `usb0 = up`, `wlan0 = up`, all 7 core services `active`, `0` failed units, persistent `journald` boot recorded, `seatd`/`keel`/`deck`/`rudder` running.
+    - `/usr/local/sbin/kingkong-11-kernel-update --boot /dev/disk/by-partlabel/boot_a --dry-run`: `DRY-RUN OK: would write ONLY /dev/sdc30 (PARTLABEL=boot_a)`.
+  - **Pending owner physical confirmation (kept OPEN, gating `#12` closure):** `#10` visual confirmation of crisp panel output on `6fe0154f3` and `#14` explicit 2-finger multitouch slot verification (`ABS_MT_SLOT` 0 & 1).
+
 - **2026-12-13 `17:21`–`17:37`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g6fe0154f3170` (`6fe0154f3`) — MT6855 DSI0 VDO/DSC + `ICNL9922C` generic-write alignment (`#10` live awaiting owner visual confirmation) + persistent Debian `PARTLABEL=linux` OTA/verify helpers (`#12` complete pending `#10`/`#14` owner checks):**
   - **Currently flashed on `boot_a`:** commit `6fe0154f3` (`7.3.8-g6fe0154f3170`, `out/dist/boot.img` SHA-256 `6644dd229600076c0f5be542449389c80cf564a918a348d98d9a842b5a07221e`, `out/dist/Image` `4d31fa4591791413f7684265a5a624dc389151018a511a279ef321777c8f369f`, `out/dist/Image.gz` `4970ffe7fedff269bc9004faeeaf3d7f8f41f5cf3254688699acdc31ff192574`, `out/dist/mt6855-cubot-kingkong-11.dtb` `6fb519e1a877743d0a126719fdde770bfc9d250cfdb55dca6f584f8baf19e7fe`, 64 MiB AVB 1.0 hash footer, `--root PARTLABEL=linux`, stock `vendor_boot_a` + `dtbo_a` untouched).
   - **Display pipeline (`#10` — byte/register audit complete, awaiting owner visual confirmation):**

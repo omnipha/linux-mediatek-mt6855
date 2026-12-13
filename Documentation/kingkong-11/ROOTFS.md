@@ -13,9 +13,9 @@ LBAs = `499,843,072` 512 B sectors) ships with 65 GPT entries:
 | Partition | GPT Name | Start (4 KiB LBA) | Size | Notes |
 |---|---|---|---|---|
 | `sdc63` | `super` | `358400` | 12 GiB | Stock Android dynamic partitions (untouched) |
-| `sdc64` | `userdata` | `3504128` | ~225 GiB -> ~209 GiB | Stock Android userdata; **never wiped**, tail shrunk by 16 GiB |
-| `sdc66` | `linux` | `58280960` | **16 GiB** | Persistent Debian arm64 `ext4` rootfs (`PARTLABEL=linux`, 4 MiB aligned) |
-| `sdc65` | `flashinfo` | `62476280` | 16 MiB | Stock MTK flashinfo tail partition (untouched) |
+| `sdc64` | `userdata` | `3504128` | ~225 GiB -> ~209 GiB -> **~17 GiB** (`16.957 GiB`) | Stock Android userdata; **never wiped**, tail shrunk 4 MiB aligned (`LBA 3504128..7949311`) |
+| `sdc66` | `linux` | `7949312` | 16 GiB -> **208 GiB** (`208.004 GiB`) | Persistent Debian arm64 `ext4` rootfs (`PARTLABEL=linux`, `LBA 7949312..62476279`, 4 MiB aligned) |
+| `sdc65` | `flashinfo` | `62476280` | 16 MiB | Stock MTK flashinfo tail partition (untouched, `LBA 62476280..62480375`) |
 
 Notes:
 - Stock GPT header sets `num_partition_entries = 65` while `first_usable_lba = 34`
@@ -26,7 +26,11 @@ Notes:
 - Raw primary GPT (LBAs `0..33`) and backup GPT (last 33 LBAs) are backed up on
   the build host with SHA-256 sums before any GPT modification.
 - `userdata` (`sdc64`) is NEVER formatted or wiped; only its GPT tail is trimmed
-  by 16 GiB (4 MiB aligned).
+  (4 MiB aligned), leaving `sdc64` non-zero and non-overlapping `sdc66`.
+- Because `sdc65` (`flashinfo`) occupies the final 16 MiB before the backup GPT
+  (`LBA 62476280..62480375`), zero unallocated LBAs exist after `sdc66`. Growing
+  `sdc66` beyond its initial 16 GiB allocation is handled offline via
+  [kingkong-11-rootfs-grow](kingkong-11-rootfs-grow) (see below).
 
 ## Boot Flow (`boot_a` + `switch_root`)
 
@@ -112,6 +116,9 @@ explicitly ignores).
     `boot_a` updater with header v4 + 64 MiB AVB 1.0 verification).
   - [kingkong-11-ufs-verify](kingkong-11-ufs-verify) (read-only session, UFS,
     watchdog, RNG, display, touch, WiFi, and `journald` verification).
+  - [kingkong-11-rootfs-grow](kingkong-11-rootfs-grow) (offline GPT + `ext4`
+    rootfs grower with primary/backup GPT backup, disjoint SHA-256 verified
+    relocation, `e2fsck`, and `resize2fs`).
 
 ## On-Device OTA Kernel Updates (`kingkong-11-kernel-update`)
 
@@ -145,6 +152,62 @@ boots, and `deck.service` state at any time with:
 ```sh
 /usr/local/sbin/kingkong-11-ufs-verify
 ```
+
+## Growing `PARTLABEL=linux` Offline (`kingkong-11-rootfs-grow`, Issue `#15`)
+
+Because `sdc65` (`flashinfo`, 16 MiB) sits directly after `sdc66` (`linux`) at
+the end of `/dev/sdc`, there is no free gap after `sdc66`.
+[kingkong-11-rootfs-grow](kingkong-11-rootfs-grow) automates growing `sdc66`
+offline from rescue initramfs:
+
+1. Inspect the exact plan read-only on the live system:
+   ```sh
+   /usr/local/sbin/kingkong-11-rootfs-grow --dry-run
+   ```
+2. Back up raw primary (`LBAs 0..33`) and backup (last `33` LBAs) GPT to the
+   build host with SHA-256 sums.
+3. Boot rescue initramfs (a `boot_a` image built without `--root` using
+   `./build-kingkong11.sh --skip-kernel --skip-dtb --no-modules --authorized-keys ~/.ssh/id_ed25519.pub`),
+   stage `python3` + `e2fsck` + `resize2fs` + `dumpe2fs` + `partx` +
+   `kingkong-11-rootfs-grow` from a read-only mount of `/dev/sdc66` into a
+   tmpfs chroot (`/tmp/grow-root`), unmount `/dev/sdc66`, and run:
+   ```sh
+   chroot /tmp/grow-root /usr/local/sbin/kingkong-11-rootfs-grow \
+     --apply --backup-dir /backup
+   ```
+   The helper refuses `--apply` if any `/dev/sdc*` partition is mounted, backs
+   up raw primary/backup GPT, runs `e2fsck -f -p`, copies the existing `ext4`
+   image to the new 4 MiB aligned start LBA (completely disjoint from the old
+   image for `>= 16 GiB` growth) with full UFS readback SHA-256 verification
+   **before** modifying the GPT, updates primary + backup GPT CRCs atomically,
+   reloads kernel partitions (`BLKRRPART`), runs `e2fsck -f -p` ->
+   `resize2fs` -> `e2fsck -f -p`, and verifies MBR, `userdata` head, and
+   `flashinfo` SHA-256 sums are bit-identical before and after.
+4. Restore the normal `--root PARTLABEL=linux` `boot_a` image, verify its
+   readback SHA-256, and reboot cleanly into Debian.
+
+### Measured Rootfs Growth (2026-12-13, Cubot KingKong 11, `7.3.8-g6fe0154f3170` / `6fe0154f3`)
+
+- **Before (`16 GiB` `sdc66`):**
+  - Primary GPT: `my_lba=1 alt_lba=62480383 ent_lba=2 num_ent=128 hdr_crc=0x9486da62 ent_crc=0xe5ed8bab`
+  - Backup GPT: `my_lba=62480383 alt_lba=1 ent_lba=62480376 num_ent=128 hdr_crc=0x597315cb ent_crc=0xe5ed8bab`
+  - `sdc64` (`userdata`): `LBA 3504128..58280959` (`54,776,832` 4 KiB LBAs = `208.957 GiB`; `partx`: `28033024..466247679`, `209G`)
+  - `sdc66` (`linux`): `LBA 58280960..62476279` (`4,195,320` 4 KiB LBAs = `16.004 GiB`; `partx`: `466247680..499810239`, `16G`)
+  - `df -h /`: `/dev/sdc66  16G  1.7G  14G  12% /`
+- **Offline relocation & resize (`kingkong-11-rootfs-grow --apply --grow-gib 192`):**
+  - Pre-move `e2fsck -f -p /dev/sdc66`: `29879/1050576 files (0.2% non-contiguous), 570144/4195320 blocks` (clean).
+  - Disjoint copy (`17,184,030,720 B`, `LBA 58280960..62476279` -> `LBA 7949312..12144631`): `164.6 s` (`99.6 MiB/s`), true UFS readback SHA-256 verified bit-identical in `135.1 s` (`9d89042aaa58416ce3788d3e865928586e9b6b19942dbef0c4a720bec73b7296`).
+  - `resize2fs /dev/sdc66`: `Resizing the filesystem on /dev/sdc66 to 54526968 (4k) blocks. The filesystem on /dev/sdc66 is now 54526968 (4k) blocks long.`
+  - Post-resize `e2fsck -f -p /dev/sdc66`: `29879/13559760 files (0.2% non-contiguous), 1359152/54526968 blocks` (`Filesystem state: clean`).
+  - Untouched sentinel SHA-256 prefixes verified bit-identical pre/post: MBR (`86cd90375b9b4066`), `userdata` first 1 MiB (`8c417903cf0a0f57`), `flashinfo` full 16 MiB (`e47890d6c0c1ec0d`).
+- **After (`208 GiB` `sdc66`, verified after cold reboot back to `boot_a` `6fe0154f3`):**
+  - Primary GPT: `my_lba=1 alt_lba=62480383 ent_lba=2 num_ent=128 hdr_crc=0xb28b8606 ent_crc=0xeaa43dfc` (`hdr_crc_ok=True`, `ent_crc_ok=True`)
+  - Backup GPT: `my_lba=62480383 alt_lba=1 ent_lba=62480376 num_ent=128 hdr_crc=0x7f7e49af ent_crc=0xeaa43dfc` (`hdr_crc_ok=True`, `ent_crc_ok=True`, `Primary == Backup entry array: True`)
+  - `partx -s /dev/sdc64`: `64 28033024 63594495 35561472 17G userdata` (`LBA 3504128..7949311`, `4,445,184` LBAs = `16.957 GiB`, non-zero, non-overlapping)
+  - `partx -s /dev/sdc65`: `65 499810240 499843007 32768 16M flashinfo` (`LBA 62476280..62480375`, untouched)
+  - `partx -s /dev/sdc66`: `66 63594496 499810239 436215744 208G linux` (`LBA 7949312..62476279`, `54,526,968` LBAs = `208.004 GiB`, 4 MiB aligned)
+  - `df -h /`: `/dev/sdc66  205G  1.8G  193G  1% /` (`219,660,144,640 B` total usable, `1,886,679,040 B` used, `206,589,566,976 B` available)
+  - Post-reboot `kingkong-11-ufs-verify`: `PID 1 = systemd`, `EXT4-fs (sdc66)` mounted cleanly with zero errors, `watchdog0 = inactive`, all 7 services `active`, `0` failed units, persistent `journald` boot recorded, `kingkong-11-kernel-update --boot /dev/disk/by-partlabel/boot_a --dry-run` passed (`DRY-RUN OK: would write ONLY /dev/sdc30`).
 
 ## Measured Bring-Up Status (2026-12-13, Cubot KingKong 11)
 

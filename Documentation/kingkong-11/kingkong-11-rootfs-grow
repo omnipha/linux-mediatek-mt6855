@@ -1,0 +1,687 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""Deterministic offline GPT + ext4 rootfs grower for Cubot KingKong 11 (MT6855).
+
+Grows PARTLABEL=linux (/dev/sdc66) beyond its initial 16 GiB allocation without
+wiping userdata (/dev/sdc64) or touching flashinfo (/dev/sdc65) or any other
+stock partition.
+
+On KingKong 11 UFS LUN2 (/dev/sdc, 4096-byte LBAs), PARTLABEL=linux sits
+between userdata (sdc64) and flashinfo (sdc65, 16 MiB at the tail of the disk),
+so there is no unallocated space after sdc66. Growing sdc66 therefore:
+  1. Backs up primary and backup GPT (plus SHA-256 sums) before any write.
+  2. Verifies source ext4 cleanliness (e2fsck -f -p).
+  3. Relocates the existing ext4 image earlier into the freed tail of userdata
+     (4 MiB aligned) and verifies bit-for-bit SHA-256 readback BEFORE modifying
+     the GPT (for >= 16 GiB growth, source and destination are completely
+     disjoint so the original rootfs remains intact until the GPT update).
+  4. Atomically updates primary + backup GPT (shrinking only userdata's end LBA
+     while keeping userdata non-zero and non-overlapping, and moving linux's
+     start LBA earlier while keeping its end LBA, PARTLABEL, and PARTUUID).
+  5. Reloads kernel partitions (BLKRRPART), checks relocated ext4 (e2fsck),
+     grows ext4 (resize2fs), re-checks (e2fsck), and verifies MBR, userdata
+     head, and flashinfo SHA-256 sums are bit-identical before and after.
+
+Default mode is --dry-run (read-only). Pass --apply --backup-dir DIR from an
+offline environment (rescue initramfs with all /dev/sdc partitions unmounted).
+"""
+
+import argparse
+import fcntl
+import hashlib
+import os
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import time
+import zlib
+
+GPT_SIG = b"EFI PART"
+GPT_HDR_FMT = "<8sIIIIQQQQ16sQIII"
+GPT_HDR_MIN_SIZE = 92
+GPT_ENT_FMT = "<16s16sQQQ"
+BLKRRPART = 0x125F
+ALIGN_BYTES = 4 * 1024 * 1024
+COPY_CHUNK = 4 * 1024 * 1024
+GIB = 1024 * 1024 * 1024
+
+
+def read_int(path: str) -> int:
+    with open(path, "r", encoding="utf-8") as f:
+        return int(f.read().strip())
+
+
+def crc32_u32(data: bytes) -> int:
+    return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_range(fd: int, offset: int, length: int) -> str:
+    h = hashlib.sha256()
+    rem = length
+    pos = offset
+    while rem > 0:
+        n = min(COPY_CHUNK, rem)
+        buf = os.pread(fd, n, pos)
+        if len(buf) != n:
+            raise RuntimeError(f"short pread at {pos}: got {len(buf)}, expected {n}")
+        h.update(buf)
+        pos += n
+        rem -= n
+    return h.hexdigest()
+
+
+def parse_gpt_header(raw: bytes, lbs: int) -> dict:
+    if len(raw) < GPT_HDR_MIN_SIZE:
+        raise ValueError("GPT header truncated")
+    fields = struct.unpack_from(GPT_HDR_FMT, raw, 0)
+    (
+        sig,
+        rev,
+        hsize,
+        hcrc,
+        res,
+        my_lba,
+        alt_lba,
+        first_u,
+        last_u,
+        disk_guid,
+        ent_lba,
+        num_ent,
+        ent_sz,
+        ent_crc,
+    ) = fields
+    if sig != GPT_SIG:
+        raise ValueError(f"bad GPT signature: {sig!r}")
+    if hsize < GPT_HDR_MIN_SIZE or hsize > lbs:
+        raise ValueError(f"invalid GPT header size: {hsize}")
+    if res != 0:
+        raise ValueError(f"non-zero GPT reserved field: {res:#x}")
+    check = bytearray(raw[:hsize])
+    check[16:20] = b"\x00\x00\x00\x00"
+    calc_hcrc = crc32_u32(bytes(check))
+    if calc_hcrc != hcrc:
+        raise ValueError(f"GPT header CRC mismatch: stored {hcrc:#x} != computed {calc_hcrc:#x}")
+    return {
+        "raw": raw,
+        "rev": rev,
+        "hsize": hsize,
+        "hcrc": hcrc,
+        "my_lba": my_lba,
+        "alt_lba": alt_lba,
+        "first_u": first_u,
+        "last_u": last_u,
+        "disk_guid": disk_guid,
+        "ent_lba": ent_lba,
+        "num_ent": num_ent,
+        "ent_sz": ent_sz,
+        "ent_crc": ent_crc,
+    }
+
+
+def build_gpt_header(hdr: dict, ent_crc: int, lbs: int) -> bytes:
+    buf = bytearray(hdr["raw"])
+    struct.pack_into(
+        GPT_HDR_FMT,
+        buf,
+        0,
+        GPT_SIG,
+        hdr["rev"],
+        hdr["hsize"],
+        0,
+        0,
+        hdr["my_lba"],
+        hdr["alt_lba"],
+        hdr["first_u"],
+        hdr["last_u"],
+        hdr["disk_guid"],
+        hdr["ent_lba"],
+        hdr["num_ent"],
+        hdr["ent_sz"],
+        ent_crc,
+    )
+    hcrc = crc32_u32(bytes(buf[: hdr["hsize"]]))
+    struct.pack_into("<I", buf, 16, hcrc)
+    if len(buf) != lbs:
+        raise RuntimeError(f"unexpected header block length {len(buf)} != {lbs}")
+    return bytes(buf)
+
+
+def parse_entries(raw: bytes, num_ent: int, ent_sz: int) -> list[dict]:
+    entries = []
+    for i in range(num_ent):
+        off = i * ent_sz
+        chunk = raw[off : off + ent_sz]
+        tguid, uguid, flba, llba, attr = struct.unpack_from(GPT_ENT_FMT, chunk, 0)
+        name = chunk[56:128].decode("utf-16le").rstrip("\x00")
+        entries.append(
+            {
+                "slot": i + 1,
+                "index": i,
+                "tguid": tguid,
+                "uguid": uguid,
+                "first_lba": flba,
+                "last_lba": llba,
+                "attr": attr,
+                "name": name,
+                "active": tguid != b"\x00" * 16,
+            }
+        )
+    return entries
+
+
+def read_and_validate_gpt(fd: int, lbs: int, total_lbas: int) -> tuple[dict, dict, bytearray, list[dict]]:
+    phdr = parse_gpt_header(os.pread(fd, lbs, 1 * lbs), lbs)
+    if phdr["my_lba"] != 1:
+        raise ValueError(f"primary GPT my_lba={phdr['my_lba']} != 1")
+    if phdr["alt_lba"] != total_lbas - 1:
+        raise ValueError(f"primary GPT alt_lba={phdr['alt_lba']} != {total_lbas - 1}")
+    ent_bytes_len = phdr["num_ent"] * phdr["ent_sz"]
+    pents = os.pread(fd, ent_bytes_len, phdr["ent_lba"] * lbs)
+    if crc32_u32(pents) != phdr["ent_crc"]:
+        raise ValueError("primary GPT entry array CRC mismatch")
+
+    bhdr = parse_gpt_header(os.pread(fd, lbs, phdr["alt_lba"] * lbs), lbs)
+    if bhdr["my_lba"] != total_lbas - 1 or bhdr["alt_lba"] != 1:
+        raise ValueError("backup GPT LBA pointers do not mirror primary GPT")
+    if (
+        bhdr["num_ent"] != phdr["num_ent"]
+        or bhdr["ent_sz"] != phdr["ent_sz"]
+        or bhdr["first_u"] != phdr["first_u"]
+        or bhdr["last_u"] != phdr["last_u"]
+        or bhdr["disk_guid"] != phdr["disk_guid"]
+    ):
+        raise ValueError("backup GPT metadata differs from primary GPT")
+    bents = os.pread(fd, ent_bytes_len, bhdr["ent_lba"] * lbs)
+    if crc32_u32(bents) != bhdr["ent_crc"]:
+        raise ValueError("backup GPT entry array CRC mismatch")
+    if pents != bents:
+        raise ValueError("primary and backup GPT entry arrays differ")
+
+    entries = parse_entries(pents, phdr["num_ent"], phdr["ent_sz"])
+    return phdr, bhdr, bytearray(pents), entries
+
+
+def disk_name_from_path(disk: str) -> str:
+    real = os.path.realpath(disk)
+    if not real.startswith("/dev/"):
+        raise ValueError(f"expected /dev/* block device, got {disk}")
+    return os.path.basename(real)
+
+
+def check_unmounted(disk: str) -> list[str]:
+    dname = disk_name_from_path(disk)
+    dev_nums: dict[tuple[int, int], str] = {}
+    for entry in os.listdir("/sys/class/block"):
+        if entry == dname or entry.startswith(dname):
+            dev_file = f"/sys/class/block/{entry}/dev"
+            if os.path.isfile(dev_file):
+                maj_s, min_s = open(dev_file, "r", encoding="utf-8").read().strip().split(":")
+                dev_nums[(int(maj_s), int(min_s))] = f"/dev/{entry}"
+
+    active = []
+    for line in open("/proc/mounts", "r", encoding="utf-8"):
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        src, mp = parts[0], parts[1]
+        if src.startswith("/dev/") and os.path.exists(src):
+            st = os.stat(src)
+            if stat.S_ISBLK(st.st_mode):
+                key = (os.major(st.st_rdev), os.minor(st.st_rdev))
+                if key in dev_nums:
+                    active.append(f"{src} ({dev_nums[key]}) mounted on {mp}")
+    if os.path.isfile("/proc/swaps"):
+        for line in open("/proc/swaps", "r", encoding="utf-8").readlines()[1:]:
+            parts = line.split()
+            if parts and parts[0].startswith("/dev/") and os.path.exists(parts[0]):
+                st = os.stat(parts[0])
+                if stat.S_ISBLK(st.st_mode):
+                    key = (os.major(st.st_rdev), os.minor(st.st_rdev))
+                    if key in dev_nums:
+                        active.append(f"{parts[0]} ({dev_nums[key]}) active swap")
+    return active
+
+
+def format_layout(entries: list[dict], lbs: int, total_lbas: int, phdr: dict, bhdr: dict) -> str:
+    lines = [
+        f"Disk LBAs: {total_lbas} x {lbs} B = {total_lbas * lbs / GIB:.3f} GiB",
+        f"Primary GPT: my_lba={phdr['my_lba']} alt_lba={phdr['alt_lba']} first_u={phdr['first_u']} last_u={phdr['last_u']} ent_lba={phdr['ent_lba']} num_ent={phdr['num_ent']} hdr_crc={phdr['hcrc']:#010x} ent_crc={phdr['ent_crc']:#010x}",
+        f"Backup  GPT: my_lba={bhdr['my_lba']} alt_lba={bhdr['alt_lba']} first_u={bhdr['first_u']} last_u={bhdr['last_u']} ent_lba={bhdr['ent_lba']} num_ent={bhdr['num_ent']} hdr_crc={bhdr['hcrc']:#010x} ent_crc={bhdr['ent_crc']:#010x}",
+    ]
+    for e in entries:
+        if not e["active"]:
+            continue
+        if e["slot"] >= 63 or e["name"] in ("super", "userdata", "flashinfo", "linux"):
+            lbas = e["last_lba"] - e["first_lba"] + 1
+            lines.append(
+                f"  slot {e['slot']:3d}: {e['name']:16s} LBA {e['first_lba']:10d} .. {e['last_lba']:10d} "
+                f"({lbas:10d} LBAs = {lbas * lbs / GIB:7.3f} GiB)"
+            )
+    return "\n".join(lines)
+
+
+def run_cmd(cmd: list[str], allowed_rc: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess:
+    print(f"+ {' '.join(cmd)}", flush=True)
+    res = subprocess.run(cmd, text=True, capture_output=True)
+    if res.stdout:
+        print(res.stdout.rstrip(), flush=True)
+    if res.stderr:
+        print(res.stderr.rstrip(), file=sys.stderr, flush=True)
+    if res.returncode not in allowed_rc:
+        raise RuntimeError(f"command {cmd!r} failed with exit code {res.returncode}")
+    return res
+
+
+def copy_and_verify_blocks(fd: int, src_off: int, dst_off: int, length: int) -> str:
+    if dst_off >= src_off:
+        raise RuntimeError(f"expected backward move (dst_off {dst_off} < src_off {src_off})")
+    disjoint = (dst_off + length) <= src_off
+    print(
+        f"Copying {length} B ({length / GIB:.3f} GiB) from offset {src_off} to {dst_off} "
+        f"({'DISJOINT' if disjoint else 'OVERLAPPING forward'})...",
+        flush=True,
+    )
+    t0 = time.monotonic()
+    src_hash = hashlib.sha256()
+    done = 0
+    since_sync = 0
+    sync_interval = 256 * 1024 * 1024
+    next_report = 2 * GIB
+    while done < length:
+        n = min(COPY_CHUNK, length - done)
+        buf = os.pread(fd, n, src_off + done)
+        if len(buf) != n:
+            raise RuntimeError(f"short read at {src_off + done}: {len(buf)} != {n}")
+        src_hash.update(buf)
+        written = os.pwrite(fd, buf, dst_off + done)
+        if written != n:
+            raise RuntimeError(f"short write at {dst_off + done}: {written} != {n}")
+        done += n
+        since_sync += n
+        if since_sync >= sync_interval or done == length:
+            os.fdatasync(fd)
+            if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                os.posix_fadvise(fd, src_off + done - since_sync, since_sync, os.POSIX_FADV_DONTNEED)
+                os.posix_fadvise(fd, dst_off + done - since_sync, since_sync, os.POSIX_FADV_DONTNEED)
+            since_sync = 0
+        if done >= next_report or done == length:
+            dt = max(time.monotonic() - t0, 1e-6)
+            print(
+                f"  copied {done / GIB:6.2f} / {length / GIB:6.2f} GiB "
+                f"({done / (1024 * 1024) / dt:6.1f} MiB/s)",
+                flush=True,
+            )
+            next_report += 2 * GIB
+    os.fsync(fd)
+    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+        os.posix_fadvise(fd, dst_off, length, os.POSIX_FADV_DONTNEED)
+    src_hex = src_hash.hexdigest()
+    print(f"Copy complete in {time.monotonic() - t0:.1f}s (source sha256={src_hex}). Verifying UFS readback...", flush=True)
+    t1 = time.monotonic()
+    dst_hex = sha256_range(fd, dst_off, length)
+    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+        os.posix_fadvise(fd, dst_off, length, os.POSIX_FADV_DONTNEED)
+    print(f"Readback verified in {time.monotonic() - t1:.1f}s (dest   sha256={dst_hex}).", flush=True)
+    if dst_hex != src_hex:
+        raise RuntimeError(f"relocation readback SHA-256 mismatch: dst={dst_hex} != src={src_hex}")
+    return dst_hex
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Deterministic offline GPT + ext4 grower for Cubot KingKong 11 PARTLABEL=linux"
+    )
+    ap.add_argument("--disk", default="/dev/sdc", help="Target UFS LUN block device (default: /dev/sdc)")
+    ap.add_argument("--linux-label", default="linux", help="Rootfs GPT PARTLABEL (default: linux)")
+    ap.add_argument("--userdata-label", default="userdata", help="Donor GPT PARTLABEL (default: userdata)")
+    size_grp = ap.add_mutually_exclusive_group()
+    size_grp.add_argument(
+        "--grow-gib",
+        type=int,
+        default=None,
+        help="Additional GiB to give PARTLABEL=linux (4 MiB aligned; default: 192)",
+    )
+    size_grp.add_argument(
+        "--keep-userdata-gib",
+        type=int,
+        default=None,
+        help="Target remaining GiB for userdata (4 MiB aligned)",
+    )
+    size_grp.add_argument(
+        "--target-linux-gib",
+        type=int,
+        default=None,
+        help="Target total GiB for PARTLABEL=linux (4 MiB aligned)",
+    )
+    ap.add_argument(
+        "--min-userdata-gib",
+        type=int,
+        default=16,
+        help="Minimum non-zero GiB that must remain on userdata (default: 16)",
+    )
+    ap.add_argument(
+        "--backup-dir",
+        help="Directory to store raw primary/backup GPT backups and SHA256SUMS (required for --apply)",
+    )
+    ap.add_argument(
+        "--apply",
+        action="store_true",
+        help="Execute the offline relocation, GPT update, and ext4 resize (default is read-only --dry-run)",
+    )
+    ap.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Inspect GPT and print exact resize plan without modifying the disk",
+    )
+    args = ap.parse_args()
+
+    if args.apply and args.dry_run:
+        ap.error("--apply and --dry-run are mutually exclusive")
+    if args.apply and not args.backup_dir:
+        ap.error("--apply requires --backup-dir DIR")
+    if args.min_userdata_gib < 1:
+        ap.error("--min-userdata-gib must be >= 1")
+
+    dname = disk_name_from_path(args.disk)
+    lbs = read_int(f"/sys/block/{dname}/queue/logical_block_size")
+    size_512 = read_int(f"/sys/block/{dname}/size")
+    total_lbas = (size_512 * 512) // lbs
+    align_lbas = ALIGN_BYTES // lbs
+    lbas_per_gib = GIB // lbs
+
+    open_flags = os.O_RDWR if args.apply else os.O_RDONLY
+    fd = os.open(args.disk, open_flags)
+    try:
+        phdr, bhdr, ent_buf, entries = read_and_validate_gpt(fd, lbs, total_lbas)
+        active = [e for e in entries if e["active"]]
+        active_sorted = sorted(active, key=lambda e: e["first_lba"])
+
+        # Verify current GPT has no overlaps
+        for a, b in zip(active_sorted, active_sorted[1:]):
+            if a["last_lba"] >= b["first_lba"]:
+                raise RuntimeError(
+                    f"existing GPT overlap: {a['name']} ({a['last_lba']}) >= {b['name']} ({b['first_lba']})"
+                )
+
+        linux_e = next((e for e in active if e["name"] == args.linux_label), None)
+        userdata_e = next((e for e in active if e["name"] == args.userdata_label), None)
+        if not linux_e:
+            raise RuntimeError(f"PARTLABEL={args.linux_label} not found on {args.disk}")
+        if not userdata_e:
+            raise RuntimeError(f"PARTLABEL={args.userdata_label} not found on {args.disk}")
+
+        linux_pos = active_sorted.index(linux_e)
+        next_e = active_sorted[linux_pos + 1] if linux_pos + 1 < len(active_sorted) else None
+        prev_e = active_sorted[linux_pos - 1] if linux_pos > 0 else None
+
+        max_end_after_linux = (next_e["first_lba"] - 1) if next_e else phdr["last_u"]
+        free_after_lbas = max_end_after_linux - linux_e["last_lba"]
+
+        old_linux_lbas = linux_e["last_lba"] - linux_e["first_lba"] + 1
+        old_ud_lbas = userdata_e["last_lba"] - userdata_e["first_lba"] + 1
+
+        if args.keep_userdata_gib is not None:
+            new_ud_lbas = args.keep_userdata_gib * lbas_per_gib
+            grow_lbas = old_ud_lbas - new_ud_lbas
+        elif args.target_linux_gib is not None:
+            grow_lbas = args.target_linux_gib * lbas_per_gib - old_linux_lbas
+        else:
+            grow_gib = 192 if args.grow_gib is None else args.grow_gib
+            grow_lbas = grow_gib * lbas_per_gib
+
+        # Round grow_lbas down to 4 MiB boundary
+        grow_lbas = (grow_lbas // align_lbas) * align_lbas
+        if grow_lbas <= 0:
+            raise RuntimeError(f"computed grow_lbas={grow_lbas} <= 0; nothing to grow")
+
+        if free_after_lbas >= grow_lbas:
+            # Contiguous tail growth without moving start LBA
+            mode = "tail-extend"
+            new_ud_last = userdata_e["last_lba"]
+            new_linux_first = linux_e["first_lba"]
+            new_linux_last = linux_e["last_lba"] + grow_lbas
+        else:
+            mode = "shrink-userdata-and-relocate-start"
+            if prev_e is not userdata_e or userdata_e["last_lba"] + 1 != linux_e["first_lba"]:
+                raise RuntimeError(
+                    f"expected {args.userdata_label} immediately before {args.linux_label} "
+                    f"(prev={prev_e['name'] if prev_e else None}, "
+                    f"ud_end={userdata_e['last_lba']}, linux_start={linux_e['first_lba']})"
+                )
+            new_linux_first = ((linux_e["first_lba"] - grow_lbas) // align_lbas) * align_lbas
+            new_linux_last = linux_e["last_lba"]
+            new_ud_last = new_linux_first - 1
+
+        new_ud_lbas = new_ud_last - userdata_e["first_lba"] + 1
+        new_linux_lbas = new_linux_last - new_linux_first + 1
+        min_ud_lbas = args.min_userdata_gib * lbas_per_gib
+
+        if new_ud_lbas < min_ud_lbas:
+            raise RuntimeError(
+                f"refusing to shrink {args.userdata_label} below {args.min_userdata_gib} GiB "
+                f"(would be {new_ud_lbas * lbs / GIB:.3f} GiB)"
+            )
+        if new_ud_last >= new_linux_first:
+            raise RuntimeError("computed userdata and linux ranges overlap")
+        if new_linux_first % align_lbas != 0:
+            raise RuntimeError(f"new linux start LBA {new_linux_first} is not 4 MiB aligned")
+        if next_e and new_linux_last >= next_e["first_lba"]:
+            raise RuntimeError(
+                f"computed linux end LBA {new_linux_last} overlaps {next_e['name']} ({next_e['first_lba']})"
+            )
+        if new_linux_last > phdr["last_u"]:
+            raise RuntimeError(f"computed linux end LBA {new_linux_last} > last_usable_lba {phdr['last_u']}")
+
+        disjoint = (new_linux_first + old_linux_lbas) <= linux_e["first_lba"]
+        linux_dev = f"/dev/{dname}{linux_e['slot']}"
+        userdata_dev = f"/dev/{dname}{userdata_e['slot']}"
+
+        print("=== Current GPT Layout ===")
+        print(format_layout(entries, lbs, total_lbas, phdr, bhdr))
+        print("\n=== Computed Growth Plan ===")
+        print(f"Strategy:             {mode}")
+        print(f"Free LBAs after linux:{free_after_lbas} ({free_after_lbas * lbs / GIB:.3f} GiB)")
+        if next_e:
+            print(
+                f"Following partition:  slot {next_e['slot']} ({next_e['name']}) "
+                f"LBA {next_e['first_lba']}..{next_e['last_lba']} (UNTOUCHED)"
+            )
+        print(
+            f"userdata ({userdata_dev}): LBA {userdata_e['first_lba']}..{userdata_e['last_lba']} "
+            f"({old_ud_lbas * lbs / GIB:.3f} GiB) -> LBA {userdata_e['first_lba']}..{new_ud_last} "
+            f"({new_ud_lbas * lbs / GIB:.3f} GiB)"
+        )
+        print(
+            f"linux    ({linux_dev}): LBA {linux_e['first_lba']}..{linux_e['last_lba']} "
+            f"({old_linux_lbas * lbs / GIB:.3f} GiB) -> LBA {new_linux_first}..{new_linux_last} "
+            f"({new_linux_lbas * lbs / GIB:.3f} GiB, +{ (new_linux_lbas - old_linux_lbas) * lbs / GIB:.3f} GiB)"
+        )
+        if mode != "tail-extend":
+            print(
+                f"Relocation copy:      LBA {linux_e['first_lba']}..{linux_e['last_lba']} -> "
+                f"LBA {new_linux_first}..{new_linux_first + old_linux_lbas - 1} "
+                f"({'DISJOINT - original preserved until GPT write' if disjoint else 'OVERLAPPING forward'})"
+            )
+
+        if not args.apply:
+            print("\nDRY-RUN OK: no bytes written.")
+            return 0
+
+        # Refuse if any partition on disk is mounted or active swap
+        mounted = check_unmounted(args.disk)
+        if mounted:
+            raise RuntimeError(
+                "Refusing --apply while partitions on target disk are mounted/active:\n  "
+                + "\n  ".join(mounted)
+                + "\nBoot into rescue initramfs (boot.img without --root) first."
+            )
+
+        for tool in ("e2fsck", "resize2fs", "dumpe2fs", "partx"):
+            if not shutil.which(tool):
+                raise RuntimeError(f"required tool not found in PATH: {tool}")
+
+        # 1. Backup raw primary and backup GPT
+        os.makedirs(args.backup_dir, exist_ok=True)
+        pri_bak = os.pread(fd, 34 * lbs, 0)
+        sec_bak = os.pread(fd, 33 * lbs, (total_lbas - 33) * lbs)
+        pri_path = os.path.join(args.backup_dir, f"{dname}-gpt-primary.bin")
+        sec_path = os.path.join(args.backup_dir, f"{dname}-gpt-backup.bin")
+        before_txt = os.path.join(args.backup_dir, "gpt-before.txt")
+        with open(pri_path, "wb") as f:
+            f.write(pri_bak)
+        with open(sec_path, "wb") as f:
+            f.write(sec_bak)
+        with open(before_txt, "w", encoding="utf-8") as f:
+            f.write(format_layout(entries, lbs, total_lbas, phdr, bhdr) + "\n")
+        sums_path = os.path.join(args.backup_dir, "SHA256SUMS")
+        with open(sums_path, "w", encoding="utf-8") as f:
+            f.write(f"{sha256_bytes(pri_bak)}  {os.path.basename(pri_path)}\n")
+            f.write(f"{sha256_bytes(sec_bak)}  {os.path.basename(sec_path)}\n")
+        print(f"\nBacked up primary + backup GPT to {args.backup_dir} (primary sha256={sha256_bytes(pri_bak)})", flush=True)
+
+        # Record sentinel SHA-256 hashes (MBR, userdata first 1 MiB, following partition)
+        mbr_pre = sha256_range(fd, 0, lbs)
+        ud_head_len = min(1024 * 1024, new_ud_lbas * lbs)
+        ud_head_pre = sha256_range(fd, userdata_e["first_lba"] * lbs, ud_head_len)
+        next_pre = (
+            sha256_range(fd, next_e["first_lba"] * lbs, (next_e["last_lba"] - next_e["first_lba"] + 1) * lbs)
+            if next_e
+            else None
+        )
+        print(f"Sentinel pre-hashes: MBR={mbr_pre[:16]} userdata_1M={ud_head_pre[:16]}" + (f" {next_e['name']}={next_pre[:16]}" if next_pre else ""), flush=True)
+
+        # 2. Pre-move fsck on source linux partition
+        print("\n=== Step 1: e2fsck source partition ===", flush=True)
+        run_cmd(["e2fsck", "-f", "-p", linux_dev], allowed_rc=(0, 1))
+
+        # 3. Relocate ext4 image earlier (before touching GPT!)
+        if new_linux_first != linux_e["first_lba"]:
+            print("\n=== Step 2: relocate ext4 image and verify SHA-256 ===", flush=True)
+            copy_and_verify_blocks(
+                fd,
+                linux_e["first_lba"] * lbs,
+                new_linux_first * lbs,
+                old_linux_lbas * lbs,
+            )
+
+        # 4. Update primary + backup GPT
+        print("\n=== Step 3: update primary + backup GPT ===", flush=True)
+        ent_sz = phdr["ent_sz"]
+        ud_off = userdata_e["index"] * ent_sz
+        lnx_off = linux_e["index"] * ent_sz
+        struct.pack_into("<Q", ent_buf, ud_off + 40, new_ud_last)
+        struct.pack_into("<QQ", ent_buf, lnx_off + 32, new_linux_first, new_linux_last)
+        new_ent_bytes = bytes(ent_buf)
+        new_ent_crc = crc32_u32(new_ent_bytes)
+        new_phdr = build_gpt_header(phdr, new_ent_crc, lbs)
+        new_bhdr = build_gpt_header(bhdr, new_ent_crc, lbs)
+
+        # Write backup GPT first, then primary GPT
+        if os.pwrite(fd, new_ent_bytes, bhdr["ent_lba"] * lbs) != len(new_ent_bytes):
+            raise RuntimeError("short write to backup GPT entry array")
+        if os.pwrite(fd, new_bhdr, bhdr["my_lba"] * lbs) != lbs:
+            raise RuntimeError("short write to backup GPT header")
+        os.fsync(fd)
+        if os.pwrite(fd, new_ent_bytes, phdr["ent_lba"] * lbs) != len(new_ent_bytes):
+            raise RuntimeError("short write to primary GPT entry array")
+        if os.pwrite(fd, new_phdr, phdr["my_lba"] * lbs) != lbs:
+            raise RuntimeError("short write to primary GPT header")
+        os.fsync(fd)
+
+        # Re-read and validate both GPT copies
+        phdr2, bhdr2, _, entries2 = read_and_validate_gpt(fd, lbs, total_lbas)
+        print("Verified primary & backup GPT CRCs and exact entry table match.", flush=True)
+        print(format_layout(entries2, lbs, total_lbas, phdr2, bhdr2), flush=True)
+
+        # 5. Reload kernel partition table
+        print("\n=== Step 4: reload kernel partition table ===", flush=True)
+        fcntl.ioctl(fd, BLKRRPART)
+        expected_size_512 = new_linux_lbas * (lbs // 512)
+        size_path = f"/sys/class/block/{dname}{linux_e['slot']}/size"
+        deadline = time.monotonic() + 10.0
+        cur_sz = -1
+        while time.monotonic() < deadline:
+            if os.path.isfile(size_path):
+                cur_sz = read_int(size_path)
+                if cur_sz == expected_size_512:
+                    break
+            time.sleep(0.2)
+        if cur_sz != expected_size_512:
+            raise RuntimeError(
+                f"{size_path} reports {cur_sz} 512B sectors, expected {expected_size_512}"
+            )
+        run_cmd(["partx", "-s", userdata_dev])
+        run_cmd(["partx", "-s", linux_dev])
+
+        # 6. Post-move fsck, resize2fs, post-resize fsck
+        print("\n=== Step 5: e2fsck relocated ext4 ===", flush=True)
+        run_cmd(["e2fsck", "-f", "-p", linux_dev], allowed_rc=(0, 1))
+
+        print("\n=== Step 6: resize2fs to full partition ===", flush=True)
+        run_cmd(["resize2fs", linux_dev])
+
+        print("\n=== Step 7: e2fsck grown ext4 ===", flush=True)
+        run_cmd(["e2fsck", "-f", "-p", linux_dev], allowed_rc=(0, 1))
+
+        # 7. Verify sentinel hashes unchanged
+        print("\n=== Step 8: verify untouched sentinel regions ===", flush=True)
+        mbr_post = sha256_range(fd, 0, lbs)
+        ud_head_post = sha256_range(fd, userdata_e["first_lba"] * lbs, ud_head_len)
+        next_post = (
+            sha256_range(fd, next_e["first_lba"] * lbs, (next_e["last_lba"] - next_e["first_lba"] + 1) * lbs)
+            if next_e
+            else None
+        )
+        if mbr_post != mbr_pre:
+            raise RuntimeError(f"MBR SHA-256 changed: {mbr_pre} -> {mbr_post}")
+        if ud_head_post != ud_head_pre:
+            raise RuntimeError(f"userdata head SHA-256 changed: {ud_head_pre} -> {ud_head_post}")
+        if next_e and next_post != next_pre:
+            raise RuntimeError(f"{next_e['name']} SHA-256 changed: {next_pre} -> {next_post}")
+        print(
+            f"Sentinel hashes verified bit-identical: MBR={mbr_post[:16]} userdata_1M={ud_head_post[:16]}"
+            + (f" {next_e['name']}={next_post[:16]}" if next_post else ""),
+            flush=True,
+        )
+
+        # Save post-change GPT snapshots
+        pri_after = os.pread(fd, 34 * lbs, 0)
+        sec_after = os.pread(fd, 33 * lbs, (total_lbas - 33) * lbs)
+        with open(os.path.join(args.backup_dir, f"{dname}-gpt-primary-after.bin"), "wb") as f:
+            f.write(pri_after)
+        with open(os.path.join(args.backup_dir, f"{dname}-gpt-backup-after.bin"), "wb") as f:
+            f.write(sec_after)
+        with open(os.path.join(args.backup_dir, "gpt-after.txt"), "w", encoding="utf-8") as f:
+            f.write(format_layout(entries2, lbs, total_lbas, phdr2, bhdr2) + "\n")
+
+        print("\n=== Step 9: dumpe2fs summary ===", flush=True)
+        res = run_cmd(["dumpe2fs", "-h", linux_dev])
+        for line in res.stdout.splitlines():
+            if any(
+                line.startswith(k)
+                for k in (
+                    "Filesystem volume name:",
+                    "Filesystem UUID:",
+                    "Filesystem state:",
+                    "Inode count:",
+                    "Block count:",
+                    "Free blocks:",
+                    "Block size:",
+                )
+            ):
+                print("  " + line)
+
+        print("\nGROW COMPLETE: GPT primary+backup valid, ext4 resized and fsck-clean.")
+        return 0
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

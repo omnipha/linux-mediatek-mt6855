@@ -220,7 +220,7 @@ PubkeyAuthentication yes
 EOF
 chmod 0644 "${ROOT}/etc/ssh/sshd_config.d/99-kingkong11-ssh.conf"
 
-for helper in kingkong-11-kernel-update kingkong-11-ufs-verify; do
+for helper in kingkong-11-kernel-update kingkong-11-ufs-verify kingkong-11-rootfs-grow; do
 	src="${SRC_DIR}/${helper}"
 	dst="${ROOT}/usr/local/sbin/${helper}"
 	if [ -f "${src}" ]; then
