@@ -6,15 +6,15 @@ Rule: only measured results land here, with model, kernel version, commit and da
 
 ## Measured
 
-- **2026-12-13 `13:29`–`13:38`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g61ef633eada4` (`61ef633ea`) — display bring-up & 4-block RGBW `/dev/fb0` paint (visual screen output UNTESTED-UNTIL-OWNER-PHOTO):**
+- **2026-12-13 `13:29`–`13:38`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g61ef633eada4` (`61ef633ea`) — display bring-up & 4-block RGBW `/dev/fb0` output CONFIRMED BY OWNER PHOTO (issue `#6` closed):**
   - **Interactive USB CDC-ACM shell (`18d1:4ee7` / `ttyGS0`) verified:** writing commands over bulk OUT `0x01` (with CDC `SET_CONTROL_LINE_STATE` DTR|RTS) echoes and executes cleanly (`echo INTERACTIVE_TEST_OK_12345` -> `INTERACTIVE_TEST_OK_12345`, `uname -a`, `/sys/class/graphics/fb0/*`, `dd`, `reboot -f`). Note host `/dev/ttyACM0` is `root:dialout 0660`; host `/dev/bus/usb/...` is `root:plugdev 0666` (accessible via `libusb` without `sudo`).
   - **Hands-free reboot & flash loop verified:** `reboot -f` on live `18d1:4ee7` rebooted cleanly through Preloader (`0e8d:2000`), flashed `61ef633ea` (`out/dist/boot.img`, 64 MiB AVB 1.0 verified) to `boot_a` via `antumbra -b libusb`, rebooted normal, and booted straight back into `7.3.8-g61ef633eada4` (`18d1:4ee7`) in 22 s total.
-  - **Display drivers probed on-device (`7.3.8-g61ef633eada4`):**
+  - **Display drivers & visual output verified on-device (`7.3.8-g61ef633eada4`):**
     - `11e50000.mipi_tx_config` (`phy-mtk-mipi-dsi-mt6855.c`, `mediatek,mt6855-mipi-tx`): **probed OK** (`returned 0 after 93 usecs`).
     - `14017000.dsi` (`mtk_dsi.c`, `mediatek,mt6855-dsi`): matched and deferred cleanly (`-EPROBE_DEFER` `-517`, awaiting `dispsys` `engine` clock driver); did not disturb LK's live video stream.
-    - `panel-chipone-icnl9922c.c` (`hf,icnl9922c,dphy,vdo` + `mediatek,i2c_lcd_bias`): built-in and compiled cleanly; awaits `dsi0` + `i2c6` clock/controller bring-up for full native DRM modeset (**untested-until-photo**).
-    - `simple-framebuffer.0` (`/dev/fb0` at `0xfe0d0000`, `1080x2400x32`, `stride=4352`, `a8r8g8b8`): registered cleanly; `/init.omnipha` automatically unbound `vtcon1` (`fbcon`) at `0.858 s` and painted 4 full-screen quadrants at `0.894 s` (`initramfs: painted 4 RGBW quadrants onto /dev/fb0 (stride=4352)`).
-    - **Framebuffer pixel readback verified:** `vtcon1/bind = 0`; `TL_RED = 00 00 ff ff`, `TR_GRN = 00 ff 00 ff`, `BL_BLU = ff 00 00 ff`, `BR_WHT = ff ff ff ff`. **Physical screen visual appearance is untested-until-owner-photo (issue `#6` remains OPEN).**
+    - `panel-chipone-icnl9922c.c` (`hf,icnl9922c,dphy,vdo` + `mediatek,i2c_lcd_bias`): built-in and compiled cleanly; native kernel-owned DRM modeset awaits `dispsys` clocks/MMSYS/OVL/RDMA.
+    - `simple-framebuffer.0` (`/dev/fb0` at `0xfe0d0000`, `1080x2400x32`, `stride=4352`, `a8r8g8b8`): registered cleanly; full-screen `fbcon` terminal output was visibly readable first, then `/init.omnipha` automatically unbound `vtcon1` (`0.858 s`) and painted 4 full-screen RGBW quadrants (`0.894 s`, verified by pixel readback `TL_RED=00 00 ff ff`, `TR_GRN=00 ff 00 ff`, `BL_BLU=ff 00 00 ff`, `BR_WHT=ff ff ff ff`).
+    - **Owner visual confirmation & photo (`335fe4326`):** `Documentation/kingkong-11/images/rgbw-color-blocks-2026-12-13.jpg` confirms crisp full-screen 4-quadrant Red/Green/Blue/White output on the `ICNL9922C` panel (issue `#6` closed).
 - **2026-12-13 `13:14`–`13:21`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gd13b368d8f76` (`d13b368d8` + AVB 1.0 hash footer) — FIRST MAINLINE BOOT TO USERSPACE + LIVE SERIAL CONSOLE:**
   - **Feedback channel #1 (DA RAM `peek`/`poke` + `expdb` readback, issues `#7` & `#5`) verified on-device:**
     - `antumbra -b libusb peek 0x40000000 0x100 /tmp/ram.bin`: returned live DA2 ARM vector table (`07 00 00 ea 7a 01 00 ea ...`), confirming DA extensions (`0x68000000`) and direct DRAM readback work on MT6855 (`HW 0x1129`, `SBC=false`) and allow chaining multiple commands in a single DA2 session.
