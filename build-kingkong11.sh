@@ -50,7 +50,7 @@ AVB_KEY="${AVB_KEY:-}"
 # and early MMIO access triggers a synchronous SError before console/USB init.
 # mtk_wdt.timeout=600 arms the 10-minute watchdog safety net when /dev/watchdog is opened.
 # ramoops at 0x48090000 (0xe0000) matches Preloader's warm-reset-preserved pstore mblock.
-DEFAULT_CMDLINE="rdinit=/init.omnipha console=ttyS0,921600n8 console=ttyGS0,115200n8 console=tty0 loglevel=7 ignore_loglevel printk.time=1 clk_ignore_unused pd_ignore_unused panic=10 oops=panic mtk_wdt.timeout=600 ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000 ramoops.record_size=0x10000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x80000 ramoops.ftrace_size=0 ramoops.max_reason=2"
+DEFAULT_CMDLINE="rdinit=/init.omnipha console=ttyS0,921600n8 console=ttyGS0,115200n8 console=tty0 fbcon=font:TER16x32 loglevel=7 ignore_loglevel printk.time=1 clk_ignore_unused pd_ignore_unused panic=10 oops=panic mtk_wdt.timeout=600 ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000 ramoops.record_size=0x10000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x80000 ramoops.ftrace_size=0 ramoops.max_reason=2"
 CMDLINE="${CMDLINE:-${DEFAULT_CMDLINE}}"
 
 TMP_DIR=""
@@ -437,7 +437,7 @@ dump_boot_snapshot() {
 		echo "Kernel: $(uname -a)"
 		echo "Cmdline: $(cat /proc/cmdline 2>/dev/null)"
 		echo "UDC: $(ls /sys/class/udc 2>/dev/null)"
-		echo "Net: $(ip -brief addr 2>/dev/null | tr '\n' '; ')"
+		echo "Net: $(ip -o addr 2>/dev/null | tr '\n' '; ')"
 		echo "Watchdog: $(ls /dev/watchdog* 2>/dev/null)"
 		echo "Serial: $(ls /dev/ttyS* /dev/ttyGS* 2>/dev/null)"
 		dump_pstore_content /dev/stdout
@@ -527,7 +527,19 @@ if [ -d /sys/fs/pstore ]; then
 	[ -c /dev/tty0 ] && dump_pstore_content /dev/tty0
 fi
 dump_to_expdb
-paint_rgbw_fb0
+
+RGBW_TEST=0
+for arg in $(cat /proc/cmdline 2>/dev/null || true); do
+	case "$arg" in
+		omnipha_rgbw_test=1) RGBW_TEST=1 ;;
+	esac
+done
+if [ "${RGBW_TEST}" -eq 1 ]; then
+	paint_rgbw_fb0
+elif [ -c /dev/tty0 ]; then
+	# Keep fbcon (vtcon1) bound on /dev/fb0 and disable VT blanking/powerdown
+	printf '\033[9;0]\033[14;0]' > /dev/tty0 2>/dev/null || true
+fi
 
 # Bring up composite USB-C gadget (CDC-ECM usb0 + CDC-ACM ttyGS0)
 if /sbin/gadget-setup.sh >/tmp/gadget-setup.log 2>&1; then
@@ -571,6 +583,24 @@ while [ ! -c /dev/ttyGS0 ] && [ "${waited}" -lt 5 ]; do
 done
 
 dump_boot_snapshot /tmp/boot-snapshot.txt
+
+if [ "${RGBW_TEST}" -eq 0 ] && [ -c /dev/tty0 ]; then
+	{
+		echo ""
+		echo "====================================================="
+		echo "  Omnipha Linux on Cubot KingKong 11 (MT6855)"
+		echo "====================================================="
+		echo "  Kernel : $(uname -r) ($(uname -m))"
+		echo "  CPUs   : $(cat /sys/devices/system/cpu/online 2>/dev/null)"
+		echo "  Memory : $(sed -n 's/^MemTotal:[[:space:]]*//p' /proc/meminfo 2>/dev/null)"
+		echo "  Display: /dev/fb0 $(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null) fbcon=TER16x32"
+		echo "  USB Net: usb0 172.16.42.1/24 (DHCP .2..20)"
+		echo "  SSH    : dropbear root@172.16.42.1:22"
+		echo "  Serial : /dev/ttyGS0 + /dev/ttyS0"
+		echo "  Status : READY (fbcon persistent on /dev/tty0)"
+		echo "====================================================="
+	} > /dev/tty0 2>/dev/null || true
+fi
 
 if [ -c /dev/ttyGS0 ]; then
 	log_msg "initramfs: starting interactive shell on /dev/ttyGS0"
