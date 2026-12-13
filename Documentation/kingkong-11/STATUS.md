@@ -23,7 +23,7 @@ Measured on one unit, kernel `7.3.8-g464777ed4dd6` and earlier. Results do not t
 |---|---|---|---|
 | ✅ | Boot | Mainline boots from `boot_a`, returns to Preloader for recovery | |
 | ✅ | Storage | UFS 3.1, 256 GB, 6 LUNs, logs persist in `expdb` | |
-| ✅ | Persistent rootfs | Debian `forky` ext4, 208 GiB, `deck` session survives reboot | |
+| ✅ | Persistent rootfs | Debian `forky` ext4, 208 GiB, `deck` boots cleanly (`NRestarts=0`, VT7 auto-recovery, [proof](images/deck-restart-vt7-recovery-2026-12-13.png)) | |
 | 🟡 | Watchdog | `mtk_wdt` present, disarmed for the session | Long-term use |
 
 ## 🖥️ Display and input

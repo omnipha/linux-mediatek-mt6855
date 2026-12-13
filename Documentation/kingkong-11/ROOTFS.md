@@ -120,6 +120,30 @@ explicitly ignores).
     rootfs grower with primary/backup GPT backup, disjoint SHA-256 verified
     relocation, `e2fsck`, and `resize2fs`).
 
+### Session Stability (PAM/logind Readiness & VT7 Recovery)
+
+- Reconciled by [kingkong-11-rootfs-sync](kingkong-11-rootfs-sync) and checked
+  by [kingkong-11-ufs-verify](kingkong-11-ufs-verify):
+  - `/etc/systemd/system/systemd-logind.service.d/10-kingkong11-dbus.conf`:
+    orders `systemd-logind` `After=dbus.service` with `PartOf=dbus.service` so
+    a `dbus.service` restart cannot leave `logind` wedged on a closed D-Bus
+    socket (`Transport endpoint is not connected`).
+  - `/usr/local/sbin/kingkong-11-deck-prestart` (`ExecStartPre=+` in
+    `deck.service.d/10-kingkong11.conf`): verifies `dbus.service` and
+    `systemd-logind.service` over both Varlink and D-Bus with exponential
+    backoff (restarting wedged `logind` if needed), verifies `/run/seatd.sock`,
+    and switches the active VT to `tty7` (`chvt 7`) before `PAMName=login`
+    and `keel` start.
+  - `/usr/local/sbin/kingkong-11-deck-session` (`ExecStart` wrapper): checks
+    `XDG_RUNTIME_DIR` ownership/writability, retries `/run/user/<uid>` with
+    backoff if `pam_systemd` `CreateSession` failed transiently, and exits `75`
+    without launching `keel` if unavailable.
+  - `/usr/local/sbin/kingkong-11-deck-poststart` (`ExecStartPost=+`): keeps
+    active VT on `tty7` until `keel` and `/run/user/1000/wayland-0` are live.
+  - `deck.service.d/10-kingkong11.conf` uses exponential restart backoff
+    (`RestartSec=2s`, `RestartSteps=5`, `RestartMaxDelaySec=30s`) instead of a
+    tight 5 s crashloop.
+
 ### Unlock & Lockscreen (2026-12-13, no lock, no PIN)
 
 - Owner policy: no lock, no PIN for development. Achieved by two dconf keys

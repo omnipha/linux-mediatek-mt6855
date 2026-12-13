@@ -46,6 +46,18 @@ if command -v systemctl >/dev/null 2>&1; then
 	echo "failed units: $(systemctl --failed --no-legend --no-pager 2>/dev/null | wc -l)"
 fi
 
+echo "=== deck session & VT ==="
+echo "fgconsole: $(fgconsole 2>/dev/null || cat /sys/class/tty/tty0/active 2>/dev/null || echo n/a)"
+if command -v systemctl >/dev/null 2>&1; then
+	echo "deck NRestarts: $(systemctl show -p NRestarts --value deck.service 2>/dev/null || echo n/a)"
+fi
+echo "wayland-0: $([ -S /run/user/1000/wayland-0 ] && echo present || echo missing)"
+if command -v journalctl >/dev/null 2>&1; then
+	cs_err=$(journalctl -b 0 --no-pager -q 2>/dev/null | grep -c "CreateSession failed" || true)
+	xdg_err=$(journalctl -b 0 --no-pager -q 2>/dev/null | grep -c "XDG_RUNTIME_DIR is invalid or not set" || true)
+	echo "boot0 errors: CreateSession_failed=${cs_err} XDG_RUNTIME_DIR_invalid=${xdg_err}"
+fi
+
 echo "=== journald boots ==="
 if command -v journalctl >/dev/null 2>&1; then
 	journalctl --list-boots --no-pager 2>&1 | tail -n 8 || true

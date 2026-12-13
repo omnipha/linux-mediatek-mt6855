@@ -29,6 +29,7 @@ mkdir -p \
 	"${ROOT}/etc/systemd/journald.conf.d" \
 	"${ROOT}/etc/systemd/network" \
 	"${ROOT}/etc/systemd/system/deck.service.d" \
+	"${ROOT}/etc/systemd/system/systemd-logind.service.d" \
 	"${ROOT}/etc/systemd/system/graphical.target.wants" \
 	"${ROOT}/etc/systemd/system/multi-user.target.wants" \
 	"${ROOT}/etc/systemd/system/sysinit.target.wants" \
@@ -175,19 +176,247 @@ chmod 0644 "${ROOT}/etc/systemd/system/kingkong-11-early-setup.service"
 ln -sf ../kingkong-11-early-setup.service \
 	"${ROOT}/etc/systemd/system/multi-user.target.wants/kingkong-11-early-setup.service"
 
+# Keep systemd-logind ordered after and coupled to dbus.service so a dbus
+# restart never leaves logind wedged on "Transport endpoint is not connected"
+# (which breaks pam_systemd CreateSession and XDG_RUNTIME_DIR).
+cat > "${ROOT}/etc/systemd/system/systemd-logind.service.d/10-kingkong11-dbus.conf" <<'EOF'
+[Unit]
+After=dbus.service
+PartOf=dbus.service
+EOF
+chmod 0644 "${ROOT}/etc/systemd/system/systemd-logind.service.d/10-kingkong11-dbus.conf"
+
+# Pre-start hook (runs as root before PAMName=login opens a session):
+# 1. Ensures dbus.service and systemd-logind.service are active and healthy on
+#    both Varlink and D-Bus (restarting logind if its D-Bus link is wedged),
+#    retrying with exponential backoff so pam_systemd CreateSession succeeds.
+# 2. Ensures seatd's socket is ready.
+# 3. Switches the active VT to DECK_VT (default 7) before keel starts.
+cat > "${ROOT}/usr/local/sbin/kingkong-11-deck-prestart" <<'EOF'
+#!/bin/sh
+set -eu
+
+VT="${DECK_VT:-7}"
+
+cur_vt() {
+	v=$(fgconsole 2>/dev/null || true)
+	if [ -n "$v" ]; then
+		echo "$v"
+		return 0
+	fi
+	if [ -r /sys/class/tty/tty0/active ]; then
+		sed 's/^tty//' /sys/class/tty/tty0/active 2>/dev/null || true
+	fi
+}
+
+logind_varlink_ok() {
+	[ -S /run/systemd/io.systemd.Login ] &&
+		timeout 3 varlinkctl info /run/systemd/io.systemd.Login >/dev/null 2>&1
+}
+
+logind_dbus_ok() {
+	timeout 3 busctl --system call \
+		org.freedesktop.login1 /org/freedesktop/login1 \
+		org.freedesktop.login1.Manager ListSeats >/dev/null 2>&1
+}
+
+logind_ready=0
+for delay in 0.5 1 2 4 8; do
+	if ! systemctl is-active --quiet dbus.service; then
+		echo "kingkong-11-deck-prestart: dbus.service not active; starting" >&2
+		systemctl reset-failed dbus.service dbus.socket 2>/dev/null || true
+		systemctl start dbus.service 2>/dev/null || true
+	fi
+	if ! systemctl is-active --quiet systemd-logind.service; then
+		echo "kingkong-11-deck-prestart: systemd-logind.service not active; starting" >&2
+		systemctl reset-failed systemd-logind.service 2>/dev/null || true
+		systemctl start systemd-logind.service 2>/dev/null || true
+	fi
+
+	if logind_varlink_ok && logind_dbus_ok; then
+		logind_ready=1
+		break
+	fi
+
+	# If dbus and logind are both active yet logind's D-Bus endpoint fails,
+	# logind lost its D-Bus connection ("Transport endpoint is not connected").
+	if systemctl is-active --quiet dbus.service &&
+	   systemctl is-active --quiet systemd-logind.service &&
+	   ! logind_dbus_ok; then
+		echo "kingkong-11-deck-prestart: logind D-Bus unhealthy while active; restarting systemd-logind.service" >&2
+		systemctl restart systemd-logind.service 2>/dev/null || true
+	else
+		echo "kingkong-11-deck-prestart: waiting for dbus/logind readiness (${delay}s)" >&2
+	fi
+	sleep "$delay"
+done
+
+if [ "$logind_ready" -ne 1 ]; then
+	if logind_varlink_ok && logind_dbus_ok; then
+		logind_ready=1
+	fi
+fi
+
+if [ "$logind_ready" -ne 1 ]; then
+	echo "kingkong-11-deck-prestart: dbus/logind still not ready after retries; deferring deck start" >&2
+	exit 75
+fi
+
+# Ensure seatd is listening before keel starts.
+for delay in 0.2 0.5 1 2; do
+	if [ -S /run/seatd.sock ]; then
+		break
+	fi
+	if ! systemctl is-active --quiet seatd.service; then
+		systemctl start seatd.service 2>/dev/null || true
+	fi
+	sleep "$delay"
+done
+
+# Ensure the active VT is keel's VT before ExecStart launches keel.
+for _ in 1 2 3; do
+	cur=$(cur_vt)
+	if [ "$cur" = "$VT" ]; then
+		break
+	fi
+	echo "kingkong-11-deck-prestart: switching active VT ${cur:-unknown} -> ${VT}" >&2
+	chvt "$VT" 2>/dev/null || true
+	sleep 0.2
+done
+
+exit 0
+EOF
+chmod 0755 "${ROOT}/usr/local/sbin/kingkong-11-deck-prestart"
+
+# Session wrapper (runs as uid 1000 inside deck.service after PAMName=login):
+# Never invoke keel unless XDG_RUNTIME_DIR is valid, owned by this user, and
+# writable. If pam_systemd CreateSession failed transiently, retry with backoff
+# before failing with EX_TEMPFAIL (75) so systemd retries cleanly with backoff.
+cat > "${ROOT}/usr/local/sbin/kingkong-11-deck-session" <<'EOF'
+#!/bin/sh
+set -eu
+
+UID_NUM="$(id -u)"
+FALLBACK_DIR="/run/user/${UID_NUM}"
+
+valid_runtime_dir() {
+	d="$1"
+	[ -n "$d" ] && [ -d "$d" ] && [ -w "$d" ] &&
+		[ "$(stat -c %u "$d" 2>/dev/null || echo -1)" = "$UID_NUM" ]
+}
+
+if ! valid_runtime_dir "${XDG_RUNTIME_DIR:-}"; then
+	echo "kingkong-11-deck-session: XDG_RUNTIME_DIR='${XDG_RUNTIME_DIR:-}' invalid or unset; waiting with backoff for ${FALLBACK_DIR}" >&2
+	for delay in 1 2 4; do
+		if valid_runtime_dir "$FALLBACK_DIR"; then
+			export XDG_RUNTIME_DIR="$FALLBACK_DIR"
+			if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
+				export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+			fi
+			echo "kingkong-11-deck-session: recovered XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR}" >&2
+			break
+		fi
+		sleep "$delay"
+	done
+fi
+
+if ! valid_runtime_dir "${XDG_RUNTIME_DIR:-}"; then
+	echo "kingkong-11-deck-session: XDG_RUNTIME_DIR unavailable after retries; refusing to start keel" >&2
+	exit 75
+fi
+
+exec /usr/bin/deck-session "$@"
+EOF
+chmod 0755 "${ROOT}/usr/local/sbin/kingkong-11-deck-session"
+
+# Post-start hook (runs as root via ExecStartPost=+):
+# Keeps active VT on DECK_VT (default 7) while keel initializes DRM/Wayland so
+# late fbcon bind or restarts never leave keel paused on an inactive VT.
+cat > "${ROOT}/usr/local/sbin/kingkong-11-deck-poststart" <<'EOF'
+#!/bin/sh
+set -eu
+
+VT="${DECK_VT:-7}"
+UID_NUM="${DECK_UID:-1000}"
+WAYLAND_SOCK="/run/user/${UID_NUM}/wayland-0"
+
+cur_vt() {
+	v=$(fgconsole 2>/dev/null || true)
+	if [ -n "$v" ]; then
+		echo "$v"
+		return 0
+	fi
+	if [ -r /sys/class/tty/tty0/active ]; then
+		sed 's/^tty//' /sys/class/tty/tty0/active 2>/dev/null || true
+	fi
+}
+
+ensure_vt() {
+	cur=$(cur_vt)
+	if [ "$cur" != "$VT" ]; then
+		echo "kingkong-11-deck-poststart: switching active VT ${cur:-unknown} -> ${VT}" >&2
+		chvt "$VT" 2>/dev/null || true
+	fi
+}
+
+ensure_vt
+
+i=0
+while [ "$i" -lt 40 ]; do
+	ensure_vt
+
+	mainpid=$(systemctl show -p MainPID --value deck.service 2>/dev/null || echo 0)
+	if [ -n "$mainpid" ] && [ "$mainpid" != "0" ]; then
+		if ! kill -0 "$mainpid" 2>/dev/null; then
+			echo "kingkong-11-deck-poststart: deck main pid ${mainpid} exited" >&2
+			exit 0
+		fi
+	fi
+
+	if pidof keel >/dev/null 2>&1 && [ -S "$WAYLAND_SOCK" ]; then
+		sleep 0.5
+		ensure_vt
+		echo "kingkong-11-deck-poststart: VT ${VT} active and ${WAYLAND_SOCK} live" >&2
+		exit 0
+	fi
+
+	sleep 0.5
+	i=$((i + 1))
+done
+
+ensure_vt
+exit 0
+EOF
+chmod 0755 "${ROOT}/usr/local/sbin/kingkong-11-deck-poststart"
+
 # MT6855 currently has no mainline 3D GPU driver (PowerVR BXM-8-256), so keel
 # renders via wlroots pixman software renderer onto native DRM/KMS (/dev/dri/card0).
+# Also harden startup ordering, PAM/XDG_RUNTIME_DIR retry backoff, and VT7 recovery.
 cat > "${ROOT}/etc/systemd/system/deck.service.d/10-kingkong11.conf" <<'EOF'
 [Unit]
-After=seatd.service kingkong-11-early-setup.service
+Wants=dbus.service systemd-logind.service seatd.service
+After=dbus.socket dbus.service systemd-logind.service systemd-user-sessions.service seatd.service kingkong-11-early-setup.service
+StartLimitIntervalSec=0
 
 [Service]
+Environment=DECK_VT=7
 Environment=WLR_BACKENDS=drm,libinput
 Environment=WLR_LIBINPUT_NO_DEVICES=1
 Environment=WLR_RENDERER=pixman
 Environment=WLR_NO_HARDWARE_CURSORS=1
 Environment=LIBGL_ALWAYS_SOFTWARE=1
 Environment=GSK_RENDERER=cairo
+TimeoutStartSec=60
+Restart=always
+RestartSec=2s
+RestartSteps=5
+RestartMaxDelaySec=30s
+ExecStartPre=
+ExecStartPre=+/usr/local/sbin/kingkong-11-deck-prestart
+ExecStart=
+ExecStart=capsh --noamb -- -c "exec /usr/local/sbin/kingkong-11-deck-session"
+ExecStartPost=
+ExecStartPost=+/usr/local/sbin/kingkong-11-deck-poststart
 EOF
 chmod 0644 "${ROOT}/etc/systemd/system/deck.service.d/10-kingkong11.conf"
 
