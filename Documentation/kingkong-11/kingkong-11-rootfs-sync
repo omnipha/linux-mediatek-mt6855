@@ -14,6 +14,8 @@ ROOT="${ROOT:-}"
 
 mkdir -p \
 	"${ROOT}/etc/deck" \
+	"${ROOT}/etc/modprobe.d" \
+	"${ROOT}/etc/modules-load.d" \
 	"${ROOT}/etc/ssh/sshd_config.d" \
 	"${ROOT}/etc/systemd/journald.conf.d" \
 	"${ROOT}/etc/systemd/network" \
@@ -74,12 +76,48 @@ EmitDNS=no
 EOF
 chmod 0644 "${ROOT}/etc/systemd/network/10-usb0.network"
 
-# Prevent NetworkManager from taking over or flushing the USB-C gadget link.
-cat > "${ROOT}/etc/NetworkManager/conf.d/10-unmanaged-usb0.conf" <<'EOF'
+# Prevent NetworkManager from touching usb0 or P2P virtual devices, keep the
+# factory NVRAM MAC unrandomised, and disable Gen4m power save.
+cat > "${ROOT}/etc/NetworkManager/conf.d/10-kingkong11-wifi.conf" <<'EOF'
+[main]
+dns=default
+rc-manager=file
+
+[device]
+wifi.scan-rand-mac-address=no
+
+[connection]
+wifi.powersave=2
+
 [keyfile]
-unmanaged-devices=interface-name:usb0
+unmanaged-devices=interface-name:p2p0;interface-name:p2p1;interface-name:usb0
 EOF
-chmod 0644 "${ROOT}/etc/NetworkManager/conf.d/10-unmanaged-usb0.conf"
+chmod 0644 "${ROOT}/etc/NetworkManager/conf.d/10-kingkong11-wifi.conf"
+rm -f "${ROOT}/etc/NetworkManager/conf.d/10-unmanaged-usb0.conf"
+
+# MT6631 WiFi (CONNAC 1.x): pass board NVRAM (staged outside git in
+# /vendor/firmware/WIFI_NVRAM.bin) and auto-load wlan_drv_gen4m_6855 at boot.
+cat > "${ROOT}/etc/modprobe.d/kingkong11-wifi.conf" <<'EOF'
+options wlan_6855_axi nvram=WIFI_NVRAM.bin
+options wlan_drv_gen4m_6855 nvram=WIFI_NVRAM.bin
+EOF
+chmod 0644 "${ROOT}/etc/modprobe.d/kingkong11-wifi.conf"
+
+cat > "${ROOT}/etc/modules-load.d/kingkong11-wifi.conf" <<'EOF'
+wlan_drv_gen4m_6855
+EOF
+chmod 0644 "${ROOT}/etc/modules-load.d/kingkong11-wifi.conf"
+
+# Keep firmware search aliases in /vendor/firmware aligned when stock firmware
+# and wireless-regdb are present on the device.
+if [ -f "${ROOT}/vendor/firmware/WIFI_RAM_CODE_soc2_2_1b_1.bin" ]; then
+	ln -sf WIFI_RAM_CODE_soc2_2_1b_1.bin "${ROOT}/vendor/firmware/WIFI_RAM_CODE_soc2_2__1.bin"
+	ln -sf WIFI_RAM_CODE_soc2_2_1b_1.bin "${ROOT}/vendor/firmware/WIFI_RAM_CODE_soc2_2_1_1.bin"
+fi
+for reg in "${ROOT}"/usr/lib/firmware/regulatory.db*; do
+	[ -e "$reg" ] || continue
+	ln -sf "/usr/lib/firmware/$(basename "$reg")" "${ROOT}/vendor/firmware/$(basename "$reg")"
+done
 
 # Omnipha keel compositor configuration: 1080x2400 panel @ 2x -> 540x1200 logical.
 cat > "${ROOT}/etc/deck/keel.ini" <<'EOF'
