@@ -13,7 +13,7 @@
 
 ✅ works · 🟡 partial · ⚪ not measured · 🔴 blocked
 
-Measured on one unit, kernel `7.3.8-g6fe0154f3170` and earlier. Results do not transfer to other units or models.
+Measured on one unit, kernel `7.3.8-gf7a03601f820` and earlier. Results do not transfer to other units or models.
 
 ## 🧱 Core
 
@@ -28,7 +28,7 @@ Measured on one unit, kernel `7.3.8-g6fe0154f3170` and earlier. Results do not t
 
 | | Area | State | Open |
 |---|---|---|---|
-| 🟡 | Display | Native DRM/KMS 1080×2400 @ 60 Hz, deck renders in Wayland | Owner visual check of the latest kernel |
+| ✅ | Display | Native DRM/KMS/DSI/DSC 1080×2400 @ 60 Hz, clean output | PWM backlight, DPMS |
 | ✅ | Touch | ICNL9922C, drives deck and rudder on screen | 2-finger multitouch |
 
 ## 📡 Connectivity
