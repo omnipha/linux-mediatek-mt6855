@@ -24,7 +24,7 @@
 	};
 
 	chosen {
-		bootargs = "console=ttyS0,921600n8 console=ttyGS0,115200n8 console=tty0 clk_ignore_unused pd_ignore_unused";
+		bootargs = "console=ttyS0,921600n8 console=ttyGS0,115200n8 console=tty0 clk_ignore_unused pd_ignore_unused ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000 ramoops.record_size=0x10000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x80000 ramoops.ftrace_size=0 ramoops.max_reason=2";
 	};
 
 	memory {
@@ -32,10 +32,26 @@
 		reg = <0 0x40000000 0 0x40000000>;
 	};
 
+	/*
+	 * Preloader (preloader_g3331vmq_v1_ga_cq_f041_v.bin @ 0x456e8-0x45794)
+	 * reserves [0x48090000, 0x48170000) (0xe0000 = 896 KiB) as the "pstore"
+	 * mblock (between aee_debug_kinfo at 0x48080000 and minirdump at
+	 * 0x48170000) and preserves it across warm resets.
+	 */
 	reserved-memory {
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
+
+		ramoops@48090000 {
+			compatible = "ramoops";
+			reg = <0x0 0x48090000 0x0 0x000e0000>;
+			record-size = <0x00010000>;
+			console-size = <0x00040000>;
+			pmsg-size = <0x00080000>;
+			ftrace-size = <0x0>;
+			max-reason = <2>;
+		};
 	};
 };
 

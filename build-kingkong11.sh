@@ -43,7 +43,8 @@ BOOT_PAGE_SIZE=4096
 # Do not pass earlycon=uart8250,mmio32,0x11001000: MT6855 LK gates UART0 clocks
 # and early MMIO access triggers a synchronous SError before console/USB init.
 # mtk_wdt.timeout=600 arms the 10-minute watchdog safety net when /dev/watchdog is opened.
-DEFAULT_CMDLINE="rdinit=/init.omnipha console=ttyS0,921600n8 console=ttyGS0,115200n8 console=tty0 loglevel=7 ignore_loglevel printk.time=1 clk_ignore_unused pd_ignore_unused panic=10 oops=panic mtk_wdt.timeout=600"
+# ramoops at 0x48090000 (0xe0000) matches Preloader's warm-reset-preserved pstore mblock.
+DEFAULT_CMDLINE="rdinit=/init.omnipha console=ttyS0,921600n8 console=ttyGS0,115200n8 console=tty0 loglevel=7 ignore_loglevel printk.time=1 clk_ignore_unused pd_ignore_unused panic=10 oops=panic mtk_wdt.timeout=600 ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000 ramoops.record_size=0x10000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x80000 ramoops.ftrace_size=0 ramoops.max_reason=2"
 CMDLINE="${CMDLINE:-${DEFAULT_CMDLINE}}"
 
 TMP_DIR=""
@@ -237,6 +238,24 @@ log_msg() {
 	[ -c /dev/tty0 ] && echo "$1" > /dev/tty0 2>/dev/null || true
 }
 
+dump_pstore_content() {
+	out="$1"
+	{
+		echo "--- pstore (/sys/fs/pstore) ---"
+		ls -la /sys/fs/pstore 2>/dev/null || true
+		found=0
+		for f in /sys/fs/pstore/*; do
+			[ -f "$f" ] || continue
+			found=1
+			echo ">>> BEGIN $f <<<"
+			cat "$f" 2>/dev/null || true
+			echo ""
+			echo ">>> END $f <<<"
+		done
+		[ "$found" -eq 0 ] && echo "(no pstore files present)"
+	} > "$out" 2>/dev/null || true
+}
+
 dump_boot_snapshot() {
 	out="$1"
 	{
@@ -246,13 +265,9 @@ dump_boot_snapshot() {
 		echo "UDC: $(ls /sys/class/udc 2>/dev/null)"
 		echo "Watchdog: $(ls /dev/watchdog* 2>/dev/null)"
 		echo "Serial: $(ls /dev/ttyS* /dev/ttyGS* 2>/dev/null)"
-		echo "--- pstore ---"
-		ls -la /sys/fs/pstore 2>/dev/null || true
-		for f in /sys/fs/pstore/*; do
-			[ -f "$f" ] || continue
-			echo ">>> $f <<<"
-			tail -n 80 "$f" 2>/dev/null || true
-		done
+	} > "$out" 2>/dev/null || true
+	dump_pstore_content "$out"
+	{
 		echo "--- dmesg (tail 120) ---"
 		dmesg 2>/dev/null | tail -n 120 || true
 		echo "=== end boot snapshot ==="
@@ -264,6 +279,9 @@ log_msg "Kernel: $(uname -a)"
 log_msg "Cmdline: $(cat /proc/cmdline 2>/dev/null)"
 if [ -d /sys/fs/pstore ]; then
 	log_msg "pstore entries: $(ls /sys/fs/pstore 2>/dev/null | tr '\n' ' ')"
+	dump_pstore_content /dev/kmsg
+	[ -c /dev/ttyS0 ] && dump_pstore_content /dev/ttyS0
+	[ -c /dev/tty0 ] && dump_pstore_content /dev/tty0
 fi
 
 # Bring up USB CDC-ACM serial gadget (/dev/ttyGS0 -> host /dev/ttyACM0)
@@ -343,8 +361,12 @@ fi
 
 log_msg "initramfs: keeping /dev/tty0 log visible for 60s before fast reboot -f"
 if [ -c /dev/tty0 ]; then
+	dump_pstore_content /dev/tty0
 	dmesg | tail -n 40 > /dev/tty0 2>/dev/null || true
+elif [ -c /dev/fb0 ]; then
+	dump_pstore_content /dev/fb0
 fi
+[ -c /dev/ttyS0 ] && dump_pstore_content /dev/ttyS0
 sleep 60
 log_msg "initramfs: no USB serial console; attempting fast reboot -f (watchdog fd 9 remains armed as 600s safety net)"
 sync
