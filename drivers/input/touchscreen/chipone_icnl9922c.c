@@ -535,7 +535,7 @@ static int icnl9922c_probe(struct spi_device *spi)
 		ts->reset_gpio = NULL;
 
 	for (ret = -EIO; ;) {
-		int try_i;
+		int try_i, dl_try;
 
 		for (try_i = 0; try_i < 8; try_i++) {
 			ret = icnl9922c_tcs_read_2cs(ts, ICNL9922C_CMD_FW_ID,
@@ -547,17 +547,26 @@ static int icnl9922c_probe(struct spi_device *spi)
 		if (!ret)
 			break;
 
-		dev_info(dev, "ICNL9922C not running yet (%d, raw rx=%*ph), loading SRAM firmware\n",
-			 ret, 9, ts->rx_buf);
-		ret = icnl9922c_load_sram_firmware(ts);
-		if (!ret) {
-			for (try_i = 0; try_i < 25; try_i++) {
-				ret = icnl9922c_tcs_read_2cs(ts, ICNL9922C_CMD_FW_ID,
-							     fw_id_buf, sizeof(fw_id_buf));
-				if (!ret)
-					break;
-				usleep_range(5000, 6000);
+		/*
+		 * On TDDI panels, a concurrent DRM modeset during early boot
+		 * pulses the shared panel/touch reset GPIO and clears SRAM;
+		 * retry the SRAM download if FW_ID does not come online.
+		 */
+		for (dl_try = 0; dl_try < 3 && ret; dl_try++) {
+			dev_info(dev, "ICNL9922C not running yet (%d, raw rx=%*ph), loading SRAM firmware (try %d)\n",
+				 ret, 9, ts->rx_buf, dl_try + 1);
+			ret = icnl9922c_load_sram_firmware(ts);
+			if (!ret) {
+				for (try_i = 0; try_i < 25; try_i++) {
+					ret = icnl9922c_tcs_read_2cs(ts, ICNL9922C_CMD_FW_ID,
+								     fw_id_buf, sizeof(fw_id_buf));
+					if (!ret)
+						break;
+					usleep_range(5000, 6000);
+				}
 			}
+			if (ret && dl_try < 2)
+				msleep(500);
 		}
 		break;
 	}
