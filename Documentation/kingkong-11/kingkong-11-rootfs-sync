@@ -136,6 +136,7 @@ After=seatd.service kingkong-11-early-setup.service
 
 [Service]
 Environment=WLR_BACKENDS=drm,libinput
+Environment=WLR_LIBINPUT_NO_DEVICES=1
 Environment=WLR_RENDERER=pixman
 Environment=WLR_NO_HARDWARE_CURSORS=1
 Environment=LIBGL_ALWAYS_SOFTWARE=1

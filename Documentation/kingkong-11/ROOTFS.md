@@ -89,12 +89,30 @@ explicitly ignores).
   - `deck` (`deck.service` running as uid `1000` user `user` on `tty7` via
     `seatd`).
   - `rudder` (on-screen keyboard).
-  - Because MT6855 currently has no mainline 3D GPU driver, `deck.service` runs
-    with `WLR_RENDERER=pixman`, `WLR_NO_HARDWARE_CURSORS=1`,
+  - Because MT6855 currently has no mainline 3D GPU driver and touchscreen bring-up
+    (`#14`) is in progress, `deck.service` runs with `WLR_RENDERER=pixman`,
+    `WLR_NO_HARDWARE_CURSORS=1`, `WLR_LIBINPUT_NO_DEVICES=1`,
     `LIBGL_ALWAYS_SOFTWARE=1`, and `GSK_RENDERER=cairo` on top of the native
     `mediatek-drm` `/dev/dri/card0` KMS output.
 - Reconciler script: [kingkong-11-rootfs-sync](kingkong-11-rootfs-sync) (copied
   into `/usr/local/sbin/kingkong-11-rootfs-sync` in the rootfs).
+
+## Measured Bring-Up Status (2026-12-13, Cubot KingKong 11)
+
+- Kernel/initramfs: `7.3.8-gb6846008e786` (`bd05c569d`), flashed to `boot_a`
+  only (`--root PARTLABEL=linux`).
+- Failed-mount fallback verified on-device twice prior to rootfs sync (missing
+  `PARTLABEL=linux` on `b6846008e`, unformatted `/dev/sdc66` on `bd05c569d` with
+  `/dev/watchdog0` disarmed to `state=inactive` and Dropbear SSH live in
+  `2.69 s`).
+- Cold-boot verified on-device via `systemctl reboot`: `PID 1 = systemd`,
+  `/ = /dev/sdc66` (`ext4 rw,noatime`), `watchdog0 = inactive`, `usb0`
+  `172.16.42.1/24` up across `switch_root`, OpenSSH active for `root` and
+  `user` (uid `1000`), and `seatd` + `deck.service` (`keel` + `deck` + `rudder`)
+  auto-started on `/dev/dri/card0` (`DSI-1` `1080x2400 @ 60 Hz`, `scale = 2`).
+- Wayland capture verified via `grim` (`images/deck-wayland-grim-2026-12-13.png`).
+  Physical panel pixel output after DRM takeover is still tracked in `#10`;
+  WiFi (`#13`) and touch input (`#14`) remain open and gate `#12` closure.
 
 ## Flashing & Recovery
 
