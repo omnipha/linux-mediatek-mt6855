@@ -64,6 +64,16 @@
 #define MT6855_MFG_RPC_BASE		0x13f90000UL
 #define MT6855_MFG_RPC_SIZE		0x2000UL
 #define MFG_RPC_PWR_CON			0x1034
+#define MFG_RPC_SLP_PROT_EN_SET		0x1040
+#define MFG_RPC_SLP_PROT_EN_CLR		0x1044
+#define MFG_RPC_SLP_PROT_EN_STA		0x1048
+#define MFG_RPC_SLP_PROT_MASK		(GENMASK(19, 16) | GENMASK(3, 0))
+
+#define MT6855_MFG_PLL_BASE		0x13fa0000UL
+#define MT6855_MFG_PLL_SIZE		0x1000UL
+#define MFGPLL_CON0			0x0008
+#define MFGPLL_CON1			0x000c
+#define MFGPLL_PWR_CON			0x0014
 
 #define MT6855_MFG_TOP_BASE		0x13fbf000UL
 #define MT6855_MFG_TOP_SIZE		0x1000UL
@@ -193,6 +203,7 @@ static int __init mt6855_mfg_pwr_init(void)
 	void __iomem *sleep = NULL;
 	void __iomem *infra = NULL;
 	void __iomem *rpc = NULL;
+	void __iomem *pll = NULL;
 	void __iomem *top = NULL;
 	void __iomem *rgx = NULL;
 	struct arm_smccc_res smc_res;
@@ -204,13 +215,58 @@ static int __init mt6855_mfg_pwr_init(void)
 	sleep = ioremap(MT6855_SLEEP_BASE, MT6855_SLEEP_SIZE);
 	infra = ioremap(MT6855_INFRACFG_AO_BASE, MT6855_INFRACFG_AO_SIZE);
 	rpc = ioremap(MT6855_MFG_RPC_BASE, MT6855_MFG_RPC_SIZE);
+	pll = ioremap(MT6855_MFG_PLL_BASE, MT6855_MFG_PLL_SIZE);
 	top = ioremap(MT6855_MFG_TOP_BASE, MT6855_MFG_TOP_SIZE);
-	if (!pmif || !sleep || !infra || !rpc || !top) {
+	if (!pmif || !sleep || !infra || !rpc || !pll || !top) {
 		ret = -ENOMEM;
 		goto out;
 	}
 
-	/* Step 0: Enable MT6363 VBUCK5 (VGPU) over SPMI PMIF SWINF2 */
+	/*
+	 * Step 1: __gpufreq_aoc_control(POWER_ON) — acquire SPM_SEMA_M4
+	 * (SLEEP+0x6ac bit 0), clear MFG AOC ISO (bit 9) and LATCH (bit 10)
+	 * in SLEEP+0xf30 (SPM_SOC_BUCK_ISO_CON), then release SPM_SEMA_M4.
+	 * Must run BEFORE powering MFG1 / issuing any GPU AXI transactions.
+	 */
+	if (step_limit >= 1) {
+		u32 f30_before = readl(sleep + SLEEP_PWR_STA_MFG);
+
+		val = readl(sleep + SLEEP_AOC_REQ);
+		pr_info("mt6855-mfg-pwr: step1 AOC before: sema=0x%08x f30=0x%08x\n",
+			val, f30_before);
+		if (!(val & BIT(0))) {
+			writel(val | BIT(0), sleep + SLEEP_AOC_REQ);
+			ret = readl_poll_timeout(sleep + SLEEP_AOC_REQ, val,
+						 val & BIT(0), 10, 50000);
+			if (ret) {
+				pr_err("mt6855-mfg-pwr: step1 SPM_SEMA_M4 acquire timeout (0x%08x)\n",
+				       val);
+				goto out;
+			}
+		}
+
+		/* Clear AOC ISO (bit 9) then AOC LATCH (bit 10) */
+		writel(readl(sleep + SLEEP_PWR_STA_MFG) & ~BIT(9),
+		       sleep + SLEEP_PWR_STA_MFG);
+		writel(readl(sleep + SLEEP_PWR_STA_MFG) & ~BIT(10),
+		       sleep + SLEEP_PWR_STA_MFG);
+
+		/* Release SPM_SEMA_M4 (write 1 to toggle bit 0 back to 0) */
+		val = readl(sleep + SLEEP_AOC_REQ);
+		if (val & BIT(0)) {
+			writel(val | BIT(0), sleep + SLEEP_AOC_REQ);
+			ret = readl_poll_timeout(sleep + SLEEP_AOC_REQ, val,
+						 !(val & BIT(0)), 10, 50000);
+			if (ret)
+				pr_warn("mt6855-mfg-pwr: step1 SPM_SEMA_M4 release timeout (0x%08x)\n",
+					val);
+		}
+		pr_info("mt6855-mfg-pwr: step1 AOC after: sema=0x%08x f30=0x%08x\n",
+			readl(sleep + SLEEP_AOC_REQ),
+			readl(sleep + SLEEP_PWR_STA_MFG));
+	}
+
+	/* Step 0: Set VGPU >= 650 mV (480 MHz OPP needs 637.5 mV) & enable MT6363 VBUCK5 */
 	ret = mt6855_spmi_read8(pmif, MT6363_SID, MT6363_RG_BUCK0_EN, &buck_en);
 	if (!ret)
 		ret = mt6855_spmi_read8(pmif, MT6363_SID, MT6363_RG_VBUCK5_VOSEL, &vosel);
@@ -220,6 +276,16 @@ static int __init mt6855_mfg_pwr_init(void)
 	}
 	pr_info("mt6855-mfg-pwr: step0 MT6363 BUCK0_EN=0x%02x VBUCK5_VOSEL=0x%02x (%u.%02u mV)\n",
 		buck_en, vosel, (vosel * 625) / 100, (vosel * 625) % 100);
+	if (vosel < 0x68) {
+		ret = mt6855_spmi_write8(pmif, MT6363_SID, MT6363_RG_VBUCK5_VOSEL, 0x68);
+		if (ret) {
+			pr_err("mt6855-mfg-pwr: step0 VBUCK5 VOSEL write failed: %d\n", ret);
+			goto out;
+		}
+		mt6855_spmi_read8(pmif, MT6363_SID, MT6363_RG_VBUCK5_VOSEL, &vosel);
+		pr_info("mt6855-mfg-pwr: step0 VBUCK5_VOSEL raised to 0x%02x (%u.%02u mV)\n",
+			vosel, (vosel * 625) / 100, (vosel * 625) % 100);
+	}
 	if (!(buck_en & MT6363_VBUCK5_EN_BIT)) {
 		ret = mt6855_spmi_write8(pmif, MT6363_SID, MT6363_RG_BUCK0_EN_SET,
 					 MT6363_VBUCK5_EN_BIT);
@@ -230,23 +296,6 @@ static int __init mt6855_mfg_pwr_init(void)
 		usleep_range(1000, 2000);
 		mt6855_spmi_read8(pmif, MT6363_SID, MT6363_RG_BUCK0_EN, &buck_en);
 		pr_info("mt6855-mfg-pwr: step0 MT6363 BUCK0_EN after=0x%02x\n", buck_en);
-	}
-
-	/* Step 1: AOC infra handshake (SLEEP + 0x6ac bit 0) */
-	if (step_limit >= 1) {
-		val = readl(sleep + SLEEP_AOC_REQ);
-		pr_info("mt6855-mfg-pwr: step1 AOC before=0x%08x pwr_sta=0x%08x\n",
-			val, readl(sleep + SLEEP_PWR_STA_MFG));
-		if (!(val & BIT(0))) {
-			writel(val | BIT(0), sleep + SLEEP_AOC_REQ);
-			ret = readl_poll_timeout(sleep + SLEEP_AOC_REQ, val,
-						 val & BIT(0), 10, 50000);
-			if (ret) {
-				pr_err("mt6855-mfg-pwr: step1 AOC timeout (val=0x%08x)\n", val);
-				goto out;
-			}
-		}
-		pr_info("mt6855-mfg-pwr: step1 AOC after=0x%08x\n", val);
 	}
 
 	/* Step 2: MTCMOS MFG1 + INFRACFG_AO bus-protection clear */
@@ -287,21 +336,46 @@ static int __init mt6855_mfg_pwr_init(void)
 			readl(sleep + SLEEP_PWR_STA_MFG01));
 	}
 
-	/* Step 4: MFG_RPC handshake (0x13f91034 bits 5 and 4) */
+	/* Step 4: MFG_RPC sleep-protect clear (0x13f91044) & clock mux (0x13f91034) */
 	if (step_limit >= 4) {
+		pr_info("mt6855-mfg-pwr: step4 MFG_RPC SLP_PROT before set=0x%08x sta=0x%08x\n",
+			readl(rpc + MFG_RPC_SLP_PROT_EN_SET),
+			readl(rpc + MFG_RPC_SLP_PROT_EN_STA));
+		writel(GENMASK(19, 16), rpc + MFG_RPC_SLP_PROT_EN_CLR);
+		udelay(10);
+		writel(GENMASK(3, 0), rpc + MFG_RPC_SLP_PROT_EN_CLR);
+		udelay(10);
+		pr_info("mt6855-mfg-pwr: step4 MFG_RPC SLP_PROT after  set=0x%08x sta=0x%08x\n",
+			readl(rpc + MFG_RPC_SLP_PROT_EN_SET),
+			readl(rpc + MFG_RPC_SLP_PROT_EN_STA));
+
 		val = readl(rpc + MFG_RPC_PWR_CON);
 		pr_info("mt6855-mfg-pwr: step4 MFG_RPC+0x1034 before=0x%08x\n", val);
 		val |= BIT(5);
 		writel(val, rpc + MFG_RPC_PWR_CON);
 		val = readl(rpc + MFG_RPC_PWR_CON);
 		val |= BIT(4);
+		val &= ~BIT(0);
 		writel(val, rpc + MFG_RPC_PWR_CON);
 		pr_info("mt6855-mfg-pwr: step4 MFG_RPC+0x1034 after=0x%08x\n",
 			readl(rpc + MFG_RPC_PWR_CON));
 	}
 
-	/* Step 5: Ungate MFG_TOP_CONFIG BG3D clock gate */
+	/* Step 5: Enable MFGPLL (480 MHz) + ungate MFG_TOP_CONFIG BG3D clock gate */
 	if (step_limit >= 5) {
+		pr_info("mt6855-mfg-pwr: step5 MFGPLL before CON0=0x%08x CON1=0x%08x PWR=0x%08x\n",
+			readl(pll + MFGPLL_CON0), readl(pll + MFGPLL_CON1),
+			readl(pll + MFGPLL_PWR_CON));
+		writel(readl(pll + MFGPLL_PWR_CON) | BIT(0), pll + MFGPLL_PWR_CON);
+		udelay(2);
+		writel(readl(pll + MFGPLL_PWR_CON) & ~BIT(1), pll + MFGPLL_PWR_CON);
+		udelay(2);
+		writel(readl(pll + MFGPLL_CON0) | BIT(0), pll + MFGPLL_CON0);
+		udelay(30);
+		pr_info("mt6855-mfg-pwr: step5 MFGPLL after  CON0=0x%08x CON1=0x%08x PWR=0x%08x\n",
+			readl(pll + MFGPLL_CON0), readl(pll + MFGPLL_CON1),
+			readl(pll + MFGPLL_PWR_CON));
+
 		pr_info("mt6855-mfg-pwr: step5 MFG_CG_STA before=0x%08x\n",
 			readl(top + MFG_CG_STA));
 		writel(BIT(0), top + MFG_CG_CLR);
@@ -383,6 +457,8 @@ out:
 		iounmap(rgx);
 	if (top)
 		iounmap(top);
+	if (pll)
+		iounmap(pll);
 	if (rpc)
 		iounmap(rpc);
 	if (infra)
