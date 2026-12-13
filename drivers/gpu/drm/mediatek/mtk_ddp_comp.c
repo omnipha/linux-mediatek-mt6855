@@ -16,6 +16,7 @@
 
 #include "mtk_crtc.h"
 #include "mtk_ddp_comp.h"
+#include "mtk_disp_dsc_mt6855.h"
 #include "mtk_disp_drv.h"
 #include "mtk_drm_drv.h"
 #include "mtk_plane.h"
@@ -64,7 +65,21 @@ struct mtk_ddp_comp_dev {
 	struct clk *clk;
 	void __iomem *regs;
 	struct cmdq_client_reg cmdq_reg;
+	const struct drm_dsc_config *dsc;
 };
+
+void mtk_ddp_comp_set_dsc(struct mtk_ddp_comp *comp,
+			  const struct drm_dsc_config *dsc)
+{
+	struct mtk_ddp_comp_dev *priv;
+
+	if (!comp->dev)
+		return;
+
+	priv = dev_get_drvdata(comp->dev);
+	if (priv)
+		priv->dsc = dsc;
+}
 
 void mtk_ddp_write(struct cmdq_pkt *cmdq_pkt, unsigned int value,
 		   struct cmdq_client_reg *cmdq_reg, void __iomem *regs,
@@ -187,11 +202,36 @@ static void mtk_dither_set(struct device *dev, unsigned int bpc,
 			      DISP_DITHERING, cmdq_pkt);
 }
 
+static const struct of_device_id mtk_dsc_variants[] = {
+	{ .compatible = "mediatek,mt6855-disp-dsc",
+	  .data = &mtk_dsc_mt6855_variant },
+	{ /* sentinel */ }
+};
+
+static const struct mtk_dsc_variant *mtk_dsc_get_variant(struct device *dev)
+{
+	const struct of_device_id *match;
+
+	match = of_match_node(mtk_dsc_variants, dev->of_node);
+	return match ? match->data : NULL;
+}
+
 static void mtk_dsc_config(struct device *dev, unsigned int w,
 			   unsigned int h, unsigned int vrefresh,
 			   unsigned int bpc, struct cmdq_pkt *cmdq_pkt)
 {
 	struct mtk_ddp_comp_dev *priv = dev_get_drvdata(dev);
+	const struct mtk_dsc_variant *variant = mtk_dsc_get_variant(dev);
+
+	if (variant) {
+		if (!priv->dsc) {
+			dev_warn_once(dev,
+				      "DSC encoder has no panel DSC configuration\n");
+			return;
+		}
+		return variant->config(priv->regs, &priv->cmdq_reg, w, h,
+				       priv->dsc, cmdq_pkt);
+	}
 
 	/* dsc bypass mode */
 	mtk_ddp_write_mask(cmdq_pkt, DSC_BYPASS, &priv->cmdq_reg, priv->regs,
@@ -205,6 +245,10 @@ static void mtk_dsc_config(struct device *dev, unsigned int w,
 static void mtk_dsc_start(struct device *dev)
 {
 	struct mtk_ddp_comp_dev *priv = dev_get_drvdata(dev);
+	const struct mtk_dsc_variant *variant = mtk_dsc_get_variant(dev);
+
+	if (variant)
+		return variant->start(priv->regs, &priv->cmdq_reg, NULL);
 
 	/* write with mask to reserve the value set in mtk_dsc_config */
 	mtk_ddp_write_mask(NULL, DSC_EN, &priv->cmdq_reg, priv->regs, DISP_REG_DSC_CON, DSC_EN);
@@ -213,6 +257,10 @@ static void mtk_dsc_start(struct device *dev)
 static void mtk_dsc_stop(struct device *dev)
 {
 	struct mtk_ddp_comp_dev *priv = dev_get_drvdata(dev);
+	const struct mtk_dsc_variant *variant = mtk_dsc_get_variant(dev);
+
+	if (variant)
+		return variant->stop(priv->regs, &priv->cmdq_reg, NULL);
 
 	writel_relaxed(0x0, priv->regs + DISP_REG_DSC_CON);
 }

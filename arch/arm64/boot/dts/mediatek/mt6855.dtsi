@@ -180,6 +180,47 @@
 		clock-output-names = "ulposc";
 	};
 
+	/*
+	 * Nominal DISP0 DVFS OPP2 (435 MHz) fixed-clock stubs for MT6855
+	 * dispsys gates (CLK_MM_DISP_OVL0, RDMA0, DSC, DSI0, DSI) until a
+	 * dedicated clk-mt6855-mm driver lands. LK leaves these gates enabled
+	 * and clk_ignore_unused preserves them across boot.
+	 */
+	mm_disp_ovl0_clk: clock-mm-disp-ovl0 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <435000000>;
+		clock-output-names = "mm_disp_ovl0";
+	};
+
+	mm_disp_rdma0_clk: clock-mm-disp-rdma0 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <435000000>;
+		clock-output-names = "mm_disp_rdma0";
+	};
+
+	mm_disp_dsc_clk: clock-mm-disp-dsc {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <435000000>;
+		clock-output-names = "mm_disp_dsc";
+	};
+
+	mm_disp_dsi0_clk: clock-mm-disp-dsi0 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <435000000>;
+		clock-output-names = "mm_disp_dsi0";
+	};
+
+	mm_dsi_clk: clock-mm-dsi {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <435000000>;
+		clock-output-names = "mm_dsi";
+	};
+
 	soc {
 		#address-cells = <2>;
 		#size-cells = <2>;
@@ -429,6 +470,16 @@
 			reg = <0 0x14000000 0 0x1000>;
 			#clock-cells = <1>;
 			status = "disabled";
+
+			port {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				mmsys_main: endpoint@0 {
+					reg = <0>;
+					remote-endpoint = <&ovl0_in>;
+				};
+			};
 		};
 
 		disp_mutex0: mutex@14001000 {
@@ -442,13 +493,42 @@
 			compatible = "mediatek,mt6855-disp-ovl";
 			reg = <0 0x14002000 0 0x1000>;
 			interrupts = <GIC_SPI 304 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&mm_disp_ovl0_clk>;
 			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					ovl0_in: endpoint@0 {
+						reg = <0>;
+						remote-endpoint = <&mmsys_main>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					ovl0_out: endpoint@0 {
+						reg = <0>;
+						remote-endpoint = <&dsc0_in>;
+					};
+				};
+			};
 		};
 
 		disp_rdma0: rdma@14006000 {
 			compatible = "mediatek,mt6855-disp-rdma";
 			reg = <0 0x14006000 0 0x1000>;
 			interrupts = <GIC_SPI 308 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&mm_disp_rdma0_clk>;
 			status = "disabled";
 		};
 
@@ -456,18 +536,68 @@
 			compatible = "mediatek,mt6855-disp-dsc";
 			reg = <0 0x14015000 0 0x1000>;
 			interrupts = <GIC_SPI 323 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&mm_disp_dsc_clk>;
 			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					dsc0_in: endpoint@0 {
+						reg = <0>;
+						remote-endpoint = <&ovl0_out>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					dsc0_out: endpoint@0 {
+						reg = <0>;
+						remote-endpoint = <&dsi0_in>;
+					};
+				};
+			};
 		};
 
 		dsi0: dsi@14017000 {
 			compatible = "mediatek,mt6855-dsi";
 			reg = <0 0x14017000 0 0x1000>;
 			interrupts = <GIC_SPI 325 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&mm_disp_dsi0_clk>,
+				 <&mm_dsi_clk>,
+				 <&mipi_tx0>;
+			clock-names = "engine", "digital", "hs";
 			phys = <&mipi_tx0>;
 			phy-names = "dphy";
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
+
+			/*
+			 * DDP graph input on port@2 leaves port@0 for the panel
+			 * and port@1 absent so mtk_drm_of_ddp_path_build_one()
+			 * terminates at DSI0 while mtk_dsi_host_attach() falls
+			 * back to port@0 to find the attached panel.
+			 */
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@2 {
+					reg = <2>;
+					dsi0_in: endpoint {
+						remote-endpoint = <&dsc0_out>;
+					};
+				};
+			};
 		};
 
 		disp_wdma0: wdma@14018000 {

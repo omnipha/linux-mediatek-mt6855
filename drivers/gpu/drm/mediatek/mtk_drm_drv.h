@@ -81,4 +81,8 @@ extern struct platform_driver mtk_dsi_driver;
 extern struct platform_driver mtk_ethdr_driver;
 extern struct platform_driver mtk_mdp_rdma_driver;
 extern struct platform_driver mtk_padding_driver;
+
+struct drm_dsc_config;
+const struct drm_dsc_config *mtk_dsi_get_dsc(struct device *dev);
+
 #endif /* MTK_DRM_DRV_H */

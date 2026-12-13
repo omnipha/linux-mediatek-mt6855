@@ -22,6 +22,7 @@
 #include "mt8192-mmsys.h"
 #include "mt8195-mmsys.h"
 #include "mt8365-mmsys.h"
+#include "mt6855-mmsys.h"
 
 #define MMSYS_SW_RESET_PER_REG 32
 
@@ -148,6 +149,13 @@ static const struct mtk_mmsys_driver_data mt8365_mmsys_driver_data = {
 	.clk_driver = "clk-mt8365-mm",
 	.routes = mt8365_mmsys_routing_table,
 	.num_routes = ARRAY_SIZE(mt8365_mmsys_routing_table),
+};
+
+static const struct mtk_mmsys_driver_data mt6855_mmsys_driver_data = {
+	.clk_driver = "clk-mt6855-mm",
+	.routes = mt6855_mmsys_routing_table,
+	.num_routes = ARRAY_SIZE(mt6855_mmsys_routing_table),
+	.bypass_mux_shadow = 0xf00,
 };
 
 struct mtk_mmsys {
@@ -407,6 +415,15 @@ static int mtk_mmsys_probe(struct platform_device *pdev)
 
 	mmsys->data = of_device_get_match_data(&pdev->dev);
 
+	/*
+	 * Some SoCs (MT6855, MT6895, MT6983, ...) shadow the DDP mux registers
+	 * until the mutex commits them.  mainline writes the muxes directly
+	 * from the CPU (no CMDQ, no mux shadow commit), so bypass the shadow
+	 * like the vendor's mtk_crtc_config_default_path() does.
+	 */
+	if (mmsys->data->bypass_mux_shadow)
+		writel(1, mmsys->regs + mmsys->data->bypass_mux_shadow);
+
 	if (mmsys->data->num_resets > 0) {
 		spin_lock_init(&mmsys->lock);
 
@@ -479,6 +496,7 @@ static const struct of_device_id of_match_mtk_mmsys[] = {
 	{ .compatible = "mediatek,mt8195-vppsys0", .data = &mt8195_vppsys0_driver_data },
 	{ .compatible = "mediatek,mt8195-vppsys1", .data = &mt8195_vppsys1_driver_data },
 	{ .compatible = "mediatek,mt8365-mmsys", .data = &mt8365_mmsys_driver_data },
+	{ .compatible = "mediatek,mt6855-mmsys", .data = &mt6855_mmsys_driver_data },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, of_match_mtk_mmsys);

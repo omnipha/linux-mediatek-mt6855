@@ -146,6 +146,8 @@ struct mtk_mmsys_driver_data {
 	const u32 num_resets;
 	const bool is_vppsys;
 	const u8 vsync_len;
+	/* Offset of the BYPASS_MUX_SHADOW register, 0 if the SoC has none */
+	const u16 bypass_mux_shadow;
 };
 
 /*

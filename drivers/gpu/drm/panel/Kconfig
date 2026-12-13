@@ -131,9 +131,12 @@ config DRM_PANEL_CHIPONE_ICNL9922C
 	depends on OF && I2C
 	depends on DRM_MIPI_DSI
 	depends on BACKLIGHT_CLASS_DEVICE
+	select DRM_DISPLAY_HELPER
+	select DRM_DISPLAY_DSC_HELPER
 	help
 	  Say Y or M here to enable support for Chipone ICNL9922C 1080x2400
-	  4-lane MIPI-DSI video-mode panels (e.g. Cubot KingKong 11).
+	  4-lane MIPI-DSI video-mode panels with VESA DSC 1.1 compression
+	  (e.g. Cubot KingKong 11).
 
 config DRM_PANEL_CHIPWEALTH_CH13726A
 	tristate "CHIPWEALTH CH13726A-based DSI panel"

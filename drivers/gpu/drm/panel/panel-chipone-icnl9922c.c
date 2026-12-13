@@ -15,6 +15,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 
+#include <drm/display/drm_dsc.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
@@ -30,11 +31,64 @@ struct icnl9922c_cmd {
 struct icnl9922c_panel {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
+	struct drm_dsc_config dsc;
 	struct gpio_desc *reset_gpio;
 	struct gpio_desc *reset2_gpio;
 	struct gpio_desc *power_gpio;
 	struct gpio_desc *bias_pos_gpio;
 	struct gpio_desc *bias_neg_gpio;
+};
+
+/*
+ * Binary-verified VESA DSC 1.1 parameters from Cubot KingKong 11 stock
+ * lk_a.bin (0xa783d) and panel-hl-icnl9922c-vdo-hf.ko (ext_params .data+0x1d8,
+ * init_setting 0x71/0x72/0x73 PPS bytes):
+ *   1080x2400, 8 bpc, 8 bpp (3:1), 2 slices/line (540x12), chunk 540 bytes.
+ *
+ * Published to mtk_dsi via dsi->dsc so mtk_dsi (PS_WC/PS_SEL/SIZE_CON) and
+ * mtk_disp_dsc_mt6855 (DISP_DSC0 PPS0..7) match the panel's 0x71..0x73 PPS.
+ */
+static const struct drm_dsc_config icnl9922c_dsc_config = {
+	.dsc_version_major		= 1,
+	.dsc_version_minor		= 1,
+	.line_buf_depth			= 9,
+	.bits_per_component		= 8,
+	.convert_rgb			= true,
+	.block_pred_enable		= true,
+	.slice_count			= 2,
+	.slice_width			= 540,
+	.slice_height			= 12,
+	.slice_chunk_size		= 540,
+	.pic_width			= 1080,
+	.pic_height			= 2400,
+	.bits_per_pixel			= 8 << 4,
+	.rc_tgt_offset_high		= 3,
+	.rc_tgt_offset_low		= 3,
+	.rc_edge_factor			= 6,
+	.rc_quant_incr_limit0		= 11,
+	.rc_quant_incr_limit1		= 11,
+	.initial_xmit_delay		= 512,
+	.initial_dec_delay		= 526,
+	.initial_scale_value		= 32,
+	.scale_increment_interval	= 287,
+	.scale_decrement_interval	= 7,
+	.first_line_bpg_offset		= 12,
+	.nfl_bpg_offset			= 2235,
+	.slice_bpg_offset		= 2170,
+	.initial_offset			= 6144,
+	.final_offset			= 4336,
+	.flatness_min_qp		= 3,
+	.flatness_max_qp		= 12,
+	.rc_model_size			= 8192,
+	.rc_buf_thresh			= {
+		14, 28, 42, 56, 70, 84, 98, 105, 112, 119, 121, 123, 125, 126,
+	},
+	.rc_range_params		= {
+		{ 0,  4,  2 }, { 0,  4,  0 }, { 1,  5,  0 }, { 1,  6, 62 },
+		{ 3,  7, 60 }, { 3,  7, 58 }, { 3,  7, 56 }, { 3,  8, 56 },
+		{ 3,  9, 56 }, { 3, 10, 54 }, { 5, 11, 54 }, { 5, 12, 52 },
+		{ 5, 13, 52 }, { 7, 13, 52 }, { 13, 15, 52 },
+	},
 };
 
 static DEFINE_MUTEX(icnl9922c_bias_lock);
@@ -222,23 +276,20 @@ static const struct icnl9922c_cmd icnl9922c_init_seq[] = {
 	{ 0x00ac, 2, { 0x05, 0x00 } },
 };
 
+/*
+ * 60 Hz mode using the 120 Hz vertical blanking (vtotal = 2474):
+ *   clock = 1132 * 2474 * 60 = 168034 kHz
+ *   mtk_dsi link rate (24 bpp / 4 lanes) = 1008.2 Mbps/lane (close to the
+ *   stock 850 Mbps/lane DSC link rate at pll_clk = 425 MHz; avoids the
+ *   2016 Mbps/lane rate that the VFP=2512 padded 60 Hz timing produces before
+ *   mtk_dsi_poweron scales data_rate by DSC bpp).
+ *
+ * Stock VFP-padded 60 Hz (VFP=2512, vtotal=4948, clock=336068 kHz) and 120 Hz
+ * (VFP=38, vtotal=2474, clock=336068 kHz) timings are documented in
+ * Documentation/kingkong-11/DISPLAY.md for on-device bring-up tuning.
+ */
 static const struct drm_display_mode icnl9922c_mode_60hz = {
-	.clock = 336068,
-	.hdisplay = 1080,
-	.hsync_start = 1080 + 28,
-	.hsync_end = 1080 + 28 + 4,
-	.htotal = 1080 + 28 + 4 + 20,
-	.vdisplay = 2400,
-	.vsync_start = 2400 + 2512,
-	.vsync_end = 2400 + 2512 + 4,
-	.vtotal = 2400 + 2512 + 4 + 32,
-	.width_mm = 70,
-	.height_mm = 156,
-	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
-};
-
-static const struct drm_display_mode icnl9922c_mode_120hz = {
-	.clock = 336068,
+	.clock = 168034,
 	.hdisplay = 1080,
 	.hsync_start = 1080 + 28,
 	.hsync_end = 1080 + 28 + 4,
@@ -249,7 +300,7 @@ static const struct drm_display_mode icnl9922c_mode_120hz = {
 	.vtotal = 2400 + 38 + 4 + 32,
 	.width_mm = 70,
 	.height_mm = 156,
-	.type = DRM_MODE_TYPE_DRIVER,
+	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
 };
 
 static inline struct icnl9922c_panel *to_icnl9922c(struct drm_panel *panel)
@@ -343,13 +394,6 @@ static int icnl9922c_get_modes(struct drm_panel *panel,
 	drm_mode_probed_add(connector, mode);
 	count++;
 
-	mode = drm_mode_duplicate(connector->dev, &icnl9922c_mode_120hz);
-	if (mode) {
-		drm_mode_set_name(mode);
-		drm_mode_probed_add(connector, mode);
-		count++;
-	}
-
 	connector->display_info.width_mm = icnl9922c_mode_60hz.width_mm;
 	connector->display_info.height_mm = icnl9922c_mode_60hz.height_mm;
 
@@ -397,6 +441,9 @@ static int icnl9922c_probe(struct mipi_dsi_device *dsi)
 	dsi->format = MIPI_DSI_FMT_RGB888;
 	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_SYNC_PULSE |
 			  MIPI_DSI_MODE_NO_EOT_PACKET | MIPI_DSI_MODE_LPM;
+
+	ctx->dsc = icnl9922c_dsc_config;
+	dsi->dsc = &ctx->dsc;
 
 	ret = drm_panel_of_backlight(&ctx->panel);
 	if (ret)

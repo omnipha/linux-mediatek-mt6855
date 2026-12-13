@@ -100,6 +100,11 @@ struct mtk_ddp_comp {
 	const struct mtk_ddp_comp_funcs *funcs;
 };
 
+struct drm_dsc_config;
+
+void mtk_ddp_comp_set_dsc(struct mtk_ddp_comp *comp,
+			  const struct drm_dsc_config *dsc);
+
 static inline int mtk_ddp_comp_power_on(struct mtk_ddp_comp *comp)
 {
 	if (comp->funcs && comp->funcs->power_on)

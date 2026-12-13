@@ -76,12 +76,27 @@
 	};
 };
 
+&dispsys_config {
+	status = "okay";
+};
+
+&disp_mutex0 {
+	status = "okay";
+};
+
+&disp_ovl0 {
+	status = "okay";
+};
+
+&disp_dsc_wrap0 {
+	status = "okay";
+};
+
 &mipi_tx0 {
 	status = "okay";
 };
 
 &dsi0 {
-	mediatek,lk-handover;
 	status = "okay";
 
 	panel@0 {
@@ -103,7 +118,8 @@
 	};
 
 	ports {
-		port {
+		port@0 {
+			reg = <0>;
 			dsi0_out: endpoint {
 				remote-endpoint = <&panel_in>;
 			};

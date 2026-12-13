@@ -6,6 +6,7 @@
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/component.h>
+#include <linux/delay.h>
 #include <linux/iopoll.h>
 #include <linux/irq.h>
 #include <linux/of.h>
@@ -18,6 +19,7 @@
 #include <video/mipi_display.h>
 #include <video/videomode.h>
 
+#include <drm/display/drm_dsc.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_bridge.h>
 #include <drm/drm_bridge_connector.h>
@@ -76,6 +78,11 @@
 #define PACKED_PS_18BIT_RGB666		1
 #define LOOSELY_PS_24BIT_RGB666		2
 #define PACKED_PS_24BIT_RGB888		3
+/*
+ * Not part of mainline's 2-bit DSI_PS_SEL: MediaTek encodes the
+ * DSC-compressed pixel stream as 5 in PSCTRL[19:16].
+ */
+#define PS_SEL_COMPRESSED		5
 
 #define DSI_VSA_NL		0x20
 #define DSI_VBP_NL		0x24
@@ -229,6 +236,7 @@ struct mtk_dsi {
 	bool enabled;
 	bool lanes_ready;
 	bool lk_handover;
+	const struct drm_dsc_config *dsc;
 	u32 irq_data;
 	wait_queue_head_t irq_wait_queue;
 	const struct mtk_dsi_driver_data *driver_data;
@@ -242,6 +250,22 @@ static inline struct mtk_dsi *bridge_to_dsi(struct drm_bridge *b)
 static inline struct mtk_dsi *host_to_dsi(struct mipi_dsi_host *h)
 {
 	return container_of(h, struct mtk_dsi, host);
+}
+
+/*
+ * The display controller's DSC encoder consumes the same configuration the
+ * panel published through dsi->dsc; the CRTC queries it via the DSI
+ * component device.
+ */
+const struct drm_dsc_config *mtk_dsi_get_dsc(struct device *dev)
+{
+	struct mtk_dsi *dsi;
+
+	if (dev->driver != &mtk_dsi_driver.driver)
+		return NULL;
+
+	dsi = dev_get_drvdata(dev);
+	return dsi ? dsi->dsc : NULL;
 }
 
 static void mtk_dsi_mask(struct mtk_dsi *dsi, u32 offset, u32 mask, u32 data)
@@ -401,9 +425,31 @@ static void mtk_dsi_rxtx_control(struct mtk_dsi *dsi)
 	writel(regval, dsi->regs + DSI_TXRX_CTRL);
 }
 
+static unsigned int mtk_dsi_dsc_line_bytes(const struct mtk_dsi *dsi)
+{
+	return dsi->dsc->slice_width * dsi->dsc->slice_count;
+}
+
 static void mtk_dsi_ps_control(struct mtk_dsi *dsi, bool config_vact)
 {
 	u32 dsi_buf_bpp, ps_val, ps_wc, vact_nl;
+
+	if (dsi->dsc) {
+		/*
+		 * DSC: the compressed stream is one chunk per slice, i.e.
+		 * slice_width * slice_count bytes per line, and PS_SEL selects
+		 * the compressed stream.
+		 */
+		ps_wc = FIELD_PREP(DSI_PS_WC, mtk_dsi_dsc_line_bytes(dsi));
+		ps_val = ps_wc | FIELD_PREP(GENMASK(19, 16), PS_SEL_COMPRESSED);
+		if (config_vact) {
+			vact_nl = FIELD_PREP(VACT_NL, dsi->vm.vactive);
+			writel(vact_nl, dsi->regs + DSI_VACT_NL);
+			writel(ps_wc, dsi->regs + DSI_HSTX_CKL_WC);
+		}
+		writel(ps_val, dsi->regs + DSI_PSCTRL);
+		return;
+	}
 
 	if (dsi->format == MIPI_DSI_FMT_RGB565)
 		dsi_buf_bpp = 2;
@@ -576,6 +622,14 @@ static void mtk_dsi_config_vdo_timing_per_line_lp(struct mtk_dsi *dsi)
 static void mtk_dsi_config_vdo_timing(struct mtk_dsi *dsi)
 {
 	struct videomode *vm = &dsi->vm;
+	u32 width = vm->hactive;
+
+	/*
+	 * With DSC, SIZE_CON describes the compressed line in 3-byte units
+	 * (1080 compressed bytes -> 360).
+	 */
+	if (dsi->dsc)
+		width = mtk_dsi_dsc_line_bytes(dsi) / 3;
 
 	writel(vm->vsync_len, dsi->regs + DSI_VSA_NL);
 	writel(vm->vback_porch, dsi->regs + DSI_VBP_NL);
@@ -584,7 +638,7 @@ static void mtk_dsi_config_vdo_timing(struct mtk_dsi *dsi)
 
 	if (dsi->driver_data->has_size_ctl)
 		writel(FIELD_PREP(DSI_HEIGHT, vm->vactive) |
-			FIELD_PREP(DSI_WIDTH, vm->hactive),
+			FIELD_PREP(DSI_WIDTH, width),
 			dsi->regs + DSI_SIZE_CON);
 
 	if (dsi->driver_data->support_per_frame_lp)
@@ -657,10 +711,29 @@ static irqreturn_t mtk_dsi_irq(int irq, void *dev_id)
 	status = readl(dsi->regs + DSI_INTSTA) & flag;
 
 	if (status) {
+		unsigned int retry = 1000;
+
+		/*
+		 * The original unbounded loop is a hard-hang vector: if the DSI
+		 * engine is wedged (or its clock gate is off and the register
+		 * reads back 0xffffffff, where DSI_BUSY is set), this spins
+		 * forever in hardirq context and takes USB/Wi-Fi with it.  Bound
+		 * it and reset the engine instead.
+		 */
 		do {
 			mtk_dsi_mask(dsi, DSI_RACK, RACK, RACK);
 			tmp = readl(dsi->regs + DSI_INTSTA);
-		} while (tmp & DSI_BUSY);
+			if (!(tmp & DSI_BUSY))
+				break;
+			udelay(1);
+		} while (--retry);
+
+		if (tmp & DSI_BUSY) {
+			dev_err_ratelimited(dsi->host.dev,
+					    "DSI stuck busy (INTSTA=0x%08x), resetting engine\n",
+					    tmp);
+			mtk_dsi_reset_engine(dsi);
+		}
 
 		mtk_dsi_mask(dsi, DSI_INTSTA, status, 0);
 		mtk_dsi_irq_data_set(dsi, status);
@@ -718,18 +791,10 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	dsi->data_rate = DIV_ROUND_UP_ULL(dsi->vm.pixelclock * bit_per_pixel,
 					  dsi->lanes);
 
-	ret = clk_set_rate(dsi->hs_clk, dsi->data_rate);
-	if (ret < 0) {
-		dev_err(dev, "Failed to set data rate: %d\n", ret);
-		goto err_refcount;
-	}
-
-	phy_power_on(dsi->phy);
-
 	ret = clk_prepare_enable(dsi->engine_clk);
 	if (ret < 0) {
 		dev_err(dev, "Failed to enable engine clock: %d\n", ret);
-		goto err_phy_power_off;
+		goto err_refcount;
 	}
 
 	ret = clk_prepare_enable(dsi->digital_clk);
@@ -737,6 +802,25 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 		dev_err(dev, "Failed to enable digital clock: %d\n", ret);
 		goto err_disable_engine_clk;
 	}
+
+	/*
+	 * LK handover: the bootloader left the DSI engine streaming into the
+	 * panel.  Take the engine over *before* the PHY PLL is re-programmed:
+	 * stop it, reset it and select command mode, which is what the
+	 * panel-init DCS writes need (video mode is set later by
+	 * mtk_output_dsi_enable()).
+	 */
+	mtk_dsi_stop(dsi);
+	mtk_dsi_reset_engine(dsi);
+	mtk_dsi_set_cmd_mode(dsi);
+
+	ret = clk_set_rate(dsi->hs_clk, dsi->data_rate);
+	if (ret < 0) {
+		dev_err(dev, "Failed to set data rate: %d\n", ret);
+		goto err_disable_digital_clk;
+	}
+
+	phy_power_on(dsi->phy);
 
 	mtk_dsi_enable(dsi);
 
@@ -750,13 +834,15 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	mtk_dsi_ps_control(dsi, true);
 	mtk_dsi_set_vm_cmd(dsi);
 	mtk_dsi_config_vdo_timing(dsi);
+	/* The reset above leaves an unknown mode; panel init needs cmd mode. */
+	mtk_dsi_set_cmd_mode(dsi);
 	mtk_dsi_set_interrupt_enable(dsi);
 
 	return 0;
+err_disable_digital_clk:
+	clk_disable_unprepare(dsi->digital_clk);
 err_disable_engine_clk:
 	clk_disable_unprepare(dsi->engine_clk);
-err_phy_power_off:
-	phy_power_off(dsi->phy);
 err_refcount:
 	dsi->refcount--;
 	return ret;
@@ -1007,6 +1093,7 @@ static int mtk_dsi_host_attach(struct mipi_dsi_host *host,
 	dsi->lanes = device->lanes;
 	dsi->format = device->format;
 	dsi->mode_flags = device->mode_flags;
+	dsi->dsc = device->dsc;
 	dsi->next_bridge = devm_drm_of_get_bridge(dev, dev->of_node, 1, 0);
 	if (IS_ERR(dsi->next_bridge)) {
 		ret = PTR_ERR(dsi->next_bridge);
@@ -1138,7 +1225,7 @@ static ssize_t mtk_dsi_vm_cmd_write(struct mtk_dsi *dsi,
 				    const struct mipi_dsi_msg *msg)
 {
 	const u8 *tx = msg->tx_buf;
-	u32 con, val;
+	u32 con, inten, val;
 	unsigned int i, block;
 	int ret;
 
@@ -1157,6 +1244,12 @@ static ssize_t mtk_dsi_vm_cmd_write(struct mtk_dsi *dsi,
 	if (val == 0xffffffff || !(val & MODE))
 		return -EOPNOTSUPP;
 
+	/*
+	 * Mask the mainline IRQ while the command is injected, but restore it
+	 * afterwards: in KMS mode the same host is used for DCS reads and
+	 * panel init, and leaving INTEN at 0 breaks every IRQ wait.
+	 */
+	inten = readl(dsi->regs + DSI_INTEN);
 	writel(0, dsi->regs + DSI_INTEN);
 
 	if (msg->tx_len > 2) {
@@ -1189,9 +1282,15 @@ static ssize_t mtk_dsi_vm_cmd_write(struct mtk_dsi *dsi,
 
 	ret = readl_poll_timeout(dsi->regs + DSI_INTSTA, val,
 				 val & VM_CMD_DONE_INT_FLAG, 100, 100000);
-	if (ret)
+	if (ret) {
+		writel(inten, dsi->regs + DSI_INTEN);
+		dev_err_ratelimited(dsi->host.dev,
+				    "lk-handover: VM cmd 0x%02x timed out (INTSTA=0x%08x)\n",
+				    tx[0], val);
 		return ret;
+	}
 
+	writel(inten, dsi->regs + DSI_INTEN);
 	return msg->tx_len;
 }
 
@@ -1207,7 +1306,8 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 	u32 dsi_mode;
 	int ret, i;
 
-	if (dsi->lk_handover && !dsi->refcount) {
+	if ((dsi->lk_handover && !dsi->refcount) ||
+	    (dsi->enabled && !MTK_DSI_HOST_IS_READ(msg->type))) {
 		if (MTK_DSI_HOST_IS_READ(msg->type))
 			return -EOPNOTSUPP;
 		return mtk_dsi_vm_cmd_write(dsi, msg);
