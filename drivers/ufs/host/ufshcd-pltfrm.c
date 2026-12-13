@@ -137,6 +137,18 @@ int ufshcd_populate_vreg(struct device *dev, const char *name,
 		goto out;
 	}
 
+	/*
+	 * On MT6855 early bring-up before MT6363 SPMI regulators are enabled,
+	 * LK leaves VEMC/VUFS12/VUFS18 powered on; assume always-on supplies.
+	 */
+	if ((of_machine_is_compatible("mediatek,mt6855") ||
+	     of_machine_is_compatible("mediatek,MT6855")) &&
+	    !IS_ENABLED(CONFIG_REGULATOR_MT6363)) {
+		dev_info(dev, "%s: MT6855 without MT6363 regulator driver, assuming %s LK-enabled\n",
+			 __func__, prop_name);
+		goto out;
+	}
+
 	vreg = devm_kzalloc(dev, sizeof(*vreg), GFP_KERNEL);
 	if (!vreg)
 		return -ENOMEM;

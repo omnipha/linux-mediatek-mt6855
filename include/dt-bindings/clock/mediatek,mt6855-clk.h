@@ -43,4 +43,9 @@
 #define CLK_PERAO_INTBUS_PERI		32
 #define CLK_PERAO_NR_CLK		33
 
+/* TOPCKGEN (0x10000000) — IDs verified from stock MT6855 DTB */
+#define CLK_TOP_AES_UFSFDE_SEL		36
+#define CLK_TOP_UFS_SEL			37
+#define CLK_TOP_NR_CLK			38
+
 #endif /* _DT_BINDINGS_CLK_MT6855_H */

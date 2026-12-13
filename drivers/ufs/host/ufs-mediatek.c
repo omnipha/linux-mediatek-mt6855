@@ -732,7 +732,9 @@ static void ufs_mtk_init_host_caps(struct ufs_hba *hba)
 	if (of_property_read_bool(np, "mediatek,ufs-tx-skew-fix"))
 		host->caps |= UFS_MTK_CAP_TX_SKEW_FIX;
 
-	if (of_property_read_bool(np, "mediatek,ufs-disable-mcq"))
+	if (of_property_read_bool(np, "mediatek,ufs-disable-mcq") ||
+	    of_machine_is_compatible("mediatek,mt6855") ||
+	    of_machine_is_compatible("mediatek,MT6855"))
 		host->caps |= UFS_MTK_CAP_DISABLE_MCQ;
 
 	if (of_property_read_bool(np, "mediatek,ufs-rtff-mtcmos"))

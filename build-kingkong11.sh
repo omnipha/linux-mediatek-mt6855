@@ -413,8 +413,8 @@ log_msg() {
 }
 
 dump_pstore_content() {
-	out="$1"
-	{
+	out="${1:-}"
+	_emit_pstore() {
 		echo "--- pstore (/sys/fs/pstore) ---"
 		ls -la /sys/fs/pstore 2>/dev/null || true
 		found=0
@@ -427,12 +427,17 @@ dump_pstore_content() {
 			echo ">>> END $f <<<"
 		done
 		[ "$found" -eq 0 ] && echo "(no pstore files present)"
-	} > "$out" 2>/dev/null || true
+	}
+	if [ -z "$out" ] || [ "$out" = "-" ]; then
+		_emit_pstore
+	else
+		_emit_pstore > "$out" 2>/dev/null || true
+	fi
 }
 
 dump_boot_snapshot() {
-	out="$1"
-	{
+	out="${1:-}"
+	_emit_snap() {
 		echo "=== Omnipha MT6855 mainline boot snapshot ==="
 		echo "Kernel: $(uname -a)"
 		echo "Cmdline: $(cat /proc/cmdline 2>/dev/null)"
@@ -440,11 +445,16 @@ dump_boot_snapshot() {
 		echo "Net: $(ip -o addr 2>/dev/null | tr '\n' '; ')"
 		echo "Watchdog: $(ls /dev/watchdog* 2>/dev/null)"
 		echo "Serial: $(ls /dev/ttyS* /dev/ttyGS* 2>/dev/null)"
-		dump_pstore_content /dev/stdout
+		dump_pstore_content -
 		echo "--- dmesg (tail 120) ---"
 		dmesg 2>/dev/null | tail -n 120 || true
 		echo "=== end boot snapshot ==="
-	} > "$out" 2>/dev/null || true
+	}
+	if [ -z "$out" ] || [ "$out" = "-" ]; then
+		_emit_snap
+	else
+		_emit_snap > "$out" 2>/dev/null || true
+	fi
 }
 
 dump_to_expdb() {
@@ -453,25 +463,33 @@ dump_to_expdb() {
 	# expdb partition so LK AEE kedump at offset 0 is never clobbered.
 	# Host readback: antumbra -b libusb read-offset 0x8008000 0x100000 /tmp/expdb-omnipha.log
 	expdb_dev=""
-	for ue in /sys/class/block/*/uevent; do
-		[ -r "$ue" ] || continue
-		if grep -qx 'PARTNAME=expdb' "$ue" 2>/dev/null; then
-			devname="$(sed -n 's/^DEVNAME=//p' "$ue" | head -n 1)"
-			if [ -n "$devname" ] && [ -b "/dev/${devname}" ]; then
-				expdb_dev="/dev/${devname}"
-				break
+	wait_ufs=0
+	while [ "${wait_ufs}" -lt 6 ]; do
+		for ue in /sys/class/block/*/uevent; do
+			[ -r "$ue" ] || continue
+			if grep -qx 'PARTNAME=expdb' "$ue" 2>/dev/null; then
+				devname="$(sed -n 's/^DEVNAME=//p' "$ue" | head -n 1)"
+				if [ -n "$devname" ] && [ -b "/dev/${devname}" ]; then
+					expdb_dev="/dev/${devname}"
+					break 2
+				fi
 			fi
-		fi
+		done
+		[ -d /sys/bus/platform/drivers/ufshcd-mtk/112b0000.ufshci ] || break
+		sleep 1
+		wait_ufs=$((wait_ufs + 1))
 	done
 	[ -n "${expdb_dev}" ] || return 0
 	snap="/tmp/omnipha-expdb-snap.txt"
 	{
 		echo "=== OMNIPHA_EXPDB_LOG_V1 ==="
-		dump_boot_snapshot /dev/stdout
+		dump_boot_snapshot -
 		echo "=== OMNIPHA_EXPDB_LOG_END ==="
 	} > "${snap}" 2>/dev/null || return 0
+	dd if=/dev/zero of="${expdb_dev}" bs=4096 seek=32512 count=64 conv=notrunc 2>/dev/null || true
 	dd if="${snap}" of="${expdb_dev}" bs=4096 seek=32512 count=256 conv=notrunc 2>/dev/null || true
 	sync
+	EXPDB_LOG_STATUS="written (${expdb_dev} @ 127MiB)"
 	log_msg "initramfs: wrote boot snapshot to ${expdb_dev} @ 127MiB"
 }
 
@@ -526,8 +544,8 @@ if [ -d /sys/fs/pstore ]; then
 	[ -c /dev/ttyS0 ] && dump_pstore_content /dev/ttyS0
 	[ -c /dev/tty0 ] && dump_pstore_content /dev/tty0
 fi
-dump_to_expdb
 
+EXPDB_LOG_STATUS="not present"
 RGBW_TEST=0
 for arg in $(cat /proc/cmdline 2>/dev/null || true); do
 	case "$arg" in
@@ -582,6 +600,7 @@ while [ ! -c /dev/ttyGS0 ] && [ "${waited}" -lt 5 ]; do
 	waited=$((waited + 1))
 done
 
+dump_to_expdb
 dump_boot_snapshot /tmp/boot-snapshot.txt
 
 if [ "${RGBW_TEST}" -eq 0 ] && [ -c /dev/tty0 ]; then
@@ -594,6 +613,7 @@ if [ "${RGBW_TEST}" -eq 0 ] && [ -c /dev/tty0 ]; then
 		echo "  CPUs   : $(cat /sys/devices/system/cpu/online 2>/dev/null)"
 		echo "  Memory : $(sed -n 's/^MemTotal:[[:space:]]*//p' /proc/meminfo 2>/dev/null)"
 		echo "  Display: /dev/fb0 $(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null) fbcon=TER16x32"
+		echo "  Storage: expdb ${EXPDB_LOG_STATUS}"
 		echo "  USB Net: usb0 172.16.42.1/24 (DHCP .2..20)"
 		echo "  SSH    : dropbear root@172.16.42.1:22"
 		echo "  Serial : /dev/ttyGS0 + /dev/ttyS0"

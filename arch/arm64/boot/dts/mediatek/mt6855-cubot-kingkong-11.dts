@@ -119,6 +119,10 @@
 	status = "okay";
 };
 
+&ufs {
+	status = "okay";
+};
+
 &u2phy {
 	status = "okay";
 };

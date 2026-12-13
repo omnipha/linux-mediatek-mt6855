@@ -328,7 +328,38 @@
 			compatible = "mediatek,mt8183-ufshci";
 			reg = <0 0x112b0000 0 0x2300>;
 			interrupts = <GIC_SPI 393 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&topckgen CLK_TOP_AES_UFSFDE_SEL>,
+				 <&topckgen CLK_TOP_UFS_SEL>;
+			clock-names = "aes_ufsfde_ck", "ufs_ck";
+			freq-table-hz = <0 0 0 0>;
+			resets = <&ufs_ao_rst 0>, <&ufs_pdn_rst 0>, <&ufs_pdn_rst 1>;
+			reset-names = "unipro_rst", "crypto_rst", "hci_rst";
+			mediatek,ufs-disable-ah8;
+			mediatek,ufs-disable-mcq;
 			status = "disabled";
+		};
+
+		ufs_ao_cfg: syscon@112b8000 {
+			compatible = "mediatek,ufs_ao_cfg", "syscon", "simple-mfd";
+			reg = <0 0x112b8000 0 0x1000>;
+
+			ufs_ao_rst: reset-controller {
+				compatible = "ti,syscon-reset";
+				#reset-cells = <1>;
+				ti,reset-bits = <0x44 0x01 0x48 0x01 0x00 0x00 0x1c>;
+			};
+		};
+
+		ufs_pdn_cfg: syscon@112bc000 {
+			compatible = "mediatek,ufs_pdn_cfg", "syscon", "simple-mfd";
+			reg = <0 0x112bc000 0 0x1000>;
+
+			ufs_pdn_rst: reset-controller {
+				compatible = "ti,syscon-reset";
+				#reset-cells = <1>;
+				ti,reset-bits = <0x44 0x00 0x48 0x00 0x00 0x00 0x1c>,
+						<0x44 0x01 0x48 0x01 0x00 0x00 0x1c>;
+			};
 		};
 
 		efuse: efuse@11c10000 {

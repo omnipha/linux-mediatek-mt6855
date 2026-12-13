@@ -86,14 +86,85 @@ static struct platform_driver clk_mt6855_peri_drv = {
 	},
 };
 
+static const struct mtk_fixed_clk topck_ufs_clks[] = {
+	FIXED_CLK(CLK_TOP_AES_UFSFDE_SEL, "aes_ufsfde_ck", "clk26m", 273000000),
+	FIXED_CLK(CLK_TOP_UFS_SEL, "ufs_ck", "clk26m", 208000000),
+};
+
+static int clk_mt6855_topckgen_probe(struct platform_device *pdev)
+{
+	struct device_node *node = pdev->dev.of_node;
+	struct clk_hw_onecell_data *clk_data;
+	int r;
+
+	clk_data = mtk_alloc_clk_data(CLK_TOP_NR_CLK);
+	if (!clk_data)
+		return -ENOMEM;
+
+	r = mtk_clk_register_fixed_clks(topck_ufs_clks,
+					ARRAY_SIZE(topck_ufs_clks), clk_data);
+	if (r)
+		goto err_free;
+
+	r = of_clk_add_hw_provider(node, of_clk_hw_onecell_get, clk_data);
+	if (r)
+		goto err_unreg;
+
+	platform_set_drvdata(pdev, clk_data);
+	return 0;
+
+err_unreg:
+	mtk_clk_unregister_fixed_clks(topck_ufs_clks,
+				      ARRAY_SIZE(topck_ufs_clks), clk_data);
+err_free:
+	mtk_free_clk_data(clk_data);
+	return r;
+}
+
+static void clk_mt6855_topckgen_remove(struct platform_device *pdev)
+{
+	struct clk_hw_onecell_data *clk_data = platform_get_drvdata(pdev);
+
+	of_clk_del_provider(pdev->dev.of_node);
+	mtk_clk_unregister_fixed_clks(topck_ufs_clks,
+				      ARRAY_SIZE(topck_ufs_clks), clk_data);
+	mtk_free_clk_data(clk_data);
+}
+
+static const struct of_device_id of_match_clk_mt6855_topckgen[] = {
+	{ .compatible = "mediatek,mt6855-topckgen" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, of_match_clk_mt6855_topckgen);
+
+static struct platform_driver clk_mt6855_topckgen_drv = {
+	.probe = clk_mt6855_topckgen_probe,
+	.remove = clk_mt6855_topckgen_remove,
+	.driver = {
+		.name = "clk-mt6855-topckgen",
+		.of_match_table = of_match_clk_mt6855_topckgen,
+	},
+};
+
 static int __init clk_mt6855_peri_init(void)
 {
-	return platform_driver_register(&clk_mt6855_peri_drv);
+	int ret;
+
+	ret = platform_driver_register(&clk_mt6855_peri_drv);
+	if (ret)
+		return ret;
+
+	ret = platform_driver_register(&clk_mt6855_topckgen_drv);
+	if (ret)
+		platform_driver_unregister(&clk_mt6855_peri_drv);
+
+	return ret;
 }
 arch_initcall(clk_mt6855_peri_init);
 
 static void __exit clk_mt6855_peri_exit(void)
 {
+	platform_driver_unregister(&clk_mt6855_topckgen_drv);
 	platform_driver_unregister(&clk_mt6855_peri_drv);
 }
 module_exit(clk_mt6855_peri_exit);
