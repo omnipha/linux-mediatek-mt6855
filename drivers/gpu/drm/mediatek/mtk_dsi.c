@@ -141,7 +141,12 @@
 
 /* DSI_VM_CMD_CON */
 #define VM_CMD_EN			BIT(0)
+#define VM_LONG_PACKET			BIT(1)
 #define TS_VFP_EN			BIT(5)
+#define VM_CMD_DONE_INT_FLAG		BIT(5)	/* DSI_INTSTA */
+
+/* DSI_START */
+#define VM_CMD_START			BIT(16)
 
 /* DSI_SHADOW_DEBUG */
 #define FORCE_COMMIT			BIT(0)
@@ -189,11 +194,13 @@ struct phy;
 struct mtk_dsi_driver_data {
 	const u32 reg_cmdq_off;
 	const u32 reg_vm_cmd_off;
+	const u32 reg_vm_cmd_data_off;
 	const u32 reg_shadow_dbg_off;
 	bool has_shadow_ctl;
 	bool has_size_ctl;
 	bool cmdq_long_packet_ctl;
 	bool support_per_frame_lp;
+	u32 max_data_rate_khz;
 };
 
 struct mtk_dsi {
@@ -221,6 +228,7 @@ struct mtk_dsi {
 	int refcount;
 	bool enabled;
 	bool lanes_ready;
+	bool lk_handover;
 	u32 irq_data;
 	wait_queue_head_t irq_wait_queue;
 	const struct mtk_dsi_driver_data *driver_data;
@@ -875,13 +883,17 @@ mtk_dsi_bridge_mode_valid(struct drm_bridge *bridge,
 			  const struct drm_display_mode *mode)
 {
 	struct mtk_dsi *dsi = bridge_to_dsi(bridge);
+	u32 max_data_rate_khz = dsi->driver_data->max_data_rate_khz;
 	int bpp;
 
 	bpp = mipi_dsi_pixel_format_to_bpp(dsi->format);
 	if (bpp < 0)
 		return MODE_ERROR;
 
-	if (mode->clock * bpp / dsi->lanes > 1500000)
+	if (!max_data_rate_khz)
+		max_data_rate_khz = 1500000;
+
+	if (mode->clock * bpp / dsi->lanes > max_data_rate_khz)
 		return MODE_CLOCK_HIGH;
 
 	return MODE_OK;
@@ -1122,6 +1134,67 @@ static ssize_t mtk_dsi_host_send_cmd(struct mtk_dsi *dsi,
 		return 0;
 }
 
+static ssize_t mtk_dsi_vm_cmd_write(struct mtk_dsi *dsi,
+				    const struct mipi_dsi_msg *msg)
+{
+	const u8 *tx = msg->tx_buf;
+	u32 con, val;
+	unsigned int i, block;
+	int ret;
+
+	if (!msg->tx_len || msg->tx_len > 64)
+		return -EINVAL;
+
+	val = readl(dsi->regs + DSI_CON_CTRL);
+	if (val == 0xffffffff)
+		return -ENODEV;
+
+	val = readl(dsi->regs + DSI_START);
+	if (val == 0xffffffff || !(val & BIT(0)))
+		return -ENODEV;
+
+	val = readl(dsi->regs + DSI_MODE_CTRL);
+	if (val == 0xffffffff || !(val & MODE))
+		return -EOPNOTSUPP;
+
+	writel(0, dsi->regs + DSI_INTEN);
+
+	if (msg->tx_len > 2) {
+		for (i = 0; i < msg->tx_len; i += 4) {
+			u32 word = 0;
+			unsigned int j;
+
+			for (j = 0; j < 4 && i + j < msg->tx_len; j++)
+				word |= (u32)tx[i + j] << (8 * j);
+			block = i / 16;
+			writel(word, dsi->regs +
+			       dsi->driver_data->reg_vm_cmd_data_off +
+			       block * 16 + (i % 16));
+		}
+		con = ((u32)msg->tx_len << 16) | ((u32)msg->type << 8) |
+		      VM_LONG_PACKET;
+	} else if (msg->tx_len == 2) {
+		con = ((u32)tx[1] << 24) | ((u32)tx[0] << 16) |
+		      ((u32)msg->type << 8);
+	} else {
+		con = ((u32)tx[0] << 16) | ((u32)msg->type << 8);
+	}
+	con |= VM_CMD_EN | TS_VFP_EN;
+
+	mtk_dsi_mask(dsi, DSI_INTSTA, VM_CMD_DONE_INT_FLAG, 0);
+	writel(con, dsi->regs + dsi->driver_data->reg_vm_cmd_off);
+
+	mtk_dsi_mask(dsi, DSI_START, VM_CMD_START, 0);
+	mtk_dsi_mask(dsi, DSI_START, VM_CMD_START, VM_CMD_START);
+
+	ret = readl_poll_timeout(dsi->regs + DSI_INTSTA, val,
+				 val & VM_CMD_DONE_INT_FLAG, 100, 100000);
+	if (ret)
+		return ret;
+
+	return msg->tx_len;
+}
+
 static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 				     const struct mipi_dsi_msg *msg)
 {
@@ -1133,6 +1206,12 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 	u8 irq_flag = CMD_DONE_INT_FLAG;
 	u32 dsi_mode;
 	int ret, i;
+
+	if (dsi->lk_handover && !dsi->refcount) {
+		if (MTK_DSI_HOST_IS_READ(msg->type))
+			return -EOPNOTSUPP;
+		return mtk_dsi_vm_cmd_write(dsi, msg);
+	}
 
 	dsi_mode = readl(dsi->regs + DSI_MODE_CTRL);
 	if (dsi_mode & MODE) {
@@ -1212,6 +1291,8 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 		return PTR_ERR(dsi);
 
 	dsi->driver_data = of_device_get_match_data(dev);
+	dsi->lk_handover = device_property_read_bool(dev, "mediatek,lk-handover") ||
+			   device_property_read_bool(dev, "xiaomi,lk-handover");
 
 	dsi->engine_clk = devm_clk_get(dev, "engine");
 	if (IS_ERR(dsi->engine_clk))
@@ -1310,6 +1391,16 @@ static const struct mtk_dsi_driver_data mt8188_dsi_driver_data = {
 	.support_per_frame_lp = true,
 };
 
+static const struct mtk_dsi_driver_data mt6855_dsi_driver_data = {
+	.reg_cmdq_off = 0xd00,
+	.reg_vm_cmd_off = 0x200,
+	.reg_vm_cmd_data_off = 0x208,
+	.reg_shadow_dbg_off = 0xc00,
+	.has_shadow_ctl = false,
+	.has_size_ctl = true,
+	.max_data_rate_khz = 2500000,
+};
+
 static const struct of_device_id mtk_dsi_of_match[] = {
 	{ .compatible = "mediatek,mt2701-dsi", .data = &mt2701_dsi_driver_data },
 	{ .compatible = "mediatek,mt8167-dsi", .data = &mt2701_dsi_driver_data },
@@ -1317,6 +1408,7 @@ static const struct of_device_id mtk_dsi_of_match[] = {
 	{ .compatible = "mediatek,mt8183-dsi", .data = &mt8183_dsi_driver_data },
 	{ .compatible = "mediatek,mt8186-dsi", .data = &mt8186_dsi_driver_data },
 	{ .compatible = "mediatek,mt8188-dsi", .data = &mt8188_dsi_driver_data },
+	{ .compatible = "mediatek,mt6855-dsi", .data = &mt6855_dsi_driver_data },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, mtk_dsi_of_match);

@@ -309,6 +309,48 @@ dump_to_expdb() {
 	log_msg "initramfs: wrote boot snapshot to ${expdb_dev} @ 127MiB"
 }
 
+paint_rgbw_fb0() {
+	# Display milestone (issue #6): paint 4 solid full-screen quadrants
+	# (top-left Red, top-right Green, bottom-left Blue, bottom-right White)
+	# onto /dev/fb0 (1080x2400x32 a8r8g8b8, stride 4352 = 1088*4) for owner photo.
+	[ -c /dev/fb0 ] || return 0
+	for vc in /sys/class/vtconsole/vtcon*; do
+		if grep -qi 'frame buffer' "$vc/name" 2>/dev/null; then
+			echo 0 > "$vc/bind" 2>/dev/null || true
+		fi
+	done
+	mk540() {
+		printf "$1$1$1$1$1$1$1$1$1$1" > /tmp/fb_p10
+		cat /tmp/fb_p10 /tmp/fb_p10 /tmp/fb_p10 /tmp/fb_p10 /tmp/fb_p10 /tmp/fb_p10 > /tmp/fb_p60
+		cat /tmp/fb_p60 /tmp/fb_p60 /tmp/fb_p60 /tmp/fb_p60 /tmp/fb_p60 /tmp/fb_p60 /tmp/fb_p60 /tmp/fb_p60 /tmp/fb_p60 > "$2"
+	}
+	mk540 '\000\000\377\377' /tmp/fb_red
+	mk540 '\000\377\000\377' /tmp/fb_grn
+	mk540 '\377\000\000\377' /tmp/fb_blu
+	mk540 '\377\377\377\377' /tmp/fb_wht
+	stride="$(cat /sys/class/graphics/fb0/stride 2>/dev/null || echo 4352)"
+	pad=$((stride - 4320))
+	[ "${pad}" -gt 0 ] || pad=0
+	if [ "${pad}" -gt 0 ]; then
+		dd if=/dev/zero of=/tmp/fb_pad bs="${pad}" count=1 2>/dev/null
+		cat /tmp/fb_red /tmp/fb_grn /tmp/fb_pad > /tmp/fb_row_rg
+		cat /tmp/fb_blu /tmp/fb_wht /tmp/fb_pad > /tmp/fb_row_bw
+	else
+		cat /tmp/fb_red /tmp/fb_grn > /tmp/fb_row_rg
+		cat /tmp/fb_blu /tmp/fb_wht > /tmp/fb_row_bw
+	fi
+	rep1200() {
+		cat "$1" "$1" "$1" "$1" "$1" "$1" "$1" "$1" "$1" "$1" > /tmp/fb_r10
+		cat /tmp/fb_r10 /tmp/fb_r10 /tmp/fb_r10 /tmp/fb_r10 /tmp/fb_r10 /tmp/fb_r10 /tmp/fb_r10 /tmp/fb_r10 /tmp/fb_r10 /tmp/fb_r10 > /tmp/fb_r100
+		cat /tmp/fb_r100 /tmp/fb_r100 /tmp/fb_r100 /tmp/fb_r100 /tmp/fb_r100 /tmp/fb_r100 /tmp/fb_r100 /tmp/fb_r100 /tmp/fb_r100 /tmp/fb_r100 /tmp/fb_r100 /tmp/fb_r100 > "$2"
+	}
+	rep1200 /tmp/fb_row_rg /tmp/fb_top
+	rep1200 /tmp/fb_row_bw /tmp/fb_bot
+	cat /tmp/fb_top /tmp/fb_bot | dd of=/dev/fb0 bs=65536 2>/dev/null || true
+	rm -f /tmp/fb_p10 /tmp/fb_p60 /tmp/fb_red /tmp/fb_grn /tmp/fb_blu /tmp/fb_wht /tmp/fb_pad /tmp/fb_row_rg /tmp/fb_row_bw /tmp/fb_r10 /tmp/fb_r100 /tmp/fb_top /tmp/fb_bot
+	log_msg "initramfs: painted 4 RGBW quadrants onto /dev/fb0 (stride=${stride})"
+}
+
 log_msg "=== Omnipha MT6855 mainline bring-up initramfs ==="
 log_msg "Kernel: $(uname -a)"
 log_msg "Cmdline: $(cat /proc/cmdline 2>/dev/null)"
@@ -319,6 +361,7 @@ if [ -d /sys/fs/pstore ]; then
 	[ -c /dev/tty0 ] && dump_pstore_content /dev/tty0
 fi
 dump_to_expdb
+paint_rgbw_fb0
 
 # Bring up USB CDC-ACM serial gadget (/dev/ttyGS0 -> host /dev/ttyACM0)
 setup_usb_serial() {

@@ -12,6 +12,7 @@
 
 /dts-v1/;
 
+#include <dt-bindings/gpio/gpio.h>
 #include "mt6855.dtsi"
 
 / {
@@ -51,6 +52,61 @@
 			pmsg-size = <0x00080000>;
 			ftrace-size = <0x0>;
 			max-reason = <2>;
+		};
+	};
+
+	backlight: backlight {
+		compatible = "pwm-backlight";
+		pwms = <&disp_pwm0 0 39385>;
+		brightness-levels = <0 128 256 384 512 640 768 896 1023>;
+		default-brightness-level = <6>;
+	};
+};
+
+&disp_pwm0 {
+	status = "okay";
+};
+
+&i2c6 {
+	status = "okay";
+
+	lcd_bias: i2c_lcd_bias@3e {
+		compatible = "mediatek,i2c_lcd_bias";
+		reg = <0x3e>;
+	};
+};
+
+&mipi_tx0 {
+	status = "okay";
+};
+
+&dsi0 {
+	mediatek,lk-handover;
+	status = "okay";
+
+	panel@0 {
+		compatible = "hf,icnl9922c,dphy,vdo", "chipone,icnl9922c";
+		reg = <0>;
+		reset-gpios = <&pio 95 GPIO_ACTIVE_HIGH>,
+			      <&pio 3 GPIO_ACTIVE_HIGH>;
+		bias-gpios = <&pio 161 GPIO_ACTIVE_HIGH>,
+			     <&pio 36 GPIO_ACTIVE_HIGH>;
+		power-gpios = <&pio 106 GPIO_ACTIVE_HIGH>,
+			      <&pio 107 GPIO_ACTIVE_HIGH>;
+		backlight = <&backlight>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&dsi0_out>;
+			};
+		};
+	};
+
+	ports {
+		port {
+			dsi0_out: endpoint {
+				remote-endpoint = <&panel_in>;
+			};
 		};
 	};
 };

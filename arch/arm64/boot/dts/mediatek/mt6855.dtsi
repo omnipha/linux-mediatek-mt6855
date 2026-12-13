@@ -256,6 +256,14 @@
 			status = "disabled";
 		};
 
+		disp_pwm0: pwm@1100e000 {
+			compatible = "mediatek,mt6855-disp-pwm", "mediatek,mt8183-disp-pwm";
+			reg = <0 0x1100e000 0 0x1000>;
+			interrupts = <GIC_SPI 471 IRQ_TYPE_LEVEL_HIGH>;
+			#pwm-cells = <2>;
+			status = "disabled";
+		};
+
 		pericfg_ao: syscon@11036000 {
 			compatible = "mediatek,mt6855-pericfg_ao", "syscon";
 			reg = <0 0x11036000 0 0x1000>;
@@ -307,6 +315,17 @@
 			#size-cells = <1>;
 		};
 
+		i2c6: i2c@11db1000 {
+			compatible = "mediatek,mt6855-i2c", "mediatek,mt6983-i2c";
+			reg = <0 0x11db1000 0 0x1000>,
+			      <0 0x11300480 0 0x80>;
+			interrupts = <GIC_SPI 406 IRQ_TYPE_LEVEL_HIGH>;
+			clock-div = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		u2phy: t-phy@11e40000 {
 			compatible = "mediatek,mt6855-tphy", "mediatek,generic-tphy-v2";
 			#address-cells = <2>;
@@ -323,6 +342,16 @@
 			};
 		};
 
+		mipi_tx0: dsi-phy@11e50000 {
+			compatible = "mediatek,mt6855-mipi-tx";
+			reg = <0 0x11e50000 0 0x1000>;
+			clocks = <&clk26m>;
+			#clock-cells = <0>;
+			#phy-cells = <0>;
+			clock-output-names = "mipi_tx0_pll";
+			status = "disabled";
+		};
+
 		eint: interrupt-controller@11e60000 {
 			compatible = "mediatek,mt6983-eint";
 			reg = <0 0x11e60000 0 0x1000>,
@@ -331,6 +360,17 @@
 			      <0 0x1c01e000 0 0x1000>;
 			reg-names = "eint-w", "eint-e", "eint-s", "eint-c";
 			interrupts = <GIC_SPI 239 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		dsi0: dsi@14017000 {
+			compatible = "mediatek,mt6855-dsi";
+			reg = <0 0x14017000 0 0x1000>;
+			interrupts = <GIC_SPI 325 IRQ_TYPE_LEVEL_HIGH>;
+			phys = <&mipi_tx0>;
+			phy-names = "dphy";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
 		};
 
 		scpsys: power-controller@1c001000 {
