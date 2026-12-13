@@ -277,27 +277,21 @@ static const struct icnl9922c_cmd icnl9922c_init_seq[] = {
 };
 
 /*
- * 60 Hz mode using the 120 Hz vertical blanking (vtotal = 2474):
- *   clock = 1132 * 2474 * 60 = 168034 kHz
- *   mtk_dsi link rate (24 bpp / 4 lanes) = 1008.2 Mbps/lane (close to the
- *   stock 850 Mbps/lane DSC link rate at pll_clk = 425 MHz; avoids the
- *   2016 Mbps/lane rate that the VFP=2512 padded 60 Hz timing produces before
- *   mtk_dsi_poweron scales data_rate by DSC bpp).
- *
- * Stock VFP-padded 60 Hz (VFP=2512, vtotal=4948, clock=336068 kHz) and 120 Hz
- * (VFP=38, vtotal=2474, clock=336068 kHz) timings are documented in
- * Documentation/kingkong-11/DISPLAY.md for on-device bring-up tuning.
+ * Binary-verified stock 60 Hz mode (panel-hl-icnl9922c-vdo-hf.ko .rodata+0x8e0
+ * & lk_a.bin): VFP=2512 (vtotal=4948), HFP=28/HSA=4/HBP=20 (htotal=1132),
+ * clock=336068 kHz with 3:1 VESA DSC 1.1 at pll_clk=425 MHz (850 Mbps/lane,
+ * published via dsi->hs_rate = 850000000).
  */
 static const struct drm_display_mode icnl9922c_mode_60hz = {
-	.clock = 168034,
+	.clock = 336068,
 	.hdisplay = 1080,
 	.hsync_start = 1080 + 28,
 	.hsync_end = 1080 + 28 + 4,
 	.htotal = 1080 + 28 + 4 + 20,
 	.vdisplay = 2400,
-	.vsync_start = 2400 + 38,
-	.vsync_end = 2400 + 38 + 4,
-	.vtotal = 2400 + 38 + 4 + 32,
+	.vsync_start = 2400 + 2512,
+	.vsync_end = 2400 + 2512 + 4,
+	.vtotal = 2400 + 2512 + 4 + 32,
 	.width_mm = 70,
 	.height_mm = 156,
 	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
@@ -441,6 +435,7 @@ static int icnl9922c_probe(struct mipi_dsi_device *dsi)
 	dsi->format = MIPI_DSI_FMT_RGB888;
 	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_SYNC_PULSE |
 			  MIPI_DSI_MODE_NO_EOT_PACKET | MIPI_DSI_MODE_LPM;
+	dsi->hs_rate = 850000000;
 
 	ctx->dsc = icnl9922c_dsc_config;
 	dsi->dsc = &ctx->dsc;

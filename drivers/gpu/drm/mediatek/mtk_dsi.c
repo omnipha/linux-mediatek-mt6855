@@ -226,6 +226,7 @@ struct mtk_dsi {
 	struct clk *hs_clk;
 
 	u32 data_rate;
+	unsigned long hs_rate;
 
 	unsigned long mode_flags;
 	enum mipi_dsi_pixel_format format;
@@ -788,8 +789,11 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	}
 	bit_per_pixel = ret;
 
-	dsi->data_rate = DIV_ROUND_UP_ULL(dsi->vm.pixelclock * bit_per_pixel,
-					  dsi->lanes);
+	if (dsi->hs_rate)
+		dsi->data_rate = dsi->hs_rate;
+	else
+		dsi->data_rate = DIV_ROUND_UP_ULL(dsi->vm.pixelclock * bit_per_pixel,
+						  dsi->lanes);
 
 	ret = clk_prepare_enable(dsi->engine_clk);
 	if (ret < 0) {
@@ -979,6 +983,12 @@ mtk_dsi_bridge_mode_valid(struct drm_bridge *bridge,
 	if (!max_data_rate_khz)
 		max_data_rate_khz = 1500000;
 
+	if (dsi->hs_rate) {
+		if (dsi->hs_rate / 1000 > max_data_rate_khz)
+			return MODE_CLOCK_HIGH;
+		return MODE_OK;
+	}
+
 	if (mode->clock * bpp / dsi->lanes > max_data_rate_khz)
 		return MODE_CLOCK_HIGH;
 
@@ -1094,6 +1104,7 @@ static int mtk_dsi_host_attach(struct mipi_dsi_host *host,
 	dsi->format = device->format;
 	dsi->mode_flags = device->mode_flags;
 	dsi->dsc = device->dsc;
+	dsi->hs_rate = device->hs_rate;
 	dsi->next_bridge = devm_drm_of_get_bridge(dev, dev->of_node, 1, 0);
 	if (IS_ERR(dsi->next_bridge)) {
 		ret = PTR_ERR(dsi->next_bridge);

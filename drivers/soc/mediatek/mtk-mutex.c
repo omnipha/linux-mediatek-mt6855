@@ -986,6 +986,9 @@ void mtk_mutex_add_comp(struct mtk_mutex *mutex,
 		mod_id = mtx->data->mutex_mod[id] % 32;
 		reg = readl_relaxed(mtx->regs + offset);
 		reg |= BIT(mod_id);
+		if (mtx->data == &mt6855_mutex_driver_data &&
+		    id == DDP_COMPONENT_OVL0)
+			reg &= ~BIT(MT6855_MUTEX_MOD_DISP_OVL1_2L);
 		writel_relaxed(reg, mtx->regs + offset);
 		return;
 	}

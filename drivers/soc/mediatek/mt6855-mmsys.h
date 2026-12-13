@@ -27,6 +27,7 @@
 
 #define MT6855_MMSYS_OVL_CON				0xf08
 #define MT6855_OVL0_GO_BLEND				BIT(0)
+#define MT6855_OVL1_2L_GO_BLEND				BIT(5)
 
 #define MT6855_DISP_MAIN_OVL_DISP_PQ0_SEL		0xf34
 #define MT6855_MAIN_OVL_DISP_PQ0_FROM_OVL0_BLEND_MOUT	3
@@ -73,9 +74,10 @@ static const struct mtk_mmsys_routes mt6855_mmsys_routing_table[] = {
 	MMSYS_ROUTE(OVL, 0, DSC, 0,
 		    MT6855_DISP_MAIN0_SEL, 0xf,
 		    MT6855_MAIN0_FROM_DSC_WRAP0_MOUT),
-	/* OVL0 normal (non-background) blend */
+	/* OVL0 normal (non-background) blend; clear LK's OVL1_2L cascade bit */
 	MMSYS_ROUTE(OVL, 0, DSC, 0,
-		    MT6855_MMSYS_OVL_CON, MT6855_OVL0_GO_BLEND,
+		    MT6855_MMSYS_OVL_CON,
+		    MT6855_OVL0_GO_BLEND | MT6855_OVL1_2L_GO_BLEND,
 		    MT6855_OVL0_GO_BLEND),
 	/* DSC0 -> DSI0: MAIN0_SOUT -> DSI0 */
 	MMSYS_ROUTE(DSC, 0, DSI, 0,
