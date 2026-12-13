@@ -37,6 +37,8 @@ SKIP_DTB=0
 NO_INITRAMFS=0
 WITH_MODULES=1
 SYNC_DEFCONFIG=0
+ROOT_SPEC="${ROOT_SPEC:-}"
+ROOT_FSTYPE="${ROOT_FSTYPE:-ext4}"
 
 # Measured on stock CUBOT boot_a (unpack_bootimg):
 # header v4, pagesize 4096, A/B slots (current-slot a), no separate recovery partition.
@@ -85,6 +87,8 @@ Options:
   --initramfs PATH           Use custom LZ4 cpio initramfs for boot.img
   --kernel NAME              Kernel image to pack into boot.img: Image.gz (default) or Image
   --cmdline STR              Override kernel command line
+  --root SPEC                Append persistent root (e.g. PARTLABEL=linux) + rw rootwait
+  --rootfstype TYPE          Filesystem type for --root (default: ${ROOT_FSTYPE})
   --out-dir PATH             Kbuild O= directory (default: ${REPO_ROOT}/out)
   --dist-dir PATH            Artifact output directory (default: <out-dir>/dist)
   -j, --jobs N               Parallel make jobs (default: nproc=${JOBS})
@@ -110,6 +114,8 @@ while [ "$#" -gt 0 ]; do
 		--initramfs) INITRAMFS="$2"; shift 2 ;;
 		--kernel) KERNEL_IMAGE="$2"; shift 2 ;;
 		--cmdline) CMDLINE="$2"; shift 2 ;;
+		--root) ROOT_SPEC="$2"; shift 2 ;;
+		--rootfstype) ROOT_FSTYPE="$2"; shift 2 ;;
 		--out-dir) OUT_DIR="$2"; shift 2 ;;
 		--dist-dir) DIST_DIR="$2"; shift 2 ;;
 		-j|--jobs) JOBS="$2"; shift 2 ;;
@@ -125,6 +131,10 @@ esac
 
 if [ -z "${DIST_DIR}" ]; then
 	DIST_DIR="${OUT_DIR}/dist"
+fi
+
+if [ -n "${ROOT_SPEC}" ]; then
+	CMDLINE="${CMDLINE} root=${ROOT_SPEC} rootfstype=${ROOT_FSTYPE} rw rootwait"
 fi
 
 require_tools() {
@@ -337,22 +347,23 @@ prepare_initramfs() {
 	local stage="${TMP_DIR}/initramfs_root"
 	mkdir -p "${stage}/bin" "${stage}/sbin" "${stage}/usr/bin" "${stage}/usr/sbin" \
 		"${stage}/dev" "${stage}/dev/pts" "${stage}/proc" "${stage}/sys" \
-		"${stage}/run" "${stage}/tmp" "${stage}/etc" "${stage}/etc/dropbear" \
-		"${stage}/root"
+		"${stage}/run" "${stage}/tmp" "${stage}/mnt" "${stage}/etc" \
+		"${stage}/etc/dropbear" "${stage}/root"
 	chmod 0755 "${stage}" "${stage}/bin" "${stage}/sbin" "${stage}/usr" \
 		"${stage}/usr/bin" "${stage}/usr/sbin" "${stage}/dev" "${stage}/dev/pts" \
-		"${stage}/proc" "${stage}/sys" "${stage}/run" "${stage}/etc" \
-		"${stage}/etc/dropbear" "${stage}/root"
+		"${stage}/proc" "${stage}/sys" "${stage}/run" "${stage}/mnt" \
+		"${stage}/etc" "${stage}/etc/dropbear" "${stage}/root"
 	chmod 1777 "${stage}/tmp"
 
 	install -m 0755 "${busybox_bin}" "${stage}/bin/busybox"
 	for applet in \
-		sh ash mount umount mkdir rmdir mdev setsid stty tty hostname \
+		sh ash mount umount switch_root chroot mkdir rmdir mdev setsid stty tty hostname \
 		cat ls cp mv rm ln chmod chown touch head tail grep sed awk cut tr wc \
-		dmesg uname id ps kill sleep usleep sync reboot poweroff \
-		lsmod modprobe insmod rmmod find sort xargs hexdump od xxd dd \
-		ip ifconfig route ping udhcpd netstat tee stat readlink vi less \
-		strings free df top sha256sum printf env which base64 tar gzip; do
+		dmesg uname id ps kill killall pidof sleep usleep timeout sync reboot poweroff \
+		lsmod modprobe insmod rmmod find sort xargs hexdump od xxd dd devmem \
+		ip ifconfig route ping udhcpd netstat tee stat readlink realpath basename dirname vi less \
+		strings free df top sha256sum printf seq env which base64 mktemp \
+		tar gzip zcat xz xzcat losetup blockdev partprobe mke2fs findfs; do
 		ln -sf busybox "${stage}/bin/${applet}"
 	done
 
@@ -400,7 +411,8 @@ export TERM=vt100
 mount -t proc proc /proc 2>/dev/null || true
 mount -t sysfs sysfs /sys 2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-mkdir -p /dev/pts /run /tmp /sys/kernel/config /sys/fs/pstore /etc/dropbear
+mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run 2>/dev/null || true
+mkdir -p /dev/pts /run/pstore /tmp /mnt /sys/kernel/config /sys/fs/pstore /etc/dropbear
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 mount -t configfs none /sys/kernel/config 2>/dev/null || true
 mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
@@ -540,18 +552,71 @@ log_msg "Kernel: $(uname -a)"
 log_msg "Cmdline: $(cat /proc/cmdline 2>/dev/null)"
 if [ -d /sys/fs/pstore ]; then
 	log_msg "pstore entries: $(ls /sys/fs/pstore 2>/dev/null | tr '\n' ' ')"
+	for f in /sys/fs/pstore/*; do
+		[ -f "$f" ] || continue
+		cp "$f" /run/pstore/ 2>/dev/null || true
+	done
 	dump_pstore_content /dev/kmsg
 	[ -c /dev/ttyS0 ] && dump_pstore_content /dev/ttyS0
 	[ -c /dev/tty0 ] && dump_pstore_content /dev/tty0
 fi
 
+WDT_DEV=""
+WDT_ARMED=0
+arm_watchdog() {
+	[ "${WDT_ARMED}" -eq 1 ] && return 0
+	WDT_DEV=""
+	for w in /dev/watchdog0 /dev/watchdog; do
+		if [ -c "$w" ]; then
+			WDT_DEV="$w"
+			break
+		fi
+	done
+	if [ -n "${WDT_DEV}" ]; then
+		exec 9>"${WDT_DEV}"
+		WDT_ARMED=1
+		WDT_TO="$(cat /sys/class/watchdog/watchdog0/timeout 2>/dev/null || echo 600)"
+		log_msg "initramfs: armed ${WDT_DEV} (timeout=${WDT_TO}s failsafe)"
+	else
+		log_msg "initramfs: WARNING /dev/watchdog not found"
+	fi
+}
+
+disarm_watchdog() {
+	[ "${WDT_ARMED}" -eq 1 ] || return 0
+	printf 'V' >&9 2>/dev/null || true
+	exec 9>&- 2>/dev/null || true
+	WDT_ARMED=0
+	WDT_ST="$(cat /sys/class/watchdog/watchdog0/state 2>/dev/null || echo unknown)"
+	log_msg "initramfs: disarmed ${WDT_DEV} via magic close (state=${WDT_ST})"
+}
+
 EXPDB_LOG_STATUS="not present"
 RGBW_TEST=0
+ROOT_SPEC=""
+OMNIPHA_ROOT=""
+ROOT_FSTYPE="ext4"
+ROOT_WAIT=0
+ROOT_FALLBACK_REASON=""
 for arg in $(cat /proc/cmdline 2>/dev/null || true); do
 	case "$arg" in
 		omnipha_rgbw_test=1) RGBW_TEST=1 ;;
+		root=*) ROOT_SPEC="${arg#root=}" ;;
+		omnipha_root=*) OMNIPHA_ROOT="${arg#omnipha_root=}" ;;
+		rootfstype=*) ROOT_FSTYPE="${arg#rootfstype=}" ;;
+		rootwait) ROOT_WAIT=1 ;;
 	esac
 done
+# Stock LK injects root=/dev/ram before boot.img cmdline; ignore it so bring-up
+# boots stay in initramfs unless a real persistent root (e.g. PARTLABEL=linux)
+# is explicitly requested.
+if [ "${ROOT_SPEC}" = "/dev/ram" ] || [ "${ROOT_SPEC}" = "/dev/ram0" ]; then
+	ROOT_SPEC=""
+fi
+if [ -z "${ROOT_SPEC}" ] && [ -n "${OMNIPHA_ROOT}" ]; then
+	ROOT_SPEC="${OMNIPHA_ROOT}"
+fi
+
 if [ "${RGBW_TEST}" -eq 1 ]; then
 	paint_rgbw_fb0
 elif [ -c /dev/tty0 ]; then
@@ -559,17 +624,108 @@ elif [ -c /dev/tty0 ]; then
 	printf '\033[9;0]\033[14;0]' > /dev/tty0 2>/dev/null || true
 fi
 
-# Bring up composite USB-C gadget (CDC-ECM usb0 + CDC-ACM ttyGS0)
-if /sbin/gadget-setup.sh >/tmp/gadget-setup.log 2>&1; then
-	log_msg "initramfs: $(cat /tmp/gadget-setup.log | tail -n 1)"
+# Bring up composite USB-C gadget (CDC-ECM usb0 + CDC-ACM ttyGS0) before
+# switch_root so usb0 (172.16.42.1/24) stays up seamlessly into userspace.
+if /sbin/gadget-setup.sh >/run/gadget-setup.log 2>&1; then
+	log_msg "initramfs: $(tail -n 1 /run/gadget-setup.log 2>/dev/null)"
 else
-	log_msg "initramfs: USB gadget setup failed: $(cat /tmp/gadget-setup.log 2>/dev/null)"
+	log_msg "initramfs: USB gadget setup failed: $(cat /run/gadget-setup.log 2>/dev/null)"
 fi
 
-# Start DHCP server on usb0 (no router/DNS pushed, so host routing is untouched)
 USB_NET_UP=0
 if [ -d /sys/class/net/usb0 ]; then
 	USB_NET_UP=1
+fi
+
+switch_to_mnt() {
+	target_init=""
+	if [ -x /mnt/sbin/init ]; then
+		target_init="/sbin/init"
+	elif [ -x /mnt/init ]; then
+		target_init="/init"
+	fi
+	if [ -z "${target_init}" ]; then
+		ROOT_FALLBACK_REASON="/mnt mounted but neither /sbin/init nor /init is executable"
+		log_msg "initramfs: ${ROOT_FALLBACK_REASON}"
+		return 1
+	fi
+	disarm_watchdog
+	log_msg "initramfs: switching root to /mnt ${target_init} (usb0 kept up)"
+	dmesg > /run/pstore/live-dmesg.txt 2>/dev/null || true
+	mkdir -p /mnt/proc /mnt/sys /mnt/dev /mnt/run
+	mount --move /run /mnt/run 2>/dev/null || true
+	mount --move /proc /mnt/proc 2>/dev/null || true
+	mount --move /sys /mnt/sys 2>/dev/null || true
+	mount --move /dev /mnt/dev 2>/dev/null || true
+	exec switch_root /mnt "${target_init}" || true
+	mount --move /mnt/run /run 2>/dev/null || true
+	mount --move /mnt/proc /proc 2>/dev/null || true
+	mount --move /mnt/sys /sys 2>/dev/null || true
+	mount --move /mnt/dev /dev 2>/dev/null || true
+	ROOT_FALLBACK_REASON="exec switch_root /mnt ${target_init} failed"
+	return 1
+}
+
+if [ -n "${ROOT_SPEC}" ]; then
+	arm_watchdog
+	log_msg "initramfs: looking for persistent root ${ROOT_SPEC} (${ROOT_FSTYPE}, rootwait=${ROOT_WAIT})"
+	root_tries=10
+	[ "${ROOT_WAIT}" -eq 1 ] && root_tries=30
+	r_i=0
+	root_dev=""
+	while [ "${r_i}" -lt "${root_tries}" ]; do
+		case "${ROOT_SPEC}" in
+			PARTLABEL=*)
+				lbl="${ROOT_SPEC#PARTLABEL=}"
+				for uev in /sys/class/block/*/uevent; do
+					[ -r "${uev}" ] || continue
+					if grep -qx "PARTNAME=${lbl}" "${uev}" 2>/dev/null; then
+						devname="$(sed -n 's/^DEVNAME=//p' "${uev}" | head -n 1)"
+						if [ -n "${devname}" ] && [ -b "/dev/${devname}" ]; then
+							root_dev="/dev/${devname}"
+							break
+						fi
+					fi
+				done
+				;;
+			PARTUUID=*)
+				puuid="${ROOT_SPEC#PARTUUID=}"
+				for uev in /sys/class/block/*/uevent; do
+					[ -r "${uev}" ] || continue
+					if grep -qix "PARTUUID=${puuid}" "${uev}" 2>/dev/null; then
+						devname="$(sed -n 's/^DEVNAME=//p' "${uev}" | head -n 1)"
+						if [ -n "${devname}" ] && [ -b "/dev/${devname}" ]; then
+							root_dev="/dev/${devname}"
+							break
+						fi
+					fi
+				done
+				;;
+			/dev/*)
+				[ -b "${ROOT_SPEC}" ] && root_dev="${ROOT_SPEC}"
+				;;
+		esac
+		[ -n "${root_dev}" ] && break
+		usleep 500000 2>/dev/null || sleep 1
+		r_i=$((r_i + 1))
+	done
+	if [ -n "${root_dev}" ]; then
+		if mount -t "${ROOT_FSTYPE}" -o rw "${root_dev}" /mnt 2>/run/pstore/root-mount.log; then
+			log_msg "initramfs: mounted ${root_dev} (${ROOT_FSTYPE}, rw)"
+			switch_to_mnt || log_msg "initramfs: switch_to_mnt failed on ${root_dev}: ${ROOT_FALLBACK_REASON}"
+			umount /mnt 2>/dev/null || true
+		else
+			ROOT_FALLBACK_REASON="mount ${root_dev} (${ROOT_FSTYPE}) failed: $(cat /run/pstore/root-mount.log 2>/dev/null | tr '\n' ' ')"
+			log_msg "initramfs: ${ROOT_FALLBACK_REASON}"
+		fi
+	else
+		ROOT_FALLBACK_REASON="root ${ROOT_SPEC} not found after ${root_tries} checks"
+		log_msg "initramfs: ${ROOT_FALLBACK_REASON}; falling back to rescue shell"
+	fi
+fi
+
+# Rescue / bring-up path: start DHCP server and Dropbear SSH on usb0
+if [ "${USB_NET_UP}" -eq 1 ]; then
 	cat > /tmp/udhcpd.conf <<'UDEOF'
 start 172.16.42.2
 end 172.16.42.20
@@ -583,7 +739,6 @@ UDEOF
 	log_msg "initramfs: udhcpd started on usb0 (172.16.42.1/24 -> .2..20)"
 fi
 
-# Start Dropbear SSH on usb0 (172.16.42.1:22)
 if [ "${USB_NET_UP}" -eq 1 ] && [ -x /usr/sbin/dropbear ]; then
 	if [ -s /root/.ssh/authorized_keys ]; then
 		/usr/sbin/dropbear -F -R -s -E -p 172.16.42.1:22 >/tmp/dropbear.log 2>&1 &
@@ -599,6 +754,12 @@ while [ ! -c /dev/ttyGS0 ] && [ "${waited}" -lt 5 ]; do
 	sleep 1
 	waited=$((waited + 1))
 done
+
+# If interactive rescue USB networking or serial is available, disarm the failsafe
+# watchdog so the rescue shell stays alive indefinitely for inspection/recovery.
+if [ "${USB_NET_UP}" -eq 1 ] || [ -c /dev/ttyGS0 ]; then
+	disarm_watchdog
+fi
 
 dump_to_expdb
 dump_boot_snapshot /tmp/boot-snapshot.txt
@@ -617,7 +778,11 @@ if [ "${RGBW_TEST}" -eq 0 ] && [ -c /dev/tty0 ]; then
 		echo "  USB Net: usb0 172.16.42.1/24 (DHCP .2..20)"
 		echo "  SSH    : dropbear root@172.16.42.1:22"
 		echo "  Serial : /dev/ttyGS0 + /dev/ttyS0"
-		echo "  Status : READY (fbcon persistent on /dev/tty0)"
+		if [ -n "${ROOT_FALLBACK_REASON}" ]; then
+			echo "  Mode   : RESCUE FALLBACK (${ROOT_FALLBACK_REASON})"
+		else
+			echo "  Status : READY (fbcon persistent on /dev/tty0)"
+		fi
 		echo "====================================================="
 	} > /dev/tty0 2>/dev/null || true
 fi
@@ -635,22 +800,7 @@ elif [ "${USB_NET_UP}" -eq 1 ]; then
 fi
 
 log_msg "initramfs: no USB console or usb0 net; arming 600s hardware watchdog safety net"
-WDT_DEV=""
-for w in /dev/watchdog /dev/watchdog0; do
-	if [ -c "$w" ]; then
-		WDT_DEV="$w"
-		break
-	fi
-done
-if [ -n "${WDT_DEV}" ]; then
-	# Open watchdog fd 9 and intentionally do NOT feed it: mtk_wdt (timeout=600s)
-	# will hard-reset the SoC into Preloader after 10 minutes if reboot -f stalls.
-	exec 9>"${WDT_DEV}"
-	WDT_TO="$(cat /sys/class/watchdog/watchdog0/timeout 2>/dev/null || echo 600)"
-	log_msg "initramfs: armed ${WDT_DEV} (timeout=${WDT_TO}s, unfed hard-reset safety net)"
-else
-	log_msg "initramfs: WARNING /dev/watchdog not found; relying on reboot -f only"
-fi
+arm_watchdog
 
 log_msg "initramfs: keeping /dev/tty0 log visible for 60s before fast reboot -f"
 if [ -c /dev/tty0 ]; then

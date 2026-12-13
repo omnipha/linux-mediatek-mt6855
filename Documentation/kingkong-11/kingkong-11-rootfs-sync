@@ -1,0 +1,177 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Reconcile Cubot KingKong 11 (MT6855) rootfs runtime configuration in place
+# (or into a staged rootfs when ROOT=/path is set).
+#
+# Modeled on linux-qualcomm-sm8350/Documentation/oneplus-lemonadep/lemonadep-rootfs-sync.
+# Idempotent: safe to run both during host image creation (ROOT=/mnt/rootfs)
+# and on the live KingKong 11 Debian rootfs (ROOT="").
+
+set -eu
+
+ROOT="${ROOT:-}"
+
+mkdir -p \
+	"${ROOT}/etc/deck" \
+	"${ROOT}/etc/ssh/sshd_config.d" \
+	"${ROOT}/etc/systemd/journald.conf.d" \
+	"${ROOT}/etc/systemd/network" \
+	"${ROOT}/etc/systemd/system/deck.service.d" \
+	"${ROOT}/etc/systemd/system/graphical.target.wants" \
+	"${ROOT}/etc/systemd/system/multi-user.target.wants" \
+	"${ROOT}/etc/systemd/system/sysinit.target.wants" \
+	"${ROOT}/etc/NetworkManager/conf.d" \
+	"${ROOT}/usr/local/sbin" \
+	"${ROOT}/var/log/journal"
+
+echo "kingkong-11" > "${ROOT}/etc/hostname"
+chmod 0644 "${ROOT}/etc/hostname"
+
+cat > "${ROOT}/etc/hosts" <<'EOF'
+127.0.0.1	localhost
+127.0.1.1	kingkong-11
+::1		localhost ip6-localhost ip6-loopback
+ff02::1		ip6-allnodes
+ff02::2		ip6-allrouters
+EOF
+chmod 0644 "${ROOT}/etc/hosts"
+
+cat > "${ROOT}/etc/fstab" <<'EOF'
+# Cubot KingKong 11 (MT6855) persistent UFS rootfs
+PARTLABEL=linux	/	ext4	defaults,noatime	0	1
+EOF
+chmod 0644 "${ROOT}/etc/fstab"
+
+cat > "${ROOT}/etc/systemd/journald.conf.d/99-kingkong11-persistent.conf" <<'EOF'
+[Journal]
+Storage=persistent
+SystemMaxUse=128M
+RuntimeMaxUse=64M
+SyncIntervalSec=5s
+EOF
+chmod 0644 "${ROOT}/etc/systemd/journald.conf.d/99-kingkong11-persistent.conf"
+
+# Keep usb0 (initramfs CDC-ECM gadget) up at 172.16.42.1/24 with a local DHCP
+# server (.2..20, no router/DNS pushed so the host's routing stays untouched).
+cat > "${ROOT}/etc/systemd/network/10-usb0.network" <<'EOF'
+[Match]
+Name=usb0
+
+[Network]
+Address=172.16.42.1/24
+DHCPServer=yes
+ConfigureWithoutCarrier=yes
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+
+[DHCPServer]
+PoolOffset=2
+PoolSize=19
+DefaultLeaseTimeSec=86400
+EmitRouter=no
+EmitDNS=no
+EOF
+chmod 0644 "${ROOT}/etc/systemd/network/10-usb0.network"
+
+# Prevent NetworkManager from taking over or flushing the USB-C gadget link.
+cat > "${ROOT}/etc/NetworkManager/conf.d/10-unmanaged-usb0.conf" <<'EOF'
+[keyfile]
+unmanaged-devices=interface-name:usb0
+EOF
+chmod 0644 "${ROOT}/etc/NetworkManager/conf.d/10-unmanaged-usb0.conf"
+
+# Omnipha keel compositor configuration: 1080x2400 panel @ 2x -> 540x1200 logical.
+cat > "${ROOT}/etc/deck/keel.ini" <<'EOF'
+[output:DSI-1]
+scale = 2
+EOF
+chmod 0644 "${ROOT}/etc/deck/keel.ini"
+
+# Early setup script: idempotently verify the USB-C gadget link and DRM node
+# before seatd/deck start.
+cat > "${ROOT}/usr/local/sbin/kingkong-11-early-setup" <<'EOF'
+#!/bin/sh
+set -eu
+
+# Ensure usb0 keeps its static address across switch_root even before networkd finishes.
+if [ -d /sys/class/net/usb0 ]; then
+	ip link set lo up 2>/dev/null || true
+	ip link set usb0 up 2>/dev/null || true
+	ip addr replace 172.16.42.1/24 dev usb0 2>/dev/null || true
+fi
+
+# Keep /dev/tty0 unblanked during early boot until keel takes DRM master.
+if [ -c /dev/tty0 ]; then
+	printf '\033[9;0]\033[14;0]' > /dev/tty0 2>/dev/null || true
+fi
+
+exit 0
+EOF
+chmod 0755 "${ROOT}/usr/local/sbin/kingkong-11-early-setup"
+
+cat > "${ROOT}/etc/systemd/system/kingkong-11-early-setup.service" <<'EOF'
+[Unit]
+Description=Cubot KingKong 11 (MT6855) early rootfs setup
+After=local-fs.target systemd-modules-load.service systemd-udev-trigger.service
+Before=deck.service ssh.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/kingkong-11-early-setup
+
+[Install]
+WantedBy=multi-user.target
+EOF
+chmod 0644 "${ROOT}/etc/systemd/system/kingkong-11-early-setup.service"
+ln -sf ../kingkong-11-early-setup.service \
+	"${ROOT}/etc/systemd/system/multi-user.target.wants/kingkong-11-early-setup.service"
+
+# MT6855 currently has no mainline 3D GPU driver (PowerVR BXM-8-256), so keel
+# renders via wlroots pixman software renderer onto native DRM/KMS (/dev/dri/card0).
+cat > "${ROOT}/etc/systemd/system/deck.service.d/10-kingkong11.conf" <<'EOF'
+[Unit]
+After=seatd.service kingkong-11-early-setup.service
+
+[Service]
+Environment=WLR_BACKENDS=drm,libinput
+Environment=WLR_RENDERER=pixman
+Environment=WLR_NO_HARDWARE_CURSORS=1
+Environment=LIBGL_ALWAYS_SOFTWARE=1
+Environment=GSK_RENDERER=cairo
+EOF
+chmod 0644 "${ROOT}/etc/systemd/system/deck.service.d/10-kingkong11.conf"
+
+if [ -f "${ROOT}/usr/lib/systemd/system/systemd-networkd.service" ]; then
+	ln -sf /usr/lib/systemd/system/systemd-networkd.service \
+		"${ROOT}/etc/systemd/system/multi-user.target.wants/systemd-networkd.service"
+fi
+if [ -f "${ROOT}/usr/lib/systemd/system/systemd-timesyncd.service" ]; then
+	ln -sf /usr/lib/systemd/system/systemd-timesyncd.service \
+		"${ROOT}/etc/systemd/system/sysinit.target.wants/systemd-timesyncd.service"
+fi
+if [ -f "${ROOT}/usr/lib/systemd/system/seatd.service" ]; then
+	ln -sf /usr/lib/systemd/system/seatd.service \
+		"${ROOT}/etc/systemd/system/multi-user.target.wants/seatd.service"
+fi
+if [ -f "${ROOT}/usr/lib/systemd/system/ssh.service" ]; then
+	ln -sf /usr/lib/systemd/system/ssh.service \
+		"${ROOT}/etc/systemd/system/multi-user.target.wants/ssh.service"
+fi
+if [ -f "${ROOT}/usr/lib/systemd/system/deck.service" ]; then
+	ln -sf /usr/lib/systemd/system/deck.service \
+		"${ROOT}/etc/systemd/system/graphical.target.wants/deck.service"
+fi
+
+cat > "${ROOT}/etc/ssh/sshd_config.d/99-kingkong11-ssh.conf" <<'EOF'
+ListenAddress 0.0.0.0
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+PubkeyAuthentication yes
+EOF
+chmod 0644 "${ROOT}/etc/ssh/sshd_config.d/99-kingkong11-ssh.conf"
+
+if [ -z "${ROOT}" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+	systemctl daemon-reload >/dev/null 2>&1 || true
+fi
