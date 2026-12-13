@@ -34,6 +34,15 @@ The device has no screen output and no working USB console during bring-up, so d
 
 Track this in the open issue `omnipha/linux-mediatek-mt6855#7`. Do not start unrelated work until the first real kernel log has been read back from the device.
 
+## Userspace roadmap (owner goal: Debian + Omnipha deck/keel/rudder on the device)
+
+End goal: persistent Debian arm64 rootfs on UFS (`PARTLABEL=linux`), systemd session, Omnipha `keel` (Wayland compositor) + `deck` (shell) + `rudder` (OSK). Tracked in issue #12.
+
+- Reference implementation: sister tree `linux-qualcomm-sm8350`, `Documentation/oneplus-lemonadep/ROOTFS.md` (persistent UFS layout, switch_root initramfs, seatd session, OTA kernel update). Reuse its structure; write `Documentation/kingkong-11/ROOTFS.md` in this repo.
+- UI-stack repos are cloned locally and current: `~/github_repos/deck` (`0598b9f`), `~/github_repos/keel` (`59e110d`), `~/github_repos/rudder` (`1e1107e`). All three build Debian packages through their `debian/` trees (`dpkg-buildpackage`).
+- Kernel-side prerequisites already met or in flight: UFS block device (#9 done), USB gadget with SSH (#2 done), fbcon (#11 done), native DRM modeset for keel (#10 in progress). Touch input, WiFi, BT, camera, sensors are later work; file them as separate issues.
+- Never wipe userdata or relock; the full 66-partition backup with SHA-256 sums is on the build host.
+
 ## Issue hygiene
 
 - Open an issue yourself whenever you find a gap, a bug or a new idea; do not wait for the supervisor. English, no prose: measured state + task + acceptance.
