@@ -24,7 +24,7 @@
 	};
 
 	chosen {
-		bootargs = "console=tty0 clk_ignore_unused pd_ignore_unused";
+		bootargs = "console=ttyS0,921600n8 console=ttyGS0,115200n8 console=tty0 clk_ignore_unused pd_ignore_unused";
 	};
 
 	memory {
@@ -37,6 +37,14 @@
 		#size-cells = <2>;
 		ranges;
 	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&watchdog {
+	status = "okay";
 };
 
 &u2phy {

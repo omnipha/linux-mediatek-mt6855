@@ -85,7 +85,18 @@ static struct platform_driver clk_mt6855_peri_drv = {
 		.of_match_table = of_match_clk_mt6855_peri,
 	},
 };
-module_platform_driver(clk_mt6855_peri_drv);
+
+static int __init clk_mt6855_peri_init(void)
+{
+	return platform_driver_register(&clk_mt6855_peri_drv);
+}
+arch_initcall(clk_mt6855_peri_init);
+
+static void __exit clk_mt6855_peri_exit(void)
+{
+	platform_driver_unregister(&clk_mt6855_peri_drv);
+}
+module_exit(clk_mt6855_peri_exit);
 
 MODULE_DESCRIPTION("MediaTek MT6855 pericfg_ao clock gate driver");
 MODULE_LICENSE("GPL");

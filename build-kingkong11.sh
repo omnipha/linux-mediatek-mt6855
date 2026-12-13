@@ -42,7 +42,7 @@ BOOT_PAGE_SIZE=4096
 
 # Do not pass earlycon=uart8250,mmio32,0x11001000: MT6855 LK gates UART0 clocks
 # and early MMIO access triggers a synchronous SError before console/USB init.
-DEFAULT_CMDLINE="rdinit=/init.omnipha console=tty0 loglevel=7 ignore_loglevel printk.time=1 clk_ignore_unused pd_ignore_unused panic=10 oops=panic"
+DEFAULT_CMDLINE="rdinit=/init.omnipha console=ttyS0,921600n8 console=ttyGS0,115200n8 console=tty0 loglevel=7 ignore_loglevel printk.time=1 clk_ignore_unused pd_ignore_unused panic=10 oops=panic"
 CMDLINE="${CMDLINE:-${DEFAULT_CMDLINE}}"
 
 TMP_DIR=""
@@ -225,18 +225,45 @@ export PATH=/sbin:/bin:/usr/sbin:/usr/bin
 mount -t proc proc /proc 2>/dev/null || true
 mount -t sysfs sysfs /sys 2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-mkdir -p /dev/pts /run /sys/kernel/config
+mkdir -p /dev/pts /run /sys/kernel/config /sys/fs/pstore
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 mount -t configfs none /sys/kernel/config 2>/dev/null || true
+mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
 
 log_msg() {
 	echo "$1" > /dev/kmsg 2>/dev/null || true
+	[ -c /dev/ttyS0 ] && echo "$1" > /dev/ttyS0 2>/dev/null || true
 	[ -c /dev/tty0 ] && echo "$1" > /dev/tty0 2>/dev/null || true
+}
+
+dump_boot_snapshot() {
+	out="$1"
+	{
+		echo "=== Omnipha MT6855 mainline boot snapshot ==="
+		echo "Kernel: $(uname -a)"
+		echo "Cmdline: $(cat /proc/cmdline 2>/dev/null)"
+		echo "UDC: $(ls /sys/class/udc 2>/dev/null)"
+		echo "Watchdog: $(ls /dev/watchdog* 2>/dev/null)"
+		echo "Serial: $(ls /dev/ttyS* /dev/ttyGS* 2>/dev/null)"
+		echo "--- pstore ---"
+		ls -la /sys/fs/pstore 2>/dev/null || true
+		for f in /sys/fs/pstore/*; do
+			[ -f "$f" ] || continue
+			echo ">>> $f <<<"
+			tail -n 80 "$f" 2>/dev/null || true
+		done
+		echo "--- dmesg ---"
+		dmesg 2>/dev/null || true
+		echo "=== end boot snapshot ==="
+	} > "$out" 2>/dev/null || true
 }
 
 log_msg "=== Omnipha MT6855 mainline bring-up initramfs ==="
 log_msg "Kernel: $(uname -a)"
 log_msg "Cmdline: $(cat /proc/cmdline 2>/dev/null)"
+if [ -d /sys/fs/pstore ]; then
+	log_msg "pstore entries: $(ls /sys/fs/pstore 2>/dev/null | tr '\n' ' ')"
+fi
 
 # Bring up USB CDC-ACM serial gadget (/dev/ttyGS0 -> host /dev/ttyACM0)
 setup_usb_serial() {
@@ -283,7 +310,13 @@ while [ ! -c /dev/ttyGS0 ] && [ "${waited}" -lt 5 ]; do
 done
 
 if [ -c /dev/ttyGS0 ]; then
-	log_msg "initramfs: starting serial console shell on /dev/ttyGS0"
+	log_msg "initramfs: starting serial console output + shell on /dev/ttyGS0"
+	(
+		while :; do
+			dump_boot_snapshot /dev/ttyGS0
+			sleep 15
+		done
+	) &
 	while :; do
 		setsid /bin/sh -c 'exec /bin/sh </dev/ttyGS0 >/dev/ttyGS0 2>&1' || sleep 1
 	done
