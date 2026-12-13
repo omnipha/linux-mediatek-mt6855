@@ -41,14 +41,14 @@ static const struct mtk_gate perao_clks[] = {
 	GATE_PERAO0(CLK_PERAO_PWM_FBCLK4, "peraop_pwm_fbclk4", "clk26m", 8),
 	GATE_PERAO0(CLK_PERAO_BTIF_BCLK, "peraop_btif_bclk", "clk26m", 9),
 	GATE_PERAO0(CLK_PERAO_DISP_PWM0, "peraop_disp_pwm0", "clk26m", 10),
-	GATE_PERAO0(CLK_PERAO_SPI0_BCLK, "peraop_spi0_bclk", "clk26m", 11),
-	GATE_PERAO0(CLK_PERAO_SPI1_BCLK, "peraop_spi1_bclk", "clk26m", 12),
-	GATE_PERAO0(CLK_PERAO_SPI2_BCLK, "peraop_spi2_bclk", "clk26m", 13),
-	GATE_PERAO0(CLK_PERAO_SPI3_BCLK, "peraop_spi3_bclk", "clk26m", 14),
-	GATE_PERAO0(CLK_PERAO_SPI4_BCLK, "peraop_spi4_bclk", "clk26m", 15),
-	GATE_PERAO0(CLK_PERAO_SPI5_BCLK, "peraop_spi5_bclk", "clk26m", 16),
-	GATE_PERAO0(CLK_PERAO_SPI6_BCLK, "peraop_spi6_bclk", "clk26m", 17),
-	GATE_PERAO0(CLK_PERAO_SPI7_BCLK, "peraop_spi7_bclk", "clk26m", 18),
+	GATE_PERAO0(CLK_PERAO_SPI0_BCLK, "peraop_spi0_bclk", "spi_sel", 11),
+	GATE_PERAO0(CLK_PERAO_SPI1_BCLK, "peraop_spi1_bclk", "spi_sel", 12),
+	GATE_PERAO0(CLK_PERAO_SPI2_BCLK, "peraop_spi2_bclk", "spi_sel", 13),
+	GATE_PERAO0(CLK_PERAO_SPI3_BCLK, "peraop_spi3_bclk", "spi_sel", 14),
+	GATE_PERAO0(CLK_PERAO_SPI4_BCLK, "peraop_spi4_bclk", "spi_sel", 15),
+	GATE_PERAO0(CLK_PERAO_SPI5_BCLK, "peraop_spi5_bclk", "spi_sel", 16),
+	GATE_PERAO0(CLK_PERAO_SPI6_BCLK, "peraop_spi6_bclk", "spi_sel", 17),
+	GATE_PERAO0(CLK_PERAO_SPI7_BCLK, "peraop_spi7_bclk", "spi_sel", 18),
 	GATE_PERAO0(CLK_PERAO_APDMA, "peraop_apdma", "clk26m", 28),
 	GATE_PERAO0(CLK_PERAO_USB_PHY, "peraop_usb_phy", "clk26m", 30),
 	GATE_PERAO0(CLK_PERAO_USB_SYS, "peraop_usb_sys", "clk26m", 31),
@@ -87,10 +87,13 @@ static struct platform_driver clk_mt6855_peri_drv = {
 };
 
 static const struct mtk_fixed_clk topck_ufs_clks[] = {
-	FIXED_CLK(CLK_TOP_SPI_SEL, "spi_sel", "clk26m", 208000000),
 	FIXED_CLK(CLK_TOP_AES_UFSFDE_SEL, "aes_ufsfde_ck", "clk26m", 273000000),
 	FIXED_CLK(CLK_TOP_UFS_SEL, "ufs_ck", "clk26m", 208000000),
 	FIXED_CLK(CLK_TOP_SPI_PARENT, "spi_parent_ck", "clk26m", 208000000),
+};
+
+static const struct mtk_fixed_factor topck_factors[] = {
+	FACTOR(CLK_TOP_SPI_SEL, "spi_sel", "spi_parent_ck", 1, 1),
 };
 
 static int clk_mt6855_topckgen_probe(struct platform_device *pdev)
@@ -108,14 +111,22 @@ static int clk_mt6855_topckgen_probe(struct platform_device *pdev)
 	if (r)
 		goto err_free;
 
+	r = mtk_clk_register_factors(topck_factors,
+				     ARRAY_SIZE(topck_factors), clk_data);
+	if (r)
+		goto err_unreg_fixed;
+
 	r = of_clk_add_hw_provider(node, of_clk_hw_onecell_get, clk_data);
 	if (r)
-		goto err_unreg;
+		goto err_unreg_factors;
 
 	platform_set_drvdata(pdev, clk_data);
 	return 0;
 
-err_unreg:
+err_unreg_factors:
+	mtk_clk_unregister_factors(topck_factors,
+				   ARRAY_SIZE(topck_factors), clk_data);
+err_unreg_fixed:
 	mtk_clk_unregister_fixed_clks(topck_ufs_clks,
 				      ARRAY_SIZE(topck_ufs_clks), clk_data);
 err_free:
@@ -128,6 +139,8 @@ static void clk_mt6855_topckgen_remove(struct platform_device *pdev)
 	struct clk_hw_onecell_data *clk_data = platform_get_drvdata(pdev);
 
 	of_clk_del_provider(pdev->dev.of_node);
+	mtk_clk_unregister_factors(topck_factors,
+				   ARRAY_SIZE(topck_factors), clk_data);
 	mtk_clk_unregister_fixed_clks(topck_ufs_clks,
 				      ARRAY_SIZE(topck_ufs_clks), clk_data);
 	mtk_free_clk_data(clk_data);
