@@ -3,7 +3,10 @@
 Target: Cubot KingKong 11 (`KINGKONG_11`, `mb017`), MediaTek MT6855 / Dimensity 7025.
 Milestone: first visible mainline output = **4 solid color rectangles (Red, Green, Blue, White)** painted onto the panel for owner visual/photo verification, before fbcon/text bring-up.
 
-> All register maps, panel timings, GPIOs, I2C bias writes, and DCS sequences below are **binary-verified off-device** from this unit's backed-up `lk_a.bin`, `vendor_boot_a` DTB, `dtbo_a`, and stock `panel-hl-icnl9922c-vdo-hf.ko`, plus SoC driver reference from `mt6855-beryl-mainline` patches `0022`/`0023`. Nothing in this document is claimed as measured on-device yet.
+> All register maps, panel timings, GPIOs, I2C bias writes, and DCS sequences below are **binary-verified off-device** from this unit's backed-up `lk_a.bin`, `vendor_boot_a` DTB, `dtbo_a`, and stock `panel-hl-icnl9922c-vdo-hf.ko`, plus SoC driver reference from `mt6855-beryl-mainline` patches `0022`/`0023`. Implementation status as of commit `61ef633ea` (`7.3.8-g61ef633eada4`, 2026-12-13):
+> - **Implemented & built:** `drivers/phy/mediatek/phy-mtk-mipi-dsi-mt6855.c`, `drivers/gpu/drm/mediatek/mtk_dsi.c` (`mt6855_dsi_driver_data` + `lk-handover`), `drivers/gpu/drm/panel/panel-chipone-icnl9922c.c` (with `mediatek,i2c_lcd_bias` `@0x3e`), `mt6855.dtsi` + `mt6855-cubot-kingkong-11.dts` (`disp_pwm0`, `i2c6`, `mipi_tx0`, `dsi0`, `panel@0`), and automatic `paint_rgbw_fb0()` in `build-kingkong11.sh`.
+> - **Measured on-device (`7.3.8-g61ef633eada4`):** `11e50000.mipi_tx_config` (`mediatek-mipi-tx`) probed OK (`93 usecs`); `14017000.dsi` (`mtk-dsi`) matched and deferred (`-EPROBE_DEFER` awaiting `dispsys` clocks); `/dev/fb0` (`simplefb` at `0xfe0d0000`, `1080x2400x32`, `stride=4352`, `a8r8g8b8`) registered, `vtcon1` unbound, 4 RGBW quadrants written at `0.894 s` and verified by pixel readback (`TL_RED=00 00 ff ff`, `TR_GRN=00 ff 00 ff`, `BL_BLU=ff 00 00 ff`, `BR_WHT=ff ff ff ff`).
+> - **Visual display output: UNTESTED-UNTIL-OWNER-PHOTO.** Do not mark issue `#6` complete until the owner photographs the four solid color blocks on the physical panel.
 
 ## 1. Hardware Inventory (Verified from Stock Binaries)
 
