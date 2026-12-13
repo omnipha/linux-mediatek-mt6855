@@ -33,6 +33,13 @@ The device has no screen output and no working USB console during bring-up, so d
 
 Track this in the open issue `omnipha/linux-mediatek-mt6855#7`. Do not start unrelated work until the first real kernel log has been read back from the device.
 
+## Issue hygiene
+
+- Open an issue yourself whenever you find a gap, a bug or a new idea; do not wait for the supervisor. English, no prose: measured state + task + acceptance.
+- Search open issues before filing; never file a duplicate. Never file an umbrella/tracker issue; file concrete, independently closable work items.
+- Close an issue yourself as soon as its acceptance is met, with the measured evidence in the closing comment.
+- Keep ASSIGNMENT state consistent with the issue state: the shift state file at `~/.config/sprintcx/shift/mt6855.json` lists the active issue.
+
 ## Reporting results
 
 - Claim measurements only for the exact device and unit they were measured on, and state model, kernel version, commit and date. Never present untested hardware as working.
