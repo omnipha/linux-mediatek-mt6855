@@ -10,6 +10,7 @@ Kernel source tree for the MediaTek MT6855 platform (Dimensity 7025). Measured t
 - Upstream carries no MT6855 support (verified 2026-12-12 against `v7.4-rc6` and `linux-next`). The SoC base, pinctrl, clocks and eint wiring are written in this tree; use `mt6893.dtsi` (same DynamIQ A78/A55 generation) as the closest structural reference and the stock DTB for register values.
 - Base is vanilla `v7.3.8` from kernel.org, imported without upstream history. Do not re-import or rebase onto other bases without an explicit owner decision.
 - Reuse what the sister trees already solved: check [linux-qualcomm-sm8350](https://github.com/omnipha/linux-qualcomm-sm8350), [linux-qualcomm-sm8450](https://github.com/omnipha/linux-qualcomm-sm8450) and [linux-qualcomm-sm8250](https://github.com/omnipha/linux-qualcomm-sm8250) (defconfig layout, USB gadget, packaging, fastboot return path) before building something new.
+- Beryl reference port (same SoC, Xiaomi Redmi Note 14 5G): full clone at `~/github_repos/beryl-mainline-linux` (upstream `No-22-Github/beryl-mainline-linux`, read-only). Read its kernel/, drivers/, dts/, patches/ freely; never push there (no push rights) and never commit into it. Cherry-pick or copy what helps, then land it in this repo. Also in `phone-second-life` at `devices/mb017/reference/mt6855-beryl-mainline/` (patches only).
 
 ## Device facts (do not re-measure, use these)
 
