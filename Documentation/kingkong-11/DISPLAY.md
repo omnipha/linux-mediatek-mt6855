@@ -6,15 +6,13 @@ Milestone: first visible mainline output = **4 solid color rectangles (Red, Gree
 > All register maps, panel timings, GPIOs, I2C bias writes, and DCS sequences below are **binary-verified off-device** from this unit's backed-up `lk_a.bin`, `vendor_boot_a` DTB, `dtbo_a`, and stock `panel-hl-icnl9922c-vdo-hf.ko`, plus SoC driver reference from `No-22-Github/beryl-mainline-linux` (`commit 57ec1af`, patches `0022`/`0023`; see `BERYL-TRACEABILITY.md`).
 >
 > ### Measured vs Untested (2026-12-13, Cubot KingKong 11 `KINGKONG_11`)
-> - **Measured (confirmed on-device & by owner photo `335fe4326`, issue `#6` closed):**
->   - Boot image that produced the photographed RGBW output: commit `61ef633ea` (`7.3.8-g61ef633eada4`).
->   - Currently flashed on `boot_a`: commit `436aadeb5` (`7.3.8-g436aadeb5af6`, `boot.img` SHA-256 `fbc0be1b5fdcba664b035bbce61711064e1593f9f453b65ae63bd2694cdda3b4`) — keeps `vtcon1` (`fbcon=font:TER16x32`, `67x75`, blanking disabled) persistently bound on `/dev/fb0` with `paint_rgbw_fb0()` gated behind `omnipha_rgbw_test=1` (issue `#11` awaiting owner photo).
->   - Panel `ICNL9922C` (`1080x2400`, LK-handover 4-lane DSI VDO/DSC stream kept alive across mainline boot) + `simple-framebuffer.0` (`/dev/fb0` at `0xfe0d0000`, `stride=4352`, `a8r8g8b8`) + `11e50000.mipi_tx_config` (`phy-mtk-mipi-dsi-mt6855.c`, probed OK in `93 usecs`).
->   - Owner observed a full readable `fbcon` terminal screen during early boot followed by four crisp solid quadrants (Red, Green, Blue, White) painted by `/init.omnipha` (`paint_rgbw_fb0()` at `0.894 s`, verified by pixel readback `TL_RED=00 00 ff ff`, `TR_GRN=00 ff 00 ff`, `BL_BLU=ff 00 00 ff`, `BR_WHT=ff ff ff ff`). Photo: `Documentation/kingkong-11/images/rgbw-color-blocks-2026-12-13.jpg`.
+> - **Measured (confirmed on-device & by owner, issues `#6` and `#11` closed; `#10` live awaiting owner visual/photo confirmation):**
+>   - Stage 1 RGBW photo (`#6` closed): commit `61ef633ea` (`7.3.8-g61ef633eada4`, photo `Documentation/kingkong-11/images/rgbw-color-blocks-2026-12-13.jpg`).
+>   - Stage 1 persistent `TER16x32` `fbcon` terminal (`#11` closed): commit `436aadeb5` (`7.3.8-g436aadeb5af6`, confirmed by owner).
+>   - **Currently flashed on `boot_a` (Stage 2 native DRM/KMS/DSI/DSC, `#10` live):** commit `2eb08f0b1` (`7.3.8-g2eb08f0b12c0`, `boot.img` SHA-256 `60d60c41f3ecadd49b1add37ff688148b8db48269342091991cbf70a33cf3862`) — `/dev/dri/card0` (`mediatek-drm`), `card0-DSI-1` (`connected`, `enabled`, `1080x2400@60`), `fb0 = mediatekdrmfb` (`stride=4320`, CMA `0xF9500000`, `vtcon1 bind=1`, `TER16x32` banner rendered), steady `~60 Hz` `OVL0` vblank IRQs (`61/s`, zero timeouts, zero underflows), `DSC0_CON=0x00010081`, `DSI0_PSCTRL=0x00050438`, `DSI0_SIZE_CON=0x09600168`, `DSI0_VFP=0x000009D0` (`2512`), `850 Mbps/lane` (`pll_clk=425 MHz`). `simplefb`/`fbcon` remains active at `0.088 s` as automatic fallback if DRM fails to bind or `nomodeset` is passed.
 > - **Untested / next milestones:**
->   - Owner photo confirmation of the persistent `TER16x32` `fbcon` text console now running live on `436aadeb5` (issue `#11`).
->   - Stage 2 native kernel-owned DRM/KMS/MMSYS/OVL0/DSC0/DSI0 modeset without LK handover (compile-only groundwork landed in commit `7264ffab8`, `7.3.8-g7264ffab8d0d`, **not yet flashed or tested on-device**; tracked in issue `#10`).
->   - Runtime PWM backlight dimming (`disp_pwm0@1100e000`), `i2c_lcd_bias@3e` runtime toggling on I2C6, panel power-off/re-init cycle, and touchscreen input.
+>   - Owner visual/photo confirmation of the live Stage 2 `mediatekdrmfb` screen output running on `2eb08f0b1` (closes issue `#10`).
+>   - Runtime PWM backlight dimming (`disp_pwm0@1100e000`), `i2c_lcd_bias@3e` runtime toggling on I2C6, panel power-off/re-init (DPMS) cycle, and touchscreen input (`#14`).
 
 ## 1. Hardware Inventory (Verified from Stock Binaries)
 
@@ -163,44 +161,31 @@ Once the kernel survives past init (diagnosed by the armed `d13b368d8` `ramoops@
 
 ### Stage 2: Native Mainline MT6855 DRM/DSI/DSC Pipeline (Independent of LK)
 
-Compile-only groundwork landed in commit `7264ffab8` (`7.3.8-g7264ffab8d0d`, 2026-12-13); **not yet flashed or verified on-device**.
+Live on Cubot KingKong 11 as of commit `2eb08f0b1` (`7.3.8-g2eb08f0b12c0`, 2026-12-13), booting `boot_a` directly against the untouched stock `vendor_boot_a` + `dtbo_a` DTB (visual/photo confirmation by owner pending to close `#10`).
 
-#### Implemented components (compiled cleanly, built-in via `omnipha_mt6855_defconfig`)
+#### Implemented & silicon-verified components (`omnipha_mt6855_defconfig`, all built-in)
 
-1. **MIPI D-PHY (`drivers/phy/mediatek/phy-mtk-mipi-dsi-mt6855.c`):** `mediatek,mt6855-mipi-tx` (`0x11e50000`, `MIPITX_PLL_CON4 = 0x00ff12e0`, `MIPITX_LANE_CON = 0x3fff0180 -> 0x3fff0080`, `RG_DSI_PLL_EN = BIT(4)`, `MIPITX_SW_CTRL_CON4`, up to `2500 Mbps/lane`). Already probed OK on-device (`93 usecs`).
-2. **MMSYS + Mutex (`drivers/soc/mediatek/mt6855-mmsys.h`, `mtk-mmsys.c`, `mtk-mutex.c`):**
-   - Routes `OVL0 -> MAIN_OVL_DISP_PQ0_SEL -> PQ0_SEL -> PQ0_SOUT_SEL -> DSC_WRAP0_L_SEL -> DSC0 -> DSC_WRAP0_MOUT_EN -> MAIN0_SEL -> MAIN0_SOUT_SEL -> DSI0_SEL -> DSI0` and bypasses mux shadow registers (`bypass_mux_shadow = 0xf00`).
+1. **MIPI D-PHY (`drivers/phy/mediatek/phy-mtk-mipi-dsi-mt6855.c`):** `mediatek,mt6855-mipi-tx` (`0x11e50000`, `MIPITX_PLL_CON4 = 0x00ff12e0`, `MIPITX_LANE_CON = 0x3fff0180 -> 0x3fff0080`, `RG_DSI_PLL_EN = BIT(4)`, `MIPITX_SW_CTRL_CON4`, up to `2500 Mbps/lane`).
+2. **Pinctrl + Dispsys/SCPSYS bridges (`pinctrl-mt6855.c`, `clk-mt6855-peri.c`, `mt6855-scpsys-ufs.c`):**
+   - `pinctrl-mt6855` (ported from beryl patch `0003`, `CONFIG_PINCTRL_MT6855=y`) binds `10005000.pinctrl` and supplies panel reset/bias/power GPIOs (`95/3/161/36/106/107`).
+   - `clk-mt6855-dispsys` registers 64 nominal 435 MHz fixed clocks on `/syscon@14000000` (`mediatek,mt6855-dispsys`) without claiming MMIO or touching LK's live CG gates.
+   - `mt6855-scpsys-ufs` exposes always-on `MT6855_POWER_DOMAIN_DISP` (`id=12`) alongside `UFS0` (`id=2`) and marks unbound vendor `dvfsrc`/`iommu`/`gce`/`interconnect` `fw_devlink` edges initialized on stock `vendor_boot_a`.
+3. **MMSYS + Mutex (`drivers/soc/mediatek/mt6855-mmsys.h`, `mtk-mmsys.c`, `mtk-mutex.c`):**
+   - Routes `OVL0 -> MAIN_OVL_DISP_PQ0_SEL -> PQ0_SEL -> (LK pass-through RDMA0/PQ0 chain) -> PQ0_SOUT_SEL -> DSC_WRAP0_L_SEL -> DSC0 -> DSC_WRAP0_MOUT_EN -> MAIN0_SEL -> MAIN0_SOUT_SEL -> DSI0_SEL -> DSI0`, bypasses mux shadow (`0xf00 = 1`), and clears LK's `OVL1_2L_GO_BLEND` (`BIT(5)` on `0xf08`) + `MUTEX0_MOD0` `OVL1_2L` (`BIT(2)`).
    - `mt6855_mutex_driver_data` (`no_clk = true`, `MUTEX_SOF_DSI0 = 1 | (1 << 6)`, `DDP_COMPONENT_OVL0 = 0`, `DDP_COMPONENT_DSC0 = 19`, `DDP_COMPONENT_DSI0 = 22`).
-3. **DRM / DDP / OVL0 / RDMA0 / DSC0 (`drivers/gpu/drm/mediatek/`):**
-   - `mtk_drm_drv.c`: OF-graph DDP pipeline discovery (`dispsys_config` `port@0/endpoint@0` -> `disp_ovl0` -> `disp_dsc_wrap0` -> `dsi0` `port@2`), `max_width = 4096`.
-   - `mtk_disp_ovl.c`: `mt6855_ovl_driver_data` (4 layers, `DISP_REG_OVL_ADDR_MT8173`, `gmc_bits = 10`, `smi_id_en = true`).
-   - `mtk_disp_rdma.c`: `mt6855_rdma_driver_data` (`fifo_size = 49792`), kept `status = "disabled"` in DT while the DSC path runs `OVL0 -> DSC0 -> DSI0`.
-   - `mtk_disp_dsc_mt6855.c` + `mtk_crtc.c` + `mtk_ddp_comp.c`: queries `mtk_dsi_get_dsc()` at CRTC HW init and programs `DISP_DSC0` (`0x14015000`) from the panel's `drm_dsc_config` (`DSC_CON_VER1 | DSC_CON_UFOE_SEL`, `DSC_CFG_VALUE = 34`, `PPS0..PPS7`, `DSC_SHADOW_FORCE_COMMIT` + `DSC_CON_EN`).
-4. **DSI host (`drivers/gpu/drm/mediatek/mtk_dsi.c`):**
-   - `mt6855_dsi_driver_data` (`reg_cmdq_off = 0xd00`, `reg_vm_cmd_off = 0x200`, `reg_vm_cmd_data_off = 0x208`, `reg_shadow_dbg_off = 0xc00`, `has_shadow_ctl = false`, `has_size_ctl = true`, `max_data_rate_khz = 2500000`).
-   - Cold-init sequence (`mtk_dsi_stop()` -> `mtk_dsi_reset_engine()` -> `mtk_dsi_set_cmd_mode()` before reprogramming the D-PHY PLL), bounded `DSI_BUSY` IRQ wait (`1000 us` retry + engine reset fallback), VM command writes while streaming (saving/restoring `DSI_INTEN`), and DSC packet sizing (`PS_WC = 1080`, `PS_SEL = 5`, `SIZE_CON = 2400 x 360`).
-5. **Panel driver (`drivers/gpu/drm/panel/panel-chipone-icnl9922c.c`):**
-   - Publishes the binary-verified KingKong 11 `ICNL9922C` `drm_dsc_config` via `dsi->dsc`: **DSC 1.1, 8 bpc, 8 bpp, 2 slices/line (`540x12`, NOT beryl's `540x40`), `chunk_size = 540`, `scale_increment_interval = 287`, `nfl_bpg_offset = 2235`, `slice_bpg_offset = 2170`**, matching the `0x71`/`0x72`/`0x73` PPS tables in `icnl9922c_init_seq[]`.
-   - Advertises `1080x2400@60` with 120 Hz vertical blanking (`vtotal = 2474`, `clock = 168034 kHz`, yielding `1008.2 Mbps/lane` in `mtk_dsi_poweron` before DSC bpp rate scaling; stock `VFP=2512` `336068 kHz` would request `2016.4 Mbps/lane`).
-6. **Memory & DT (`mt6855.dtsi`, `mt6855-cubot-kingkong-11.dts`, `omnipha_mt6855_defconfig`):**
-   - `CONFIG_CMA=y`, `CONFIG_DMA_CMA=y`, `CONFIG_CMA_SIZE_MBYTES=64` (contiguous physical scanout buffers for `DRM_GEM_DMA_HELPER` without MT6855 IOMMU), `CONFIG_MTK_MMSYS=y`, `CONFIG_DRM_MEDIATEK=y`, `CONFIG_DRM_FBDEV_EMULATION=y`, `CONFIG_DRM_PANEL_CHIPONE_ICNL9922C=y`.
-   - 435 MHz nominal DISP0 OPP2 `fixed-clock` stubs (`mm_disp_ovl0`, `mm_disp_rdma0`, `mm_disp_dsc`, `mm_disp_dsi0`, `mm_dsi`) while LK + `clk_ignore_unused` keep the real gates enabled.
+4. **DRM / DDP / OVL0 / RDMA0 / DSC0 (`drivers/gpu/drm/mediatek/`):**
+   - `mtk_drm_drv.c`: supports both OF-graph DDP discovery (`mt6855-cubot-kingkong-11.dtb`) and `mt6855_mtk_ddp_main = { OVL0, DSC0, DSI0 }` fallback (stock `vendor_boot_a`), and maps `mediatek,disp_ovl1_2l` to `MTK_DISP_OVL_2L` so it never collides with `DDP_COMPONENT_OVL0`.
+   - `mtk_disp_ovl.c` + `mtk_crtc.c`: masks bootloader-armed `OVL_INTEN` before `devm_request_irq()` and clears `OVL_BGCLR_SEL_IN` (`bgclr_in_off`) on `i == 0` so `OVL0` does not stall waiting on LK's cascaded `OVL1_2L`.
+   - `mtk_disp_dsc_mt6855.c`: queries `mtk_dsi_get_dsc()` at CRTC HW init and programs `DISP_DSC0` (`0x14015000`, `DSC_CON=0x00010081`, `DSC_CFG_VALUE=34`, `PPS0..PPS7`, shadow force-commit).
+5. **DSI host + `ICNL9922C` panel (`mtk_dsi.c`, `panel-chipone-icnl9922c.c`):**
+   - `mtk_dsi.c`: honors `device->hs_rate` (`850000000` Hz -> `850 Mbps/lane`, `pll_clk = 425 MHz`) in `mtk_dsi_poweron()` and `mode_valid()`, performs cold-init stop/reset/cmd-mode before locking D-PHY PLL, bounds `DSI_BUSY` IRQ wait (`1000 us`), preserves `DSI_INTEN` across VM-cmd writes, and programs `PS_WC=1080`, `PS_SEL=5`, `SIZE_CON=2400x360`.
+   - `panel-chipone-icnl9922c.c`: sets `prepare_prev_first = true`, `dsi->hs_rate = 850000000`, publishes binary-verified VESA DSC 1.1 `drm_dsc_config` (**2 slices/line `540x12`**, `scale_increment_interval=287`, `nfl_bpg_offset=2235`, `slice_bpg_offset=2170`), and uses the stock 60 Hz mode (`336068 kHz`, `VFP=2512`, `vtotal=4948`).
+6. **Memory & fallback (`omnipha_mt6855_defconfig`):**
+   - `CONFIG_CMA=y`, `CONFIG_DMA_CMA=y`, `CONFIG_CMA_SIZE_MBYTES=64` (contiguous `< 4 GiB` scanout buffer at `0xF9500000`), `CONFIG_MTK_MMSYS=y`, `CONFIG_DRM_MEDIATEK=y`, `CONFIG_DRM_FBDEV_EMULATION=y`, `CONFIG_DRM_PANEL_CHIPONE_ICNL9922C=y`, `CONFIG_PINCTRL_MT6855=y`.
+   - `simplefb`/`fbcon` initializes at `0.088 s` and stays active as fallback if DRM fails to bind or `nomodeset` is passed.
 
-#### Planned Stage 2 modeset sequence
+#### Remaining items after live modeset bring-up
 
-1. `mtk-mmsys` (`14000000`) probes, writes `BYPASS_MUX_SHADOW` (`0xf00 = 1`), and spawns `mediatek-drm`.
-2. `mediatek-drm` walks the OF graph (`dispsys_config -> disp_ovl0 -> disp_dsc_wrap0 -> dsi0`), collects `disp_ovl0`, `disp_dsc_wrap0`, `dsi0`, and `disp_mutex0`, and waits for all components to bind.
-3. `dsi0` (`14017000`) probes (`mipi_tx0` PHY + `engine`/`digital`/`hs` clocks), registers the MIPI DSI host, and enumerates `panel@0` (`panel-chipone-icnl9922c`), which attaches `dsi->dsc = &ctx->dsc` and adds the `dsi0` DRM component.
-4. Component master binds -> `/dev/dri/card0` registers with connector `DSI-1` (`1080x2400@60`) and `mediatekdrmfb` takes over `/dev/fb0`.
-5. Atomic modeset (`mtk_crtc_ddp_hw_init` + `mtk_dsi_bridge_atomic_pre_enable`/`enable`):
-   - `mtk_mmsys_ddp_connect()` programs `OVL0 -> DSC0 -> DSI0` muxes; `mtk_mutex_add_comp()` + `mtk_mutex_enable()` bind OVL0 (`bit 0`), DSC0 (`bit 19`), and DSI0 SOF (`1 | 1<<6`).
-   - `mtk_disp_dsc_mt6855` programs `DISP_DSC0` (`0x14015000`) with the `540x12` DSC 1.1 PPS and commits shadow registers (`DSC_CON = 0x10081`).
-   - `mtk_dsi_poweron()` stops/resets the LK DSI stream into command mode, locks the `mipi_tx0` D-PHY PLL, and configures `PS_WC=1080`, `PS_SEL=5`, `SIZE_CON=2400x360`, and VDO timings.
-   - `icnl9922c_prepare()` transmits the 55-entry DCS/generic init sequence (`0x71..0x73` PPS, `0xd2=0x01`, `0x11`, `0x29`), then `mtk_output_dsi_enable()` switches DSI0 to video sync-pulse mode and starts continuous scanout from OVL0 CMA memory.
-
-#### Still untested on-device (required before closing issue `#10`)
-
-- **DTB delivery path:** Android boot header v4 boots using the DTB inside `vendor_boot_a` (not `boot_a`). Testing Stage 2 on-device requires either repacking `vendor_boot_a` with our compiled `mt6855-cubot-kingkong-11.dtb` (or an overlaid stock DTB carrying the DDP graph/stubs) or verifying whether LK accepts a header v2 `boot.img` carrying our DTB.
-- **`fw_devlink` supplier edges on `panel@0`:** `mt6855-cubot-kingkong-11.dts` currently references `reset-gpios`/`bias-gpios`/`power-gpios` on `&pio` (`mediatek,mt6855-pinctrl`, not yet ported — beryl patch `0003`) and `backlight = <&backlight>` on `&disp_pwm0` (`CONFIG_PWM_MTK_DISP` not yet enabled / lacks clocks). On-device Stage 2 bring-up must either port `pinctrl-mt6855` + `disp_pwm0` clocks first, or temporarily omit those properties / boot with `fw_devlink=permissive` so `panel@0` does not defer on unbound suppliers while LK holds power/bias/backlight active.
-- **On-device link rate & `ICNL9922C` re-init verification:** Confirm whether `ICNL9922C` locks cleanly at `168034 kHz` (`~1008 Mbps/lane`) or requires scaling `mtk_dsi_poweron()` `data_rate` by DSC bpp (`850 Mbps/lane` / `pll_clk = 425 MHz`) and/or a full GPIO hardware reset pulse (`GPIO 95`) before re-sending `icnl9922c_init_seq[]` after LK handover.
-- **Visual & KMS acceptance:** Verify `/dev/dri/card0` (`DSI-1` connected `1080x2400`), visible atomic modeset / solid fill or `fbcon` on `mediatekdrmfb` (owner photo), no DMA/SMI hang without IOMMU, and zero regression on USB-C SSH (`172.16.42.1`), `ttyGS0`, UFS/`expdb`, and hands-free recovery.
+- **Owner visual/photo confirmation** of the live `mediatekdrmfb` screen on `2eb08f0b1` (closes issue `#10`).
+- **Backlight & DPMS follow-ups:** `disp_pwm0` (`CONFIG_PWM_MTK_DISP` + clock wiring), I2C6 `i2c_lcd_bias@3e` (`i2c-mt65xx` MT6855 support), and runtime display-off/re-init (DPMS) testing.
+- **Mainline DTB migration:** When `vendor_boot_a` is eventually replaced with our standalone `mt6855-cubot-kingkong-11.dtb`, the OF-graph DDP path (`dispsys_config -> disp_ovl0 -> disp_dsc_wrap0 -> dsi0`) is already wired and compiles with zero `dtc` warnings.
