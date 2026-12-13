@@ -7,11 +7,12 @@ Milestone: first visible mainline output = **4 solid color rectangles (Red, Gree
 >
 > ### Measured vs Untested (2026-12-13, Cubot KingKong 11 `KINGKONG_11`)
 > - **Measured (confirmed on-device & by owner photo `335fe4326`, issue `#6` closed):**
->   - Boot image that produced the photographed output: commit `61ef633ea` (`7.3.8-g61ef633eada4`); identical `/dev/fb0` RGBW paint path also active on currently flashed `boot_a` commit `5206272bb` (`7.3.8-g5206272bb18c`, `boot.img` SHA-256 `43d59b7176318572283b239708483940e8b76651ecb99e9e4c3d482b2b3881d5`).
+>   - Boot image that produced the photographed RGBW output: commit `61ef633ea` (`7.3.8-g61ef633eada4`).
+>   - Currently flashed on `boot_a`: commit `436aadeb5` (`7.3.8-g436aadeb5af6`, `boot.img` SHA-256 `fbc0be1b5fdcba664b035bbce61711064e1593f9f453b65ae63bd2694cdda3b4`) — keeps `vtcon1` (`fbcon=font:TER16x32`, `67x75`, blanking disabled) persistently bound on `/dev/fb0` with `paint_rgbw_fb0()` gated behind `omnipha_rgbw_test=1` (issue `#11` awaiting owner photo).
 >   - Panel `ICNL9922C` (`1080x2400`, LK-handover 4-lane DSI VDO/DSC stream kept alive across mainline boot) + `simple-framebuffer.0` (`/dev/fb0` at `0xfe0d0000`, `stride=4352`, `a8r8g8b8`) + `11e50000.mipi_tx_config` (`phy-mtk-mipi-dsi-mt6855.c`, probed OK in `93 usecs`).
 >   - Owner observed a full readable `fbcon` terminal screen during early boot followed by four crisp solid quadrants (Red, Green, Blue, White) painted by `/init.omnipha` (`paint_rgbw_fb0()` at `0.894 s`, verified by pixel readback `TL_RED=00 00 ff ff`, `TR_GRN=00 ff 00 ff`, `BL_BLU=ff 00 00 ff`, `BR_WHT=ff ff ff ff`). Photo: `Documentation/kingkong-11/images/rgbw-color-blocks-2026-12-13.jpg`.
 > - **Untested / next milestones:**
->   - Persistent readable `fbcon` text console on the panel (currently `paint_rgbw_fb0()` unbinds `vtcon1` and paints RGBW blocks over `fbcon`; tracked in issue `#11`).
+>   - Owner photo confirmation of the persistent `TER16x32` `fbcon` text console now running live on `436aadeb5` (issue `#11`).
 >   - Stage 2 native kernel-owned DRM/KMS/MMSYS/OVL0/DSC0/DSI0 modeset without LK handover (`14017000.dsi` currently defers `-517` awaiting `dispsys` clocks/MMSYS/Mutex/OVL/DSC; tracked in issue `#10`, `beryl` patches `0026`–`0039`).
 >   - Runtime PWM backlight dimming (`disp_pwm0@1100e000`), `i2c_lcd_bias@3e` runtime toggling on I2C6, panel power-off/re-init cycle, and touchscreen input.
 
