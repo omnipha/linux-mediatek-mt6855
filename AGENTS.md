@@ -22,6 +22,17 @@ Kernel source tree for the MediaTek MT6855 platform (Dimensity 7025). Measured t
 - Never relock the bootloader. The worker may flash, boot and run recovery experiments itself (owner decision 2026-12-12). Calibration/modem partitions (`persist`, `nvcfg`, `nvdata`, `protect1/2`, `seccfg`, `otp`, `frp`, `para`) and the boot-chain partitions are backed up on the build host with SHA-256 sums; keep a way back to fastboot before every flash.
 - Do not run `Clear Storage` in factory mode and do not run `wipe data/factory reset` in recovery.
 
+## Feedback channels (owner steering 2026-12-13: focus beats breadth)
+
+The device has no screen output and no working USB console during bring-up, so development is blind until feedback works. Treat feedback channels as the top priority and work them in this order before any other feature:
+
+1. **DA RAM readback**: `antumbra peek` reads device RAM directly from the DA (needs DA extensions). This is the fastest path to a kernel crash log: boot with the ramoops image, after crash/reboot `antumbra peek 0x48090000 0x40000 /tmp/ramoops-dump.bin` to read the panic text out of DRAM. Verify the mechanism first (`peek` a known RAM region and confirm real data). Check how much DRAM survives a warm reset (poke a magic value, reboot, read back).
+2. **Storage as feedback**: dump pstore/dmesg to a log partition (check MTK `expdb`) from the initramfs, read it back with `antumbra read-flash`/`upload`. Full logs without any console.
+3. **Screen** (issue #6): four color blocks via DSI. Needs a kernel that survives; RAM/storage feedback comes first.
+4. **USB CDC-ACM console**: weakest channel, gadget never binds. Keep the code, do not invest more for now.
+
+Track this in the open issue `omnipha/linux-mediatek-mt6855#7`. Do not start unrelated work until the first real kernel log has been read back from the device.
+
 ## Reporting results
 
 - Claim measurements only for the exact device and unit they were measured on, and state model, kernel version, commit and date. Never present untested hardware as working.
