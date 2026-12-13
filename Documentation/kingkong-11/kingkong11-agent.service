@@ -1,0 +1,16 @@
+[Unit]
+Description=kingkong-11 agent (owner-installed)
+After=network-online.target kingkong11-time-sync.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/agent
+# Owner sets the real start command, e.g.:
+# ExecStart=/usr/bin/node %h/agent/agent/dist/index.js
+ExecStart=/bin/true
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
