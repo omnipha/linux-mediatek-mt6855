@@ -13,9 +13,9 @@
 
 ✅ works · 🟡 partial · ⚪ not measured · 🔴 blocked
 
-Measured on one unit, kernel `7.3.8-ge3f6dd581a68` and earlier. Results do not transfer to other units or models.
+Measured on one unit, kernel `7.3.8-gb43e534ab6aa` and earlier. Results do not transfer to other units or models.
 
-state: 2026-12-13 Debian `deck` session live on clean 1080×2400 panel (`NRestarts=0`, Wi-Fi, touch, backlight/DPMS); #17 GPU Route C1 LIVE ON SILICON (`MT6363 VBUCK5` + `MFG1`/`MFG2` + `SMC 0xc2000530` → `RGX PBVNC 35.3.408.101` readback) and Route B1 `powervr.ko` live-probed to `Unsupported fw info version 1`; next: Route B2 `pvrsrvkm` KM port (`m1.15ED6070602` on `7.3` branch).
+state: 2026-12-13 Debian `deck` session live on clean 1080×2400 panel (`NRestarts=0`, Wi-Fi, touch, backlight/DPMS); #17 GPU KM + META FW `1.15@6133110` LIVE ON SILICON (`7.3.8-gb43e534ab6aa`: `mt6855-mfg-pwr` + `pvrsrvkm_mt6855.ko`, `/dev/dri/renderD128`, `HWR=0`, userspace KCCB + GICv3 IRQ verified); open: userspace Vulkan/GLES driver for Volcanic `35.3.408.101`.
 
 **Breakthrough (2026-12-13, ~19:00):** owner confirmed the native Debian session works end-to-end on the panel — crisp lockscreen, touch unlock, correct clock. Screenshots: `images/screen-lockscreen-time-correct-2026-12-13.png`, `images/screen-unlocked-session-2026-12-13.png` (grim, unlocked app grid). Lock/PIN disabled by owner request (dconf `require-unlock`/`lock-screen` = false, see ROOTFS.md).
 
@@ -34,7 +34,7 @@ state: 2026-12-13 Debian `deck` session live on clean 1080×2400 panel (`NRestar
 | | Area | State | Open |
 |---|---|---|---|
 | ✅ | Display | Native DRM/KMS/DSI/DSC 1080×2400 @ 60 Hz, PWM backlight (`0..1023`), DPMS ([dim](images/panel-backlight-dim-64-2026-12-13.jpg), [max](images/panel-backlight-max-1023-2026-12-13.jpg), [DPMS](images/panel-dpms-resume-2026-12-13.jpg)) | |
-| 🟡 | GPU | IMG BXM-8-256 (`35.3.408.101`, META DDK `1.15`); live `VBUCK5` + `MFG1`/`MFG2` power-on & `0x13000020` BVNC readback working, `powervr.ko` hits `info_version 1` ([details](GPU-STATUS.md), [power](GPU_MT6855_POWER.md)) | Route B2 `pvrsrvkm` KM port (`7.3`) or OSDDK v3 fw (#17) |
+| 🟡 | GPU | IMG BXM-8-256 (`35.3.408.101`); KM `pvrsrvkm_mt6855` + META FW `1.15@6133110` + `/dev/dri/renderD128` + KCCB/IRQ live (`HWR=0`, `480 MHz`, `7.3.8-gb43e534ab6aa`, [details](GPU-STATUS.md), [power](GPU_MT6855_POWER.md)) | Userspace Vulkan/GLES for Volcanic `35.3.408.101` (#17) |
 | ✅ | Touch | ICNL9922C (`event0`, 1080×2400, 10 slots), drives deck/rudder | Corner coords, 2-finger MT |
 
 ## 📡 Connectivity

@@ -2,8 +2,8 @@
 
 - **Hardware:** MediaTek MT6855 (Dimensity 7025) — **IMG BXM-8-256** (Volcanic architecture, **BVNC `35.3.408.101`**, `0x0023000301980065`)
 - **MMIO / IRQ (stock DTB `rgx@13000000`):** `0x13000000` (`0x100000`), GIC SPI 269 (`IRQ_TYPE_LEVEL_HIGH`), default `480 MHz`
-- **Measured on:** Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-ge3f6dd581a68` (`boot_a`), 2026-12-13
-- **Current state:** 🟡 **Route C1 LIVE ON SILICON (`MT6363 VBUCK5` + `MFG1`/`MFG2` + `SMC 0xc2000530` + live `0x13000020` BVNC `35.3.408.101` readback, 0 SErrors)**; Route B1 live-probed to exact `pvr_fw_validate()` ABI mismatch (`Unsupported fw info version 1`); next active step is **Route B2 (`pvrsrvkm` KM port to `7.3.8`)**. Display session (`deck`/`keel`/`rudder`) verified healthy (`NRestarts=0`, `grim` OK) after flash and after GPU power-on.
+- **Measured on:** Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gb43e534ab6aa` (commit `b43e534ab`, `boot_a`), 2026-12-13
+- **Current state:** 🟡 **KERNEL DRIVER + META FIRMWARE + `/dev/dri/renderD128` + KCCB + GICv3 IRQs LIVE ON SILICON (`HWR Event Count: 0`)**! Route C1 (`mt6855-mfg-pwr`) + Route B2 (`pvrsrvkm_mt6855.ko`, exact `m1.15RTM26133109` / `1.15@6133110` built via [`scripts/build-mt6855-gpu.sh`](../../scripts/build-mt6855-gpu.sh)) boot KK11's own `rgx.fw` + `rgx.sh` cleanly on cold boot (`Driver Status: OK`, `Firmware Status: OK`, `HWR=0`, userspace `DRM_IOCTL_PVR_SRVKM_CMD` KCCB round-trip verified). Remaining open gap for 3D/Vulkan rendering: **userspace driver** (Mesa `26.2.8` `pvr` Vulkan ICD currently only lists Rogue GPUs, not Volcanic `35.3.408.101`). Display session (`deck`/`keel`/`rudder`) and Wi-Fi verified healthy (`NRestarts=0`, `grim` pre/post-GPU `22K`).
 - **Power/clock reference:** [GPU_MT6855_POWER.md](GPU_MT6855_POWER.md)
 
 ---
@@ -22,7 +22,7 @@ Per `AGENTS.md` and [STATUS.md](STATUS.md), proprietary vendor firmware binaries
 | `gpueb.ko` | KK11 UFS `/dev/sdc63` (`vendor_dlkm_a`) | `113,048` B | `7b11a12dd92fa49931f56938bae334e8da9bcb4687b8608425fa98d21bcd58ea` | Exports `gpu_set_rgx_bus_secure()` (`SMC 0xc2000530`, arg0=`1`) |
 | Beryl `rgx.fw` (DDK 25.1 ref) | `~/github_repos/beryl-mainline-linux` | **Not present in local clone** (`0` `rgx*` binaries) | `184e4c15…` (cited in beryl `GPU_ORBITAL_FEASIBILITY.md` §1.8) | Different DDK (`m25.1RTM6715691`) vs KK11 stock Android 15 GKI `5.10.218` (`m1.15RTM26133109`) |
 | `powervr/rogue_35.3.408.101_v1.fw` | `gitlab.freedesktop.org/imagination/linux-firmware` | **Does not exist / unpublished** | — | No `35.*` or Volcanic OSDDK v3 firmware published upstream |
-| Live Debian rootfs `/lib/firmware/powervr/` | KK11 `/dev/sdc66` | `rgx.fw` (`118,784` B), `rgx.sh` (`707,444` B), symlink `rogue_35.3.408.101_v1.fw -> rgx.fw` | `5c956dc4…` / `93e4d222…` | Staged read-only out-of-git on device and loaded live by `powervr.ko` |
+| Live Debian rootfs `/lib/firmware/powervr/` | KK11 `/dev/sdc66` | `rgx.fw` (`118,784` B), `rgx.sh` (`707,444` B), symlinks `/vendor/firmware/rgx.{fw,sh}` & `/lib/firmware/rgx.{fw,sh}` | `5c956dc4…` / `93e4d222…` | Staged read-only out-of-git on device; booted live by `pvrsrvkm_mt6855.ko` |
 
 ### Key Hardware Discovery from KK11 `rgx.fw`
 
@@ -78,33 +78,89 @@ Filing a community firmware request at `https://gitlab.freedesktop.org/imaginati
 
 ---
 
-## 3. Route B2 — Vendor DDK KM Port (`pvrsrvkm`) Build Plan & Blockers
+## 3. Route B2 — Vendor DDK KM Port (`pvrsrvkm_mt6855.ko`, `1.15@6133110`) — LIVE ON SILICON
 
-### Live GitHub Source Audit (2026-12-13)
+### Reproducible Out-of-Tree Builder
 
-- **B2a (`m25.1RTM6715691` on Linux `7.3`!):** `ramabondanp/alps-vendor_mediatek_kernel_modules` has a live **`x6871-android18-7.3`** branch (HEAD `57d846709`) containing `gpu/mt6855/m25.1RTM6715691`, `gpu/gpu_rgx/m25.1RTM6715691/services/system/volcanic/rgx_mtk/mt6855/mtk_mfgsys.c`, AND `gpu/gpu_rgx/m1.15ED6070602`!
-- **B2b (`m1.15RTM26133109` matching KK11 `rgx.fw`):** 66 public GitHub repos contain exact `m1.15RTM26133109` (`xiaomi-mt6789-devs/kernel_mediatek-modules_gpu`, `nomnomshark41/android_kernel_lenovo_TB125FU-modules`, `techyminati/android_kernel_realme_mt6833`).
+[`scripts/build-mt6855-gpu.sh`](../../scripts/build-mt6855-gpu.sh) (committed in `b43e534ab`, zero proprietary blobs in git) sparse-clones the Dual MIT/GPLv2 `m1.15RTM26133109` (`1.15@6133110`) kernel module sources matching KK11's own `rgx.fw`, applies minimal Linux `7.3.8` API adaptations, and produces a stripped `1.8 MiB` `pvrsrvkm_mt6855.ko`:
 
-### FIRST Named Blocker: DDK Version / Firmware Mismatch
+- **Exact DDK match (`RGX_FW_HEAP_SHIFT=26`, 64 MiB):** Testing `m1.15ED6070602` first showed a META MMU Page Directory fault at `0xE1C3FF0000` (`0xE1C0000000 + 64 MiB - 64 KiB`) because `m1.15ED6070602` capped `RGX_FW_HEAP_SHIFT` at `25` (32 MiB), whereas KK11's `1.15@6133110` `rgx.fw` expects 64 MiB (`SHIFT=26`). Switching to exact `m1.15RTM26133109` booted META firmware cleanly on the first attempt.
+- **Linux `7.3.8` port adaptations (applied cleanly by `scripts/build-mt6855-gpu.sh`):**
+  - `sysconfig.c`: `platform_get_irq(gpsPVRCfgDev, 0)` (replaces removed `IORESOURCE_IRQ` OF resource lookup).
+  - `pvr_drm.c`: `.fop_flags = FOP_UNSIGNED_OFFSET` (required by Linux `6.12+` `drm_open_helper`), `.driver_features = DRIVER_RENDER` (render-only, prevents `keel`/`seatd` from mistaking `card1` for a modeset display).
+  - `pvr_platform_drv.c`: `void pvr_remove(...)` + `MODULE_IMPORT_NS("DMA_BUF")`.
+  - `osfunc.c` / `pmr_os.c`: `vm_flags_set`/`vm_flags_clear`, `timer_container_of`, `timer_delete_sync`, `linux/pfn_t.h` stub.
+  - `physmem_osmem_linux.c`: dynamic `shrinker_alloc`/`shrinker_register`/`shrinker_free`.
+  - `pvr_fence.c` / `pvr_sw_fence.c` / `pvr_sync_file.c` / `pvr_counting_timeline.c`: `dma_fence_enable_signaling`, drop removed `fence_value_str`/`timeline_value_str`.
+  - `pvr_debug.c`: `#include <linux/pid.h>` for `task_tgid_nr`.
 
-KK11's own `rgx.fw` (`5c956dc4…`) and `gpueb_a` (`5bc5a9f0…`) are **DDK `1.15@6133110` (`m1.15RTM26133109`)**, whereas `m25.1RTM6715691` is **DDK `25.1`**. Vendor `pvrsrvkm` enforces exact DDK version matching (`RGXDevInitCompatCheck` → `PVRSRV_ERROR_DDK_VERSION_MISMATCH`).
+### Clean Cold-Boot Measurement (`7.3.8-gb43e534ab6aa`, `b43e534ab`, 2026-12-13)
 
-| Sub-Route | Kernel Source | Firmware Compatibility | Port Delta | Primary Blockers |
-|---|---|---|---|---|
-| **B2a (DDK 25.1 `m25.1RTM6715691`)** | `ramabondanp/alps-vendor_mediatek_kernel_modules` branch **`x6871-android18-7.3`** (`mt6855/mtk_mfgsys.c`) | **Mismatch with KK11 `rgx.fw` (`1.15`)**; requires a DDK 25.1 `rgx.fw` (e.g. beryl `184e4c15…`, not in local clone) | **Near-zero kernel delta (`7.3 → 7.3.8`)** + Mesa `winsys/pvrsrvkm` MR `!45578` matches DDK 25.1 | **1.** Source DDK 25.1 `rgx.fw`; **2.** Wire `mtk_mfgsys.c` power callbacks to our proven `mt6855-mfg-pwr` (stubbing `ged`/`gpufreq`/`gpueb`) |
-| **B2b (DDK 1.15 `m1.15RTM26133109`)** | Public `m1.15RTM26133109` (66 GitHub repos) or `m1.15ED6070602` in `x6871-android18-7.3` | **Exact match** with KK11's own `rgx.fw` (`5c956dc4…`) and `gpueb_a` (`5bc5a9f0…`) | Medium-to-large (`5.10 → 7.3.8`, or `m1.15ED6070602` already on `7.3` branch — check `RGXDevInitCompatCheck` build version tolerance) | **1.** Port/build `pvrsrvkm.ko` on `7.3.8` using `mt6855-mfg-pwr` power callbacks; **2.** Target `/dev/dri/renderD128` + META FW boot; **3.** Mesa `winsys/pvrsrvkm` ABI check |
+After cold boot on `boot_a` (`deck.service` `active (running)`, `NRestarts=0`, `grim` pre-GPU `22K`, Wi-Fi `wlan0 UP`):
 
-### Next Concrete Steps
+```text
+# modprobe mt6855-mfg-pwr
+mt6855-mfg-pwr: step1 AOC before: sema=0x00000000 f30=0x00011711
+mt6855-mfg-pwr: step1 AOC after:  sema=0x00000000 f30=0x00011111
+mt6855-mfg-pwr: step0 MT6363 BUCK0_EN=0xdf VBUCK5_VOSEL=0x60 (600.00 mV) -> BUCK0_EN after=0xff
+mt6855-mfg-pwr: MFG1 on=0xc000000d EMISYS0_STA=0xff801038 MD0_STA=0xffffffef MFG01_STA=0x000ffe0f
+mt6855-mfg-pwr: step4 MFG_RPC SLP_PROT before set=0x000f000f sta=0xffffffff
+mt6855-mfg-pwr: step4 MFG_RPC SLP_PROT after  set=0x00000000 sta=0xfffafffa
+mt6855-mfg-pwr: step4 MFG_RPC+0x1034: 0x00000040 -> 0x00000070
+mt6855-mfg-pwr: step5 MFGPLL: CON0=0xff03f47d CON1=0x02134ec5 PWR=0x80000001 (480 MHz)
+mt6855-mfg-pwr: step6 HWAPM armed (0xc00=0x8004001b)
+mt6855-mfg-pwr: step8 SMC 0xc2000530(1) -> a0=0x0 a1=0x0
+mt6855-mfg-pwr: step9 RGX CORE_ID=0x08470000 PBVNC=0x0023000301980065 (35.3.408.101)
 
-1. **Immediate Route B2b test:** Inspect `m1.15ED6070602` in `x6871-android18-7.3` (already ported to Linux 7.3!) vs `m1.15RTM26133109` — notice `pvrsrvkm` only **warns** on build-number differences within the same `1.15` major.minor (`(WARN) RGXDevInitCompatCheck: Different driver DDK build version (%d) / Firmware DDK build version (%d)`), whereas it **fails** on major.minor mismatch! If `m1.15ED6070602` boots KK11's `1.15@6133110` `rgx.fw` directly on top of our proven `mt6855-mfg-pwr`, we reach `/dev/dri/renderD128` with **zero** foreign firmware!
-2. **Route B3 (Userspace smoke test):** Once `/dev/dri/renderD128` + META FW boot is live, test Mesa `pvr` (`winsys/pvrsrvkm`).
+# insmod /usr/local/lib/modules/7.3.8-gb43e534ab6aa/pvrsrvkm_mt6855.ko
+PVR_K: irq = 184, reg_res = 0x13000000, size = 0x100000
+PVR_K: Read BVNC 35.3.408.101 from HW device registers
+PVR_K: RGX Device registered with BVNC 35.3.408.101
+[drm] Initialized pvr 1.15.6133110 for 13000000.rgx on minor 1
+PVR_K: AXI fabric coherency (RGX_CR_SOC_AXI): 0xc
+PVR_K: RGX Firmware image 'rgx.fw' loaded
+PVR_K: Shader binary image 'rgx.sh' loaded
+```
+
+- **Device nodes:** `/dev/dri/renderD128` (`226, 128`, `root:render`), `/dev/dri/card1` (`226, 1`, render-only).
+- **`/proc/pvr/version`:** `Driver Version: Rogue_DDK_Android rogueddk 1.15@6133110 (volcanic) (release)`, `GPU variant BVNC: 35.3.408.101 (HW)`, `Firmware Version: 1.15 @ 6133110 (release) build options: 0x80000010 mtk_android`.
+- **`/proc/pvr/status`:** `Driver Status: OK`, `Firmware Status: OK`, **`HWR Event Count: 0`**, `CRR/SLR/WGP/TRP/FWF/APM Event Count: 0` (`Server Errors: 2` is only the two fallback filename probes `rgx.fw.35.3.408.101` / `rgx.fw.35.3p.408.101` prior to loading `rgx.fw`).
+- **`/proc/interrupts`:** GICv3 hwirq 301 (SPI 269, Linux IRQ 184) active (`pvrsrvkm`, count `2` after FW boot -> `4` after userspace KCCB kick).
 
 ---
 
-## 4. Route C1 — Live Hardware Verification Summary
+## 4. Route B3 — Userspace Smoke Tests & Remaining 3D/Vulkan Gap
 
-Full register-level sequence and live readbacks are documented in [GPU_MT6855_POWER.md](GPU_MT6855_POWER.md):
+### Live `/dev/dri/renderD128` Bridge + META FW KCCB Verification (`7.3.8-gb43e534ab6aa`)
 
-1. ✅ **Boot-time state confirmed:** `MT6363 VBUCK5 (0x0240) = 0xdf` (OFF, `600 mV` at `0x0251`), `MFG1 (0x1c001ebc) = 0x00001112`, `MFG2 (0x1c001ec0) = 0x00001112`, `EMISYS0_STA = 0xff8c1038`.
-2. ✅ **Live power-on achieved (`7.3.8-ge3f6dd581a68`, `drivers/soc/mediatek/mt6855-mfg-pwr.c`):** `MT6363 VBUCK5` enabled (`0x0241 = 0x20`, `0xdf → 0xff`) → `AOC (0x1c0016ac)` → `MFG1 (0xc000000d)` + `MD0`/`EMISYS0` cleared (`0xff801038`) → `MFG2 (0xc000000d)` → `MFG_RPC (0x13f91034 = 0x70)` → `HWAPM (0x8004001b)` → `HW DCM` + `AXI QoS` → `SMC 0xc2000530(1) → a0=0` → live read **`RGX CORE_ID=0x08470000 PBVNC=0x0023000301980065 (35.3.408.101)`** in `272 µs`, zero SError.
-3. ✅ **Display path verified intact after flash and after GPU power-on:** `deck.service` `active (running)`, `NRestarts=0`, `tty7`, `grim` captures succeeded (`21K` post-flash, `22K` post-GPU), Wi-Fi live.
+Verified end-to-end from userspace (`python3` `ioctl` client on `/dev/dri/renderD128`):
+
+| Call | Result | Notes |
+|---|---|---|
+| `DRM_IOCTL_VERSION` | `1.15.6133110` (`name=pvr`, `desc=Imagination Technologies PVR DRM`) | Render node open & DRM core intact |
+| `PVRSRV_BRIDGE_SRVCORE_CONNECT` | `eError=0`, `BVNC=35.3.408.101`, `caps=0x400`, `karch=64-bit` | Full DDK `1.15@6133110` ABI handshake |
+| `PVRSRV_BRIDGE_SRVCORE_GETDEVCLOCKSPEED` | `eError=0`, `core_clk=480000000 Hz` (`480.0 MHz`) | Matches `MFGPLL` lock |
+| `PVRSRV_BRIDGE_SRVCORE_GETDEVICESTATUS` | `eError=0`, `status=1` (`PVRSRV_DEVICE_STATUS_OK`) | Active healthy GPU |
+| `PVRSRV_BRIDGE_RGXFWDBG_RGXCURRENTTIME` | `e0=0`, `e1=0`, `dt=100102462 ns` (`100.10 ms` over `100 ms` sleep) | Live monotonic RGX timer |
+| `PVRSRV_BRIDGE_RGXFWDBG_RGXFWDEBUGSETFWLOG` | `eError=0`, IRQ 184 `2 -> 4`, `/proc/pvr/firmware_trace`: `T0-MAIN> Host Sync Partition marker: 1` | Real KCCB command submitted to & executed by META FW with hardware IRQ completion, `HWR Event Count: 0` |
+
+### Mesa `26.2.8` Vulkan ICD Probe (`mesa-vulkan-drivers_26.2.8-2_arm64.deb`)
+
+- Tested in `/tmp` (not installed): `libvulkan_powervr_mesa.so` includes the `pvrsrvkm` winsys backend, **but** its hardcoded BVNC device table only supports Rogue GPUs (`AXE-1-16M`, `BXE-2-32`, `BXE-4-32`, `BXM-4-64`, `GX6110`/`GX6250`/`GX6650`), not Volcanic `35.3.408.101`.
+- Against live `/dev/dri/renderD128`: `vkCreateInstance = 0`, `vkEnumeratePhysicalDevices = -3 (VK_ERROR_INITIALIZATION_FAILED), count = 0`.
+
+### Remaining Open Path to 3D / Vulkan Rendering
+
+With the kernel driver, MFG power/clock/AXI fabric, META firmware, KCCB, and GICv3 IRQs 100% live and verified with zero HWR faults, the sole remaining gap for userspace 3D/Vulkan rendering is the **userspace driver**:
+
+1. **Upstream Mesa `pvr` (open-source long-term path):** Add Volcanic `35.3.408.101` device info + DDK `1.15` `pvrsrvkm` winsys compatibility (or upgrade to DDK `25.1` if a DDK `25.1` `rgx.fw` for `35.3.408.101` becomes available to match Mesa MR `!45578`).
+2. **Stock Android DDK `1.15@6133110` userspace libs (short-term GLES/Vulkan test path):** Bridge KK11's own `vendor_a` `libGLESv2_powervr_mtk.so` / `vulkan.mt6855.so` (matching `1.15@6133110` ABI) via `libhybris`/bionic shim.
+
+---
+
+## 5. Route C1 & Regression Verification Summary
+
+Full register-level power/clock/AXI sequence and live readbacks are documented in [GPU_MT6855_POWER.md](GPU_MT6855_POWER.md):
+
+1. ✅ **Complete cold-boot MFG power-on (`7.3.8-gb43e534ab6aa`, `drivers/soc/mediatek/mt6855-mfg-pwr.c`):** `SLEEP+0xf30` AOC ISO/LATCH clear via `SPM_SEMA_M4` (`0x00011711 -> 0x00011111`) -> `MT6363 VBUCK5` enable (`0xdf -> 0xff`) -> `MFG1`/`MFG2` + `INFRACFG_AO` `MD0`/`EMISYS0` unprotect -> **`MFG_RPC_SLP_PROT_EN_CLR` (`0x13f91044`: `0x000f000f -> 0x00000000`, `sta: 0xffffffff -> 0xfffafffa`, unblocking GPU AXI master to DRAM)** -> `MFG_RPC_AO_CLK_CFG` (`0x40 -> 0x70`) -> **`MFGPLL` lock (`480 MHz`, `PWR=0x80000001`)** + `BG3D` CG -> `HWAPM` + `HW DCM` + `AXI QoS` -> `SMC 0xc2000530(1) -> a0=0` -> live **`RGX CORE_ID=0x08470000 PBVNC=0x0023000301980065 (35.3.408.101)`** in `1.46 ms`, zero SError.
+2. ✅ **Display & connectivity regression verified intact after cold boot and after GPU/KCCB execution:** `deck.service` `active (running)`, `NRestarts=0`, `grim` pre-GPU `22K` and post-GPU `22K`, Wi-Fi `wlan0 UP`.
