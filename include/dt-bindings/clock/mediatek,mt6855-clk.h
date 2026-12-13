@@ -45,6 +45,7 @@
 
 /* TOPCKGEN (0x10000000) — IDs verified from stock MT6855 DTB */
 #define CLK_TOP_SPI_SEL			15
+#define CLK_TOP_DISP_PWM_SEL		25
 #define CLK_TOP_AES_UFSFDE_SEL		36
 #define CLK_TOP_UFS_SEL			37
 #define CLK_TOP_SPI_PARENT		108

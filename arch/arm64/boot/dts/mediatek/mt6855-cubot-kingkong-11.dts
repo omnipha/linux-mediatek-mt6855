@@ -58,8 +58,9 @@
 	backlight: backlight {
 		compatible = "pwm-backlight";
 		pwms = <&disp_pwm0 0 39385>;
-		brightness-levels = <0 128 256 384 512 640 768 896 1023>;
-		default-brightness-level = <6>;
+		brightness-levels = <0 1023>;
+		num-interpolated-steps = <1023>;
+		default-brightness-level = <806>;
 	};
 };
 

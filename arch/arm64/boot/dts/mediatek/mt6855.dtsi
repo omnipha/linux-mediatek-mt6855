@@ -324,6 +324,9 @@
 			compatible = "mediatek,mt6855-disp-pwm", "mediatek,mt8183-disp-pwm";
 			reg = <0 0x1100e000 0 0x1000>;
 			interrupts = <GIC_SPI 471 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&topckgen CLK_TOP_DISP_PWM_SEL>,
+				 <&pericfg_ao CLK_PERAO_DISP_PWM0>;
+			clock-names = "main", "mm";
 			#pwm-cells = <2>;
 			status = "disabled";
 		};

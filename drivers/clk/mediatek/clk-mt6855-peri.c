@@ -40,7 +40,7 @@ static const struct mtk_gate perao_clks[] = {
 	GATE_PERAO0(CLK_PERAO_PWM_FBCLK3, "peraop_pwm_fbclk3", "clk26m", 7),
 	GATE_PERAO0(CLK_PERAO_PWM_FBCLK4, "peraop_pwm_fbclk4", "clk26m", 8),
 	GATE_PERAO0(CLK_PERAO_BTIF_BCLK, "peraop_btif_bclk", "clk26m", 9),
-	GATE_PERAO0(CLK_PERAO_DISP_PWM0, "peraop_disp_pwm0", "clk26m", 10),
+	GATE_PERAO0(CLK_PERAO_DISP_PWM0, "peraop_disp_pwm0", "disp_pwm_sel", 10),
 	GATE_PERAO0(CLK_PERAO_SPI0_BCLK, "peraop_spi0_bclk", "spi_sel", 11),
 	GATE_PERAO0(CLK_PERAO_SPI1_BCLK, "peraop_spi1_bclk", "spi_sel", 12),
 	GATE_PERAO0(CLK_PERAO_SPI2_BCLK, "peraop_spi2_bclk", "spi_sel", 13),
@@ -87,6 +87,7 @@ static struct platform_driver clk_mt6855_peri_drv = {
 };
 
 static const struct mtk_fixed_clk topck_ufs_clks[] = {
+	FIXED_CLK(CLK_TOP_DISP_PWM_SEL, "disp_pwm_sel", "ulposc", 130000000),
 	FIXED_CLK(CLK_TOP_AES_UFSFDE_SEL, "aes_ufsfde_ck", "clk26m", 273000000),
 	FIXED_CLK(CLK_TOP_UFS_SEL, "ufs_ck", "clk26m", 208000000),
 	FIXED_CLK(CLK_TOP_SPI_PARENT, "spi_parent_ck", "clk26m", 208000000),

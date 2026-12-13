@@ -8,6 +8,7 @@
  * See Documentation/kingkong-11/DISPLAY.md.
  */
 
+#include <linux/backlight.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
@@ -380,6 +381,11 @@ static const struct file_operations icnl9922c_dcs_read_fops = {
 	.llseek = default_llseek,
 };
 
+static void icnl9922c_put_backlight(void *data)
+{
+	put_device(data);
+}
+
 static void icnl9922c_debugfs_remove(void *data)
 {
 	debugfs_remove_recursive(data);
@@ -539,6 +545,26 @@ static int icnl9922c_probe(struct mipi_dsi_device *dsi)
 	ret = drm_panel_of_backlight(&ctx->panel);
 	if (ret)
 		return ret;
+	if (!ctx->panel.backlight) {
+		struct backlight_device *bl =
+			backlight_device_get_by_name("lcd-backlight");
+		if (bl) {
+			ctx->panel.backlight = bl;
+			ret = devm_add_action_or_reset(dev,
+						       icnl9922c_put_backlight,
+						       &bl->dev);
+			if (ret)
+				return ret;
+		} else {
+			struct device_node *leds =
+				of_find_compatible_node(NULL, NULL,
+							"mediatek,pwm-leds");
+			if (leds) {
+				of_node_put(leds);
+				return -EPROBE_DEFER;
+			}
+		}
+	}
 
 	ctx->debugfs_dir = debugfs_create_dir("icnl9922c", NULL);
 	if (!IS_ERR_OR_NULL(ctx->debugfs_dir)) {

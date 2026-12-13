@@ -266,6 +266,13 @@ config BACKLIGHT_PWM
 	  If you have a LCD backlight adjustable by PWM, say Y to enable
 	  this driver.
 
+config BACKLIGHT_MTK_PWM_LEDS
+	tristate "MediaTek pwm-leds disp-pwm Backlight Driver"
+	depends on PWM && OF
+	help
+	  Backlight class driver for MediaTek vendor device trees exposing the
+	  display PWM backlight under a "mediatek,pwm-leds" node.
+
 config BACKLIGHT_CGBC
 	tristate "Congatec Board Controller (CGBC) backlight support"
 	depends on MFD_CGBC
