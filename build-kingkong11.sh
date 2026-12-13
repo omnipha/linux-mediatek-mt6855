@@ -252,8 +252,8 @@ dump_boot_snapshot() {
 			echo ">>> $f <<<"
 			tail -n 80 "$f" 2>/dev/null || true
 		done
-		echo "--- dmesg ---"
-		dmesg 2>/dev/null || true
+		echo "--- dmesg (tail 120) ---"
+		dmesg 2>/dev/null | tail -n 120 || true
 		echo "=== end boot snapshot ==="
 	} > "$out" 2>/dev/null || true
 }
