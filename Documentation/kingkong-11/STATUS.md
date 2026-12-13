@@ -7,7 +7,7 @@
 ![State](https://img.shields.io/badge/state-debian%20session%20live-brightgreen)
 ![Units](https://img.shields.io/badge/measured%20on-1%20unit-lightgrey)
 
-[⬅ Back to overview](../../README.md) · [🔬 Full measurements](status-details.md) · [💿 Debian rootfs](ROOTFS.md) · [🖥️ Display](DISPLAY.md)
+[⬅ Back to overview](../../README.md) · [🔬 Full measurements](status-details.md) · [💿 Debian rootfs](ROOTFS.md) · [🖥️ Display](DISPLAY.md) · [🤖 Agent runtime](AGENT-RUNTIME.md)
 
 </div>
 
@@ -15,7 +15,7 @@
 
 Measured on one unit, kernel `7.3.8-g464777ed4dd6` and earlier. Results do not transfer to other units or models.
 
-state: 2026-12-13 Debian `deck` session live on clean 1080×2400 panel (`disp_pwm0` backlight + DPMS, `ICNL9922C` touch, Wi-Fi, `NRestarts=0` / 0 PAM errors); only #14 owner physical touch checks remain.
+state: 2026-12-13 Debian `deck` session live on clean 1080×2400 panel (`disp_pwm0` backlight + DPMS, `ICNL9922C` touch, Wi-Fi, agent runtime ready: `node v24.22.2`, `git 2.53.0`, 8 GiB swap, `Linger=yes`, cold-boot WLAN SSH verified); #14 owner touch checks, #17 GPU (P2), #18 Wi-Fi soak/owner agent install open.
 
 **Breakthrough (2026-12-13, ~19:00):** owner confirmed the native Debian session works end-to-end on the panel — crisp lockscreen, touch unlock, correct clock. Screenshots: `images/screen-lockscreen-time-correct-2026-12-13.png`, `images/screen-unlocked-session-2026-12-13.png` (grim, unlocked app grid). Lock/PIN disabled by owner request (dconf `require-unlock`/`lock-screen` = false, see ROOTFS.md).
 
@@ -26,6 +26,7 @@ state: 2026-12-13 Debian `deck` session live on clean 1080×2400 panel (`disp_pw
 | ✅ | Boot | Mainline boots from `boot_a`, returns to Preloader for recovery | |
 | ✅ | Storage | UFS 3.1, 256 GB, 6 LUNs, logs persist in `expdb` | |
 | ✅ | Persistent rootfs | Debian `forky` ext4, 208 GiB, `deck` boots cleanly (`NRestarts=0`, VT7 auto-recovery, [proof](images/deck-restart-vt7-recovery-2026-12-13.png)) | |
+| ✅ | Agent runtime | `node v24.22.2`, `git 2.53.0`, `curl 8.24.0-rc2`, 8 GiB swap, `Linger=yes`, cold-boot WLAN SSH + `apt` verified ([details](AGENT-RUNTIME.md)) | Long Wi-Fi soak; owner installs agent |
 | 🟡 | Watchdog | `mtk_wdt` present, disarmed for the session | Long-term use |
 
 ## 🖥️ Display and input
@@ -55,6 +56,6 @@ state: 2026-12-13 Debian `deck` session live on clean 1080×2400 panel (`disp_pw
 
 ## 🔗 Evidence
 
-[Full measurements](status-details.md) · [Debian rootfs](ROOTFS.md) · [Display bring-up](DISPLAY.md) · [Open issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
+[Full measurements](status-details.md) · [Debian rootfs](ROOTFS.md) · [Display bring-up](DISPLAY.md) · [Agent runtime](AGENT-RUNTIME.md) · [Open issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
 
 Firmware and calibration come from the device's own partitions and stay out of this repository. Not an installer: flashing can brick the phone or erase data.
