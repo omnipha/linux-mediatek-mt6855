@@ -210,6 +210,16 @@ config TOUCHSCREEN_CHIPONE_ICN8505
 	  To compile this driver as a module, choose M here: the
 	  module will be called chipone_icn8505.
 
+config TOUCHSCREEN_CHIPONE_ICNL9922C
+	tristate "Chipone ICNL9922C TDDI SPI touchscreen controller"
+	depends on SPI
+	help
+	  Say Y here if you have a Chipone ICNL9922C TDDI SPI touchscreen
+	  controller (such as on the Cubot KingKong 11).
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called chipone_icnl9922c.
+
 config TOUCHSCREEN_CY8CTMA140
 	tristate "cy8ctma140 touchscreen"
 	depends on I2C
