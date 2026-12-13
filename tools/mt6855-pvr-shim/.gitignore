@@ -1,0 +1,8 @@
+gen_libc*
+gen_libm*
+gen_libz*
+gen_libdl*
+gen_liblog*
+gen_libnativewindow*
+gen_empty.c
+out/

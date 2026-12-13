@@ -278,7 +278,18 @@ new_irq = '''\t/* setup IRQ from dts (Linux 5.18+: platform_get_irq) */
 assert old_irq in s, "old_irq block not found in sysconfig.c"
 p.write_text(s.replace(old_irq, new_irq))
 
-# 11. mtk_mfgsys.c: define stubbed MTK extern function pointers
+# 11. pvr_bridge_k.c: only clear VM_MAYWRITE on read-only VMAs!
+# Linux 6.12+/7.x sanitize_fault_flags() returns VM_FAULT_SIGSEGV on write
+# faults when VM_WRITE is set but VM_MAYWRITE was cleared (ARM64 PAGE_SHARED
+# starts with PTE_RDONLY|PTE_WRITE for dirty tracking).
+p = BLD / 'services/server/env/linux/pvr_bridge_k.c'
+s = p.read_text()
+old_maywrite = '\tpvr_vm_flags_clear(ps_vma, VM_MAYWRITE);'
+new_maywrite = '\tif (!(ps_vma->vm_flags & VM_WRITE))\n\t\tvm_flags_clear(ps_vma, VM_MAYWRITE);'
+assert old_maywrite in s, "pvr_vm_flags_clear(ps_vma, VM_MAYWRITE) not found in pvr_bridge_k.c"
+p.write_text(s.replace(old_maywrite, new_maywrite, 1))
+
+# 12. mtk_mfgsys.c: define stubbed MTK extern function pointers
 p = BLD / 'services/system/volcanic/rgx_mtk/mt6855/mtk_mfgsys.c'
 s = p.read_text()
 s = s.replace('static GED_LOG_BUF_HANDLE ghMTKGEDLog;',
