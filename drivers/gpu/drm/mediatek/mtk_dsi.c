@@ -853,15 +853,31 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	}
 
 	/*
-	 * LK handover: the bootloader left the DSI engine streaming into the
-	 * panel.  Take the engine over *before* the PHY PLL is re-programmed:
-	 * stop it, reset it and select command mode, which is what the
-	 * panel-init DCS writes need (video mode is set later by
-	 * mtk_output_dsi_enable()).
+	 * LK handover: if the bootloader left the DSI engine streaming video
+	 * mode into the panel, stop it and switch to command mode *first*,
+	 * waiting for the active frame to finish (VM_DONE / !DSI_BUSY) before
+	 * resetting the engine.  Resetting DSI mid-frame while DISP_DSC0 is
+	 * streaming wedges the DSC encoder's output FIFO at a mid-frame byte
+	 * offset, producing permanent vertical-stripe DSC corruption.
 	 */
-	mtk_dsi_stop(dsi);
+	if (readl(dsi->regs + DSI_MODE_CTRL) & MODE) {
+		u32 val;
+
+		mtk_dsi_mask(dsi, DSI_INTSTA, VM_DONE_INT_FLAG, 0);
+		mtk_dsi_stop(dsi);
+		mtk_dsi_set_cmd_mode(dsi);
+		readl_poll_timeout(dsi->regs + DSI_INTSTA, val,
+				   (val & VM_DONE_INT_FLAG) ||
+				   !(val & DSI_BUSY), 500, 100000);
+		mtk_dsi_mask(dsi, DSI_RACK, RACK, RACK);
+		mtk_dsi_mask(dsi, DSI_INTSTA, VM_DONE_INT_FLAG, 0);
+		readl_poll_timeout(dsi->regs + DSI_INTSTA, val,
+				   !(val & DSI_BUSY), 100, 10000);
+	} else {
+		mtk_dsi_stop(dsi);
+		mtk_dsi_set_cmd_mode(dsi);
+	}
 	mtk_dsi_reset_engine(dsi);
-	mtk_dsi_set_cmd_mode(dsi);
 
 	ret = clk_set_rate(dsi->hs_clk, dsi->data_rate);
 	if (ret < 0) {
@@ -936,6 +952,7 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
 	if (dsi->enabled)
 		return;
 
+	mtk_dsi_clk_hs_mode(dsi, 1);
 	mtk_dsi_set_mode(dsi);
 	mtk_dsi_start(dsi);
 
@@ -1001,7 +1018,6 @@ static void mtk_dsi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
 		drm_err(drm, "failed to power on dsi\n");
 
 	mtk_dsi_lane_ready(dsi);
-	mtk_dsi_clk_hs_mode(dsi, 1);
 }
 
 static void mtk_dsi_bridge_atomic_post_disable(struct drm_bridge *bridge,
@@ -1246,7 +1262,7 @@ static void mtk_dsi_cmdq(struct mtk_dsi *dsi, const struct mipi_dsi_msg *msg)
 	} else {
 		cmdq_size = 1;
 		cmdq_off = 2;
-		cmdq_mask = CONFIG | DATA_ID;
+		cmdq_mask = CONFIG | DATA_ID | (msg->tx_len < 2 ? DATA_1 : 0);
 		reg_val = (type << 8) | config;
 	}
 

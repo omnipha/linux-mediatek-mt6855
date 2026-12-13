@@ -144,9 +144,15 @@ static void mtk_dsc_mt6855_config(void __iomem *regs,
 	 * Match LK-verified MT6855 DISP_DSC0_CON (0x00014001 once DSC_EN is set):
 	 * UFOE_SEL | EMPTY_FLAG_SEL. Setting BIT(7) corrupts DSC output on KK11;
 	 * DSC version 1.1 vs 1.2 is selected in DSC_REG_SHADOW[6:5].
+	 *
+	 * Clear DSC_EN and force-commit first so any stale in-flight encoder
+	 * state from bootloader handover (or a prior modeset) is flushed
+	 * before programming the new geometry and PPS registers.
 	 */
 	mtk_ddp_write_relaxed(cmdq_pkt, DSC_CON_EMPTY_FLAG_SEL | DSC_CON_UFOE_SEL,
 			      cmdq_reg, regs, DSC_REG_CON);
+	mtk_ddp_write_mask(cmdq_pkt, DSC_SHADOW_FORCE_COMMIT, cmdq_reg, regs,
+			   DSC_REG_SHADOW, DSC_SHADOW_FORCE_COMMIT);
 
 	mtk_ddp_write_relaxed(cmdq_pkt,
 			      FIELD_PREP(DSC_PIC_W_GROUP, pic_group_width - 1) |
@@ -237,13 +243,17 @@ static void mtk_dsc_mt6855_start(void __iomem *regs,
 				 struct cmdq_client_reg *cmdq_reg,
 				 struct cmdq_pkt *cmdq_pkt)
 {
+	/*
+	 * Set DSC_EN before force-committing the shadow registers so the
+	 * enabled state and programmed geometry/PPS latch together cleanly.
+	 */
+	mtk_ddp_write_mask(cmdq_pkt, DSC_CON_EN, cmdq_reg, regs,
+			   DSC_REG_CON, DSC_CON_EN);
 	mtk_ddp_write_mask(cmdq_pkt, DSC_SHADOW_FORCE_COMMIT, cmdq_reg, regs,
 			   DSC_REG_SHADOW, DSC_SHADOW_FORCE_COMMIT);
 	mtk_ddp_write_mask(cmdq_pkt, DSC_SHADOW_FORCE_COMMIT, cmdq_reg, regs,
 			   DSC_REG_SHADOW + DSC_REG_DSC1_OFFSET,
 			   DSC_SHADOW_FORCE_COMMIT);
-	mtk_ddp_write_mask(cmdq_pkt, DSC_CON_EN, cmdq_reg, regs,
-			   DSC_REG_CON, DSC_CON_EN);
 }
 
 static void mtk_dsc_mt6855_stop(void __iomem *regs,

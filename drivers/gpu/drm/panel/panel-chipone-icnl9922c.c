@@ -8,6 +8,7 @@
  * See Documentation/kingkong-11/DISPLAY.md.
  */
 
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
@@ -37,6 +38,8 @@ struct icnl9922c_panel {
 	struct gpio_desc *power_gpio;
 	struct gpio_desc *bias_pos_gpio;
 	struct gpio_desc *bias_neg_gpio;
+	struct dentry *debugfs_dir;
+	bool prepared;
 };
 
 /*
@@ -302,6 +305,86 @@ static inline struct icnl9922c_panel *to_icnl9922c(struct drm_panel *panel)
 	return container_of(panel, struct icnl9922c_panel, panel);
 }
 
+static int icnl9922c_format_readback(struct icnl9922c_panel *ctx,
+				     const char *tag, char *buf, size_t size)
+{
+	static const u8 unlock[4] = { 0xf0, 0x99, 0x22, 0x0c };
+	static const u8 lock[4] = { 0xf0, 0x00, 0x00, 0x00 };
+	u8 id[3] = { 0 };
+	u8 err_cnt = 0, pwr = 0, madctl = 0, pixfmt = 0, img = 0, sig = 0, diag = 0;
+	u8 d2_dcs = 0, d2_gen = 0, c2 = 0, r91[2] = { 0 }, ac[2] = { 0 };
+	u8 r70[10] = { 0 }, pps71[10] = { 0 }, pps72[10] = { 0 }, pps73[10] = { 0 };
+	u8 cmd;
+	ssize_t r_id, r_err, r_pwr, r_mad, r_pix, r_img, r_sig, r_diag;
+	ssize_t r_d2d, r_d2g, r_70, r_71, r_72, r_73, r_91, r_c2, r_ac;
+	int n = 0;
+
+	mipi_dsi_set_maximum_return_packet_size(ctx->dsi, 10);
+
+	r_id = mipi_dsi_dcs_read(ctx->dsi, 0x04, id, sizeof(id));
+	r_err = mipi_dsi_dcs_read(ctx->dsi, 0x05, &err_cnt, 1);
+	r_pwr = mipi_dsi_dcs_read(ctx->dsi, 0x0a, &pwr, 1);
+	r_mad = mipi_dsi_dcs_read(ctx->dsi, 0x0b, &madctl, 1);
+	r_pix = mipi_dsi_dcs_read(ctx->dsi, 0x0c, &pixfmt, 1);
+	r_img = mipi_dsi_dcs_read(ctx->dsi, 0x0d, &img, 1);
+	r_sig = mipi_dsi_dcs_read(ctx->dsi, 0x0e, &sig, 1);
+	r_diag = mipi_dsi_dcs_read(ctx->dsi, 0x0f, &diag, 1);
+	r_ac = mipi_dsi_dcs_read(ctx->dsi, 0xac, ac, sizeof(ac));
+
+	mipi_dsi_generic_write(ctx->dsi, unlock, sizeof(unlock));
+	r_d2d = mipi_dsi_dcs_read(ctx->dsi, 0xd2, &d2_dcs, 1);
+	cmd = 0xd2;
+	r_d2g = mipi_dsi_generic_read(ctx->dsi, &cmd, 1, &d2_gen, 1);
+	r_70 = mipi_dsi_dcs_read(ctx->dsi, 0x70, r70, sizeof(r70));
+	r_71 = mipi_dsi_dcs_read(ctx->dsi, 0x71, pps71, sizeof(pps71));
+	r_72 = mipi_dsi_dcs_read(ctx->dsi, 0x72, pps72, sizeof(pps72));
+	r_73 = mipi_dsi_dcs_read(ctx->dsi, 0x73, pps73, sizeof(pps73));
+	r_91 = mipi_dsi_dcs_read(ctx->dsi, 0x91, r91, sizeof(r91));
+	r_c2 = mipi_dsi_dcs_read(ctx->dsi, 0xc2, &c2, 1);
+	mipi_dsi_generic_write(ctx->dsi, lock, sizeof(lock));
+
+	n += scnprintf(buf + n, size - n,
+		       "[%s] id(%zd)=%02x %02x %02x err05(%zd)=%02x pwr0a(%zd)=%02x mad0b(%zd)=%02x pix0c(%zd)=%02x img0d(%zd)=%02x sig0e(%zd)=%02x diag0f(%zd)=%02x ac(%zd)=%02x %02x\n",
+		       tag, r_id, id[0], id[1], id[2], r_err, err_cnt,
+		       r_pwr, pwr, r_mad, madctl, r_pix, pixfmt,
+		       r_img, img, r_sig, sig, r_diag, diag,
+		       r_ac, ac[0], ac[1]);
+	n += scnprintf(buf + n, size - n,
+		       "[%s] d2_dcs(%zd)=%02x d2_gen(%zd)=%02x r91(%zd)=%02x %02x c2(%zd)=%02x r70(%zd)=%10ph\n",
+		       tag, r_d2d, d2_dcs, r_d2g, d2_gen,
+		       r_91, r91[0], r91[1], r_c2, c2, r_70, r70);
+	n += scnprintf(buf + n, size - n,
+		       "[%s] pps71(%zd)=%10ph pps72(%zd)=%10ph pps73(%zd)=%10ph\n",
+		       tag, r_71, pps71, r_72, pps72, r_73, pps73);
+	return n;
+}
+
+static ssize_t icnl9922c_dcs_read_show(struct file *file, char __user *ubuf,
+				       size_t len, loff_t *ppos)
+{
+	struct icnl9922c_panel *ctx = file->private_data;
+	char buf[512];
+	int n;
+
+	if (!ctx->prepared)
+		return -ENODEV;
+
+	n = icnl9922c_format_readback(ctx, "live", buf, sizeof(buf));
+	return simple_read_from_buffer(ubuf, len, ppos, buf, n);
+}
+
+static const struct file_operations icnl9922c_dcs_read_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = icnl9922c_dcs_read_show,
+	.llseek = default_llseek,
+};
+
+static void icnl9922c_debugfs_remove(void *data)
+{
+	debugfs_remove_recursive(data);
+}
+
 static int icnl9922c_prepare(struct drm_panel *panel)
 {
 	struct icnl9922c_panel *ctx = to_icnl9922c(panel);
@@ -361,12 +444,16 @@ static int icnl9922c_prepare(struct drm_panel *panel)
 			return ret;
 	}
 
+	ctx->prepared = true;
+
 	return 0;
 }
 
 static int icnl9922c_unprepare(struct drm_panel *panel)
 {
 	struct icnl9922c_panel *ctx = to_icnl9922c(panel);
+
+	ctx->prepared = false;
 
 	mipi_dsi_dcs_set_display_off(ctx->dsi);
 	msleep(20);
@@ -452,6 +539,14 @@ static int icnl9922c_probe(struct mipi_dsi_device *dsi)
 	ret = drm_panel_of_backlight(&ctx->panel);
 	if (ret)
 		return ret;
+
+	ctx->debugfs_dir = debugfs_create_dir("icnl9922c", NULL);
+	if (!IS_ERR_OR_NULL(ctx->debugfs_dir)) {
+		debugfs_create_file("dcs_read", 0444, ctx->debugfs_dir, ctx,
+				    &icnl9922c_dcs_read_fops);
+		devm_add_action_or_reset(dev, icnl9922c_debugfs_remove,
+					 ctx->debugfs_dir);
+	}
 
 	drm_panel_add(&ctx->panel);
 

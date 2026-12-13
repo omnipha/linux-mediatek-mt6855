@@ -411,6 +411,20 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 		goto err_mutex_unprepare;
 	}
 
+	/*
+	 * If a DSI output is on this path (especially with DSC), power it on
+	 * first so any bootloader video stream is stopped and placed into
+	 * command mode before OVL/DSC are reconfigured and started. Otherwise
+	 * stopping DSI mid-frame after DSC starts wedges the DSC output FIFO.
+	 */
+	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+
+		if (comp->id == DDP_COMPONENT_DSI0 ||
+		    comp->id == DDP_COMPONENT_DSI1)
+			mtk_ddp_comp_start(comp);
+	}
+
 	for (i = 0; i < mtk_crtc->ddp_comp_nr - 1; i++) {
 		if (!mtk_ddp_comp_connect(mtk_crtc->ddp_comp[i], mtk_crtc->mmsys_dev,
 					  mtk_crtc->ddp_comp[i + 1]->id))
@@ -438,7 +452,9 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 			mtk_ddp_comp_set_dsc(comp, dsc);
 
 		mtk_ddp_comp_config(comp, width, height, vrefresh, bpc, NULL);
-		mtk_ddp_comp_start(comp);
+		if (comp->id != DDP_COMPONENT_DSI0 &&
+		    comp->id != DDP_COMPONENT_DSI1)
+			mtk_ddp_comp_start(comp);
 	}
 
 	/* Initially configure all planes */
