@@ -188,14 +188,40 @@ Live and visually verified on Cubot KingKong 11 as of commit `f7a03601f` (`7.3.8
 - **Backlight & DPMS follow-ups:** `disp_pwm0` (`CONFIG_PWM_MTK_DISP` + clock wiring), I2C6 `i2c_lcd_bias@3e` (`i2c-mt65xx` MT6855 support), and runtime display-off/re-init (DPMS) testing.
 - **Mainline DTB migration:** When `vendor_boot_a` is eventually replaced with our standalone `mt6855-cubot-kingkong-11.dtb`, the OF-graph DDP path (`dispsys_config -> disp_ovl0 -> disp_dsc_wrap0 -> dsi0`) is already wired and compiles with zero `dtc` warnings.
 
-## Rear Tiny LCD (`spi0`) & IR Blaster (`irtx_pwm`) Repo-Side Audit (`#41`)
+## Rear Tiny LCD (`spi0`) & IR Blaster (`irtx_pwm`)
 
-- **Our tree today:**
-  - `arch/arm64/boot/dts/mediatek/mt6855.dtsi` has **no `spi0` node** (only `spi1`/`spi2`/`spi3`; `CLK_PERAO_SPI0_BCLK` = `10` is already defined in `mediatek,mt6855-clk.h`).
-  - `arch/arm64/boot/dts/mediatek/mt6855-cubot-kingkong-11.dts` has **no `tiny_lcd` node** and **no `irtx_pwm` node**.
-- **Stock DT & module evidence (`vendor_boot_a` + `dtbo_a`):**
-  - `spi0@11010000` (GIC SPI `459` / `0x1cb`, `CLK_PERAO_SPI0_BCLK`, GPIO61..64 func 1) + `dtbo_a` fragment@1 `tiny_lcd@0` (`compatible = "hxytech, spi_tiny_lcd"`, 24 MHz, reset GPIO109, DC GPIO64, 12 V-en GPIO37, `lcd_id` GPIO102). Stock vendor module archive includes `spi_tiny_lcd_gc9c01.ko` (GC9C01 360×360 SPI panel) and `dtbo_a` fragment@24 lists `360×360` touch nodes (`cap_touch_tls@2e`, `cst8xx@15`), but `HardwareConfig.txt` leaves `LCD:`/`TP:` empty and `spi_tiny_lcd_gc9c01.ko` was not in the captured stock live module list.
-  - `irtx_pwm` (`compatible = "mediatek,irtx-pwm"`, `pwm_ch = <0>`, `pwm-supply = "mt6369_vio28"`) exists only in base `vendor_boot_a`; **no DTBO fragment** consumes or configures pins for it (`irtx_pwm` unused in `dtbo_a`), and no IR-blaster app is present in the stock vendor manifest.
-- **Mainline verdict & remaining step:**
-  - Upstream `v7.3.8` has no `hxytech,spi_tiny_lcd` / `gc9c01` driver and no `mediatek,irtx-pwm` driver.
-  - **Remaining:** owner physical presence check on this KingKong 11 unit (rear display and IR emitter present vs unpopulated SKU option), followed (only if fitted) by a post-soak `lcd_id` (GPIO102) / `spi0` read-only probe and wiring `spi0` in `mt6855.dtsi`.
+### Presence Verdict (Silicon-Verified `2026-12-14`, Cubot KingKong 11 `KINGKONG_11`)
+
+- **Rear 360×360 tiny LCD module: PHYSICALLY FITTED (confirmed on silicon).**
+  - `GPIO102` (`tiny_lcd,lcd_id-gpio`) reads **`1` (HIGH)** across no-bias, pull-down, and pull-up inputs (`pinctrl_paris`: `102: 0001001100`).
+  - Releasing rear touch reset `GPIO134` (`0x86`, `cst8xx@15`) HIGH brings **`0x15`** online on `i2c-6` (`11db1000.i2c`), reading Hynitron CST8xx Chip ID **`0xB7`** (`0xA7..0xAA = b7 22 02 ff`, `ProjID=0x22`, `FwVer=0x02`); `0x15` disappears again when `GPIO134` is returned LOW.
+  - Stock `vendor_boot_a` ramdisk contains `spi_tiny_lcd_gc9c01.ko` (SHA-256 `796fdfc975eaff87f43dfdb53c3d983fdba863dba62f6a898e0aa9756b3bb164`) and stock ROM properties confirm `ro.hxy_miniscreen_size_w/h = 360`, `ro.hxy_support_tinylcd = tlsc6x_touch,hyn_ts`, `com.hxy.miniscreen`.
+- **Two panel variants decoded from stock `spi_tiny_lcd_gc9c01.ko` (`initial_gc9c01`):**
+  - `lcd_id == 0`: **GalaxyCore GC9C01** (360×360, RGB565 big-endian, 47 commands / 146 data bytes).
+  - `lcd_id == 1` *(fitted on this unit)*: **Sitronix ST77916** (360×360, RGB565 big-endian, 191 commands / 223 data bytes, `0x3a 0x05`, `0x36 0xc0`, `0x21` INVON).
+
+### Mainline Driver & Wiring (`hxytech-spi-lcd`, `CONFIG_TINYDRM_HXYTECH_SPI_LCD=m`)
+
+- **Driver:** [`drivers/gpu/drm/tiny/hxytech-spi-lcd.c`](../../drivers/gpu/drm/tiny/hxytech-spi-lcd.c) (reuses upstream `drm_mipi_dbi` Type C Option 3 infrastructure, write-only 8-bit byte-swapped RGB565 + XRGB8888, 0 warnings under `W=1`).
+- **DT binding:** [`Documentation/devicetree/bindings/display/panel/hxytech,spi-tiny-lcd.yaml`](../../Documentation/devicetree/bindings/display/panel/hxytech,spi-tiny-lcd.yaml).
+- **DTS wiring:** `spi0@11010000` (GIC SPI `459`, `CLK_PERAO_SPI0_BCLK`) added to `mt6855.dtsi`; `spi0_pins` (GPIO61..63 func 1 `SPI0_CLK/CSB/MO` **only** — GPIO64 excluded from SPI0 pinmux because it is the panel D/C GPIO), `tiny_lcd_pins`, and `tiny_lcd@0` wired in `mt6855-cubot-kingkong-11.dts`.
+- **Stock-FDT compatibility:** binds directly against the untouched stock `dtbo_a` node `/soc/spi0@11010000/tiny_lcd@0` (`compatible = "hxytech, spi_tiny_lcd"` with space, plus clean `"hxytech,spi_tiny_lcd"`, and legacy `tiny_lcd,*-gpio` property names):
+  - `GPIO109` (`tiny_lcd,reset-gpio`, `GPIO_ACTIVE_HIGH` in DT: `0` = reset asserted LOW, `1` = normal operation HIGH; reset pulse `1 -> 50 ms -> 0 -> 50 ms -> 1 -> 120 ms`).
+  - `GPIO64` (`tiny_lcd,dc_ctrl-gpio`, func 0 GPIO output: `0` = command, `1` = data; no SPI0 MISO line).
+  - `GPIO37` (`tiny_lcd,en_12v-gpio`): 1-wire 16-step LED boost backlight dimmer registered as `/sys/class/backlight/tiny-lcd-backlight` (`0` = OFF, `1..16` = 15..0 × 5 µs pulses after 2 ms reset / 35 µs init HIGH; `16` = max).
+  - `GPIO102` (`tiny_lcd,lcd_id-gpio`, input): selects GC9C01 (`0`) vs ST77916 (`1`).
+
+### Live Verification (`2026-12-14`, `7.3.8-g016264d726b3`, `boot.img` SHA-256 `a2117e276dcb...`)
+
+- **Auto-bind at boot (`16.3 s`):** `hxytech-spi-lcd` bound `/sys/bus/spi/drivers/hxytech-spi-lcd/spi0.0` (`rc=0`, `61,814 µs`); sysfs `panel_id = 1`, `panel_name = st77916` (`24 MHz`).
+- **DRM & fbdev (front `card0`/`fb0` untouched):**
+  - `card0-DSI-1`: `connected/enabled` `1080x2400` (`/dev/fb0`, `mediatek-drm`, `lcd-backlight` `805/1023`).
+  - **`card1-SPI-1`**: `connected/enabled` `360x360` (`/dev/fb1` `hxytech-spi-lcd` `360,360` 16 bpp stride `720`, `tiny-lcd-backlight` `12/16`, verified `12 -> 16 -> 12`).
+  - `card2` / `renderD128`: `pvrsrvkm` (`OK`, `HWR=0`).
+- **SPI0 & GPIO live state:** `GPIO61..63` func 1 (`SPI0_CLK/CSB/MO`), `GPIO64` remuxed to func 0 output (`tiny_lcd,dc_ctrl`), `GPIO37` out hi (`tiny_lcd,en_12v`), `GPIO109` out hi (`tiny_lcd,reset`), `GPIO102` in hi (`tiny_lcd,lcd_id`); **`7,784` SPI0 IRQs** (`11010000.spi0`, `0` errors).
+- **Compositor scanout:** `keel` (`deck.service` `NRestarts=0`) automatically scanned out a `360x360` `XR24` framebuffer (`fb=43`) onto `SPI-1`; screenshot captured via `grim -o SPI-1`: [`images/rear-tiny-lcd-spi1-compositor-2026-12-14.png`](images/rear-tiny-lcd-spi1-compositor-2026-12-14.png).
+- **Remaining:** physical visual check of the rear glass by owner (brightness/colors/orientation) and rear touchscreen (`cst8xx@15` on `i2c-6`) driver wiring.
+
+### IR Blaster (`irtx_pwm`, `#41` Repo-Side Audit)
+
+- `irtx_pwm` (`compatible = "mediatek,irtx-pwm"`, `pwm_ch = <0>`, `pwm-supply = "mt6369_vio28"`) exists only in base `vendor_boot_a`; **no DTBO fragment** consumes or configures pins for it (`irtx_pwm` unused in `dtbo_a`), no IR-blaster app is present in the stock vendor manifest, and upstream `v7.3.8` has no `mediatek,irtx-pwm` driver. Remaining: owner physical presence check for IR emitter.
