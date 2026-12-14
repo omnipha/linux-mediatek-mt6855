@@ -735,9 +735,9 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 
-		mt6363_regulators: regulator@0 {
+		mt6363_regulators: regulator@30 {
 			compatible = "mediatek,mt6363-regulator";
-			reg = <0x0>;
+			reg = <0x30>;
 			vs1-ldo1-supply = <&mt6363_vs1>;
 			vs1-ldo2-supply = <&mt6363_vs1>;
 			vs2-ldo1-supply = <&mt6363_vs2>;

@@ -767,7 +767,7 @@ static struct regmap *mt6363_spmi_register_regmap(struct device *dev)
 
 	ret = device_property_read_u32(dev, "reg", &base);
 	if (ret)
-		base = 0;
+		base = 0x30;
 
 	sparent = to_spmi_device(dev->parent);
 	if (!sparent)
@@ -794,9 +794,41 @@ static struct regmap *mt6363_spmi_register_regmap(struct device *dev)
 	return devm_regmap_init_spmi_ext(sdev, &mt6363_regmap_config);
 }
 
+static struct device_node *mt6363_find_stock_reg_node(struct device_node *reg_np,
+						      const char *name)
+{
+	struct device_node *child;
+	char norm[32];
+	size_t i = 0;
+
+	if (!reg_np || !name)
+		return NULL;
+
+	/* Map mainline DT names (e.g. vio0p75, vrf-io18, vsram-cpub) to stock uppercase names */
+	for (; *name && i < sizeof(norm) - 1; name++) {
+		if (*name == 'p' && i > 0 && norm[i - 1] >= '0' && norm[i - 1] <= '9')
+			continue;
+		if (*name == '-') {
+			if (!strncmp(norm, "VRF", 3) || !strncmp(norm, "VIO", 3))
+				continue;
+			norm[i++] = '_';
+			continue;
+		}
+		norm[i++] = (*name >= 'a' && *name <= 'z') ? (*name - 'a' + 'A') : *name;
+	}
+	norm[i] = '\0';
+
+	for_each_child_of_node(reg_np, child) {
+		if (!strcasecmp(child->name, norm))
+			return child;
+	}
+
+	return NULL;
+}
+
 static int mt6363_regulator_probe(struct platform_device *pdev)
 {
-	struct device_node *interrupt_parent;
+	struct device_node *interrupt_parent, *stock_reg_np = NULL;
 	struct regulator_config config = {};
 	struct mt6363_regulator_info *info;
 	struct device *dev = &pdev->dev;
@@ -813,6 +845,9 @@ static int mt6363_regulator_probe(struct platform_device *pdev)
 	config.dev = dev;
 	sdev = to_spmi_device(dev->parent);
 
+	if (!dev->of_node && dev->parent && dev->parent->of_node)
+		stock_reg_np = of_get_child_by_name(dev->parent->of_node, "regulators");
+
 	/*
 	 * The first read may fail if the bootloader sets sleep mode: wake up
 	 * this PMIC with W/R on the SPMI bus and ignore the first result.
@@ -822,8 +857,10 @@ static int mt6363_regulator_probe(struct platform_device *pdev)
 
 	ret = mt6363_vemc_select_bank(config.regmap,
 				      &mt6363_regulators[MT6363_ID_VEMC].desc);
-	if (ret)
+	if (ret) {
+		of_node_put(stock_reg_np);
 		return dev_err_probe(dev, ret, "Failed to select VEMC bank\n");
+	}
 
 	interrupt_parent = dev->of_node ? of_irq_find_parent(dev->of_node) : NULL;
 	domain = interrupt_parent ? irq_find_host(interrupt_parent) : NULL;
@@ -837,21 +874,36 @@ static int mt6363_regulator_probe(struct platform_device *pdev)
 	}
 
 	for (i = 0; i < ARRAY_SIZE(mt6363_regulators); i++) {
+		struct device_node *child_np = NULL;
+
 		info = &mt6363_regulators[i];
 		config.init_data = NULL;
+		config.of_node = NULL;
 
 		if (domain) {
 			fwspec.param[1] = info->hwirq;
 			info->virq = irq_create_fwspec_mapping(&fwspec);
-			if (!info->virq)
+			if (!info->virq) {
+				of_node_put(stock_reg_np);
 				return dev_err_probe(dev, -EINVAL,
 						     "Failed to map IRQ%d\n", info->hwirq);
+			}
 
 			ret = devm_add_action_or_reset(dev, mt6363_irq_remove, &info->virq);
-			if (ret)
+			if (ret) {
+				of_node_put(stock_reg_np);
 				return ret;
+			}
 		} else {
 			info->virq = 0;
+		}
+
+		if (stock_reg_np) {
+			child_np = mt6363_find_stock_reg_node(stock_reg_np, info->desc.name);
+			config.of_node = child_np;
+			if (child_np)
+				config.init_data = of_get_regulator_init_data(dev, child_np,
+									      &info->desc);
 		}
 
 		if (!dev->of_node && info->desc.enable_reg && info->desc.enable_mask) {
@@ -863,13 +915,20 @@ static int mt6363_regulator_probe(struct platform_device *pdev)
 				hw_on = info->desc.enable_val ?
 					(en_val == info->desc.enable_val) : (en_val != 0);
 				if (hw_on) {
-					struct regulator_init_data *idata;
+					struct regulator_init_data *idata =
+						(struct regulator_init_data *)config.init_data;
 
-					idata = devm_kzalloc(dev, sizeof(*idata), GFP_KERNEL);
-					if (!idata)
-						return -ENOMEM;
+					if (!idata) {
+						idata = devm_kzalloc(dev, sizeof(*idata),
+								     GFP_KERNEL);
+						if (!idata) {
+							of_node_put(child_np);
+							of_node_put(stock_reg_np);
+							return -ENOMEM;
+						}
+						config.init_data = idata;
+					}
 					idata->constraints.always_on = 1;
-					config.init_data = idata;
 				}
 			}
 		}
@@ -878,9 +937,12 @@ static int mt6363_regulator_probe(struct platform_device *pdev)
 		INIT_DELAYED_WORK(&info->oc_work, mt6363_oc_irq_enable_work);
 
 		rdev = devm_regulator_register(dev, &info->desc, &config);
-		if (IS_ERR(rdev))
+		of_node_put(child_np);
+		if (IS_ERR(rdev)) {
+			of_node_put(stock_reg_np);
 			return dev_err_probe(dev, PTR_ERR(rdev),
 					     "failed to register %s\n", info->desc.name);
+		}
 
 		if (info->lp_imax_uA) {
 			ret = mt6363_backup_op_setting(config.regmap, info);
@@ -892,6 +954,7 @@ static int mt6363_regulator_probe(struct platform_device *pdev)
 		}
 	}
 
+	of_node_put(stock_reg_np);
 	return 0;
 }
 

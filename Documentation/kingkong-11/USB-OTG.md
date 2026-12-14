@@ -92,3 +92,12 @@ Everything below is **unmeasured** on hardware and gated on the post-soak boot:
    Mount a read-only test partition on the USB stick and record sequential read throughput (`dd` / `hdparm`).
 4. **Verify manual role-switch + clean peripheral return:** unplug the OTG adapter, reconnect the PC cable, confirm `role` returns to `device`, `mt6375` OTG boost turns off (`voltage_now` drops when unplugged), and CDC-ECM/ACM gadget SSH resumes cleanly.
 5. Update `Documentation/kingkong-11/STATUS.md` `"USB (host)"` row with measured results and close `#25` / `#42`.
+
+## Initial Hardware Probe (`2026-12-14`, `7.3.8-g25ba6febbc43`, rescue initramfs — pre-rollback)
+
+Captured live on Cubot KingKong 11 (`KINGKONG_11`) before rolling back `boot_a` over the `#26` UFS regulator deferral:
+
+- **MUSB dual-role + gadget non-regression:** `11210000.usb0` (`dr_mode = "otg"`) probed `musb-hdrc.2.auto` (`MUSB HDRC host driver`, USB bus 1 registered) AND defaulted cleanly to peripheral mode (`usb0=172.16.42.1/24` CDC-ECM + Dropbear SSH live).
+- **Role-switch sysfs:** `/sys/class/usb_role/11210000.usb0-role-switch/role` = `device`.
+- **Type-C TCPC (`mt6375-tcpc 5-004e`, irq 22):** `/sys/class/typec/port0/`: `power_role=source [sink]`, `data_role=host [device]`, `port_type=[dual] source sink`, `preferred_role=sink`, `power_operation_mode=default`, `orientation=unknown`.
+- **Still pending full Debian cold boot (after `#26` UFS fix):** host-side module load check (`uas.ko`, `usb-storage`, `hid`), physical USB-C OTG adapter + USB device attachment, 5 V OTG VBUS boost measurement, and `lsusb` host enumeration proof (`#25`, `#42`).

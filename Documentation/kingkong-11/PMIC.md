@@ -62,3 +62,19 @@ All 35 MT6363 BUCK/LDO regulators are registered by mainline `drivers/regulator/
    ```
 5. Confirm no regression on UFS, Wi-Fi (`wlan0`), GPU (`mt6855-mfg-pwr`), display (`deck`), and USB gadget SSH.
 6. Update `Documentation/kingkong-11/STATUS.md` with a measured `PMIC` row and close `#26`.
+
+## Initial Hardware Probe & Rollback Evidence (`2026-12-14`, `7.3.8-g25ba6febbc43`, rescue initramfs)
+
+Flashed `7.3.8-g25ba6febbc43` (`25ba6febb`) to `boot_a` (rolled back immediately to last-known-good `7.3.8-g4906f547ef70`, SHA-256 `db07f4e9f757848615b496b3d5c18bed7e1e0d0d021da0704a1710e9de192a5a`, because UFS deferred on MT6363 regulator phandles — see below). Captured live on-silicon before rollback:
+
+- **SPMI controller (`1c804000.spmi`):** `spmi-mtk` probed cleanly (`spmi-0`, bootloader-enabled SPMI clocks on stock `vendor_boot_a` DTB).
+- **SPMI MFD bindings (`/sys/bus/spmi/devices/`):**
+  - `0-04` (**MT6363**): `SPMI bound, CID=0x6340`
+  - `0-05` (**MT6369**): `SPMI bound, CID=0x6921`
+  - `0-09` (**MT6685**): `SPMI bound, CID=0x2800`
+- **MT6363 AUXADC:** `1c804000.spmi:pmic@4:mt6363-auxadc` bound `mt6359-auxadc` -> `/sys/bus/iio/devices/iio:device0` (`MT6363`).
+- **MT6363 Keys:** `mt6363-keys` bound `/dev/input/event0` (`TOPSTATUS=0x1e, power=116 home=114`); physical button press via `evtest` still pending full Debian boot.
+- **MT6685 RTC:** `mt6685-rtc` bound `/dev/rtc0` (`MT6685 RTC time 2010-01-02T00:53:14`, `date`/`time` readable via `/sys/class/rtc/rtc0/`).
+- **MT6363 Regulators — 2 bugs root-caused on hardware & fixed in tree (pending next cold boot):**
+  1. **UFS `-EPROBE_DEFER` blocker:** stock `vendor_boot_a` `ufshci@112b0000` references `vcc-supply` (`VEMC`, phandle `0x73`), `vccq-supply` (`VUFS12`, `0x79`), and `vccq2-supply` (`VUFS18`, `0x74`) under `pmic@4/regulators/`. Because `mt6363-regulator` had `config.of_node = NULL` on stock DTB, `ufshcd_get_vreg` deferred indefinitely (`-517`) and dropped to rescue initramfs. Fixed in `drivers/regulator/mt6363-regulator.c` by binding each regulator to its stock uppercase DT child node (`of_get_regulator_init_data` + `always_on` for boot-enabled rails).
+  2. **Register base offset `0x30`:** upstream `mt6363-regulator.h` offsets (`MT6363_RG_BUCK0_EN_ADDR = 0x210`, `VBUCK5_VOSEL = 0x221`) are relative to `reg = <0x30>` (matching real hardware `0x240`/`0x251` in `mt6855-mfg-pwr.c`), not `0x0`. Fixed in both `mt6363-regulator.c` default fallback and `mt6855-cubot-kingkong-11.dts` (`regulator@30`).

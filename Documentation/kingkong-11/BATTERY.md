@@ -131,3 +131,16 @@ Capacity is OCV-derived from the calibrated KingKong 11 25 °C curve rather than
    ```
 6. Optional charge indicator check (after `#38` AW2013 probe): verify `battery-charging-blink-full-solid` appears in `/sys/class/leds/green:indicator/trigger` and follows `charge_enable` `0`/`1`.
 7. Update `Documentation/kingkong-11/STATUS.md` `"Battery, charger"` row with measured values and close `#24` / update `#43`.
+
+## Initial Hardware Probe (`2026-12-14`, `7.3.8-g25ba6febbc43`, rescue initramfs — pre-rollback)
+
+Captured live on Cubot KingKong 11 (`KINGKONG_11`) on USB-C host power (`5 V`) before rolling back `boot_a` over the `#26` UFS regulator deferral:
+
+- **Driver bind:** `mt6375-battery 5-0034: MT6375 PMU (DEV_INFO=0x72): VBAT=4360 mV (93%) IBAT=25 mA VBUS=4987 mV TEMP=35 C chg_en=1`; `mt6375-tcpc 5-004e: MT6375 TCPC registered (irq 22)`.
+- **`/sys/class/power_supply/battery`:** `status=Charging`, `charge_type=Fast`, `capacity=93`, `voltage_now=4360000` µV, `current_now=25000` µA, `temp=350` (`35.0 °C`), `online=1`, `present=1`, `constant_charge_current=2000000` µA, `constant_charge_current_max=3150000` µA, `constant_charge_voltage=4350000` µV, `constant_charge_voltage_max=4450000` µV, `voltage_max_design=4450000` µV, `voltage_min_design=3367000` µV, `charge_full_design=9998000` µAh.
+- **`/sys/class/power_supply/mt6375-usb`:** `online=1`, `voltage_now=5018000` µV, `current_now=527000` µA, `input_current_limit=2000000` µA.
+- **`/sys/bus/i2c/devices/5-0034/charge_enable` toggle verified live:**
+  - `charge_enable=0`: `status=Not charging`, `charge_type=N/A`, `current_now=2000` µA, `usb/voltage_now=4993000` µV, `usb/current_now=475000` µA.
+  - `charge_enable=1`: `status=Charging`, `charge_type=Fast`, `current_now=22000` µA, `usb/voltage_now=4993000` µV, `usb/current_now=427000` µA.
+- **`/sys/class/typec/port0` & `tcpm-source-psy-5-004e`:** `power_role=source [sink]`, `data_role=host [device]`, `port_type=[dual] source sink`, `preferred_role=sink`, `power_operation_mode=default`, `orientation=unknown`; `tcpm-source-psy-5-004e` `usb_type=[C] PD PD_PPS PD_SPR_AVS PD_PPS_SPR_AVS`, `online=0` (expected while `pd-disable` / sink role with no PD source contract).
+- **Still pending full Debian cold boot (after `#26` UFS fix):** unplugged discharging check over WLAN SSH, read-only `i2c3 @ 0x61` SC853x `DEV_ID` (`reg 0x03`) + `reg 0x0b` check (busybox rescue lacked `i2cget`), and AW2013 LED trigger check (`#38`).
