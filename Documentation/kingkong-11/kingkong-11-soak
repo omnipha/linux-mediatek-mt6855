@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Unattended hourly Wi-Fi (#23) + armed mtk_wdt watchdog (#22) soak logger
+# for Cubot KingKong 11 (KINGKONG_11, MT6855).
+#
+# Privacy-safe: logs only numeric RF/ping/throughput/thermal/watchdog metrics
+# (never SSIDs, BSSIDs, MAC addresses, or private LAN IP addresses).
+
+set -u
+
+HOURS="${HOURS:-12}"
+INTERVAL_SEC="${INTERVAL_SEC:-3600}"
+LOG_FILE="${LOG_FILE:-/var/log/kingkong11-soak-2026-12-14.log}"
+DL_URL="${DL_URL:-http://deb.debian.org/debian/dists/forky/main/binary-arm64/Packages.xz}"
+DL_RANGE="${DL_RANGE:-0-5242879}"
+
+mkdir -p "$(dirname "${LOG_FILE}")"
+
+if [ ! -s "${LOG_FILE}" ]; then
+	{
+		echo "# Cubot KingKong 11 (MT6855) unattended Wi-Fi (#23) + armed watchdog (#22) soak log"
+		echo "# kernel=$(uname -r) boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo n/a) hours=${HOURS} interval_s=${INTERVAL_SEC}"
+		echo "# fields: idx utc boot8 up_s wdt_state wdt_to wdt_left deck_state deck_nrestarts wlan_state freq_mhz rssi_dbm lease_s gw_loss gw_avg_ms inet_loss inet_avg_ms dl_mbps ssh_wlan cpu0_mhz cpu6_mhz big_mC gpu_mC"
+	} >> "${LOG_FILE}"
+fi
+
+sample_one() {
+	local idx="$1"
+	local utc boot8 up_s wdt_state wdt_to wdt_left deck_state deck_nr
+	local wlan_state freq_mhz rssi_dbm lease_s gw gw_out gw_loss gw_avg
+	local inet_out inet_loss inet_avg dl_bps dl_mbps wlan_ip ssh_ok
+	local cpu0_mhz cpu6_mhz big_mc gpu_mc
+
+	utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	boot8="$(cut -c1-8 /proc/sys/kernel/random/boot_id 2>/dev/null || echo n/a)"
+	up_s="$(awk '{printf "%.0f", $1}' /proc/uptime 2>/dev/null || echo 0)"
+	wdt_state="$(cat /sys/class/watchdog/watchdog0/state 2>/dev/null || echo n/a)"
+	wdt_to="$(cat /sys/class/watchdog/watchdog0/timeout 2>/dev/null || echo 0)"
+	wdt_left="$(cat /sys/class/watchdog/watchdog0/timeleft 2>/dev/null || echo 0)"
+	deck_state="$(systemctl is-active deck.service 2>/dev/null || echo unknown)"
+	deck_nr="$(systemctl show -p NRestarts --value deck.service 2>/dev/null || echo -1)"
+
+	wlan_state="$(cat /sys/class/net/wlan0/operstate 2>/dev/null || echo absent)"
+	freq_mhz="$(iw dev wlan0 link 2>/dev/null | awk '/freq:/{printf "%.0f", $2}')"
+	[ -n "${freq_mhz}" ] || freq_mhz="0"
+	rssi_dbm="$(iw dev wlan0 link 2>/dev/null | awk '/signal:/{print $2}')"
+	[ -n "${rssi_dbm}" ] || rssi_dbm="0"
+	lease_s="$(ip -4 addr show wlan0 2>/dev/null | awk '/valid_lft/{gsub(/sec/,"",$2); print $2; exit}')"
+	[ -n "${lease_s}" ] || lease_s="0"
+
+	gw="$(ip -4 route show default dev wlan0 2>/dev/null | awk '{print $3; exit}')"
+	if [ -n "${gw}" ]; then
+		gw_out="$(ping -I wlan0 -c 5 -i 0.2 -W 2 "${gw}" 2>/dev/null || true)"
+		gw_loss="$(printf '%s\n' "${gw_out}" | awk -F',' '/packet loss/{gsub(/[^0-9.]/,"",$3); print $3}')"
+		gw_avg="$(printf '%s\n' "${gw_out}" | awk -F'/' '/rtt|round-trip/{print $5}')"
+	else
+		gw_loss="100"
+		gw_avg="na"
+	fi
+	[ -n "${gw_loss:-}" ] || gw_loss="100"
+	[ -n "${gw_avg:-}" ] || gw_avg="na"
+
+	inet_out="$(ping -I wlan0 -c 5 -i 0.2 -W 2 1.1.1.1 2>/dev/null || true)"
+	inet_loss="$(printf '%s\n' "${inet_out}" | awk -F',' '/packet loss/{gsub(/[^0-9.]/,"",$3); print $3}')"
+	inet_avg="$(printf '%s\n' "${inet_out}" | awk -F'/' '/rtt|round-trip/{print $5}')"
+	[ -n "${inet_loss:-}" ] || inet_loss="100"
+	[ -n "${inet_avg:-}" ] || inet_avg="na"
+
+	dl_bps="$(curl -sS --interface wlan0 --max-time 20 -r "${DL_RANGE}" -o /dev/null -w '%{speed_download}' "${DL_URL}" 2>/dev/null || echo 0)"
+	dl_mbps="$(awk -v b="${dl_bps:-0}" 'BEGIN{printf "%.2f", (b * 8.0) / 1000000.0}')"
+
+	wlan_ip="$(ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)"
+	if [ -n "${wlan_ip}" ] && timeout 3 bash -c "exec 3<>/dev/tcp/${wlan_ip}/22 && read -r -t 2 banner <&3 && grep -q '^SSH-' <<< \"\${banner}\"" 2>/dev/null; then
+		ssh_ok="ok"
+	else
+		ssh_ok="fail"
+	fi
+
+	cpu0_mhz="$(awk '{printf "%.0f", $1/1000}' /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq 2>/dev/null || echo 0)"
+	cpu6_mhz="$(awk '{printf "%.0f", $1/1000}' /sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq 2>/dev/null || echo 0)"
+	big_mc="$(cat /sys/class/thermal/thermal_zone9/temp 2>/dev/null || echo 0)"
+	gpu_mc="$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo 0)"
+
+	printf 'h=%02d %s boot=%s up=%ss wdt=%s(%s/%ss) deck=%s(nr=%s) wlan=%s(%sMHz,%sdBm,lft=%ss) gw=%s%%/%sms inet=%s%%/%sms dl=%sMbps ssh=%s cpu=%s/%sMHz temp=%s/%smC\n' \
+		"${idx}" "${utc}" "${boot8}" "${up_s}" "${wdt_state}" "${wdt_to}" "${wdt_left}" \
+		"${deck_state}" "${deck_nr}" "${wlan_state}" "${freq_mhz}" "${rssi_dbm}" "${lease_s}" \
+		"${gw_loss}" "${gw_avg}" "${inet_loss}" "${inet_avg}" "${dl_mbps}" "${ssh_ok}" \
+		"${cpu0_mhz}" "${cpu6_mhz}" "${big_mc}" "${gpu_mc}" >> "${LOG_FILE}"
+}
+
+for i in $(seq 0 "${HOURS}"); do
+	sample_one "${i}"
+	if [ "${i}" -lt "${HOURS}" ]; then
+		sleep "${INTERVAL_SEC}"
+	fi
+done

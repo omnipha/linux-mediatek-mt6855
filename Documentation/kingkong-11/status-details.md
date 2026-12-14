@@ -8,6 +8,21 @@ Rule: only measured results land here, with model, kernel version, commit and da
 
 ## Measured
 
+- **2026-12-14 `04:17`–`04:19`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g4906f547ef70` (`4906f547e`) — Wi-Fi AP drop/reconnect + DHCP lease proof & unattended 12 h soak started (`#23` / `#22` soak running):**
+  - **Pre-drop baseline (`wlan0`, `2432 MHz`, `-66 dBm`, `valid_lft=863864s`):**
+    - SSH over WLAN IP verified for both `root` (`uname -r = 7.3.8-g4906f547ef70`) and `user` (`systemctl --user is-system-running = running`).
+    - Gateway ping: `10/10` (`0%` loss, `min/avg/max = 1.773/3.660/9.242 ms`).
+    - Internet ping (`1.1.1.1`): `10/10` (`0%` loss, `min/avg/max = 9.255/11.750/14.061 ms`).
+    - Throughput sample (`5.0 MiB` range fetch from `deb.debian.org` over `wlan0`): `5,242,880 B` in `2.270 s` = **`18.47 Mbps`** (`HTTP 206`).
+  - **Deliberate AP drop & reconnect (`nmcli radio wifi off` → 5 s down → `nmcli radio wifi on`):**
+    - During drop: `operstate=down`, `ip_count=0`.
+    - Reconnect timing: **association `3.28 s`**, **DHCP IPv4 ready `5.41 s`**, **same lease IP preserved (`yes`)**, lease lifetime cleanly renewed to `valid_lft=864000s` (10 days).
+    - Post-reconnect checks: gateway ping `5/5` (`0%` loss, avg `2.348 ms`), internet ping `5/5` (`0%` loss, avg `14.310 ms`), SSH over WLAN IP (`root`) verified live, `deck.service active (NRestarts=0)`, `watchdog0 active`.
+  - **Unattended 12 h combined Wi-Fi (#23) + armed watchdog (#22) soak started:**
+    - Tool: `Documentation/kingkong-11/kingkong-11-soak` running as `kingkong-11-soak.service` on boot `a30444eb-88b7-44bf-b88f-ea9e247adb81` (`HOURS=12`, `INTERVAL_SEC=3600`, logging to `/var/log/kingkong11-soak-2026-12-14.log`, partial log committed at `Documentation/kingkong-11/logs/wifi-wdt-soak-2026-12-14.log`).
+    - Initial sample `h=00` (`2026-12-14T03:18:45Z`): `boot=a30444eb up=203s wdt=active(60/57s) deck=active(nr=0) wlan=up(2432MHz,-66dBm,lft=863962s) gw=0%/1.605ms inet=0%/11.401ms dl=20.21Mbps ssh=ok cpu=1300/650MHz temp=33760/33913mC`.
+    - Remaining acceptance gate: harvest `h=01..h=12` after ≥8 h (#23) / 12 h (#22) unattended runtime and verify post-soak WLAN SSH + zero unexplained drops/resets.
+
 - **2026-12-14 `04:13`–`04:17`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g4906f547ef70` (`4906f547e`) — `mtk_wdt` armed keepalive, flash-path auto-disarm guard, and deliberate watchdog bite recovery VERIFIED (`#22` soak running):**
   - **Daemon & systemd unit:** `Documentation/kingkong-11/kingkong-11-watchdog` (`/usr/local/sbin/kingkong-11-watchdog`) + `kingkong-11-watchdog.service` (`WantedBy=sysinit.target`, `timeout=60s`, `interval=15s`, `OOMScoreAdjust=-900`, `CPUSchedulingPolicy=rr`, `CPUSchedulingPriority=50`).
   - **Live keepalive verification:** `watchdog0` `state=active`, `timeout=60`, `WDT_MODE (0x1c007000) = 0x00000035` (`EN=1, EXRST_EN=1, AUTO_RESTART=1`), `WDT_LENGTH (0x1c007004) = 0x0000f800` (`31 s` HW TOPRGU); `timeleft` sampled every 4 s: `58 → 54 → 50 → 46 → 57 s` (15 s ping reload confirmed).

@@ -1,0 +1,4 @@
+# Cubot KingKong 11 (MT6855) unattended Wi-Fi (#23) + armed watchdog (#22) soak log
+# kernel=7.3.8-g4906f547ef70 boot_id=a30444eb-88b7-44bf-b88f-ea9e247adb81 hours=12 interval_s=3600
+# fields: idx utc boot8 up_s wdt_state wdt_to wdt_left deck_state deck_nrestarts wlan_state freq_mhz rssi_dbm lease_s gw_loss gw_avg_ms inet_loss inet_avg_ms dl_mbps ssh_wlan cpu0_mhz cpu6_mhz big_mC gpu_mC
+h=00 2026-12-14T03:18:45Z boot=a30444eb up=203s wdt=active(60/57s) deck=active(nr=0) wlan=up(2432MHz,-66dBm,lft=863962s) gw=0%/1.605ms inet=0%/11.401ms dl=20.21Mbps ssh=ok cpu=1300/650MHz temp=33760/33913mC

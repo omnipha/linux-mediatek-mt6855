@@ -38,7 +38,7 @@ Measured read-only on Cubot KingKong 11 (`KINGKONG_11`), kernel `7.3.8-g464777ed
 | 2 | No git / curl / CA bundle | agent cannot version or fetch over HTTPS | ✅ Resolved (`git 2.53.0`, `curl 8.24.0-rc2`, `ca-certificates 20261130`) |
 | 3 | `Linger=no` for `user` | user systemd services die without active session | ✅ Resolved (`Linger=yes`, `user@1000.service` running; `systemctl --user` works via `XDG_RUNTIME_DIR=/run/user/1000`, `systemctl --machine=user@.host --user`, or `ssh user@<wlan-ip>`) |
 | 4 | No swap | OOM during builds/model loads | ✅ Resolved (8 GiB `/swapfile` on `sdc66`, persisted in `/etc/fstab`) |
-| 5 | Wi-Fi cold-boot autoconnect | agent loses uplink after reboot | ✅ Cold-boot autoconnect + DHCP + internet + WLAN SSH verified; 🟡 long-session Wi-Fi soak test still open |
+| 5 | Wi-Fi cold-boot autoconnect | agent loses uplink after reboot | ✅ Cold-boot autoconnect + DHCP + internet + WLAN SSH + deliberate AP drop/reconnect (`3.28 s` assoc / `5.41 s` DHCP, `18.5–20.2 Mbps`) verified; 🟡 12 h unattended soak running ([log](logs/wifi-wdt-soak-2026-12-14.log), #23) |
 
 ## Preparation delivered and verified
 
