@@ -25,6 +25,9 @@ state: 2026-12-14 Debian `deck` session live on clean 1080×2400 panel (`NRestar
 |---|---|---|---|
 | ✅ | Boot | Mainline boots from `boot_a`, returns to Preloader for recovery | |
 | ✅ | Storage | UFS 3.1, 256 GB, 6 LUNs, logs persist in `expdb` | |
+| ⚪ | Storage (microSD) | Stock: `mmc@11240000` SD slot (`bus-width 4`, `cap-sd-highspeed`, `cd-gpios = <pio 14>`, UHS pinctrl `mmc1default`/`mmc1@0`, GPIO82..87 MSDC1); our `mmc1` node disabled, no MSDC1 pinctrl, no `mediatek,mt6855-mmc` driver match (`CONFIG_MMC_MTK=y` matches `mt8183-mmc` only) | #35 |
+| ⚪ | RTC | MT6685 RTC live on `/dev/rtc0` (`CONFIG_RTC_DRV_MT6685=y`, SPMI USID 9, [PMIC.md](PMIC.md)); stock also gates `XO_BBCK4` etc. via `srclken-rc` | #26 rides PMIC probe |
+| ⚪ | Entropy (hwrng) | Stock: `hwrng { compatible = "arm,sec-rng", methods = "smc", method-fid = 0x6a02, quality = 900 }` (TrustZone SMC RNG, not DEN 0098); mainline `arm_smccc_trng` expects `ARM_SMCCC_TRNG_*` FIDs; `CONFIG_HW_RANDOM` unset, `/dev/hwrng` absent | #39 (firmware-interface probe first) |
 | ✅ | Persistent rootfs | Debian `forky` ext4, 208 GiB, `deck` boots cleanly (`NRestarts=0`, VT7 auto-recovery, [proof](images/deck-restart-vt7-recovery-2026-12-13.png)) | |
 | ✅ | Agent runtime | `node v24.22.2`, `git 2.53.0`, `curl 8.24.0-rc2`, 8 GiB swap, `Linger=yes`, cold-boot WLAN SSH + `apt` + deliberate AP drop/reconnect (`assoc 3.28 s`, `DHCP 5.41 s`, same lease renewed, `18.5–20.2 Mbps`) verified ([details](AGENT-RUNTIME.md), [soak log](logs/wifi-wdt-soak-2026-12-14.log)) | ≥8 h Wi-Fi soak running (#23); owner installs agent |
 | ✅ | Thermal | MT6855 LVTS 21 AP+MCU `thermal_zone*` (`33.7–35.9 °C` idle, LK `113.5 °C` HW trip preserved) + `mtk-cpufreq-hw` (`policy0` A55 `500–2000 MHz` 30 OPPs, `policy6` A78 `550–2500 MHz` 24 OPPs, `schedutil`, Energy Model) + 3 cooling devices: `cpufreq-cpu0` (`0..29`, `cpu_little1..8` `70/85/105 °C`), `cpufreq-cpu6` (`0..23`, `cpu_big1..4` `70/85/105 °C`), `mt6855-gpu` (`0..3`, `gpu1`/`gpu2` `65/75/85/105 °C`); live closed-loop clamp + recovery verified on all 3 (`HWR=0`, [details](status-details.md)) | |
@@ -34,30 +37,55 @@ state: 2026-12-14 Debian `deck` session live on clean 1080×2400 panel (`NRestar
 
 | | Area | State | Open |
 |---|---|---|---|
-| ✅ | Display | Native DRM/KMS/DSI/DSC 1080×2400 @ 60 Hz, PWM backlight (`0..1023`), DPMS ([dim](images/panel-backlight-dim-64-2026-12-13.jpg), [max](images/panel-backlight-max-1023-2026-12-13.jpg), [DPMS](images/panel-dpms-resume-2026-12-13.jpg)) | |
+| ✅ | Display (front) | Native DRM/KMS/DSI/DSC 1080×2400 @ 60 Hz, PWM backlight (`0..1023`), DPMS ([dim](images/panel-backlight-dim-64-2026-12-13.jpg), [max](images/panel-backlight-max-1023-2026-12-13.jpg), [DPMS](images/panel-dpms-resume-2026-12-13.jpg)) | |
+| ⚪ | Display (rear tiny LCD) | Stock DTBO fragment@1: `tiny_lcd@0` (`hxytech,spi_tiny_lcd`) on SPI0, 24 MHz, reset GPIO109 / DC GPIO64 / 12 V-enable GPIO37 / ID GPIO102; stock `HardwareConfig.txt` `LCD:` section empty — likely unpopulated SKU option | Presence check (#41) |
 | 🟡 | GPU | IMG BXM-8-256 (`35.3.408.101`); KM `pvrsrvkm_mt6855` (GEM PRIME, `ondemand` DVFS, `APM=1`) + GPUEB IPI (`390–950 MHz`) + META FW `1.15@6133110` + **GPU-composited `keel` (`WLR_RENDERER=gles2`) + zero-copy `zwp_linux_dmabuf_v1` v5 + Vulkan 1.1.170 Wayland WSI LIVE (soak, `s2idle` 7/7, LVTS thermal clamp & cold-boot `NRestarts=0`)**: `glmark2-es2-wayland` @ `1080×2306` **60 FPS vsync**, **276–277 FPS** / `terrain` **49 FPS** / Score **212–213** @ `950 MHz`; `vkcube` **59.6 FIFO / 1,263.5 FPS IMM**; `APM=1` gates `VBUCK5`/`MFG1`/`MFG2` at idle (**−90..121 mW**); reproducible read-only DDK 1.15 + FW extractor ([`tools/mt6855-extract-pvr-ddk.sh`](../../tools/mt6855-extract-pvr-ddk.sh), `13/13` SHA-256 verified, `0` sectors written to `super`, #20); `HWR=0` ([`desktop`](images/gpu-keel-gles2-desktop-2026-12-14.png), [`phong`](images/gpu-glmark2-zerocopy-dmabuf-phong-2026-12-14.png), [`vkcube`](images/gpu-vkcube-wayland-zerocopy-2026-12-14.png)); Mesa `main` (`dbfb907`) Track L1 blocked upstream ([details](GPU-STATUS.md), [power](GPU_MT6855_POWER.md)) | Upstream Mesa Volcanic & OSDDK v3 FW (#17) |
 | ✅ | Touch | ICNL9922C (`event0`, 1080×2400, 10 slots), drives deck/rudder | Corner coords, 2-finger MT |
+| ✅ | Keys (PMIC) | Power + volume keys via `mt6363-keys` (`CONFIG_INPUT_MT6363_KEYS=y`), power = wakeup source; KK11 wires HOMEKEY to `KEY_VOLUMEDOWN` (beryl uses `KEY_VOLUMEUP`) | Custom rugged key on GPIO60 (#40) |
+| ⚪ | Fingerprint | Stock: Goodix G3S optical on SPI1 (`fpreset` GPIO157, `fpint`/`touch-int` GPIO15, `fppower` GPIO12, `vfpldo-supply = mt6369_vfp`, `goodix_tee` TA); no upstream driver, TEE-bound | Audit + mainline verdict (#37) |
 
 ## 📡 Connectivity
 
 | | Area | State | Open |
 |---|---|---|---|
 | ✅ | Wi-Fi | MT6631, 5 GHz auto-reconnect, DHCP, internet | |
-| ✅ | USB | CDC-ECM and CDC-ACM gadget, key-only SSH | |
+| ✅ | USB (device/gadget) | CDC-ECM and CDC-ACM gadget, key-only SSH | |
+| ⚪ | USB (host) | Role switch wired (`dr_mode = "otg"`, MT6375 TCPC, peripheral default, #25); host VBUS (`mt6375,otg-vbus`), UAS/HIDDEV/OTG whitelist and on-device enumeration never measured ([details](USB-OTG.md)) | Host-mode bring-up (#42) |
 | ⚪ | Bluetooth | Stack-audited & repo-prepped (#34, 0 warnings): MT6631 CONNAC 1.x shares `btif@1100c000` + `wmt_drv` STP (`BT_TASK_INDX=0`, `mtk_wcn_wmt_func_on/off` + `mtk_wcn_stp_*` live-exported; `soc2_2_ram_bt_1b_1_hdr.bin` `690,460 B` already loaded to EMI `0x7b170000` on boot); `CONFIG_BT=m` + `CONFIG_BT_HCIUART=m`/`H4` wired; `btmtkuart`/serdev not reusable ([details](BLUETOOTH.md)) | Post-soak `WMTDRV_TYPE_BT` power-on + thin `hci_mtk_stp` bridge over `wmt_drv` STP → `hci0` (#34) |
-| ⚪ | Modem, GPS, NFC | Stock-audited (all 3 present, not fused off): Gen97 5G modem (`md1` / `MOLY.NR15.R3.MP.V207`, DSDS SIM1/2 GPIOs `51/52/88..93`), CONNSYS `MT6631` GNSS (`gps@18c00000`, L1 eLNA `GPIO133`), discrete NCI NFC (`slmnfc@28` on `i2c3 @ 0x28`, GPIOs `0/1/2`, `XO_BBCK4`) ([details](MODEM-GPS-NFC.md)) | Modem/GPS deferred (no mainline CCCI/RIL or WMT-GPS/`mnld`); `i2c3`/`slmnfc` DT prep done (#29), on-device probe gated on soak |
+| ⚪ | FM radio | Stock ROM has FM chip id `mt6631_6635` (`ro.vendor.fm.platform`), but `MTK_FM_50KHZ_SUPPORT = no`, `MTK_FM_SHORT_ANTENNA_SUPPORT = no` and no `radio_md_cfg` consumer in mainline; no FM DT node in our tree | Low priority, deferred |
+| 🔴 | Modem, cellular | Gen97 5G modem present (`MOLY.NR15.R3.MP.V207`, DSDS SIM1/2 GPIOs `51/52/88..93`), no mainline CCCI/DPMAIF/CCMNI or RIL ([details](MODEM-GPS-NFC.md)) | deferred upstream |
+| 🔴 | GPS/GNSS | MT6631 CONNSYS GNSS present (`gps@18c00000`, L1 eLNA `GPIO133`), needs vendor WMT/STP + closed `mnld` stack ([details](MODEM-GPS-NFC.md)) | deferred upstream |
+| 🟡 | NFC | Discrete NCI `slmnfc@28` on `i2c3 @ 0x28` (GPIOs `0/1/2`, `XO_BBCK4`), most mainline-feasible of the radio block; DT prep done (#29), no upstream driver for `slm,slmnfc` ([details](MODEM-GPS-NFC.md)) | Post-soak `i2c3`/`0x28` NCI probe (#29) |
+| ⚪ | IR blaster | Stock DT has `irtx_pwm` node (`mediatek,irtx-pwm`, `mt6369_vio28` supply) but no DTBO fragment drives it, no IR app/driver in stock vendor list, no hardware confirmation | Presence check (#41) |
 
 ## 🔊 Media and sensors
 
 | | Area | State | Open |
 |---|---|---|---|
 | ⚪ | Audio | Stock-audited & repo-wired (0 warnings): AFE `0x11050000` (SPI 392) + mono Awinic `AW883xx` Smart PA (`i2c6 @ 0x35`, I2S3 TX / I2S0 RX, RST `GPIO35`, IRQ `GPIO10`) + `MT6369` PMIC codec/ACCDET (`MTKAIF`) + `HL1280` USB-C analog switch (`i2c3 @ 0x42`, no 3.5 mm jack); `CONFIG_SND_*` (`aw88395`/`aw88399`/`snd-usb-audio`) + DTS wired ([details](AUDIO.md)) | Post-soak `AW883xx` chip-ID probe + `mt6855-afe` driver & playback proof (#27) |
-| ⚪ | Cameras | Stock-audited (4 MIPI-RAW sensors, ISP6s `0x1a000000`/`0x15020000`): `s5khm2sp` 108 MP (`i2c2`, `CMMCLK3`), `s5kgd1sp` 32 MP (`i2c4`, `CMMCLK0`), `imx350` 20 MP NV (`i2c8`, `CMMCLK2`), `imx355` 8 MP UW (`i2c7`, `CMMCLK1`, only in-tree sensor driver); per-module I2C EEPROMs (no `cam_cal` partition); `sgm3140` flash (`GPIO20`/`21`) + NV IR LED (`GPIO4`) DT & `CONFIG_LEDS_SGM3140`/`CONFIG_LEDS_GPIO` repo-wired (#33) ([details](CAMERA.md)) | Capture blocked upstream (no mainline MT6855 `seninf`/ISP6s or `s5khm2sp`/`s5kgd1sp`/`imx350`); post-soak `/sys/class/leds` default-off & flash/torch/IR toggle probe (#33) |
+| ⚪ | Camera rear main | `s5khm2sp` 108 MP (`i2c2 @ 0x1a`, `CMMCLK3`, AF VCM on bus, EEPROM `0x50`); no in-tree sensor driver, capture blocked upstream on ISP6s/SENINF ([details](CAMERA.md)) | #30 closed; capture blocked upstream |
+| ⚪ | Camera front | `s5kgd1sp` 32 MP (`i2c4 @ 0x12`, `CMMCLK0`, fixed focus, EEPROM `0x51`); no in-tree driver, capture blocked upstream on ISP6s/SENINF ([details](CAMERA.md)) | #30 closed; capture blocked upstream |
+| ⚪ | Camera night vision | `imx350` 20 MP B/W (`i2c8 @ 0x10`, `CMMCLK2`, AF VCM, EEPROM `0x50`) + IR illuminator LED (`GPIO4`, #33); no in-tree driver, capture blocked upstream ([details](CAMERA.md)) | #30 closed; capture blocked upstream |
+| ⚪ | Camera ultrawide | `imx355` 8 MP (`i2c7 @ 0x1a`, `CMMCLK1`, AF VCM, EEPROM `0x50`); **only sensor with in-tree driver** (`CONFIG_VIDEO_IMX355`), still needs MT6855 SENINF/CSI receiver before frames ([details](CAMERA.md)) | #30 closed; capture blocked upstream |
+| ⚪ | Flash, torch, IR LED | `sgm3140` flash/torch (GPIO20 EN, GPIO21 STROBE, `/sys/class/leds/white:flash`) + NV IR LED (GPIO4, `/sys/class/leds/ir:torch`); DT & `CONFIG_LEDS_SGM3140`/`CONFIG_LEDS_GPIO` repo-wired (#33) ([details](CAMERA.md)) | Post-soak default-off + toggle probe (#33) |
 | ⚪ | Sensors | Stock-audited & AP-remux repo-wired (#32, 0 warnings): AP `i2c1` (`GPIO139/140` remuxed from `SCP_I2C0`) + `mmc5633@30` (`memsic,mmc5603`, `CONFIG_MMC5633=m`) + `stk3a5x@46` (`GPIO17` EINT, driver TBD); AP `spi2` (`GPIO69..72` remuxed from `SCP_SPI2`) + disabled `sh5001@0` placeholder (WHO_AM_I `0x1F=0xA1`, no in-tree driver); no baro/hall/SAR; cal in `nvcfg` `/sensor/*.json` ([details](SENSORS.md)) | Post-soak `i2c1` (`0x30`/`0x46` ID) & `spi2` (`sh5001` `0xA1`) probe (#32); `sh5001` IIO SPI driver follow-up after probe |
-| ⚪ | Battery, charger | Stock-audited & repo-wired (#24, 0 warnings): MT6375 PMU/charger/ADC (`i2c5 @ 0x34`, BM `0x1a`, TCPC `0x4e`, IRQ `GPIO7`) + Southchip `SC853x` 2:1 direct-charge pump (`i2c3 @ 0x61`, IRQ `GPIO6`); KK11 `4.45 V` / `9998 mAh` OCV profile (`3367–4432 mV`), `mt6375-battery` (`CONFIG_BATTERY_MT6375=y`, `CONFIG_I2C_MT65XX=y`) + DTS wired ([details](BATTERY.md)) | Post-soak `i2c5` + `mt6375-battery` probe, `/sys/class/power_supply/{battery,mt6375-usb}` reads & `charge_enable` toggle (#24) |
+| ⚪ | Battery, charger | Stock-audited & repo-wired (#24, 0 warnings): MT6375 PMU/charger/ADC (`i2c5 @ 0x34`, BM `0x1a`, TCPC `0x4e`, IRQ `GPIO7`) + Southchip `SC853x` 2:1 direct-charge pump (`i2c3 @ 0x61`, IRQ `GPIO6`); KK11 `4.45 V` / `9998 mAh` OCV profile (`3367–4432 mV`), `mt6375-battery` (`CONFIG_BATTERY_MT6375=y`, `CONFIG_I2C_MT65XX=y`) + DTS wired ([details](BATTERY.md)) | Post-soak `i2c5` + `mt6375-battery` probe, `/sys/class/power_supply/{battery,mt6375-usb}` reads & `charge_enable` toggle (#24); charge-state/PD advertisement + SC853x pump control (#43) |
+| ⚪ | Vibrator | Stock: `regulator-vibrator` fed by MT6369 `VIBR` rail (`min 2.8 V / max 3.5 V`); mainline driver exists (`regulator-haptic`, FF-memless) but MT6369 regulator + haptic node + `CONFIG_INPUT_REGULATOR_HAPTIC` all missing | #36 |
+| ⚪ | Notification LED | Stock: AW2013 3-channel indicator (`i2c3 @ 0x45`, `function = "indicator"`, `led-max-microamp = 5000`) + discrete red GPIO LED (`pio 115`); `CONFIG_LEDS_AW2013` unset, no DT nodes | #38 |
+
+## 🚫 Not present / not fitted on this SKU
+
+Verified against the stock `vendor_boot_a` FDT, `dtbo_a` overlay and stock ROM manifest of this unit:
+
+- No barometer, no hall sensor, no SAR/proximity sensor node in the stock DT (the `stk3a5x` on `i2c1` covers ALS/proximity roles only).
+- No IR blaster consumer in the stock DTBO (only the unused `irtx_pwm` node, see #41).
+- No second front display in `HardwareConfig.txt` (`LCD:`/`TP:` empty); the rear `tiny_lcd` node is a SKU option, presence check in #41.
+- No 3.5 mm jack (USB-C analog switch `hl1280@42` only).
+- No eSIM node in the stock DT.
+- No SPI NOR / eMMC boot partition for the SD slot; SD is the only removable storage.
 
 ## 🔗 Evidence
 
-[Full measurements](status-details.md) · [Debian rootfs](ROOTFS.md) · [Display bring-up](DISPLAY.md) · [GPU bring-up](GPU-STATUS.md) · [Agent runtime](AGENT-RUNTIME.md) · [Audio](AUDIO.md) · [Cameras](CAMERA.md) · [Sensors](SENSORS.md) · [Battery](BATTERY.md) · [Bluetooth](BLUETOOTH.md) · [Modem / GPS / NFC](MODEM-GPS-NFC.md) · [Open issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
+[Full measurements](status-details.md) · [Debian rootfs](ROOTFS.md) · [Display bring-up](DISPLAY.md) · [GPU bring-up](GPU-STATUS.md) · [Agent runtime](AGENT-RUNTIME.md) · [Audio](AUDIO.md) · [Cameras](CAMERA.md) · [Sensors](SENSORS.md) · [Battery](BATTERY.md) · [Bluetooth](BLUETOOTH.md) · [Modem / GPS / NFC](MODEM-GPS-NFC.md) · [Fingerprint](FINGERPRINT.md) · [PMIC](PMIC.md) · [USB OTG](USB-OTG.md) · [Open issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
 
 Firmware and calibration come from the device's own partitions and stay out of this repository. Not an installer: flashing can brick the phone or erase data.
