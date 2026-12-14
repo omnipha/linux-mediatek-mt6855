@@ -8,6 +8,21 @@ Rule: only measured results land here, with model, kernel version, commit and da
 
 ## Measured
 
+- **2026-12-14 `19:20Z`–`19:26Z`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gb76e7b369464` (`01c920141` + `b76e7b369`) — `#27` audio driver bring-up verified live + `#43` charger/SC853x/LED closed + `#25`/`#42` re-verified:**
+  - **Build & single `boot_a` flash (`kingkong-11-kernel-update`):**
+    - Fresh clean build from `b76e7b369` (`LLVM=1`, `0` kernel/DT warnings; single vermagic `7.3.8-gb76e7b369464 SMP preempt mod_unload aarch64` across `Image`, `boot.img`, and `86/86` in-tree + Wi-Fi + GPU `.ko` modules).
+    - Pre-flash on-device `boot_a` rollback dump saved to `/root/rollback/boot_a-pre-b76e7b369-20261214-201523.img` (SHA-256 `285b822e1209f4d86460fac7f2e5766768c15e25c350ce39b35f537a9f5eb244`, verified equal to `/dev/sdc30`).
+    - Flashed `boot_a` (`/dev/sdc30`) once with `boot.img` SHA-256 `680eb8d1054a428ab16871277f90107edc5f881dcc084c6e3fe714994f8e87b6` (readback-verified; `modules.tar.gz` SHA-256 `ae855c8c3f46da599fd137f295f78eb9561c74014bd6eaa61afb9dd8e0b3321d`; `pvrsrvkm_mt6855.ko` SHA-256 `81da80694dfde25686cd51fd673e59586ca92c2c75c309f33ba97905c3b4eddc`; timestamped `/dev/ttyACM0` serial capture active across reboot).
+  - **Boot-survival gates (ALL PASSED at `151.41–247.40 s` continuous uptime):**
+    - `0` `[STP] <ASSERT>`, `0` SError, `0` `Kernel panic`, `0` `dump_peri_bus_log`; CONNSYS RF calibration passed (`gWiFiCalResult=0x00000000eed650a1`, `Backup success`); `93fd2c380` PMIC/CONNSYS deferral intact (`mt6685_consys`, `mt6363-consys`, `mt6369-consys` skipped cleanly).
+    - `mt6855-scpsys-ufs: registered always-on CONN (id=1), UFS0 (id=2), AUDIO (id=3) and DISP (id=12) domains`.
+    - `ufshcd-mtk 112b0000.ufshci` `rc=0` (`81892 µs`), `/dev/sdc66` `ext4 rw`, `systemd running` (`0` failed units after `kingkong11-time-sync` post-DHCP restart), key-only SSH live over both `wlan0` and USB gadget `usb0` (`172.16.42.1`).
+    - `deck.service` `active (running)` (`NRestarts=0`), `/proc/pvr/status` `Firmware Status: OK` / `HWR Event Count: 0`, `watchdog0` `active` (`timeout=60`, `identity=mtk-wdt`), `lcd-backlight` (`805/1023`, `bl_power=0`), `Chipone ICNL9922C Touchscreen` (`event1`).
+  - **`#27` Audio (`fsa4480` + `aw88395` + `AUDIO` PD — PARTIAL, kept OPEN):**
+    - `HL1280` (`i2c-3 @ 0x42`, `DEV_ID=0x49`) **bound live** to `fsa4480` (`probe of 3-0042 with driver fsa4480 returned 0 after 15578 usecs`), full pre-bind register dump `0x00..0x1f`: `49 00 00 00 98 18 05 00 / 01 01 01 01 01 00 00 00 / 00 01 08 00 ff 16 00 01 / 00 00 ff ff 20 ff 00 07`.
+    - `AW88395` (`i2c-6 @ 0x35`): matched `snd_soc_aw88395` natively, claimed `GPIO35`, pulsed reset, read `chip id = 2049` (unfitted `6-0034` cleanly failed `-ENXIO`). Staged device's own `/firmware/aw883xx_acf.bin` read-only from `vendor_a` (`super` sectors written `0 -> 0`) to `/lib/firmware/aw88395_acf.bin` (`35,398 B`, SHA-256 `7071dd3b22fcedbaa27be7815c3c068ead9a041963c6a81d120d1610c98032dc`); reload parsed ACF cleanly (`loaded aw88395_acf.bin - size: 35398`) and failed in `aw_dev_check_sram()` (`check dsp fw addr failed, read[0xb109] != write[0xaaaa]`, project `"0630AW88394"`).
+    - `/proc/asound/cards` = `--- no soundcards ---` (`/dev/snd/timer` only; `asoc/components` = `snd-soc-dummy`); zero regression to display/GPU/WLAN/USB.
+
 - **2026-12-14 `18:34Z`–`18:44Z`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g287cb1379eb1` (`630f127d4` + `287cb1379`, `boot_id cc12dfab-3210-4cfc-b175-ee789c9b6fb4`) — `#25` `port0 -> usb0` swnode linkage + `tcpci_mt6375` IRQ fix verified live:**
   - **Build & single `boot_a` flash (`kingkong-11-kernel-update`):**
     - Fresh clean build from `287cb1379` (`LLVM=1`, `0` kernel/DT warnings; single vermagic `7.3.8-g287cb1379eb1 SMP preempt mod_unload aarch64` across `Image`, `boot.img`, 87 in-tree + Wi-Fi + GPU `.ko` modules).

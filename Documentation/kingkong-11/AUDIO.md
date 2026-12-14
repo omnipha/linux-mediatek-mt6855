@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Audio Pipeline (`#27`)
 
-> **Status:** Stock-DTB/`lk_a.bin` audit, board/SoC DTS wiring, `CONFIG_SND_*` + `CONFIG_TYPEC_MUX_FSA4480` modules, stock-DT `aw88395`/`hl1280` OF binding glue, `MT6855_POWER_DOMAIN_AUDIO` (domain `3`) flat-SCPSYS bridge, and live I2C3/I2C6 silicon probes complete: `HL1280` (`i2c-3 @ 0x42`, `DEV_ID=0x49`, full FSA4480 reg map `0x00..0x1f`) and mono **`AW88395`** (`i2c-6 @ 0x35`, `CHIP_ID=0x2049` after `GPIO35` release; `vendor_a /firmware/aw883xx_acf.bin` `35,398 B` verified as mainline ACF `0x0a15f908`). `/proc/asound/cards` remains empty pending upstream/in-tree `mt6855-afe` + APLL/topckgen audio clocks + `mt6369` codec/machine driver (`#27`).
+> **Status:** Live on silicon on `7.3.8-gb76e7b369464` (`01c920141`, 2026-12-14): `MT6855_POWER_DOMAIN_AUDIO` (`id=3`) registered, `HL1280` USB-C analog audio switch (`i2c-3 @ 0x42`) **bound live** to `fsa4480` (`rc=0`, `15.58 ms`), and mono `AW88395` (`i2c-6 @ 0x35`) matched natively (`chip id = 2049`, `aw88395_acf.bin` `35,398 B` loaded/parsed, stopped at `check dsp fw addr failed, read[0xb109] != write[0xaaaa]` matching ACF project `"0630AW88394"`). `/proc/asound/cards` remains empty pending upstream/in-tree `mt6855-afe` + APLL/topckgen audio clocks + `mt6369` codec/machine driver (`#27`).
 
 ## Stock Hardware Verification (`vendor_boot_a` DTB + `dtbo_a` + `lk_a.bin`)
 
@@ -110,3 +110,17 @@ Measured on Cubot KingKong 11 (`KINGKONG_11`), kernel `7.3.8-gf63f3fcd3fd8` (`f6
     - Restored `GPIO35` to output LOW (`0100001110`) and closed line fd.
   - Read-only `vendor_a` inspection (`losetup -r` + `debugfs`, `0` sectors written to `super`) confirmed `/firmware/aw883xx_acf.bin` (`35,398 B`, SHA-256 `7071dd3b22fcedbaa27be7815c3c068ead9a041963c6a81d120d1610c98032dc`) carries `ACF_FILE_ID = 0x0a15f908`, project `"0630AW88394"`, `custom = "awinic"`, `ddt_size = 128`, `ddt_num = 2`, `hdr_offset = 80` — compatible with mainline `aw88395-lib`. Never committed to Git; stage on-device from `vendor_a` to `/lib/firmware/aw88395_acf.bin`.
 - **`lk_a.bin` audit:** confirmed `audio_pwr_con`, `disable-unused-pd-audio`, `mt6855-afe`, `audio_sram@11052000`, `mt6855-mt6369-sound`, `mt6369-sound`, and `mt6369-accdet` strings; no board-specific speaker quirk beyond `dtbo_a` fragments 24/25.
+
+## Live Driver Bring-Up Verification (`2026-12-14`, `7.3.8-gb76e7b369464`)
+
+Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gb76e7b369464` (commit `01c920141`, `boot.img` SHA-256 `680eb8d1054a428ab16871277f90107edc5f881dcc084c6e3fe714994f8e87b6`, continuous uptime `>= 247 s`, `systemd running`, `0` failed units):
+
+- **`MT6855_POWER_DOMAIN_AUDIO`:** `mt6855-scpsys-ufs: registered always-on CONN (id=1), UFS0 (id=2), AUDIO (id=3) and DISP (id=12) domains`.
+- **`HL1280` (`i2c-3 @ 0x42`) bound live to `fsa4480`:** `probe of 3-0042 with driver fsa4480 returned 0 after 15578 usecs` (`/sys/bus/i2c/devices/3-0042/driver -> fsa4480`), zero disruption to USB gadget (`usb0` up).
+- **`AW88395` (`i2c-6 @ 0x35`, `GPIO35` reset) native probe + ACF load:**
+  - Unfitted `6-0034` cleanly failed with `-ENXIO` (`-6`) and stayed unbound.
+  - `6-0035` matched `snd_soc_aw88395`, claimed `GPIO35`, pulsed hardware reset, and read **`aw88395 6-0035: chip id = 2049`**.
+  - After staging the device's own `/firmware/aw883xx_acf.bin` read-only from `vendor_a` (`0` sectors written to `super`) to `/lib/firmware/aw88395_acf.bin` (`35,398 B`, SHA-256 `7071dd3b22fcedbaa27be7815c3c068ead9a041963c6a81d120d1610c98032dc`) and reloading `snd_soc_aw88395`:
+    - `aw88395 6-0035: loaded aw88395_acf.bin - size: 35398` (ACF check, profile parse, register init, and `DSPMADD` `0x40` odd/even bit tests all passed).
+    - Failed at `aw_dev_check_sram()`: `aw88395 6-0035: check dsp fw addr failed, read[0xb109] != write[0xaaaa]` (`fw update failed ret = -1`), indicating an `AW88394`/`AW88395` DSP SRAM/ROM address or `memclk` quirk (ACF project string is `"0630AW88394"`).
+- **ALSA & non-regression:** `/proc/asound/cards` = `--- no soundcards ---` (`/dev/snd/timer` only; `asoc/components` = `snd-soc-dummy`). Zero regression: `deck.service` active (`NRestarts=0`), `/proc/pvr/status` `Firmware Status: OK` / `HWR Event Count: 0`, `wlan0` + `usb0` up. `#27` remains **OPEN**.
