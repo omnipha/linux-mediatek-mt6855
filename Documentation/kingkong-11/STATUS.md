@@ -44,7 +44,7 @@ state: 2026-12-14 Debian `deck` session live on clean 1080×2400 panel (`NRestar
 |---|---|---|---|
 | ✅ | Wi-Fi | MT6631, 5 GHz auto-reconnect, DHCP, internet | |
 | ✅ | USB | CDC-ECM and CDC-ACM gadget, key-only SSH | |
-| ⚪ | Bluetooth | Deferred | |
+| ⚪ | Bluetooth | Stack-audited & repo-prepped (#34, 0 warnings): MT6631 CONNAC 1.x shares `btif@1100c000` + `wmt_drv` STP (`BT_TASK_INDX=0`, `mtk_wcn_wmt_func_on/off` + `mtk_wcn_stp_*` live-exported; `soc2_2_ram_bt_1b_1_hdr.bin` `690,460 B` already loaded to EMI `0x7b170000` on boot); `CONFIG_BT=m` + `CONFIG_BT_HCIUART=m`/`H4` wired; `btmtkuart`/serdev not reusable ([details](BLUETOOTH.md)) | Post-soak `WMTDRV_TYPE_BT` power-on + thin `hci_mtk_stp` bridge over `wmt_drv` STP → `hci0` (#34) |
 | ⚪ | Modem, GPS, NFC | Stock-audited (all 3 present, not fused off): Gen97 5G modem (`md1` / `MOLY.NR15.R3.MP.V207`, DSDS SIM1/2 GPIOs `51/52/88..93`), CONNSYS `MT6631` GNSS (`gps@18c00000`, L1 eLNA `GPIO133`), discrete NCI NFC (`slmnfc@28` on `i2c3 @ 0x28`, GPIOs `0/1/2`, `XO_BBCK4`) ([details](MODEM-GPS-NFC.md)) | Modem/GPS deferred (no mainline CCCI/RIL or WMT-GPS/`mnld`); `i2c3`/`slmnfc` DT prep done (#29), on-device probe gated on soak |
 
 ## 🔊 Media and sensors
@@ -58,6 +58,6 @@ state: 2026-12-14 Debian `deck` session live on clean 1080×2400 panel (`NRestar
 
 ## 🔗 Evidence
 
-[Full measurements](status-details.md) · [Debian rootfs](ROOTFS.md) · [Display bring-up](DISPLAY.md) · [GPU bring-up](GPU-STATUS.md) · [Agent runtime](AGENT-RUNTIME.md) · [Audio](AUDIO.md) · [Cameras](CAMERA.md) · [Sensors](SENSORS.md) · [Modem / GPS / NFC](MODEM-GPS-NFC.md) · [Open issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
+[Full measurements](status-details.md) · [Debian rootfs](ROOTFS.md) · [Display bring-up](DISPLAY.md) · [GPU bring-up](GPU-STATUS.md) · [Agent runtime](AGENT-RUNTIME.md) · [Audio](AUDIO.md) · [Cameras](CAMERA.md) · [Sensors](SENSORS.md) · [Bluetooth](BLUETOOTH.md) · [Modem / GPS / NFC](MODEM-GPS-NFC.md) · [Open issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
 
 Firmware and calibration come from the device's own partitions and stay out of this repository. Not an installer: flashing can brick the phone or erase data.
