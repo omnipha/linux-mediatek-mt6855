@@ -69,6 +69,29 @@
 	};
 
 	/*
+	 * Rugged side custom key verified from stock dtbo_a fragments 27/28
+	 * (yft_customkey_f1) and yft_customkey_f1.ko disassembly:
+	 *   - GPIO60 (0x3c), active-low (pressed when raw GPIO == 0)
+	 *   - Keycode: KEY_F1 (0x3b = 59)
+	 *   - Debounce: 10 ms (fragment 28 debounce = <0x3c 0x0a>, index 1)
+	 * Note: fragment 32 (GPIO13, 512000 us) is mrdump_ext_rst, and
+	 * fragment 38 (0x400 = 32 ms @ 32 kHz) is AP keypad (mtk-kpd).
+	 */
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&customkey_f1_pins>;
+
+		button-custom-f1 {
+			label = "customkey_f1";
+			linux,code = <KEY_F1>;
+			gpios = <&pio 60 GPIO_ACTIVE_LOW>;
+			debounce-interval = <10>;
+			wakeup-source;
+		};
+	};
+
+	/*
 	 * Rear camera flash/torch charge-pump driver (SGM3140) verified from
 	 * stock dtbo_a fragments 15/16 and sgm3140.ko: GPIO20 EN, GPIO21
 	 * FLASH/STROBE (both active-high, driven low on probe).
@@ -236,6 +259,15 @@
 				 <PINMUX_GPIO179__FUNC_AUD_DAT_MISO0>,
 				 <PINMUX_GPIO180__FUNC_AUD_DAT_MISO1>,
 				 <PINMUX_GPIO181__FUNC_AUD_DAT_MISO2>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
+
+	customkey_f1_pins: customkey-f1-pins {
+		pins-customkey-f1 {
+			pinmux = <PINMUX_GPIO60__FUNC_GPIO60>;
+			input-enable;
 			input-schmitt-enable;
 			bias-disable;
 		};

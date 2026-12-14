@@ -19,6 +19,18 @@ Verified directly from the archived stock Cubot KingKong 11 (`KINGKONG_11`) `ven
 - **MT6363 keys (`mt6363keys`):** Stock KingKong 11 `vendor_boot_a` DTB and `dtbo_a` fragment 38 wire `power` to `KEY_POWER` (`0x74`) and `home` to `KEY_VOLUMEDOWN` (`0x72`), with `KEY_VOLUMEUP` (`0x73`) on the AP keypad (`mtk-kpd`). On `beryl`, `home` is `KEY_VOLUMEUP` and `KEY_VOLUMEDOWN` is on `mtk-kpd`. `mt6363-keys` reads `linux,keycodes` per board from DT.
 - **Touch supply:** KingKong 11 uses a Chipone ICNL9922C SPI3 touchscreen powered via GPIOs `106`/`107` rather than MT6369 `VTP`.
 
+### Complete Hardware Key Mapping & Stock Debounce Resolution (`#26` / `#40`)
+
+Verified from stock `vendor_boot_a` FDT, `dtbo_a` fragments 27/28/32/38, and `yft_customkey_f1.ko` disassembly:
+
+| Physical button | Hardware path | Stock DT / driver | Linux keycode | Debounce | Mainline status |
+|---|---|---|---|---|---|
+| Power | MT6363 PMIC `PWRKEY` (SPMI USID 4) | `mt6363keys/power` | `KEY_POWER` (`116` / `0x74`, wakeup) | PMIC HW | Wired (`mt6363-keys`, `CONFIG_INPUT_MT6363_KEYS=y`) |
+| Volume Down | MT6363 PMIC `HOMEKEY` (SPMI USID 4) | `mt6363keys/home` (KK11 maps `HOMEKEY` to `KEY_VOLUMEDOWN`; `beryl` uses `KEY_VOLUMEUP`) | `KEY_VOLUMEDOWN` (`114` / `0x72`) | PMIC HW | Wired (`mt6363-keys`) |
+| Volume Up | AP keypad `kp@1c00e000` (`mtk-kpd`) | `dtbo_a` fragment 38 `hw-init-map[0] = 0x73` | `KEY_VOLUMEUP` (`115` / `0x73`) | `0x400` = `1024` ticks @ `32 kHz` = **`32 ms`** (KPD HW register, not `1024 ms`) | AP `mtk-kpd` node/driver not wired yet |
+| Rugged custom key | AP `GPIO60` (`0x3c`, active-low) | `dtbo_a` fragments 27/28 (`yft_customkey_f1`) + `yft_customkey_f1.ko` (`cmp raw, #0; cset eq` → active-low; emits `0x3b`) | `KEY_F1` (`59` / `0x3b`, wakeup) | `debounce = <0x3c 0x0a>` → index 1 = **`10 ms`** (`10000 µs` HW / 10 ms SW fallback) | Repo-wired (`gpio-keys`, `CONFIG_KEYBOARD_GPIO=y`, `debounce-interval = <10>`) |
+| AEE MRDUMP ext reset | AP `GPIO13` (`0x0d`) | `dtbo_a` fragment 32 (`target = mrdump_ext_rst`) | N/A (MediaTek AEE crash-dump trigger, **not** custom key) | `0x7d000` = `512000 µs` (`512 ms`) | Not needed on mainline |
+
 ## Live vs Placeholder Rails (MT6363)
 
 All 35 MT6363 BUCK/LDO regulators are registered by mainline `drivers/regulator/mt6363-regulator.c`:
