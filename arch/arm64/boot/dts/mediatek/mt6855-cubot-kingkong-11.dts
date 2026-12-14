@@ -276,8 +276,6 @@
 		pins-flash-led {
 			pinmux = <PINMUX_GPIO20__FUNC_GPIO20>,
 				 <PINMUX_GPIO21__FUNC_GPIO21>;
-			input-schmitt-enable;
-			bias-pull-down;
 			output-low;
 		};
 	};
@@ -285,8 +283,6 @@
 	ir_led_pins: ir-led-pins {
 		pins-ir-led {
 			pinmux = <PINMUX_GPIO4__FUNC_GPIO4>;
-			input-schmitt-enable;
-			bias-pull-down;
 			output-low;
 		};
 	};
@@ -294,8 +290,6 @@
 	red_led_pins: red-led-pins {
 		pins-red-led {
 			pinmux = <PINMUX_GPIO115__FUNC_GPIO115>;
-			input-schmitt-enable;
-			bias-pull-down;
 			output-low;
 		};
 	};
@@ -304,8 +298,8 @@
 		pins-i2c1 {
 			pinmux = <PINMUX_GPIO139__FUNC_SCL1>,
 				 <PINMUX_GPIO140__FUNC_SDA1>;
-			input-schmitt-enable;
-			bias-pull-up;
+			input-enable;
+			bias-pull-up = <MTK_PULL_SET_RSEL_111>;
 		};
 	};
 
@@ -735,7 +729,7 @@
 		compatible = "senodia,sh5001";
 		reg = <0>;
 		spi-max-frequency = <10000000>;
-		status = "disabled";
+		status = "okay";
 	};
 };
 
