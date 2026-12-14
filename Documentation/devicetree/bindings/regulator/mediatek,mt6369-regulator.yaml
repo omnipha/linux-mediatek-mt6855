@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: (GPL-2.0 OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/regulator/mediatek,mt6369-regulator.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6369 SPMI Sub-PMIC Regulators
+
+maintainers:
+  - Omnipha <dev@omnipha.org>
+
+description:
+  The MT6369 SPMI sub-PMIC (USID 0x05) provides 2 BUCK regulators (VBUCK1, VPA)
+  and 15 LDO regulators (plus VMCH EINT polarity variants) for MediaTek SoCs
+  such as MT6855.
+
+properties:
+  compatible:
+    const: mediatek,mt6369-regulator
+
+  reg:
+    maxItems: 1
+
+patternProperties:
+  "^(vbuck1|vpa)$":
+    description: Buck regulators
+    type: object
+    $ref: regulator.yaml#
+    unevaluatedProperties: false
+    properties:
+      regulator-allowed-modes:
+        description: |
+          Allowed Buck regulator operating modes:
+            0 - Normal mode (auto power-saving)
+            1 - Forced Continuous Conduction Mode (FCCM)
+            2 - Low Power mode (LP)
+            3 - Ultra Low Power mode (ULP)
+        maxItems: 3
+        items:
+          enum: [ 0, 1, 2, 3 ]
+
+  "^(vsram-core|vdigrf|vaux18|vusb|vibr|vio28|vfp|vtp|vmch|vmc|vcn33-[12]|vaud28|vant18|vefuse|vmch-eint-(high|low))$":
+    $ref: "#/$defs/ldo-common"
+
+$defs:
+  ldo-common:
+    type: object
+    $ref: regulator.yaml#
+    unevaluatedProperties: false
+    properties:
+      regulator-allowed-modes:
+        description: |
+          Allowed LDO regulator operating modes:
+            0 - Normal mode
+            2 - Low Power mode (LP)
+        maxItems: 2
+        items:
+          enum: [ 0, 2 ]
+
+required:
+  - compatible
+
+additionalProperties: false
