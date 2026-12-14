@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · PMIC Base (`#26`, `#45`)
 
-> **Status:** `#26` PMIC base (`MT6363`, `MT6369`, `MT6685` MFDs + 33 `mt6363-regulator` rails + `mt6363-auxadc` + `mt6363-keys` + `mt6685-rtc`) verified live and **CLOSED** (`7.3.8-g93fd2c380f7a-dirty`). `#45` conservative `mt6369-regulator` 3-rail subset (`mt6369_vibr`, `mt6369_vmch`, `mt6369_vmc`) verified live on `7.3.8-gf63f3fcd3fd8` (`f63f3fcd3`, 2026-12-14); `#45` remains **OPEN** for full CONNSYS PMIC handoff and remaining rails.
+> **Status:** `#26` PMIC base (`MT6363`, `MT6369`, `MT6685` MFDs + 33 `mt6363-regulator` rails + `mt6363-auxadc` + `mt6363-keys` + `mt6685-rtc`) verified live and **CLOSED** (`7.3.8-g93fd2c380f7a-dirty`). `#45` Stage A `mt6369-regulator` 8-rail safe subset (`mt6369_vbuck1`, `mt6369_vaux18`, `mt6369_vusb`, `mt6369_vibr`, `mt6369_vio28`, `mt6369_vmch`, `mt6369_vmc`, `mt6369_vaud28`) verified live on `7.3.8-gff47de154272` (`ff47de154`, 2026-12-14); `#45` remains **OPEN** because Stage B/C CONNSYS handoff is blocked on out-of-tree `wmt_drv` lacking a `mt6369-consys` driver.
 
 ## Stock Hardware Verification (`vendor_boot_a` DTB + `dtbo_a` + `lk_a.bin`)
 
@@ -98,14 +98,18 @@ All 18 rails in KingKong 11 stock `vendor_boot_a` `second_pmic@5/regulators` wer
 
 Re-audited all 18 stock MT6369 rails against live SPMI regmap `0-05`, live FDT constraints, and out-of-tree `wmt_drv` (`drivers/wmt_drv/common_main/platform/mt6835.c`):
 
-- **Stage A (expanded SAFE non-dual-owned subset — 8 rails total, pending boot verification):**
-  - Existing 3 OFF-at-boot rails: `VIBR`, `VMCH`, `VMC`.
-  - Newly added 5 stock-`regulator-always-on` rails (every enable bit verified active in HW, every VSEL verified strictly inside stock `[min, max]`, zero CONNSYS/RF/GPU/modem/TEE dual ownership, zero HW writes on probe or `regulator_late_cleanup()`):
-    - `VBUCK1` (`0x0240=0x02`, `0x024d=0xaa` → `1062.5 mV`, stock `[300..1193.75 mV]`, `always-on`)
-    - `VAUX18` (`0x1cc0=0x01`, `0x1d89=0x00` → `1800 mV`, stock `[1800..3300 mV]`, `always-on`)
-    - `VUSB` (`0x1c23=0x01`, `0x1d95=0x0b` → `3000 mV`, stock `[1200..3500 mV]`, `always-on`)
-    - `VIO28` (`0x1bcf=0x01`, `0x1d9d=0x09` → `2800 mV`, stock `[1200..3500 mV]`, `always-on`)
-    - `VAUD28` (`0x1c31=0x01`, `0x1db9=0x0a` → `2800 mV`, stock `[1800..3300 mV]`, `always-on`, audio PMIC supply)
+- **Stage A (expanded SAFE non-dual-owned subset — 8 rails total, VERIFIED LIVE on `7.3.8-gff47de154272`, `boot.img` SHA-256 `713cde1618fa6acacb74e99383f05319df7da3a0e85eede8b9bc677671386396`, uptime `>= 224.6 s`):**
+  - `mt6369-regulator` probed cleanly (`rc=0`, `29651 µs`, `registered 8 safe MT6369 rails`).
+  - Live `/sys/kernel/debug/regulator/regulator_summary` & `/sys/class/regulator/`:
+    - `mt6369_vbuck1`: `enabled`, `1062500 µV` (`use=1`, stock `[300..1193.75 mV]`, `always-on`)
+    - `mt6369_vaux18`: `enabled`, `1800000 µV` (`use=1`, stock `[1800..3300 mV]`, `always-on`)
+    - `mt6369_vusb`: `enabled`, `3000000 µV` (`use=1`, stock `[1200..3500 mV]`, `always-on`)
+    - `mt6369_vibr`: `disabled`, `1800000 µV` (`use=0`, exclusive `/soc/regulator_vibrator`)
+    - `mt6369_vio28`: `enabled`, `2800000 µV` (`use=1`, stock `[1200..3500 mV]`, `always-on`)
+    - `mt6369_vmch`: `disabled`, `3000000 µV` (`use=0`, exclusive `mmc1 vmmc`)
+    - `mt6369_vmc`: `disabled`, `1800000 µV` (`use=0`, exclusive `mmc1 vqmmc`)
+    - `mt6369_vaud28`: `enabled`, `2800000 µV` (`use=1`, stock `[1800..3300 mV]`, `always-on`, audio PMIC supply)
+  - `93fd2c380` CONNSYS/RF deferral intact (`mt6685_consys`, `mt6363-consys`, `mt6369-consys` skipped cleanly); CONNSYS RF calibration passed (`Calibration start` → `Calibration end`, `gWiFiCalResult=0x0000000063067eac`, `Backup success`) with zero `[STP] <ASSERT>`, zero SError, zero `panic=10` resets past `regulator_late_cleanup()`, UFS `rw`, `systemd running` (`0` failed units).
 - **Stage B/C blocker (`93fd2c380` deferral kept intact):**
   - Out-of-tree `wmt_drv` has **no `mediatek,mt6369-consys` driver** (only `mt6363`, `mt6368`, and `mt6377`). Enabling `mt6363-consys` / `VRFIO18` bypasses `wmt_drv`'s raw-SPMI fallback that brings up `MT6685 CONCK`, `MT6369 VCN33_1/2`, and `RC6..9`, deterministically reproducing the `0ce64c879` RF-cal `[STP] <ASSERT>` → `dump_peri_bus_log` SError → `panic=10` reset.
   - Therefore `mt6363-consys`, `mt6369-consys`, `mt6685_consys`, `VRFIO18`, `VCN13`, `VCN33_1`, `VCN33_2`, `VDIGRF`, `VANT18`, and `VPA` remain **intentionally unbound**, along with `VSRAM_CORE` (GPU/GPUEB dual-owned), `VFP` (TEE), `VEFUSE` (OTP), `VTP` (unused on KK11), and `VMCH_EINT_{HIGH,LOW}` (aliases).
