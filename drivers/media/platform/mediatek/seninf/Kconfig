@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config VIDEO_MEDIATEK_MT6855_SENINF
+	tristate "MediaTek MT6855 SENINF Stage A media-graph host"
+	depends on V4L_PLATFORM_DRIVERS
+	depends on VIDEO_DEV && MEDIA_CONTROLLER && VIDEO_V4L2_SUBDEV_API
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	select V4L2_FWNODE
+	select V4L2_ASYNC
+	help
+	  Minimal Stage A V4L2 Media Controller host for MediaTek MT6855
+	  camera sensors. Registers /dev/media* and V4L2 async subdev nodes
+	  (/dev/v4l-subdev*) for attached MIPI CSI-2 sensors without touching
+	  unpowered SENINF/CAMSYS MMIO until Stage B raw capture lands.
