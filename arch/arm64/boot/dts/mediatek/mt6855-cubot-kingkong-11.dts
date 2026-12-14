@@ -150,6 +150,49 @@
 	};
 
 	/*
+	 * Camera sensor LDO enable GPIOs (verified from stock kd_camera_hw1
+	 * and live I2C probes on KingKong 11, #53):
+	 *   - VCAMIO (1.8 V, shared cam0..3): GPIO182 active-high
+	 *   - VCAMA  (2.8 V, cam2/cam3):      GPIO117 active-high
+	 *   - VCAMD  (1.2 V, cam2/cam3):      GPIO9   active-high
+	 */
+	cam_vcamio: regulator-cam-vcamio {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_vcamio";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&pio 182 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_vcamio_pins>;
+	};
+
+	cam3_vcama: regulator-cam3-vcama {
+		compatible = "regulator-fixed";
+		regulator-name = "cam3_vcama";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&pio 117 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam3_vcama_pins>;
+	};
+
+	cam3_vcamd: regulator-cam3-vcamd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam3_vcamd";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		gpio = <&pio 9 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam3_vcamd_pins>;
+	};
+
+	/*
 	 * Cubot KingKong 11 single-cell 4.45 V / 9998 mAh Li-Po profile
 	 * extracted from archived stock vendor_boot_a DTB (battery0_profile_t1,
 	 * 25 C, battery_cv = 4.45 V, g_Q_MAX = 9998 mAh).
@@ -290,6 +333,38 @@
 	red_led_pins: red-led-pins {
 		pins-red-led {
 			pinmux = <PINMUX_GPIO115__FUNC_GPIO115>;
+			output-low;
+		};
+	};
+
+	cam_vcamio_pins: cam-vcamio-pins {
+		pins-cam-vcamio {
+			pinmux = <PINMUX_GPIO182__FUNC_GPIO182>;
+			output-low;
+		};
+	};
+
+	cam3_vcama_pins: cam3-vcama-pins {
+		pins-cam3-vcama {
+			pinmux = <PINMUX_GPIO117__FUNC_GPIO117>;
+			output-low;
+		};
+	};
+
+	cam3_vcamd_pins: cam3-vcamd-pins {
+		pins-cam3-vcamd {
+			pinmux = <PINMUX_GPIO9__FUNC_GPIO9>;
+			output-low;
+		};
+	};
+
+	cam_imx355_pins: cam-imx355-pins {
+		pins-cam-imx355-mclk {
+			pinmux = <PINMUX_GPIO98__FUNC_CMMCLK1>;
+		};
+
+		pins-cam-imx355-rst {
+			pinmux = <PINMUX_GPIO30__FUNC_GPIO30>;
 			output-low;
 		};
 	};
@@ -665,6 +740,49 @@
 	lcd_bias: i2c_lcd_bias@3e {
 		compatible = "mediatek,i2c_lcd_bias";
 		reg = <0x3e>;
+	};
+};
+
+&i2c7 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	/*
+	 * Rear 8 MP ultrawide sensor (cam3 / camera_sub_two, Sony IMX355,
+	 * chip ID 0x0355 at reg 0x0016, 4-lane MIPI CSI-2, CMMCLK1 GPIO98
+	 * @ 24 MHz, RST GPIO30 active-low, VCAMIO/VCAMA/VCAMD GPIO182/117/9).
+	 */
+	imx355@1a {
+		compatible = "sony,imx355";
+		reg = <0x1a>;
+		clocks = <&topckgen CLK_TOP_CAMTG2_SEL>;
+		assigned-clocks = <&topckgen CLK_TOP_CAMTG2_SEL>;
+		assigned-clock-parents = <&topckgen CLK_TOP_UNIVP_192M_D8>;
+		reset-gpios = <&pio 30 GPIO_ACTIVE_LOW>;
+		avdd-supply = <&cam3_vcama>;
+		dvdd-supply = <&cam3_vcamd>;
+		dovdd-supply = <&cam_vcamio>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_imx355_pins>;
+		orientation = <1>;
+
+		port {
+			imx355_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <360000000>;
+				remote-endpoint = <&seninf_ep0>;
+			};
+		};
+	};
+};
+
+&seninf {
+	status = "okay";
+
+	port {
+		seninf_ep0: endpoint {
+			remote-endpoint = <&imx355_ep>;
+		};
 	};
 };
 

@@ -19,11 +19,15 @@
  *     and active-low cd-gpios (GPIO14)
  *   - #36 vibrator: regulator-haptic on &mt6369_vibr (2.8-3.5 V)
  *   - #40 rugged key: gpio-keys on GPIO60 (active-low, KEY_F1, 10 ms debounce)
+ *   - #53 camera ultrawide (imx355 Stage A): i2c7 imx355@1a (sony,imx355),
+ *     CMMCLK1 (GPIO98, 24 MHz), RST (GPIO30), GPIO-backed VCAMIO/VCAMA/VCAMD
+ *     regulators (GPIO182/117/9), and Stage A mt6855-seninf media graph host
  */
 
 /dts-v1/;
 /plugin/;
 
+#include <dt-bindings/clock/mediatek,mt6855-clk.h>
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/linux-event-codes.h>
 #include <dt-bindings/interrupt-controller/irq.h>
@@ -84,6 +88,38 @@
 			pinmux = <PINMUX_GPIO17__FUNC_GPIO17>;
 			input-enable;
 			bias-pull-up;
+		};
+	};
+
+	kk11_cam_vcamio_pins: kk11-cam-vcamio-pins {
+		pins-cam-vcamio {
+			pinmux = <PINMUX_GPIO182__FUNC_GPIO182>;
+			output-low;
+		};
+	};
+
+	kk11_cam3_vcama_pins: kk11-cam3-vcama-pins {
+		pins-cam3-vcama {
+			pinmux = <PINMUX_GPIO117__FUNC_GPIO117>;
+			output-low;
+		};
+	};
+
+	kk11_cam3_vcamd_pins: kk11-cam3-vcamd-pins {
+		pins-cam3-vcamd {
+			pinmux = <PINMUX_GPIO9__FUNC_GPIO9>;
+			output-low;
+		};
+	};
+
+	kk11_cam_imx355_pins: kk11-cam-imx355-pins {
+		pins-cam-imx355-mclk {
+			pinmux = <PINMUX_GPIO98__FUNC_CMMCLK1>;
+		};
+
+		pins-cam-imx355-rst {
+			pinmux = <PINMUX_GPIO30__FUNC_GPIO30>;
+			output-low;
 		};
 	};
 };
@@ -180,6 +216,85 @@
 			wakeup-source;
 		};
 	};
+
+	kk11_cam_vcamio: regulator-cam-vcamio {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_vcamio";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&pio 182 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&kk11_cam_vcamio_pins>;
+	};
+
+	kk11_cam3_vcama: regulator-cam3-vcama {
+		compatible = "regulator-fixed";
+		regulator-name = "cam3_vcama";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&pio 117 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&kk11_cam3_vcama_pins>;
+	};
+
+	kk11_cam3_vcamd: regulator-cam3-vcamd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam3_vcamd";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		gpio = <&pio 9 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&kk11_cam3_vcamd_pins>;
+	};
+
+	kk11_seninf: mt6855-seninf {
+		compatible = "mediatek,mt6855-seninf";
+
+		port {
+			kk11_seninf_ep0: endpoint {
+				remote-endpoint = <&kk11_imx355_ep>;
+			};
+		};
+	};
+};
+
+&i2c7 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
+	imx355@1a {
+		compatible = "sony,imx355";
+		reg = <0x1a>;
+		clocks = <&topckgen_clk CLK_TOP_CAMTG2_SEL>;
+		assigned-clocks = <&topckgen_clk CLK_TOP_CAMTG2_SEL>;
+		assigned-clock-parents = <&topckgen_clk CLK_TOP_UNIVP_192M_D8>;
+		reset-gpios = <&pio 30 GPIO_ACTIVE_LOW>;
+		avdd-supply = <&kk11_cam3_vcama>;
+		dvdd-supply = <&kk11_cam3_vcamd>;
+		dovdd-supply = <&kk11_cam_vcamio>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&kk11_cam_imx355_pins>;
+		orientation = <1>;
+
+		port {
+			kk11_imx355_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <360000000>;
+				remote-endpoint = <&kk11_seninf_ep0>;
+			};
+		};
+	};
+};
+
+&{/i2c@11db2000/camera_sub_two@1a} {
+	status = "disabled";
 };
 
 &{/i2c@11db1000/sgm3140@63} {
