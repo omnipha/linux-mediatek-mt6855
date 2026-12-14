@@ -55,10 +55,19 @@
   ```
 - **Clock buffer (`vendor_boot_a`):** `srclken-rc@1c00d000` maps `nfc-ctl = "XO_BBCK4"` and `clock_buffer_ctrl` sets `mediatek,xo-bbck4 = <1>` (26 MHz reference clock supplied by MT6685 PMIC).
 - **Stock driver & Android state:** Stock vendor ramdisk ships `slmnfc_i2c.ko` (NCI-over-I2C misc device driver with `validate_nfc_state_nci` and `nfcc_slm_hw_check`), and stock Android booted with `[nfc.initialized]: [true]` and `com.android.nfc` (`NfcNci.apk`).
-- **Mainline feasibility:** Unlike the cellular modem and CONNSYS GNSS, the NFC controller is a standalone I2C NCI chip on `i2c3 @ 0x28` with three simple AP GPIOs (`GPIO0` VEN, `GPIO1` FW_DWNLD, `GPIO2` IRQ/EINT2). A small, concrete mainline bring-up step is feasible:
-  1. Enable `i2c3` (`0x11db0000`, already added disabled in `mt6855.dtsi`) and verify `0x28` ACKs on-device (checking `XO_BBCK4` state via MT6685 SPMI).
-  2. Test standard NCI `CORE_RESET_CMD` (`20 00 01 01`) over `i2c3` or adapt `drivers/nfc/nxp-nci` / a minimal NCI I2C driver (`CONFIG_NFC_NCI`).
-  3. This does not require Android's modem or CONNSYS stack and can be tracked in a dedicated low-priority follow-up issue if NFC is desired later.
+- **Mainline feasibility:** Unlike the cellular modem and CONNSYS GNSS, the NFC controller is a standalone I2C NCI chip on `i2c3 @ 0x28` with three simple AP GPIOs (`GPIO0` VEN, `GPIO1` FW_DWNLD, `GPIO2` IRQ/EINT2).
+- **Live on-device NCI 2.0 probe (`2026-12-14`, `7.3.8-gf63f3fcd3fd8`, `#29` verified & closed):**
+  - `i2c-3` (`11db0000.i2c`, `GPIO143`/`GPIO144` func 1) probed cleanly; `/sys/bus/i2c/devices/3-0028` (`of:NslmnfcT(null)Cslm,slmnfc`) is present in sysfs and **unbound** (no upstream `slm,slmnfc` driver in `v7.3.8`).
+  - Read-based bus scan (`0x03..0x77`) ACKed `0x42` (`HL1280`) and `0x61` (`SC853x`); unprompted 1-byte reads to `0x28` NACK while `IRQ=0` (standard NCI-over-I2C behavior).
+  - **VEN polarity verified on hardware:** boot default is `GPIO0=0` (output LOW, `0100001110`), `GPIO1=0`, `GPIO2=0`. With `GPIO0=0`, writes to `0x28` NACK (`-ENXIO`). Driving `GPIO0=1` (HIGH) with `GPIO1=0` (`FW_DWNLD=0`) via `/dev/gpiochip0` powers on the NFCC (hardware `VEN` is **active-HIGH**, despite stock DT flag `GPIO_ACTIVE_LOW`) and `0x28` ACKs NCI writes immediately (confirming the `XO_BBCK4` 26 MHz reference clock is active).
+  - **NCI 2.0 `CORE_RESET_CMD` (`20 00 01 01`)** asserted `GPIO2` (`IRQ=0 -> 1`) and returned:
+    - `CORE_RESET_RSP`: `40 00 01 | 00` (`STATUS_OK`)
+    - `CORE_RESET_NTF`: `60 00 09 | 02 01 20 04 04 41 12 50 02` (Reset Trigger `0x02` = `CORE_RESET_CMD`, Config Reset `0x01`, **NCI Version `0x20` = NCI 2.0**, Manufacturer ID `0x04`, Manufacturer Specific Info `41 12 50 02`)
+    - Proprietary NTF: `6e 02 26 | 00240000000000000000000000000000000001110000493243005311a800ffdeffffffff0204` (ASCII `49 32 43` = `"I2C"`).
+  - **NCI 2.0 `CORE_INIT_CMD` (`20 01 02 00 00`)** asserted `GPIO2` (`IRQ=1`) and returned:
+    - `CORE_INIT_RSP`: `40 01 1e | 00 1a 7e 06 00 01 5c 03 ff ff 01 ff 00 08 00 00 01 00 02 00 03 00 80 00 82 00 83 00 84 00` (`STATUS_OK`, 1 logical connection, 860 B routing table, 255 B max control/data payload, 8 supported RF interfaces including Frame `0x01`, ISO-DEP `0x02`, NFC-DEP `0x03`, and proprietary `0x80/0x82/0x83/0x84`).
+  - Restored `GPIO0=0` (`VEN=0`) cleanly afterward (`0x28` returned to `-ENXIO`).
+  - **Verdict:** Hardware, `i2c-3`, `GPIO0`/`GPIO1`/`GPIO2`, clock, and standard NCI 2.0 framing are 100% live and mainline-compatible; the only remaining gap for Linux NFC (`neard`/tag reads) is a minimal mainline NCI-over-I2C transport driver binding `"slm,slmnfc"`.
 
 ### 4. FM Radio (`mt6631_6635`, `#44`)
 
