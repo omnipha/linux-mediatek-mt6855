@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Storage (UFS 3.1 + microSD / MSDC1, `#35`)
 
-> **Status:** UFS 3.1 (256 GB, 6 LUNs) is live and verified (`ufshcd-mtk` `rc=0`, rootfs `ext4 rw`). microSD (`mmc1` / MSDC1): mainline DTS wired and `mt6369_vmch`/`mt6369_vmc` supply rails + `MSDC1` pinmux verified live on `7.3.8-gff47de154272` (2026-12-14), but stock `11240000.mmc` (`mediatek,common-mmc-v2`) stays UNBOUND on stock FDT and no microSD card is inserted (`#35` reopened, `#48`).
+> **Status:** UFS 3.1 (256 GB, 6 LUNs) is live and verified (`ufshcd-mtk` `rc=0`, rootfs `ext4 rw`). microSD (`mmc1` / MSDC1): **`11240000.mmc` bound live (`mtk-msdc`, `rc=0`) → `/sys/class/mmc_host/mmc0`** on `7.3.8-g2ef2115ca73d` (2026-12-14, `#48` overlay) with `GPIO14` active-low CD and `mt6369_vmch`/`mt6369_vmc` linked; no microSD card is inserted on bench (`#35` remains OPEN for physical card mount/R/W/hot-plug proof).
 
 ## Stock Wiring (`vendor_boot_a` FDT + `mtk-mmc.ko`)
 
@@ -35,12 +35,12 @@ Reference check against `beryl-mainline-linux` (same SoC, Xiaomi Redmi Note 14 5
 
 **Verdict:** `mt8183_compat` matches MT6855 MSDC1's register layout and feature flags. Following upstream MediaTek precedent (`mt6893-mmc`, `mt8186-mmc`, `mt8188-mmc`, `mt8192-mmc`, `mt8195-mmc`, `mt8365-mmc` in `Documentation/devicetree/bindings/mmc/mtk-sd.yaml`), `mt6855.dtsi` keeps `compatible = "mediatek,mt6855-mmc", "mediatek,mt8183-mmc";` and binds directly to `mt8183_compat` without adding a duplicate entry to `msdc_of_ids[]` in `drivers/mmc/host/mtk-sd.c`.
 
-## Live Read-Only Probe (`2026-12-14`, `7.3.8-gff47de154272`, `#35` Reopened)
+## Live Host Binding Probe (`2026-12-14`, `7.3.8-g2ef2115ca73d`, `#48` Overlay Active, `#35` Partial)
 
-Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gff47de154272` (running stock `vendor_boot_a` + `dtbo_a` FDT):
+Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g2ef2115ca73d` (`0be2afa6f` + `2ef2115ca`, `#48` boot-time DTBO overlay active):
 
-- Live DT `/soc/mmc@11240000`: `status = "okay"`, `compatible = "mediatek,common-mmc-v2"`, `bus-width = 4`, `max-frequency = 200000000`, `cap-sd-highspeed`, `sd-uhs-sdr12/25/50/104/ddr50`, `no-mmc`, `no-sdio`, `cd-gpios = <&pio 14 0>` (no `cd-inverted`), `vmmc-supply` -> `second_pmic@5/regulators/VMCH`, `vqmmc-supply` -> `second_pmic@5/regulators/VMC`.
-- Live `pinctrl_paris`: `GPIO82..87` already muxed mode `1` (`MSDC1_CLK/CMD/DAT0..3`); `GPIO14` (CD) mode `0`, input HIGH (`in=1`).
-- Live supplies (`/sys/kernel/debug/regulator/regulator_summary`): `mt6369_vmch` (`3000 mV`, disabled, `1200..3500 mV`) and `mt6369_vmc` (`1800 mV`, disabled, `1200..3500 mV`).
-- Binding gap: `11240000.mmc` is **UNBOUND** (`/sys/class/mmc_host/` empty, no `/dev/mmcblk*`) because `CONFIG_MMC_MTK=y` (`mtk-sd.c`) does not match stock compatible `"mediatek,common-mmc-v2"`. No microSD card inserted on bench.
-- **Remaining gap:** bind `11240000.mmc` on live device (`#35`, `#48`), confirm CD GPIO14 polarity with a physical microSD card, and verify `/dev/mmcblk0p1` mount + R/W + hot-plug.
+- **Driver & host registration:** `mtk-msdc` bound `11240000.mmc` (`rc=0`, `36454 µs`, `Got CD GPIO`) and registered `/sys/class/mmc_host/mmc0`.
+- **Card-detect GPIO (`GPIO14`):** `/sys/kernel/debug/gpio` reports `gpio-14 (|cd) in hi IRQ ACTIVE LOW`; with no card inserted, logical CD is absent and `/sys/kernel/debug/mmc0/ios` stays cleanly idle (`power mode: 0 (off)`, `clock: 0 Hz`, zero errors).
+- **Pinmux (`pinctrl_paris`):** `GPIO82..87` muxed mode `1` (`MSDC1_CLK/CMD/DAT0..3`).
+- **Regulator supplies (`regulator_summary`):** `mt6369_vmch` (`open=1, use=0`, consumer `11240000.mmc-vmmc`) and `mt6369_vmc` (`open=1, use=0`, consumer `11240000.mmc-vqmmc`).
+- **Remaining gap (`#35` OPEN):** no microSD card is inserted on bench (`/dev/mmcblk*` absent); physical card insertion, `/dev/mmcblk0p1` mount + R/W integrity check, and CD insert/remove polarity transition remain pending a physical microSD card.
