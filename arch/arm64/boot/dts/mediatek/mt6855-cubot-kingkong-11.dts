@@ -374,6 +374,22 @@
 		};
 	};
 
+	spi1_pins: spi1-pins {
+		pins-spi1-clk-cs-mo {
+			pinmux = <PINMUX_GPIO65__FUNC_SPI1_CLK>,
+				 <PINMUX_GPIO66__FUNC_SPI1_CSB>,
+				 <PINMUX_GPIO67__FUNC_SPI1_MO>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+
+		pins-spi1-mi {
+			pinmux = <PINMUX_GPIO68__FUNC_SPI1_MI>;
+			input-schmitt-enable;
+			bias-pull-down;
+		};
+	};
+
 	spi2_pins: spi2-pins {
 		pins-spi2-clk-cs-mo {
 			pinmux = <PINMUX_GPIO69__FUNC_SPI2_CLK>,
@@ -626,6 +642,28 @@
 				remote-endpoint = <&panel_in>;
 			};
 		};
+	};
+};
+
+/*
+ * SPI1 is marked tee-only in stock dtbo_a fragment 2 (TrustKernel goodix_tee
+ * TA owns the Goodix G3S optical fingerprint sensor: reset GPIO157, IRQ
+ * GPIO15 / EINT15, power GPIO12, supply MT6369 VFP). Kept disabled so Linux
+ * does not contend with secure-world TEE/DevAPC ownership; see FINGERPRINT.md.
+ */
+&spi1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&spi1_pins>;
+	status = "disabled";
+
+	fingerprint@0 {
+		compatible = "goodix,optical-g3s";
+		reg = <0>;
+		spi-max-frequency = <24000000>;
+		interrupt-parent = <&pio>;
+		interrupts = <15 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&pio 157 GPIO_ACTIVE_LOW>;
+		status = "disabled";
 	};
 };
 
