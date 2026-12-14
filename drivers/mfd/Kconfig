@@ -1140,6 +1140,15 @@ config MFD_MT6370
 	  This driver can also be built as a module. If so, the module
 	  will be called "mt6370".
 
+config MFD_MTK_SPMI_PMIC
+	tristate "MediaTek SPMI PMIC (MT6363/MT6369/MT6685) MFD Support"
+	depends on SPMI
+	select REGMAP_SPMI
+	help
+	  Say yes here to add MFD parent support for MediaTek SPMI PMICs
+	  (MT6363, MT6369, MT6685). Provides the shared SPMI regmap and
+	  populates DT child devices (regulators, AUXADC, keys, RTC).
+
 config MFD_MT6397
 	tristate "MediaTek MT6397 PMIC Support"
 	select MFD_CORE

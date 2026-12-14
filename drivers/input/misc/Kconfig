@@ -1003,6 +1003,16 @@ config INPUT_SC27XX_VIBRA
 	  To compile this driver as a module, choose M here. The module will
 	  be called sc27xx_vibra.
 
+config INPUT_MT6363_KEYS
+	tristate "MediaTek MT6363 SPMI PMIC keys support"
+	depends on MFD_MTK_SPMI_PMIC || COMPILE_TEST
+	help
+	  Say Y here to enable power and home key support on the MediaTek
+	  MT6363 SPMI PMIC.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called mt6363-keys.
+
 config INPUT_RT5120_PWRKEY
 	tristate "RT5120 PMIC power key support"
 	depends on MFD_RT5120 || COMPILE_TEST

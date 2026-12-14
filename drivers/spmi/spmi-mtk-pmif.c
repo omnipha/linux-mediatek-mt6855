@@ -513,14 +513,21 @@ static void mtk_spmi_handle_chained_irq(struct irq_desc *desc)
 
 		while (val) {
 			u8 bit = __ffs(val);
-			u8 bank = bit / 7;
+			u8 bank = bit / 8;
 			u8 sid = ((i - SPMI_SLV_3_0_EINT) * 4) + bank;
 
 			val &= ~(PMIF_RCS_IRQ_MASK << (8 * bank));
 
-			/* Check if IRQs for this SID are enabled */
-			if (!(pbus->irq_en & BIT(sid)))
+			/*
+			 * Clear unsubscribed slave latches so an unhandled
+			 * level-high RCS interrupt cannot storm the parent EINT.
+			 */
+			if (!(pbus->irq_en & BIT(sid))) {
+				mtk_spmi_writel(arb, pbus,
+						PMIF_RCS_IRQ_MASK << (8 * bank), i);
+				irq_handled = true;
 				continue;
+			}
 
 			generic_handle_domain_irq_safe(pbus->dom, sid);
 			irq_handled = true;
@@ -642,6 +649,13 @@ static const struct irq_domain_ops mtk_spmi_rcs_irq_domain_ops = {
 	.alloc = mtk_spmi_rcs_irq_alloc,
 	.free = irq_domain_free_irqs_common,
 	.translate = mtk_spmi_rcs_irq_translate,
+};
+
+static const struct pmif_data mt6855_pmif_arb = {
+	.regs = mt8195_regs,
+	.spmimst_regs = mt8195_spmi_regs,
+	.soc_chan = 2,
+	.spmi_ver = 2,
 };
 
 static const struct pmif_data mt6873_pmif_arb = {
@@ -811,6 +825,18 @@ static int mtk_spmi_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, arb);
 
+	/*
+	 * Initialize SWINF channel register indices before registering the
+	 * SPMI controller so child devices probing synchronously inside
+	 * spmi_controller_add() see valid offsets.
+	 */
+	chan_offset = PMIF_CHAN_OFFSET * arb->data->soc_chan;
+	arb->chan.ch_sta = PMIF_SWINF_0_STA + chan_offset;
+	arb->chan.wdata = PMIF_SWINF_0_WDATA_31_0 + chan_offset;
+	arb->chan.rdata = PMIF_SWINF_0_RDATA_31_0 + chan_offset;
+	arb->chan.ch_send = PMIF_SWINF_0_ACC + chan_offset;
+	arb->chan.ch_rdy = PMIF_SWINF_0_VLD_CLR + chan_offset;
+
 	if (!arb->data->num_spmi_buses) {
 		ret = mtk_spmi_bus_probe(pdev, node, arb->data, &arb->bus[cur_bus]);
 		if (ret)
@@ -827,13 +853,6 @@ static int mtk_spmi_probe(struct platform_device *pdev)
 			cur_bus++;
 		}
 	}
-
-	chan_offset = PMIF_CHAN_OFFSET * arb->data->soc_chan;
-	arb->chan.ch_sta = PMIF_SWINF_0_STA + chan_offset;
-	arb->chan.wdata = PMIF_SWINF_0_WDATA_31_0 + chan_offset;
-	arb->chan.rdata = PMIF_SWINF_0_RDATA_31_0 + chan_offset;
-	arb->chan.ch_send = PMIF_SWINF_0_ACC + chan_offset;
-	arb->chan.ch_rdy = PMIF_SWINF_0_VLD_CLR + chan_offset;
 
 	return 0;
 }
@@ -858,6 +877,9 @@ static void mtk_spmi_remove(struct platform_device *pdev)
 
 static const struct of_device_id mtk_spmi_match_table[] = {
 	{
+		.compatible = "mediatek,mt6855-spmi",
+		.data = &mt6855_pmif_arb,
+	}, {
 		.compatible = "mediatek,mt6873-spmi",
 		.data = &mt6873_pmif_arb,
 	}, {
