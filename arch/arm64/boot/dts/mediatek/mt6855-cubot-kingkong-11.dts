@@ -88,19 +88,26 @@
 	};
 
 	/*
-	 * Rear night-vision IR illuminator LED (paired with IMX350 NV camera),
-	 * verified from stock dtbo_a fragment 16 (flashlight_irled_high/low):
-	 * GPIO4 active-high, default OFF.
+	 * Rear night-vision IR illuminator LED (paired with IMX350 NV camera,
+	 * stock dtbo_a fragment 16: GPIO4 active-high, default OFF) and discrete
+	 * red status LED (stock vendor_boot_a FDT leds/red: GPIO115 active-high,
+	 * default OFF).
 	 */
 	leds {
 		compatible = "gpio-leds";
 		pinctrl-names = "default";
-		pinctrl-0 = <&ir_led_pins>;
+		pinctrl-0 = <&ir_led_pins>, <&red_led_pins>;
 
 		ir_led: led-0 {
 			function = LED_FUNCTION_TORCH;
 			color = <LED_COLOR_ID_IR>;
 			gpios = <&pio 4 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+
+		red_led: led-1 {
+			label = "red";
+			gpios = <&pio 115 GPIO_ACTIVE_HIGH>;
 			default-state = "off";
 		};
 	};
@@ -247,6 +254,15 @@
 	ir_led_pins: ir-led-pins {
 		pins-ir-led {
 			pinmux = <PINMUX_GPIO4__FUNC_GPIO4>;
+			input-schmitt-enable;
+			bias-pull-down;
+			output-low;
+		};
+	};
+
+	red_led_pins: red-led-pins {
+		pins-red-led {
+			pinmux = <PINMUX_GPIO115__FUNC_GPIO115>;
 			input-schmitt-enable;
 			bias-pull-down;
 			output-low;
@@ -422,6 +438,38 @@
 		slm,slmnfc-ven = <&pio 0 GPIO_ACTIVE_LOW>;
 		slm,slmnfc-fw-dwnld = <&pio 1 GPIO_ACTIVE_HIGH>;
 		status = "okay";
+	};
+
+	/*
+	 * Awinic AW2013 3-channel RGB indicator LED controller verified from
+	 * stock dtbo_a fragment 23 (i2c3 @ 0x45, 5 mA max per channel).
+	 */
+	aw2013_leds: led-controller@45 {
+		compatible = "awinic,aw2013";
+		reg = <0x45>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		led@0 {
+			reg = <0>;
+			function = LED_FUNCTION_INDICATOR;
+			color = <LED_COLOR_ID_RED>;
+			led-max-microamp = <5000>;
+		};
+
+		led@1 {
+			reg = <1>;
+			function = LED_FUNCTION_INDICATOR;
+			color = <LED_COLOR_ID_GREEN>;
+			led-max-microamp = <5000>;
+		};
+
+		led@2 {
+			reg = <2>;
+			function = LED_FUNCTION_INDICATOR;
+			color = <LED_COLOR_ID_BLUE>;
+			led-max-microamp = <5000>;
+		};
 	};
 };
 
