@@ -134,7 +134,7 @@ PVR_K: Shader binary image 'rgx.sh' loaded
 
 ### 4.1 Stock DDK `1.15@6133110` Userspace Blobs (Out-of-Git Provenance & SHA-256)
 
-Extracted read-only on-device from KK11's own UFS `/dev/sdc63` (`super` LP v10.2: `vendor_a` @ sector `10364928` and `system_a` @ sector `5515264`) into `/opt/pvr-ddk-1.15/`. Per `AGENTS.md`, **no proprietary blobs are committed to git**.
+Extracted read-only on-device from KK11's own UFS `/dev/sdc63` (`super` LP v10.2: `vendor_a` @ sector `10364928` and `system_a` @ sector `5515264`) into `/opt/pvr-ddk-1.15/` via [`tools/mt6855-extract-pvr-ddk.sh`](../../tools/mt6855-extract-pvr-ddk.sh) (issue #20). The script parses `super` LP v10.2 metadata strictly `O_RDONLY`, attaches read-only loop slices (`losetup -r`, never mounting `super` or any logical partition), extracts all 11 DDK blobs + `rgx.fw`/`rgx.sh` via `debugfs -R cat` into `tmpfs`, verifies all 13 SHA-256 checksums against the tables in §1 & §4.1, asserts `0` sectors written in `/sys/class/block/sdc63/stat`, and stages atomically into `/opt/pvr-ddk-1.15/` (preserving `shim/`) and `/lib/firmware/powervr/`. Supports `--check` for idempotent preflight verification (wired into `/usr/local/sbin/kingkong11-gpu-init` before `deck.service`). Per `AGENTS.md`, **no proprietary blobs are committed to git**.
 
 | Artifact | Source Partition & Path | Size | SHA-256 | Role |
 |---|---|---|---|---|

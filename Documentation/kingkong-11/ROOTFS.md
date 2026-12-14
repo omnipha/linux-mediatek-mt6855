@@ -114,6 +114,14 @@ explicitly ignores).
     config, installs helpers into `/usr/local/sbin/`).
   - [kingkong-11-kernel-update](kingkong-11-kernel-update) (on-device OTA
     `boot_a` updater with header v4 + 64 MiB AVB 1.0 verification).
+  - [`tools/mt6855-extract-pvr-ddk.sh`](../../tools/mt6855-extract-pvr-ddk.sh)
+    (installed at `/usr/local/sbin/mt6855-extract-pvr-ddk.sh`; read-only
+    re-stage of the 11 PowerVR DDK `1.15@6133110` userspace blobs +
+    `rgx.fw`/`rgx.sh` from `PARTLABEL=super` into `/opt/pvr-ddk-1.15/` +
+    `/lib/firmware/powervr/` with SHA-256 and zero-write verification;
+    `/usr/local/sbin/kingkong11-gpu-init` runs `--check` at boot and warns
+    with the re-stage command if blobs are missing or mismatched after a
+    rootfs rebuild/re-sync).
   - [kingkong-11-ufs-verify](kingkong-11-ufs-verify) (read-only session, UFS,
     watchdog, RNG, display, touch, WiFi, and `journald` verification).
   - [kingkong-11-rootfs-grow](kingkong-11-rootfs-grow) (offline GPT + `ext4`
