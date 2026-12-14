@@ -92,14 +92,33 @@ EOF
 cat > "${BLD}/mtk_stubs/mtk_gpufreq.h" <<'EOF'
 #ifndef _MTK_GPUFREQ_STUB_H
 #define _MTK_GPUFREQ_STUB_H
+#include <linux/soc/mediatek/mt6855-mfg-pwr.h>
 enum gpufreq_target { TARGET_DEFAULT = 0, TARGET_GPU = 1 };
 enum gpufreq_power_state { POWER_OFF = 0, POWER_ON = 1 };
-static inline int gpufreq_power_control(enum gpufreq_power_state power) { return 0; }
-static inline int gpufreq_commit(enum gpufreq_target target, int oppidx) { return 0; }
-static inline unsigned int gpufreq_get_cur_freq(enum gpufreq_target target) { return 480000; }
-static inline int gpufreq_get_cur_oppidx(enum gpufreq_target target) { return 0; }
-static inline unsigned int gpufreq_get_cur_volt(enum gpufreq_target target) { return 65000; }
-static inline unsigned int gpufreq_get_cur_vsram(enum gpufreq_target target) { return 75000; }
+static inline int gpufreq_power_control(enum gpufreq_power_state power)
+{
+	return mt6855_mfg_power_control(power == POWER_ON);
+}
+static inline int gpufreq_commit(enum gpufreq_target target, int oppidx)
+{
+	return mt6855_mfg_set_opp(oppidx);
+}
+static inline unsigned int gpufreq_get_cur_freq(enum gpufreq_target target)
+{
+	return mt6855_mfg_get_cur_freq_khz();
+}
+static inline int gpufreq_get_cur_oppidx(enum gpufreq_target target)
+{
+	return mt6855_mfg_get_cur_opp();
+}
+static inline unsigned int gpufreq_get_cur_volt(enum gpufreq_target target)
+{
+	return mt6855_mfg_get_cur_volt_10uv();
+}
+static inline unsigned int gpufreq_get_cur_vsram(enum gpufreq_target target)
+{
+	return mt6855_mfg_get_cur_vsram_10uv();
+}
 #endif
 EOF
 
@@ -156,14 +175,13 @@ t = t.replace('pvrsrvkm_$(MTK_PLATFORM)-y := pvrsrvkm.o',
               'pvrsrvkm_$(MTK_PLATFORM)-y := $(pvrsrvkm_mt6855-y)')
 mk.write_text(t)
 
-# 2. config_kernel_user_mt6855.h: disable Android ION & MTK_DEBUG_PROC_PRINT, always-on PM policy
+# 2. config_kernel_user_mt6855.h: disable Android ION & MTK_DEBUG_PROC_PRINT
 cfg = BLD / 'include/config_kernel_user_mt6855.h'
 ct = cfg.read_text()
 for d in ['ANDROID', 'SUPPORT_ION', 'PVRSRV_ENABLE_PVR_ION_STATS', 'PVR_ANDROID_HAS_DMA_HEAP_FIND',
           'PVR_ANDROID_ION_HEADER', 'PVR_ANDROID_ION_PRIV_HEADER', 'PVR_ANDROID_SYNC_HEADER',
           'MTK_DEBUG_PROC_PRINT', 'ENABLE_COMMON_DVFS']:
     ct = re.sub(rf'^#define {d}\b.*$', f'/* #undef {d} */', ct, flags=re.M)
-ct += '\n#define MTK_PM_POLICY_AO 1\n'
 cfg.write_text(ct)
 
 # 3. Tree-wide Linux 6.x/7.x API updates
@@ -297,9 +315,42 @@ p.write_text('#include <linux/pid.h>\n#include <linux/sched.h>\n' + p.read_text(
 p = BLD / 'services/server/common/pvrsrv.c'
 p.write_text('static int __maybe_unused g_bForce_klog;\n' + p.read_text())
 
-# 10. sysconfig.c: Linux 5.18+ platform_get_irq() instead of IORESOURCE_IRQ
+# 10. sysconfig.c: Linux 5.18+ platform_get_irq(), dynamic clock freq & runtime APM toggle
 p = BLD / 'services/system/volcanic/rgx_mtk/sysconfig.c'
 s = p.read_text()
+s = s.replace('#include "mtk_mfgsys.h"',
+'''#include <linux/module.h>
+#include <linux/soc/mediatek/mt6855-mfg-pwr.h>
+#include "mtk_mfgsys.h"
+
+static bool enable_apm = true;
+module_param(enable_apm, bool, 0444);
+MODULE_PARM_DESC(enable_apm, "Enable PowerVR Active Power Management (power-gate MFG when idle, default true)");
+
+static unsigned int apm_latency_ms = 100;
+module_param(apm_latency_ms, uint, 0444);
+MODULE_PARM_DESC(apm_latency_ms, "Active PM idle latency in milliseconds (default 100)");
+
+static IMG_UINT32 MTKClockFreqGet(IMG_HANDLE hSysData)
+{
+\tunsigned int khz = mt6855_mfg_get_cur_freq_khz();
+\tPVR_UNREFERENCED_PARAMETER(hSysData);
+\treturn khz ? khz * 1000U : RGX_HW_CORE_CLOCK_SPEED;
+}''')
+s = s.replace('\tgsRGXTimingInfo.ui32CoreClockSpeed = RGX_HW_CORE_CLOCK_SPEED;',
+              '\tgsRGXTimingInfo.ui32CoreClockSpeed = MTKClockFreqGet(NULL);')
+old_apm = '''#if defined(MTK_PM_POLICY_AO)
+\tgsRGXTimingInfo.bEnableActivePM = false;
+#else
+\tgsRGXTimingInfo.bEnableActivePM = true;
+\tgsRGXTimingInfo.ui32ActivePMLatencyms = SYS_RGX_ACTIVE_POWER_LATENCY_MS,
+#endif /* MTK_PM_POLICY_AO */'''
+new_apm = '''\tgsRGXTimingInfo.bEnableActivePM = enable_apm;
+\tgsRGXTimingInfo.ui32ActivePMLatencyms = enable_apm ? apm_latency_ms : 0;'''
+assert old_apm in s, "old_apm block not found in sysconfig.c"
+s = s.replace(old_apm, new_apm)
+s = s.replace('\tgsDevices[0].pfnClockFreqGet = NULL;',
+              '\tgsDevices[0].pfnClockFreqGet = MTKClockFreqGet;')
 old_irq = '''\t/* setup IRQ from dts */
 \tirq_res = platform_get_resource(gpsPVRCfgDev, IORESOURCE_IRQ, 0);
 \tif (irq_res) {
@@ -334,22 +385,119 @@ new_maywrite = '\tif (!(ps_vma->vm_flags & VM_WRITE))\n\t\tvm_flags_clear(ps_vma
 assert old_maywrite in s, "pvr_vm_flags_clear(ps_vma, VM_MAYWRITE) not found in pvr_bridge_k.c"
 p.write_text(s.replace(old_maywrite, new_maywrite, 1))
 
-# 12. mtk_mfgsys.c: define stubbed MTK extern function pointers
+# 12. mtk_mfgsys.c: wire DVFS commit, ondemand governor workqueue, and power-state sync
 p = BLD / 'services/system/volcanic/rgx_mtk/mt6855/mtk_mfgsys.c'
 s = p.read_text()
+s = s.replace('#include <linux/dma-mapping.h>',
+'''#include <linux/dma-mapping.h>
+#include <linux/workqueue.h>''')
 s = s.replace('static GED_LOG_BUF_HANDLE ghMTKGEDLog;',
 '''unsigned int (*mtk_get_gpu_memory_usage_fp)(void);
 bool (*mtk_dump_gpu_memory_usage_fp)(void);
 void (*ged_dvfs_cal_gpu_utilization_ex_fp)(unsigned int *, unsigned int *, unsigned int *, void *);
 void (*ged_dvfs_gpu_freq_commit_fp)(unsigned long, GED_DVFS_COMMIT_TYPE, int *);
 void (*mtk_notify_gpu_freq_change_fp)(u32, u32);
-static GED_LOG_BUF_HANDLE ghMTKGEDLog;''')
+static GED_LOG_BUF_HANDLE ghMTKGEDLog;
+static struct delayed_work g_dvfs_work;
+static bool g_dvfs_active;
+static unsigned int dvfs_poll_ms = 50;
+module_param(dvfs_poll_ms, uint, 0644);
+MODULE_PARM_DESC(dvfs_poll_ms, "Ondemand GPU DVFS polling interval in ms (default 50)");''')
+
+# Ensure MTKDVFSCommit writes back the new frequency to RGX BEFORE PostClockSpeedChange!
+old_commit_ok = '''\t\telse {
+\t\t\t/* update GED log buffer */'''
+new_commit_ok = '''\t\telse {
+\t\t\tMTKWriteBackFreqToRGX(psDevNode, gpufreq_get_cur_freq(TARGET_DEFAULT));
+\t\t\t/* update GED log buffer */'''
+assert old_commit_ok in s, "old_commit_ok not found in mtk_mfgsys.c"
+s = s.replace(old_commit_ok, new_commit_ok, 1)
+
+# Add DVFS callback + ondemand governor right after MTKGPUFreqChangeNotify
+dvfs_gov_code = '''
+static int mt6855_pvr_dvfs_commit(int oppidx)
+{
+\tint committed = 0;
+
+\tMTKDVFSCommit((unsigned long)oppidx, GED_DVFS_DEFAULT_COMMIT, &committed);
+\treturn committed ? 0 : -EAGAIN;
+}
+
+static void mt6855_dvfs_poll_fn(struct work_struct *work)
+{
+\tunsigned int util = 0, block = 0, idle = 0;
+\tint cur_opp, max_opp, next_opp;
+
+\tif (!READ_ONCE(g_dvfs_active))
+\t\treturn;
+
+\tif (mt6855_mfg_get_governor() == MT6855_GPU_GOV_ONDEMAND &&
+\t    mt6855_mfg_is_powered()) {
+\t\tMTKCalGPULoading(&util, &block, &idle, NULL);
+\t\tcur_opp = mt6855_mfg_get_cur_opp();
+\t\tmax_opp = mt6855_mfg_get_opp_count() - 1;
+\t\tnext_opp = cur_opp;
+
+\t\tif (util >= 85)
+\t\t\tnext_opp = max(0, cur_opp - 8);
+\t\telse if (util >= 65)
+\t\t\tnext_opp = max(0, cur_opp - 4);
+\t\telse if (util >= 45)
+\t\t\tnext_opp = max(0, cur_opp - 2);
+\t\telse if (util <= 20)
+\t\t\tnext_opp = min(max_opp, cur_opp + 2);
+
+\t\tif (next_opp != cur_opp)
+\t\t\tmt6855_pvr_dvfs_commit(next_opp);
+\t}
+
+\tif (READ_ONCE(g_dvfs_active))
+\t\tqueue_delayed_work(system_freezable_wq, &g_dvfs_work, msecs_to_jiffies(dvfs_poll_ms));
+}
+'''
+s = s.replace('PVRSRV_ERROR MTKSysPrePowerState(', dvfs_gov_code + '\nPVRSRV_ERROR MTKSysPrePowerState(', 1)
+
+# Pause DVFS work before powering off; resume after powering on
+s = s.replace('\t\teResult = gpufreq_power_control(POWER_OFF);',
+'''\t\tWRITE_ONCE(g_dvfs_active, false);
+\t\tcancel_delayed_work(&g_dvfs_work);
+\t\teResult = gpufreq_power_control(POWER_OFF);''', 1)
+s = s.replace('\t\t\tged_log_buf_print2(ghMTKGEDLog, GED_LOG_ATTR_TIME, "POWER_ON");',
+'''\t\t\tged_log_buf_print2(ghMTKGEDLog, GED_LOG_ATTR_TIME, "POWER_ON");
+\t\t\tWRITE_ONCE(g_dvfs_active, true);
+\t\t\tqueue_delayed_work(system_freezable_wq, &g_dvfs_work, msecs_to_jiffies(dvfs_poll_ms));''', 1)
+
+# Register DVFS callback and init workqueue in MTKRGXDeviceInit / clean up in DeInit
+s = s.replace('\t/* init gpu bandwidth monitor */\n\tmtk_bandwidth_resource_init();\n\n\treturn PVRSRV_OK;',
+'''\t/* init gpu bandwidth monitor */
+\tmtk_bandwidth_resource_init();
+
+\tINIT_DELAYED_WORK(&g_dvfs_work, mt6855_dvfs_poll_fn);
+\tmt6855_mfg_register_dvfs_cb(mt6855_pvr_dvfs_commit);
+\tWRITE_ONCE(g_dvfs_active, true);
+\tqueue_delayed_work(system_freezable_wq, &g_dvfs_work, msecs_to_jiffies(dvfs_poll_ms));
+
+\treturn PVRSRV_OK;''', 1)
+s = s.replace('PVRSRV_ERROR MTKRGXDeviceDeInit(PVRSRV_DEVICE_CONFIG *psDevConfig)\n{\n\treturn PVRSRV_OK;\n}',
+'''PVRSRV_ERROR MTKRGXDeviceDeInit(PVRSRV_DEVICE_CONFIG *psDevConfig)
+{
+\tWRITE_ONCE(g_dvfs_active, false);
+\tcancel_delayed_work_sync(&g_dvfs_work);
+\tmt6855_mfg_register_dvfs_cb(NULL);
+\treturn PVRSRV_OK;
+}''', 1)
 p.write_text(s)
 PY
 
 echo "== Building pvrsrvkm_mt6855.ko against ${OUT_DIR} =="
+EXTRA_SYMVERS=()
+if [ -n "${KBUILD_EXTRA_SYMBOLS:-}" ]; then
+	EXTRA_SYMVERS=(KBUILD_EXTRA_SYMBOLS="${KBUILD_EXTRA_SYMBOLS}")
+elif [ -f "${OUT_MOD_DIR}/mfg-pwr.symvers" ]; then
+	EXTRA_SYMVERS=(KBUILD_EXTRA_SYMBOLS="${OUT_MOD_DIR}/mfg-pwr.symvers")
+fi
 make -j"${JOBS}" -C "${OUT_DIR}" ARCH=arm64 LLVM=1 \
-	M="${BLD}" MTK_PLATFORM=mt6855 modules
+	M="${BLD}" MTK_PLATFORM=mt6855 "${EXTRA_SYMVERS[@]}" modules
 
 cp -f "${BLD}/pvrsrvkm_mt6855.ko" "${OUT_MOD_DIR}/pvrsrvkm_mt6855.ko"
 llvm-strip --strip-debug "${OUT_MOD_DIR}/pvrsrvkm_mt6855.ko" 2>/dev/null || true
