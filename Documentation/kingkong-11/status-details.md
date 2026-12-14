@@ -8,6 +8,18 @@ Rule: only measured results land here, with model, kernel version, commit and da
 
 ## Measured
 
+- **2026-12-14 `17:51Z`–`18:02Z`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gf63f3fcd3fd8` (`f63f3fcd3`) — `#45` conservative MT6369 3-rail enablement verified live + `#25`/`#27`/`#29` ordered device verification:**
+  - **Build & single `boot_a` flash (`kingkong-11-kernel-update`):**
+    - Fresh clean build from `f63f3fcd3` (`LLVM=1`, `0` kernel/DT warnings; single vermagic `7.3.8-gf63f3fcd3fd8 SMP preempt mod_unload aarch64` across `Image`, `boot.img`, 87 in-tree + Wi-Fi `.ko` modules, and `pvrsrvkm_mt6855.ko`).
+    - Pre-flash on-device `boot_a` rollback dump saved to `/var/backups/kingkong11-ota/boot_a.rollback-93fd2c380.img` (SHA-256 `874ab6907b7cd865568bc9e8fc85ec39a1ad163fb019183e2d91e13a86403fdd`).
+    - Flashed `boot_a` (`/dev/sdc30`) once with `boot.img` SHA-256 `d2624f84ac00e28133cf40400816ddfcf0e47892bbec87b3231a9987332b8cf2` (readback-verified; `modules.tar.gz` SHA-256 `3636eb8836a9e68ebdfc0615985a4f47dae4456c0461d8e7208eb63954d4e992`; `pvrsrvkm_mt6855.ko` SHA-256 `2df20ce8ce9fc71e49f6deedc93371c9a6f1c7ede7809ac5c364c4c3cc55f0c5`; timestamped `/dev/ttyACM0` serial capture active across reboot).
+  - **Boot-survival gates & `#45` MT6369 conservative rail enablement (ALL GATES PASSED, `#45` kept OPEN for full CONNSYS handoff):**
+    - Cold boot 1 (`boot_id 4e57ede0-624d-4cee-bcf6-43914491fc3f`, `147.55 s` verified clean before an operator recursive `grep` on `/sys/kernel/debug/` hit DRM/MMIO debugfs at `177 s`) and cold boot 2 (`boot_id 8d9c83bc-8d00-4d46-9285-3fa89ea7b278`, continuous uptime `>= 206 s` verified clean):
+    - `0` `[STP] <ASSERT>`, `0` SError, `0` `dump_peri_bus_log`, `0` `panic=10` resets; CONNSYS RF calibration passed (`Calibration start` -> `Calibration end`, `Backup success`; `wmt_drv` ran raw-SPMI `MT6685 BBCK2=0x31 RFCK1B=0x01`, `VRFIO18`, `VCN33_1`, `VCN33_2`).
+    - `ufshcd-mtk` `rc=0` (`82276–83513 µs`), `/dev/sdc66` `ext4 rw`, `systemd running` (`0` failed units; on boot 2 `kingkong11-time-sync` raced DHCP on boot and succeeded cleanly on restart), key-only SSH live over both `wlan0` and USB gadget `usb0` (`172.16.42.1`).
+    - `deck.service` `active (running)` on VT7 (`fgconsole=7`, `NRestarts=0`), PVR `/proc/pvr/status` `Driver Status: OK`, `Firmware Status: OK`, `HWR Event Count: 0`, `watchdog0` `active` (`timeout=60`, `bootstatus=0`), `lcd-backlight` (`805/1023`, `bl_power=0`), `Chipone ICNL9922C Touchscreen` (`event1`, `fw_id=0x9965`, `fw_ver=0x010a`, `IRQ 37`).
+    - `mt6369-regulator` probed cleanly (`rc=0`, `18509–25125 µs`, `registered 3 safe MT6369 rails`), exposing `regulator.12` `mt6369_vibr` (`1800 mV`, `disabled`), `regulator.14` `mt6369_vmch` (`3000 mV`, `disabled`), and `regulator.15` `mt6369_vmc` (`1800 mV`, `disabled`) under `/sys/class/regulator/` and `/sys/kernel/debug/regulator/regulator_summary`; `mt6363-consys`, `mt6369-consys`, `mt6685_consys`, `mt6363_vrfio18`, `mt6363_vcn13`, `VCN33_1`, `VCN33_2`, and all other 13 MT6369 rails remained unbound with zero `regulator_late_cleanup()` drops.
+
 - **2026-12-14 `17:12Z`–`17:20Z`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g93fd2c380f7a-dirty` (`93fd2c380`, `boot_id f9c3cdc7-bb2c-4b0e-a474-b316a3d08ce3`, uptime `990–1087.5 s`) & repo commit `bfd389102` — Extended boot survival + `#45` `mt6369-regulator` repo build:**
   - **Extended `93fd2c380` boot survival:** `uptime = 1087.48 s` (`18 min`), `systemd = running`, `0` `[STP] <ASSERT>`, `0` `SError`, `0` `panic=10` resets, USB gadget SSH live throughout.
   - **`#45` `mt6369-regulator` (repo-side landed in `bfd389102`, OPEN pending on-device enablement):**

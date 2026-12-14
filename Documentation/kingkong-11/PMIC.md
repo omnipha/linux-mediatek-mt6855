@@ -1,6 +1,6 @@
-# Cubot KingKong 11 · PMIC Base (`#26`)
+# Cubot KingKong 11 · PMIC Base (`#26`, `#45`)
 
-> **Status:** Repo-side implementation & kernel build prepared (`pending device verification` — blocked on active 12 h unattended soak `#22`/`#23` reaching `h=12`). Do not update `STATUS.md` until verified on-device after cold boot.
+> **Status:** `#26` PMIC base (`MT6363`, `MT6369`, `MT6685` MFDs + 33 `mt6363-regulator` rails + `mt6363-auxadc` + `mt6363-keys` + `mt6685-rtc`) verified live and **CLOSED** (`7.3.8-g93fd2c380f7a-dirty`). `#45` conservative `mt6369-regulator` 3-rail subset (`mt6369_vibr`, `mt6369_vmch`, `mt6369_vmc`) verified live on `7.3.8-gf63f3fcd3fd8` (`f63f3fcd3`, 2026-12-14); `#45` remains **OPEN** for full CONNSYS PMIC handoff and remaining rails.
 
 ## Stock Hardware Verification (`vendor_boot_a` DTB + `dtbo_a` + `lk_a.bin`)
 
@@ -9,7 +9,7 @@ Verified directly from the archived stock Cubot KingKong 11 (`KINGKONG_11`) `ven
 | Bus | Address / USID | IC | Stock role on KingKong 11 | Mainline tree status |
 |---|---|---|---|---|
 | SPMI (`spmi@1c804000`, SWINF2 `0x0880`, RCS EINT `222`) | USID `0x4` (`pmic@4`) | **MT6363** | Main PMIC: 10 BUCKs, 25 LDOs, AUXADC, `mt6363keys` | Live: `spmi-mtk-pmif`, `mtk-spmi-pmic`, `mt6363-regulator`, `mt6359-auxadc` (`mediatek,mt6363-auxadc`), `mt6363-keys` |
-| SPMI (`spmi@1c804000`) | USID `0x5` (`second_pmic@5`) | **MT6369** | Sub-PMIC: `VBUCK1`, `VSRAM_CORE`, `VUSB`, `VIBR`, `VIO28`, `VFP`, `VTP`, `VMCH`, `VMC`, `VCN33_1/2`, `VAUD28`, `VANT18`, `VEFUSE`, codec/accdet | MFD bound (`mtk-spmi-pmic` chip ID probe); regulators placeholder (no upstream `mt6369-regulator` yet; `VSRAM_CORE` & `VCN33_*` remain driven by `mt6855-mfg-pwr` / `wmt_drv`) |
+| SPMI (`spmi@1c804000`) | USID `0x5` (`second_pmic@5`) | **MT6369** | Sub-PMIC: `VBUCK1`, `VSRAM_CORE`, `VUSB`, `VIBR`, `VIO28`, `VFP`, `VTP`, `VMCH`, `VMC`, `VCN33_1/2`, `VAUD28`, `VANT18`, `VEFUSE`, codec/accdet | Live: `mtk-spmi-pmic` (`CID=0x6921`) + `mt6369-regulator` conservative 3-rail subset (`mt6369_vibr`, `mt6369_vmch`, `mt6369_vmc`); all CONNSYS/RF and active/dual-owned rails kept unbound (#45) |
 | SPMI (`spmi@1c804000`) | USID `0x9` (`mt6685_mfd`) | **MT6685** | Clock buffer + RTC (`base = 0x580`, `fg_init`/`fg_soc`/`ext_32k`) | Live: `mtk-spmi-pmic` + `rtc-mt6685` (`/dev/rtc0`) |
 | I2C5 (`i2c@11b20000`, SPI `405`) | `0x34` / `0x1a` / `0x4e` | **MT6375** | Sub-PMIC: buck charger + ADC (`0x34`), fuel gauge BM (`0x1a`), USB Type-C TCPC (`0x4e`, GPIO `7` active-low IRQ) | Handled in `#24` (`mt6375-battery`) and `#25` (`tcpci_mt6375`) |
 | I2C3 (`i2c@11db0000`, SPI `403`) | `0x61` | **Southchip SC853x** | 2:1 direct-charge pump (`primary_dvchg`, IRQ GPIO `6`) | Placeholder (high-voltage fast-charge only; 5 V charging runs on MT6375) |
@@ -78,3 +78,18 @@ Flashed `7.3.8-g25ba6febbc43` (`25ba6febb`) to `boot_a` (rolled back immediately
 - **MT6363 Regulators — 2 bugs root-caused on hardware & fixed in tree (pending next cold boot):**
   1. **UFS `-EPROBE_DEFER` blocker:** stock `vendor_boot_a` `ufshci@112b0000` references `vcc-supply` (`VEMC`, phandle `0x73`), `vccq-supply` (`VUFS12`, `0x79`), and `vccq2-supply` (`VUFS18`, `0x74`) under `pmic@4/regulators/`. Because `mt6363-regulator` had `config.of_node = NULL` on stock DTB, `ufshcd_get_vreg` deferred indefinitely (`-517`) and dropped to rescue initramfs. Fixed in `drivers/regulator/mt6363-regulator.c` by binding each regulator to its stock uppercase DT child node (`of_get_regulator_init_data` + `always_on` for boot-enabled rails).
   2. **Register base offset `0x30`:** upstream `mt6363-regulator.h` offsets (`MT6363_RG_BUCK0_EN_ADDR = 0x210`, `VBUCK5_VOSEL = 0x221`) are relative to `reg = <0x30>` (matching real hardware `0x240`/`0x251` in `mt6855-mfg-pwr.c`), not `0x0`. Fixed in both `mt6363-regulator.c` default fallback and `mt6855-cubot-kingkong-11.dts` (`regulator@30`).
+
+## MT6369 Rail Classification & Live Verification (`#45`, `2026-12-14`, `7.3.8-gf63f3fcd3fd8`)
+
+All 18 rails in KingKong 11 stock `vendor_boot_a` `second_pmic@5/regulators` were audited against live SPMI regmap `0-05` (`CID=0x6921`) and live FDT consumers before enabling commit `f63f3fcd3`:
+
+- **Enabled SAFE subset (3 rails — OFF at boot, zero CONNSYS/RF/GPU/modem/TEE coupling, `regulator_late_cleanup()` guaranteed no-op):**
+  - `mt6369_vibr` (`VIBR`, `0x1bc1=0x00`, `0x1d99=0x04` → `1800 mV`): exclusive consumer `/soc/regulator_vibrator` (`#36`).
+  - `mt6369_vmch` (`VMCH`, `0x1c95=0x00`, `0x1da9=0x0b` → `3000 mV`): exclusive consumer `/soc/mmc@11240000` `vmmc-supply` (`#35`).
+  - `mt6369_vmc` (`VMC`, `0x1ca4=0x00`, `0x1dad=0x04` → `1800 mV`): exclusive consumer `/soc/mmc@11240000` `vqmmc-supply` (`#35`).
+- **Kept disabled and unbound (15 stock rails + `VPA`):**
+  - **CONNSYS/RF hard exclusions:** `VCN33_1` (`0x1c3f=0x01`, `3300 mV`), `VCN33_2` (`0x1c4d=0x01`, `2800 mV`), `VDIGRF` (`0x1d21=0x01`, `700 mV`, `/soc/mddriver`), `VANT18` (`0x1cb2=0x01`, `1800 mV`, active in HW without stock `always-on`), `VPA` (`0x0243=0x00`, modem RF PA, absent from stock DT).
+  - **Active boot-on / dual-owned / TEE / OTP / alias rails:** `VSRAM_CORE` (`0x1d07=0x01`, `750 mV`, owned by `mt6855_mfg_pwr` + GPUEB DVFS), `VBUCK1` (`0x0240=0x02`, `1062.5 mV`), `VAUX18` (`0x1cc0=0x01`, `1800 mV`), `VUSB` (`0x1c23=0x01`, `3000 mV`), `VIO28` (`0x1bcf=0x01`, `2800 mV`), `VAUD28` (`0x1c31=0x01`, `2800 mV`), `VFP` (`0x1c07=0x00`, TEE fingerprint `#37`), `VTP` (`0x1c15=0x00`, unused on KK11), `VEFUSE` (`0x1c87=0x00`, OTP), `VMCH_EINT_HIGH`/`VMCH_EINT_LOW` (`0x1ca3=0x04`, alias `VMCH`).
+- **On-device verification (`7.3.8-gf63f3fcd3fd8`, `boot.img` SHA-256 `d2624f84ac00e28133cf40400816ddfcf0e47892bbec87b3231a9987332b8cf2`):**
+  - `mt6369-regulator` probed cleanly (`rc=0`, `18509–25125 µs`), exposing `mt6369_vibr` (`1800 mV`, `disabled`), `mt6369_vmch` (`3000 mV`, `disabled`), and `mt6369_vmc` (`1800 mV`, `disabled`) under `/sys/class/regulator/` and `/sys/kernel/debug/regulator/regulator_summary`.
+  - `mt6363-consys`, `mt6369-consys`, `mt6685_consys`, `mt6363_vrfio18`, `mt6363_vcn13`, `VCN33_1`, and `VCN33_2` stayed unbound; CONNSYS RF calibration passed (`Calibration start` → `Calibration end`, `Backup success`) with zero `[STP] <ASSERT>`, zero SError, and zero `panic=10` resets past `regulator_late_cleanup()`.
