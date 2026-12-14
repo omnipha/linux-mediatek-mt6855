@@ -40,7 +40,7 @@
 		pins-customkey-f1 {
 			pinmux = <PINMUX_GPIO60__FUNC_GPIO60>;
 			input-enable;
-			bias-disable;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
 		};
 	};
 
