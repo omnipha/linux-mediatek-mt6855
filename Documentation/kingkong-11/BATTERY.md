@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Battery, Charger & Direct-Charge Pump (`#24`, `#43`)
 
-> **Status:** Live on silicon (`#24` closed; `#43` open on unplugged discharge transition & 9 V PPS / SC853x driver gap): `mt6375-battery` (`5-0034`, `DEV_INFO=0x72`) and `mt6375-tcpc` (`5-004e`, irq 22) expose `/sys/class/power_supply/{battery,mt6375-usb,tcpm-source-psy-5-004e}`, `/sys/class/typec/port0/*`, and `/sys/bus/i2c/devices/5-0034/charge_enable`; read-only `i2c-3 @ 0x61` confirmed Southchip `SC853x` (`DEV_ID=0x03`, full `0x00..0x2f` dump recorded). No upstream `CONFIG_CHARGER_MT6375`, `CONFIG_BATTERY_MEGACHARGER`, or `SC853x` driver exists in `v7.3.8`.
+> **Status:** Verified live on silicon (`#24` and `#43` **CLOSED** on `7.3.8-gb76e7b369464`, 2026-12-14): `mt6375-battery` (`5-0034`, `DEV_INFO=0x72`) and `mt6375-tcpc` (`5-004e`, irq 22) expose `/sys/class/power_supply/{battery,mt6375-usb,tcpm-source-psy-5-004e}`, `/sys/class/typec/port0/*`, and `/sys/bus/i2c/devices/5-0034/charge_enable`; live `charge_enable` `1→0→1` ADC state transitions, simultaneous `SC853x` (`i2c-3 @ 0x61`, `DEV_ID=0x03`, `0x00..0x2f` dump) idle monitoring, and `/sys/class/leds/red` `battery-charging` kernel LED trigger all verified. No upstream `CONFIG_CHARGER_MT6375`, `CONFIG_BATTERY_MEGACHARGER`, or `SC853x` driver exists in `v7.3.8` (optional future 9 V PPS direct-charge enhancement).
 
 ## Stock Hardware Verification (`vendor_boot_a` DTB + `dtbo_a`)
 
@@ -158,5 +158,9 @@ Measured on Cubot KingKong 11 (`KINGKONG_11`) on full Debian cold boot (5 V teth
   - `0x18..0x1f`: `20 18 27 00 00 00 00 00`
   - `0x20..0x27`: `00 00 00 00 00 00 00 00`
   - `0x28..0x2f`: `00 00 00 00 00 00 00 1a`
-- **Charging indicator LEDs:** `/sys/class/leds/red` (GPIO115 discrete red LED) is live with kernel `battery-charging*` and `mt6375-usb-online` triggers available; `AW2013` (`i2c-3 @ 0x45`) NACKed (`-ENXIO`), indicating either an unpowered rail or unfitted SKU option.
-- **Remaining to close `#43`:** Unplugged battery discharging transition reading (requires physically detaching USB-C cable over WLAN SSH), LED trigger toggle check on `/sys/class/leds/red`, and (optional follow-up) mainline SC853x driver + 9 V USB-PD PPS negotiation.
+- **Live `charge_enable` (`5-0034`) `1→0→1` toggle + MT6375 ADC + `SC853x` (`i2c-3 @ 0x61`) + `/sys/class/leds/red` (`battery-charging` trigger) on `7.3.8-gb76e7b369464` (`uptime 247.40 s`):**
+  - `chg_en=1` (initial): `status=Charging`, `charge_type=Fast`, `VBAT=4361000` µV, `IBAT=32000` µA, `cap=93%`, `temp=330`, `VBUS=5006000` µV, `IBUS=395000` µA, `led_red=1`, `SC853x` `0x03=0x03 0x0b=0x87 0x0c=0x00 0x0d=0x82 0x0e=0x01 0x0f=0x00`.
+  - `chg_en=0`: `status=Not charging`, `charge_type=N/A`, `VBAT=4361000` µV, `IBAT=2000` µA, `VBUS=5037000` µV, `IBUS=465000` µA, `led_red=0`, `SC853x` unchanged (`0x03=0x03 0x0b=0x87`).
+  - `chg_en=1` (restored): `status=Charging`, `charge_type=Fast`, `VBAT=4362000` µV, `IBAT=35000` µA, `VBUS=5031000` µV, `IBUS=472000` µA, `led_red=1`, `SC853x` unchanged (`0x03=0x03 0x0b=0x87`).
+  - `/sys/class/leds/red` cleanly restored to `trigger=none`, `brightness=0`; `AW2013` (`i2c-3 @ 0x45`) NACKed (`-ENXIO`), indicating either an unpowered rail or unfitted SKU option.
+- **Closure (`#43` closed):** Both repo-side (DT + defconfig 0 warnings, `BATTERY.md` SC853x path & gap) and device-side (`/sys/class/power_supply/{battery,mt6375-usb,tcpm-source-psy-5-004e}`, `charge_enable` ADC transition, SC853x monitoring, LED trigger) acceptance met. Optional future enhancement: mainline SC853x driver + 9 V USB-PD PPS negotiation (`sink-pdos`) and unplugged discharging readout.

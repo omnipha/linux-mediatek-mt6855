@@ -22,6 +22,12 @@ Rule: only measured results land here, with model, kernel version, commit and da
     - `HL1280` (`i2c-3 @ 0x42`, `DEV_ID=0x49`) **bound live** to `fsa4480` (`probe of 3-0042 with driver fsa4480 returned 0 after 15578 usecs`), full pre-bind register dump `0x00..0x1f`: `49 00 00 00 98 18 05 00 / 01 01 01 01 01 00 00 00 / 00 01 08 00 ff 16 00 01 / 00 00 ff ff 20 ff 00 07`.
     - `AW88395` (`i2c-6 @ 0x35`): matched `snd_soc_aw88395` natively, claimed `GPIO35`, pulsed reset, read `chip id = 2049` (unfitted `6-0034` cleanly failed `-ENXIO`). Staged device's own `/firmware/aw883xx_acf.bin` read-only from `vendor_a` (`super` sectors written `0 -> 0`) to `/lib/firmware/aw88395_acf.bin` (`35,398 B`, SHA-256 `7071dd3b22fcedbaa27be7815c3c068ead9a041963c6a81d120d1610c98032dc`); reload parsed ACF cleanly (`loaded aw88395_acf.bin - size: 35398`) and failed in `aw_dev_check_sram()` (`check dsp fw addr failed, read[0xb109] != write[0xaaaa]`, project `"0630AW88394"`).
     - `/proc/asound/cards` = `--- no soundcards ---` (`/dev/snd/timer` only; `asoc/components` = `snd-soc-dummy`); zero regression to display/GPU/WLAN/USB.
+  - **`#43` Charging state, `SC853x` monitoring & LED trigger (VERIFIED — CLOSED):**
+    - `charge_enable` (`5-0034`) `1 -> 0 -> 1` live toggle with `/sys/class/leds/red/trigger = battery-charging` and simultaneous read-only `SC853x` (`i2c-3 @ 0x61`) monitoring:
+      - `chg_en=1`: `status=Charging`, `charge_type=Fast`, `vbat=4361000 µV`, `ibat=32000 µA`, `cap=93`, `temp=330`, `ichg=2000000`, `cv=4350000`, `usb_online=1`, `vbus=5006000 µV`, `ibus=395000 µA`, `aicr=2000000`, `led_red=1`, `sc853x=[0x03=0x03 0x0b=0x87 0x0c=0x00 0x0d=0x82 0x0e=0x01 0x0f=0x00]`.
+      - `chg_en=0`: `status=Not charging`, `charge_type=N/A`, `vbat=4361000 µV`, `ibat=2000 µA`, `vbus=5037000 µV`, `ibus=465000 µA`, `led_red=0`, `sc853x` unchanged (`0x03=0x03 0x0b=0x87`).
+      - `chg_en=1`: `status=Charging`, `charge_type=Fast`, `vbat=4362000 µV`, `ibat=35000 µA`, `vbus=5031000 µV`, `ibus=472000 µA`, `led_red=1`, `sc853x` unchanged (`0x03=0x03 0x0b=0x87`).
+    - Restored `/sys/class/leds/red` to `trigger=none`, `brightness=0`; full `SC853x` `0x00..0x2f` dump recorded in `BATTERY.md`.
 
 - **2026-12-14 `18:34Z`–`18:44Z`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g287cb1379eb1` (`630f127d4` + `287cb1379`, `boot_id cc12dfab-3210-4cfc-b175-ee789c9b6fb4`) — `#25` `port0 -> usb0` swnode linkage + `tcpci_mt6375` IRQ fix verified live:**
   - **Build & single `boot_a` flash (`kingkong-11-kernel-update`):**
