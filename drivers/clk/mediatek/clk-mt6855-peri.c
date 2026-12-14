@@ -87,6 +87,7 @@ static struct platform_driver clk_mt6855_peri_drv = {
 };
 
 static const struct mtk_fixed_clk topck_ufs_clks[] = {
+	FIXED_CLK(CLK_TOP_MSDC30_1_SEL, "msdc30_1_sel", "clk26m", 200000000),
 	FIXED_CLK(CLK_TOP_DISP_PWM_SEL, "disp_pwm_sel", "ulposc", 130000000),
 	FIXED_CLK(CLK_TOP_AES_UFSFDE_SEL, "aes_ufsfde_ck", "clk26m", 273000000),
 	FIXED_CLK(CLK_TOP_UFS_SEL, "ufs_ck", "clk26m", 208000000),

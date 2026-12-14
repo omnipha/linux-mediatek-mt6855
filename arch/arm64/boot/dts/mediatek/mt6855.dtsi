@@ -429,6 +429,10 @@
 			reg = <0 0x11240000 0 0x1000>,
 			      <0 0x11c00000 0 0x1000>;
 			interrupts = <GIC_SPI 388 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&topckgen CLK_TOP_MSDC30_1_SEL>,
+				 <&pericfg_ao CLK_PERAO_MSDC1_HCLK>,
+				 <&pericfg_ao CLK_PERAO_MSDC1>;
+			clock-names = "source", "hclk", "source_cg";
 			status = "disabled";
 		};
 

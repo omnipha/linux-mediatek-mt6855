@@ -15,6 +15,7 @@
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/linux-event-codes.h>
 #include <dt-bindings/leds/common.h>
+#include <dt-bindings/pinctrl/mt65xx.h>
 #include <dt-bindings/pinctrl/mt6855-pinfunc.h>
 #include <dt-bindings/spmi/spmi.h>
 #include "mt6855.dtsi"
@@ -252,6 +253,44 @@
 				 <PINMUX_GPIO144__FUNC_SDA3>;
 			input-schmitt-enable;
 			bias-pull-up;
+		};
+	};
+
+	msdc1_pins_default: msdc1-default-pins {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO83__FUNC_MSDC1_CMD>,
+				 <PINMUX_GPIO84__FUNC_MSDC1_DAT0>,
+				 <PINMUX_GPIO85__FUNC_MSDC1_DAT1>,
+				 <PINMUX_GPIO86__FUNC_MSDC1_DAT2>,
+				 <PINMUX_GPIO87__FUNC_MSDC1_DAT3>;
+			input-enable;
+			drive-strength = <3>;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+		};
+
+		pins-clk {
+			pinmux = <PINMUX_GPIO82__FUNC_MSDC1_CLK>;
+			drive-strength = <3>;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
+		};
+	};
+
+	msdc1_pins_uhs: msdc1-uhs-pins {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO83__FUNC_MSDC1_CMD>,
+				 <PINMUX_GPIO84__FUNC_MSDC1_DAT0>,
+				 <PINMUX_GPIO85__FUNC_MSDC1_DAT1>,
+				 <PINMUX_GPIO86__FUNC_MSDC1_DAT2>,
+				 <PINMUX_GPIO87__FUNC_MSDC1_DAT3>;
+			input-enable;
+			drive-strength = <3>;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+		};
+
+		pins-clk {
+			pinmux = <PINMUX_GPIO82__FUNC_MSDC1_CLK>;
+			drive-strength = <3>;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
 		};
 	};
 
@@ -825,6 +864,19 @@
 			compatible = "mediatek,mt6685-audclk";
 		};
 	};
+};
+
+&mmc1 {
+	pinctrl-names = "default", "state_uhs";
+	pinctrl-0 = <&msdc1_pins_default>;
+	pinctrl-1 = <&msdc1_pins_uhs>;
+	bus-width = <4>;
+	max-frequency = <200000000>;
+	cap-sd-highspeed;
+	cd-gpios = <&pio 14 GPIO_ACTIVE_LOW>;
+	no-mmc;
+	no-sdio;
+	status = "okay";
 };
 
 &ufs {
