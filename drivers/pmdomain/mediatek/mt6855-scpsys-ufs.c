@@ -20,6 +20,7 @@
 
 #define MT6855_POWER_DOMAIN_CONN		1
 #define MT6855_POWER_DOMAIN_UFS0_SHUTDOWN	2
+#define MT6855_POWER_DOMAIN_AUDIO		3
 #define MT6855_POWER_DOMAIN_DISP		12
 #define MT6855_SCPSYS_MIN_DOMAINS		13
 
@@ -42,6 +43,13 @@ static struct generic_pm_domain mt6855_ufs0_pd = {
 	.power_off = mt6855_ufs0_noop,
 };
 
+static struct generic_pm_domain mt6855_audio_pd = {
+	.name = "mt6855-audio",
+	.flags = GENPD_FLAG_ALWAYS_ON,
+	.power_on = mt6855_ufs0_noop,
+	.power_off = mt6855_ufs0_noop,
+};
+
 static struct generic_pm_domain mt6855_disp_pd = {
 	.name = "mt6855-disp",
 	.flags = GENPD_FLAG_ALWAYS_ON,
@@ -52,6 +60,7 @@ static struct generic_pm_domain mt6855_disp_pd = {
 static struct generic_pm_domain *mt6855_scpsys_domains[MT6855_SCPSYS_MIN_DOMAINS] = {
 	[MT6855_POWER_DOMAIN_CONN] = &mt6855_conn_pd,
 	[MT6855_POWER_DOMAIN_UFS0_SHUTDOWN] = &mt6855_ufs0_pd,
+	[MT6855_POWER_DOMAIN_AUDIO] = &mt6855_audio_pd,
 	[MT6855_POWER_DOMAIN_DISP] = &mt6855_disp_pd,
 };
 
@@ -87,6 +96,12 @@ static int __init mt6855_scpsys_ufs_init(void)
 		return ret;
 	}
 
+	ret = pm_genpd_init(&mt6855_audio_pd, NULL, false);
+	if (ret) {
+		of_node_put(np);
+		return ret;
+	}
+
 	ret = pm_genpd_init(&mt6855_disp_pd, NULL, false);
 	if (ret) {
 		of_node_put(np);
@@ -97,9 +112,10 @@ static int __init mt6855_scpsys_ufs_init(void)
 	if (ret)
 		pr_err("mt6855-scpsys-ufs: failed to add genpd provider: %d\n", ret);
 	else
-		pr_info("mt6855-scpsys-ufs: registered always-on CONN (id=%d), UFS0 (id=%d) and DISP (id=%d) domains\n",
+		pr_info("mt6855-scpsys-ufs: registered always-on CONN (id=%d), UFS0 (id=%d), AUDIO (id=%d) and DISP (id=%d) domains\n",
 			MT6855_POWER_DOMAIN_CONN,
 			MT6855_POWER_DOMAIN_UFS0_SHUTDOWN,
+			MT6855_POWER_DOMAIN_AUDIO,
 			MT6855_POWER_DOMAIN_DISP);
 
 	of_node_put(np);

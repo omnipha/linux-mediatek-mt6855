@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Audio Pipeline (`#27`)
 
-> **Status:** Stock-DTB audit, board/SoC DTS wiring, `CONFIG_SND_*` modules, and live I2C3/I2C6 silicon probes complete on `7.3.8-gf63f3fcd3fd8` (`f63f3fcd3`, 2026-12-14): `HL1280` (`i2c-3 @ 0x42`, `DEV_ID=0x49`) and mono **`AW88395`** (`i2c-6 @ 0x35`, `CHIP_ID=0x2049` after `GPIO35` chardev release) confirmed on silicon. `/proc/asound/cards` remains empty and playback proof remains open pending `mt6855-afe` (`#27`).
+> **Status:** Stock-DTB/`lk_a.bin` audit, board/SoC DTS wiring, `CONFIG_SND_*` + `CONFIG_TYPEC_MUX_FSA4480` modules, stock-DT `aw88395`/`hl1280` OF binding glue, `MT6855_POWER_DOMAIN_AUDIO` (domain `3`) flat-SCPSYS bridge, and live I2C3/I2C6 silicon probes complete: `HL1280` (`i2c-3 @ 0x42`, `DEV_ID=0x49`, full FSA4480 reg map `0x00..0x1f`) and mono **`AW88395`** (`i2c-6 @ 0x35`, `CHIP_ID=0x2049` after `GPIO35` release; `vendor_a /firmware/aw883xx_acf.bin` `35,398 B` verified as mainline ACF `0x0a15f908`). `/proc/asound/cards` remains empty pending upstream/in-tree `mt6855-afe` + APLL/topckgen audio clocks + `mt6369` codec/machine driver (`#27`).
 
 ## Stock Hardware Verification (`vendor_boot_a` DTB + `dtbo_a` + `lk_a.bin`)
 
@@ -9,10 +9,10 @@ Audited directly from the archived stock Cubot KingKong 11 (`KINGKONG_11`) `vend
 | Component | Bus / Base / Addr | Stock IC & Compatible | Role on KingKong 11 | Mainline Tree Status |
 |---|---|---|---|---|
 | **Audio Front-End (AFE)** | MMIO `0x11050000` (8 KiB), GIC SPI `392` (`0x188`), PD `3` (`AUDIO`) | `mediatek,mt6855-sound` (`mt6855-afe-pcm@11050000`) + `mediatek,mt6855-afe` clock syscon (`0x11050000`, 4 KiB) + `mediatek,audio_sram` (`0x11052000`, 52 KiB) | SoC PCM DMA, I2S0–I2S5, MTKAIF/ADDA interface | DT nodes wired (`afe`, `audio_sram`) with `PERICFG_AO` audio clocks (`CLK_PERAO_AUDIO_SLV_PERI`, `MST`, `INTBUS`); no upstream `snd-soc-mt6855-afe` driver in `v7.3.8` yet |
-| **Speaker Smart PA** | I2C6 (`0x11db1000`, SPI `406`) @ **`0x35`** | **Awinic AW883xx** (`awinic,aw883xx_smartpa`, stock `aw883xx_driver.ko`, `sound-channel = <0>`, `re-min = 1000`, `re-max = 40000`) | Mono bottom loudspeaker over I2S3 TX + I2S0 IV-sense RX | Wired in board DTS as `aw88395: audio-codec@35` (`awinic,aw88395`); `CONFIG_SND_SOC_AW88395=m` & `CONFIG_SND_SOC_AW88399=m` enabled (exact chip ID at reg `0x00` to be read on-device post-soak; requires vendor `*_acf.bin` tuning profile) |
+| **Speaker Smart PA** | I2C6 (`0x11db1000`, SPI `406`) @ **`0x35`** | **Awinic AW88395** (`awinic,aw883xx_smartpa`, stock `aw883xx_driver.ko`, `sound-channel = <0>`, `re-min = 1000`, `re-max = 40000`, `CHIP_ID = 0x2049`) | Mono bottom loudspeaker over I2S3 TX + I2S0 IV-sense RX | Wired in board DTS as `aw88395: audio-codec@35` (`awinic,aw88395`); `CONFIG_SND_SOC_AW88395=m` enabled (`CONFIG_SND_SOC_AW88399` dropped after `0x2049` silicon confirmation); `aw88395.c` OF match table + `sound-channel` fallback added for stock `vendor_boot_a` DT (`awinic,aw883xx_smartpa`); requires device's own `/firmware/aw883xx_acf.bin` staged as `/lib/firmware/aw88395_acf.bin` |
 | **PMIC Audio Codec & ACCDET** | SPMI (`0x1c804000`) USID **`0x5`** (`mt6369`) | **MT6369** (`mediatek,mt6369-sound`, `mediatek,mt6369-accdet`, stock `snd-soc-mt6369.ko`, `mt6369-accdet.ko`) | Earpiece receiver, analog microphones (`dmic-mode = 0`, `mic-type = <1 1 1>` ACC mode), analog headset DAC/ADC & jack detection (`AUXADC ch9` ACCDET, `ch12` HP offset cal, `VAUD28` / `VANT18`) | Child DT nodes wired under `&mt6369`; no upstream `snd-soc-mt6369` driver in `v7.3.8` yet (upstream stops at `mt6359`) |
 | **PMIC Audio Clock Buffer** | SPMI (`0x1c804000`) USID **`0x9`** (`mt6685`) | **MT6685** (`mediatek,mt6685_audclk`, stock `mt6685-audclk.ko`) | Audio 26 MHz/32 kHz clock gate to MT6369 codec | Child DT node wired under `&mt6685` |
-| **USB-C Analog Audio Switch** | I2C3 (`0x11db0000`, SPI `403`) @ **`0x42`** | **Halo Microelectronics HL1280 / HL5280** (`mediatek,hl1280-i2c`, FSA4480-compatible, stock `fsa4480_i2c.ko`) | Analog headset routing over USB-C SBU/D+/D− (IP68/IP69K rugged chassis has **no 3.5 mm jack**); pairs with `mt6369-accdet` + `tcpc_mt6375` | Documented; `i2c3` added (disabled) in `mt6855.dtsi`; USB-C **digital** DAC/headsets supported directly via `CONFIG_SND_USB_AUDIO=m` once `#25` OTG is live |
+| **USB-C Analog Audio Switch** | I2C3 (`0x11db0000`, SPI `403`) @ **`0x42`** | **Halo Microelectronics HL1280 / HL5280** (`mediatek,hl1280-i2c`, FSA4480 register-compatible, `DEV_ID = 0x49`, stock `fsa4480_i2c.ko`) | Analog headset routing over USB-C SBU/D+/D− (IP68/IP69K rugged chassis has **no 3.5 mm jack**); pairs with `mt6369-accdet` + `tcpc_mt6375` | Wired in board DTS (`hl1280: typec-mux@42`, `fcs,fsa4480`, linked to `mt6375_tcpc` `port@1`); `CONFIG_TYPEC_MUX_FSA4480=m` enabled + `"mediatek,hl1280-i2c"` added to `fsa4480_of_table`; USB-C **digital** DAC/headsets supported directly via `CONFIG_SND_USB_AUDIO=m` once `#25` OTG is live |
 | **BT SCO / SCP Offload** | `0x18050000` (BT CVSD, SPI `130`); SCP (`snd_scp_ultra`) | `mediatek,mtk-btcvsd-snd`; `mediatek,snd_scp_ultra` (`dl=7`, `ul=15`) | BT SCO audio over CONNSYS; ultrasonic proximity via SCP (`scp_audio_mbox` and `snd_scp_audio` are `status = "disabled"` in stock DTB) | Deferred (Bluetooth deferred) |
 
 ### Unused Reference / Board-Variant Nodes in Stock DTBO
@@ -58,42 +58,55 @@ Only **`aw883xx@35`** (`phandle 0x29`) is referenced by `dtbo_a` fragment 25 (`s
 
 ### Clocks & Power Domain (Stock DTB)
 
-- **Power domain:** `MT6855_POWER_DOMAIN_AUDIO` (domain `3` on `scpsys@1c001000`). Not yet wired in `mt6855-scpsys`; `pd_ignore_unused` currently preserves boot state.
+- **Power domain:** `MT6855_POWER_DOMAIN_AUDIO` (domain `3` on `scpsys@1c001000`, confirmed in `lk_a.bin` `audio_pwr_con` and stock `/proc/device-tree/soc/mt6855-afe-pcm@11050000` `power-domains = <&scpsys 3>`). Registered as an always-on domain in `drivers/pmdomain/mediatek/mt6855-scpsys-ufs.c` for stock flat-DT consumers (no HW MTCMOS writes; `pd_ignore_unused` preserves boot state).
 - **PERICFG_AO gates** (already implemented in `drivers/clk/mediatek/clk-mt6855-peri.c`): `CLK_PERAO_AUDIO_SLV_PERI` (30), `CLK_PERAO_AUDIO_MST_PERI` (31), `CLK_PERAO_INTBUS_PERI` (32).
-- **Remaining clocks needed by a full `snd-soc-mt6855-afe` driver:** `apmixedsys` `APLL1`/`APLL2`, `topckgen` audio/I2S muxes & `apll12_div0..5`, and `syscon@11050000` AFE internal gates (`aud_afe_clk`, `aud_dac_clk`, `aud_adc_clk`, `aud_i2s1..5_bclk`, etc.).
+- **Remaining clocks needed by a full `snd-soc-mt6855-afe` driver** (53 clock entries in stock `mt6855-afe-pcm@11050000`): `apmixedsys` `APLL1`/`APLL2`, `topckgen` `top_mux_audio`, `top_mux_audio_int`, `top_mux_aud_1/2`, `top_mux_aud_eng1/2`, `top_i2s0..5_m_sel`, `top_apll12_div0..5`/`divb`, and `syscon@11050000` AFE internal gates (`aud_afe_clk`, `aud_dac_clk`, `aud_adc_clk`, `aud_i2s1..5_bclk`, etc.).
 
-## Mainline Kernel Wiring (`omnipha_mt6855_defconfig` & Board DTS)
+## Mainline Kernel Wiring (`omnipha_mt6855_defconfig`, Drivers & Board DTS)
 
 - **SoC DTS (`arch/arm64/boot/dts/mediatek/mt6855.dtsi`):**
-  - Added `afe: audio-controller@11050000` (`mediatek,mt6855-sound`, GIC SPI 392, `PERICFG_AO` audio clocks, `#sound-dai-cells = <1>`).
-  - Added `audio_sram: sram@11052000` (`mediatek,audio_sram`, 52 KiB).
-  - Added `i2c3: i2c@11db0000` (`status = "disabled"`, GIC SPI 403 — bus hosting `hl1280@42` USB-C audio switch, NFC, SC853x).
+  - `afe: audio-controller@11050000` (`mediatek,mt6855-sound`, GIC SPI 392, `PERICFG_AO` audio clocks, `#sound-dai-cells = <1>`).
+  - `audio_sram: sram@11052000` (`mediatek,audio_sram`, 52 KiB).
+  - `i2c3: i2c@11db0000` (GIC SPI 403 — bus hosting `hl1280@42`, NFC `slmnfc@28`, `sc853x@61`).
 - **Board DTS (`arch/arm64/boot/dts/mediatek/mt6855-cubot-kingkong-11.dts`):**
-  - Wired `sound` (`mediatek,mt6855-mt6369-sound`) with `dai-link-speaker` (`afe 3` ↔ `aw88395`) and `dai-link-primary` (`afe 0` ↔ `mt6369_codec`).
-  - Enabled `&afe` and `&audio_sram` with `aud_i2s3_pins`, `aud_i2s0_pins`, and `aud_mtkaif_pins` pinctrl groups.
-  - Wired `aw88395: audio-codec@35` under `&i2c6` (`reset-gpios = <&pio 35 GPIO_ACTIVE_HIGH>`, IRQ GPIO 10, `awinic,audio-channel = <0>`).
-  - Wired `mt6369_codec`, `mt6369_accdet` under `&mt6369` and `mt6685_audclk` under `&mt6685`.
+  - `sound` (`mediatek,mt6855-mt6369-sound`) with `dai-link-speaker` (`afe 3` ↔ `aw88395`) and `dai-link-primary` (`afe 0` ↔ `mt6369_codec`).
+  - `&afe` and `&audio_sram` enabled with `aud_i2s3_pins`, `aud_i2s0_pins`, and `aud_mtkaif_pins` pinctrl groups.
+  - `aw88395: audio-codec@35` under `&i2c6` (`reset-gpios = <&pio 35 GPIO_ACTIVE_HIGH>`, IRQ GPIO 10, `awinic,audio-channel = <0>`).
+  - `hl1280: typec-mux@42` (`fcs,fsa4480`, `mode-switch`, `orientation-switch`) under `&i2c3` linked to `mt6375_tcpc/connector/ports/port@1`.
+  - `mt6369_codec`, `mt6369_accdet` under `&mt6369` and `mt6685_audclk` under `&mt6685`.
+- **In-tree driver glue:**
+  - `sound/soc/codecs/aw88395/aw88395.c` & `aw88395_device.c`: added `of_match_table` (`"awinic,aw88395"`, `"awinic,aw883xx_smartpa"`) and `"sound-channel"` DT fallback so `snd-soc-aw88395` binds to stock `6-0035` (`6-0034` NACKs cleanly with `-ENXIO`).
+  - `drivers/usb/typec/mux/fsa4480.c`: added `"mediatek,hl1280-i2c"` OF match so `fsa4480` binds to stock `3-0042` (`HL1280` verified 100% register-compatible: `0x00=0x49`, `0x04=0x98`, `0x05=0x18`, `0x06=0x05`).
+  - `drivers/pmdomain/mediatek/mt6855-scpsys-ufs.c`: registered always-on `MT6855_POWER_DOMAIN_AUDIO` (`id=3`) for stock flat-DT SCPSYS consumers.
 - **Defconfig (`arch/arm64/configs/omnipha_mt6855_defconfig`):**
-  - Enabled `CONFIG_SOUND=y`, `CONFIG_SND=y`, `CONFIG_SND_DYNAMIC_MINORS=y`, `CONFIG_SND_USB=y`, `CONFIG_SND_USB_AUDIO=m`, `CONFIG_SND_SOC=y`, `CONFIG_SND_SOC_AW88395=m`, `CONFIG_SND_SOC_AW88399=m`, `CONFIG_SND_SOC_DMIC=m`, `CONFIG_SND_SOC_SIMPLE_AMPLIFIER=m`, `CONFIG_SND_SIMPLE_CARD=m`, `CONFIG_SND_AUDIO_GRAPH_CARD=m`.
+  - Enabled `CONFIG_SOUND=y`, `CONFIG_SND=y`, `CONFIG_SND_DYNAMIC_MINORS=y`, `CONFIG_SND_USB=y`, `CONFIG_SND_USB_AUDIO=m`, `CONFIG_SND_SOC=y`, `CONFIG_SND_SOC_AW88395=m`, `CONFIG_SND_SOC_DMIC=m`, `CONFIG_SND_SOC_SIMPLE_AMPLIFIER=m`, `CONFIG_SND_SIMPLE_CARD=m`, `CONFIG_SND_AUDIO_GRAPH_CARD=m`, and `CONFIG_TYPEC_MUX_FSA4480=m` (`CONFIG_SND_SOC_AW88399` removed after `0x2049` silicon ID confirmed `AW88395`).
 
-## Pending On-Device Verification & Bring-Up Steps (Post-Soak)
+## Exact Remaining Upstream Driver Gap (Why `/proc/asound/cards` Is Still Empty)
 
-1. Cold-boot the kernel containing `#26`+`#24`+`#25`+`#27` and sync `/lib/modules`.
-2. Verify `snd-soc-aw88395` probes I2C6 `0x35` and read the silicon chip ID from `dmesg` (`chip id = XXXX`, confirming whether the part is `0x2049` AW88395 or `0x2066` AW88399/AW88166).
-3. Extract `aw883xx_acf.bin` read-only from the device's own `/vendor/firmware` into `/lib/firmware/aw88395_acf.bin` (never commit vendor blobs to Git) to confirm full Smart PA component registration.
-4. For `/proc/asound/cards` + `aplay`/`speaker-test` on the built-in speaker: implement the missing MT6855 AFE platform/I2S3 driver (`snd-soc-mt6855-afe`), `MT6855_POWER_DOMAIN_AUDIO` (`scpsys` domain 3), and APLL1/APLL2 + `clk-mt6855-aud` clock gates (and optionally `snd-soc-mt6369` for earpiece/mics). In parallel, USB-C digital audio DACs can be tested directly over `snd-usb-audio` once `#25` OTG host mode is verified.
+Upstream Linux `v7.3.8` (`sound/soc/mediatek/` and `sound/soc/codecs/`) does **not** yet contain:
+1. **`snd-soc-mt6855-afe`** — MT6855 AFE PCM DMA, I2S0–I2S5, and ADDA/MTKAIF CPU DAI driver (`mediatek,mt6855-sound` at `0x11050000`, SRAM `0x11052000`, GIC SPI 392).
+2. **MT6855 APLL1/APLL2 + `topckgen` audio mux/divider + AFE `0x11050000` audio clock drivers** (53 clocks referenced by `mt6855-afe-pcm@11050000`).
+3. **`snd-soc-mt6369` & `mt6369-accdet`** — MT6369 SPMI PMIC codec/jack-detect drivers (upstream stops at `mt6359`).
+4. **MT6855 ASoC machine driver** (`mediatek,mt6855-mt6369-sound`) or `simple-audio-card` CPU DAI binding once `mt6855-afe` exports I2S3/ADDA DAIs.
+
+Without `mt6855-afe`, no internal ASoC card can register in `/proc/asound/cards`, even after `aw88395` (`6-0035`) and `hl1280` (`3-0042`) bind cleanly. USB-C **digital** audio DACs remain supported directly via `snd-usb-audio` once `#25` OTG host mode is used.
 
 ## Live Silicon Probe (`2026-12-14`, `7.3.8-gf63f3fcd3fd8`)
 
 Measured on Cubot KingKong 11 (`KINGKONG_11`), kernel `7.3.8-gf63f3fcd3fd8` (`f63f3fcd3`):
 
 - **ALSA state:** `/proc/asound/cards` = `--- no soundcards ---`; `/dev/snd/` contains only `timer`. Playback proof: **not yet available** (no `mt6855-afe` or machine driver in tree).
-- **`HL1280` USB-C analog audio switch (`i2c-3 @ 0x42`):** `3-0042` unbound (`of:Nhl1280T(null)Cmediatek,hl1280-i2c`). Direct I2C3 read confirmed `regs 0x00..0x07 = 49 00 00 00 98 18 05 00` (`DEV_ID = 0x49`).
-- **`AW88395` Smart PA (`i2c-6 @ 0x35`) + `GPIO35` reset release without DT change:**
+- **`HL1280` USB-C analog audio switch (`i2c-3 @ 0x42`):** `3-0042` unbound (`of:Nhl1280T(null)Cmediatek,hl1280-i2c`) prior to `fsa4480` OF match. Full read-only I2C3 register dump `0x00..0x1f` (`7.3.8-g287cb1379eb1`) confirmed exact FSA4480/HL5280 layout:
+  - `0x00..0x07`: `49 00 00 00 98 18 05 00` (`DEV_ID=0x49`, `SWITCH_ENABLE=0x98`, `SWITCH_SELECT=0x18`, `SWITCH_STATUS0=0x05` USB D+/D− closed)
+  - `0x08..0x0f`: `01 01 01 01 01 00 00 00`
+  - `0x10..0x17`: `00 01 08 00 ff 16 00 01`
+  - `0x18..0x1f`: `00 00 ff ff 20 ff 00 07`
+- **`AW88395` Smart PA (`i2c-6 @ 0x35`) + `GPIO35` reset release & `vendor_a` ACF check:**
   - Before release: `pin 35 (GPIO35)` = `0100001110` (GPIO output LOW), `6-0035` NACKed (`-ENXIO`).
-  - Released `GPIO35` via `/dev/gpiochip0` (`GPIO_V2_GET_LINE_IOCTL`, `OUTPUT HIGH` → `pinctrl_paris 0111001110`), waited `50 ms`, and read `i2c-6 @ 0x35`:
+  - Released `GPIO35` via `/dev/gpiochip0` (`GPIO_V2_GET_LINE_IOCTL`, `OUTPUT HIGH` → `pinctrl_paris 0111001110`, `50 ms` settle) and read `i2c-6 @ 0x35`:
     - `reg 0x00` (`AW88395_CHIP_ID_REG`) = **`0x2049`** (`AW88395_CHIP_ID` in `sound/soc/codecs/aw88395/aw88395_reg.h`, confirming silicon is **Awinic AW88395**, not `AW88399` `0x2066`).
     - `regs 0x00..0x07` = `0x2049`, `0x0800`, `0x0900`, `0xffff`, `0x5307`, `0x0009`, `0x04e8`, `0x0102`.
     - `i2c-6 @ 0x34` NACKed (`-ENXIO`), confirming **mono** PA at `0x35` only.
     - Restored `GPIO35` to output LOW (`0100001110`) and closed line fd.
-- **Stock-DT binding gap:** `snd-soc-aw88395.ko` and `snd-soc-aw88395-lib.ko` are built and installed in `/lib/modules/7.3.8-gf63f3fcd3fd8/kernel/sound/soc/codecs/`, but `6-0035` stays unbound on stock `vendor_boot_a` DT because stock DT uses `compatible = "awinic,aw883xx_smartpa"` and `reset-gpio` (singular) whereas mainline `aw88395.c` matches `"awinic,aw88395"` and requests `reset-gpios` (plural), and an ALSA card still requires `mt6855-afe` + `MT6855_POWER_DOMAIN_AUDIO` + APLL clocks + machine driver. `#27` remains **OPEN**.
+  - Read-only `vendor_a` inspection (`losetup -r` + `debugfs`, `0` sectors written to `super`) confirmed `/firmware/aw883xx_acf.bin` (`35,398 B`, SHA-256 `7071dd3b22fcedbaa27be7815c3c068ead9a041963c6a81d120d1610c98032dc`) carries `ACF_FILE_ID = 0x0a15f908`, project `"0630AW88394"`, `custom = "awinic"`, `ddt_size = 128`, `ddt_num = 2`, `hdr_offset = 80` — compatible with mainline `aw88395-lib`. Never committed to Git; stage on-device from `vendor_a` to `/lib/firmware/aw88395_acf.bin`.
+- **`lk_a.bin` audit:** confirmed `audio_pwr_con`, `disable-unused-pd-audio`, `mt6855-afe`, `audio_sram@11052000`, `mt6855-mt6369-sound`, `mt6369-sound`, and `mt6369-accdet` strings; no board-specific speaker quirk beyond `dtbo_a` fragments 24/25.

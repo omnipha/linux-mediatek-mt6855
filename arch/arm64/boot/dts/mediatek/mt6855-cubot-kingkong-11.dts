@@ -488,6 +488,24 @@
 	};
 
 	/*
+	 * Halo Microelectronics HL1280/HL5280 USB-C analog audio switch
+	 * (FSA4480 register-compatible, DEV_ID=0x49, verified on stock i2c-3 @ 0x42;
+	 * chassis has no 3.5 mm jack).
+	 */
+	hl1280: typec-mux@42 {
+		compatible = "fcs,fsa4480";
+		reg = <0x42>;
+		mode-switch;
+		orientation-switch;
+
+		port {
+			hl1280_sbu_mux: endpoint {
+				remote-endpoint = <&mt6375_tcpc_sbu_ep>;
+			};
+		};
+	};
+
+	/*
 	 * Awinic AW2013 3-channel RGB indicator LED controller verified from
 	 * stock dtbo_a fragment 23 (i2c3 @ 0x45, 5 mA max per channel).
 	 */
@@ -561,6 +579,14 @@
 
 					mt6375_tcpc_role_ep: endpoint {
 						remote-endpoint = <&musb_role_ep>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+
+					mt6375_tcpc_sbu_ep: endpoint {
+						remote-endpoint = <&hl1280_sbu_mux>;
 					};
 				};
 			};

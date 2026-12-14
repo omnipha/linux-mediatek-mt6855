@@ -1573,6 +1573,8 @@ static void aw88395_parse_channel_dt(struct aw_device *aw_dev)
 	int ret;
 
 	ret = of_property_read_u32(np, "awinic,audio-channel", &channel_value);
+	if (ret)
+		ret = of_property_read_u32(np, "sound-channel", &channel_value);
 	if (ret) {
 		dev_dbg(aw_dev->dev,
 			"read audio-channel failed,use default 0");
