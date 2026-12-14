@@ -107,8 +107,6 @@
 #define MT6375_OTG_VSEL_5V0		26
 #define MT6375_OTG_CSEL_1A8		4
 
-#define MT6375_TCPC_ALERT_VENDOR_DEFINED	BIT(15)
-
 static const u8 mt6375_vend_alert_clearall[MT6375_REG_MTINT_NUM] = {
 	0x3f, 0xfd, 0xf0, 0xe3, 0xff, 0xf8, 0x3f,
 };
@@ -292,12 +290,16 @@ static int mt6375_tcpc_init(struct tcpci *tcpci, struct tcpci_data *data)
 	if (ret)
 		return ret;
 
+	/*
+	 * Standard TCPCI alerts only: do not unmask VENDOR_DEFINED (BIT(15))
+	 * because tcpci_irq() does not clear MTINT1..7, leaving INT_N wedged
+	 * low and blocking subsequent PMU PD_EVT edge latches.
+	 */
 	val = TCPC_ALERT_CC_STATUS | TCPC_ALERT_VBUS_DISCNCT |
 	      TCPC_ALERT_FAULT | TCPC_ALERT_POWER_STATUS |
 	      TCPC_ALERT_TX_SUCCESS | TCPC_ALERT_TX_DISCARDED |
 	      TCPC_ALERT_TX_FAILED | TCPC_ALERT_RX_HARD_RST |
-	      TCPC_ALERT_RX_STATUS | TCPC_ALERT_RX_BUF_OVF |
-	      MT6375_TCPC_ALERT_VENDOR_DEFINED;
+	      TCPC_ALERT_RX_STATUS | TCPC_ALERT_RX_BUF_OVF;
 	ret = regmap_raw_write(regmap, TCPC_ALERT_MASK, &val, sizeof(val));
 	if (ret)
 		return ret;
@@ -316,7 +318,7 @@ static int mt6375_tcpc_init(struct tcpci *tcpci, struct tcpci_data *data)
 		return ret;
 
 	for (i = 0; i < MT6375_REG_MTMASK_NUM; i++) {
-		ret = regmap_write(regmap, MT6375_REG_MTMASK1 + i, 0xff);
+		ret = regmap_write(regmap, MT6375_REG_MTMASK1 + i, 0x00);
 		if (ret)
 			return ret;
 	}
@@ -621,6 +623,19 @@ static int mt6375_tcpc_probe(struct i2c_client *client)
 		return ret;
 
 	if (priv->irq > 0) {
+		u8 evt[MT6375_PMU_IRQ_REGS];
+
+		/*
+		 * Drain alerts raised during tcpm_init() and ack stale PMU
+		 * latches before unmasking PD_EVT so TCPC INT_N starts high.
+		 */
+		tcpci_irq(priv->tcpci);
+		if (!mt6375_pmu_read(priv, MT6375_PMU_REG_IRQ0, evt,
+				     sizeof(evt)) &&
+		    memchr_inv(evt, 0, sizeof(evt)))
+			mt6375_pmu_write(priv, MT6375_PMU_REG_IRQ0, evt,
+					 sizeof(evt));
+
 		ret = devm_request_threaded_irq(dev, priv->irq, NULL,
 						mt6375_irq,
 						IRQF_ONESHOT | IRQF_SHARED,

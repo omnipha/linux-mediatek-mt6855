@@ -121,7 +121,22 @@ static const struct mt6375_ocv_pt mt6375_hv4450_ocv[] = {
 	{ 4376, 95 }, { 4406, 98 }, { 4432, 100 },
 };
 
+static struct software_node_ref_args mt6375_tcpc_role_refs[] = {
+	SOFTWARE_NODE_REFERENCE(NULL),
+};
+
 static const struct property_entry mt6375_tcpc_conn_props[] = {
+	PROPERTY_ENTRY_STRING("compatible", "usb-c-connector"),
+	PROPERTY_ENTRY_STRING("power-role", "dual"),
+	PROPERTY_ENTRY_STRING("data-role", "dual"),
+	PROPERTY_ENTRY_STRING("try-power-role", "sink"),
+	PROPERTY_ENTRY_STRING("typec-power-opmode", "default"),
+	PROPERTY_ENTRY_BOOL("pd-disable"),
+	PROPERTY_ENTRY_REF_ARRAY("usb-role-switch", mt6375_tcpc_role_refs),
+	{ }
+};
+
+static const struct property_entry mt6375_tcpc_conn_props_norole[] = {
 	PROPERTY_ENTRY_STRING("compatible", "usb-c-connector"),
 	PROPERTY_ENTRY_STRING("power-role", "dual"),
 	PROPERTY_ENTRY_STRING("data-role", "dual"),
@@ -135,10 +150,10 @@ static const struct software_node mt6375_tcpc_parent_swnode = {
 	.name = "mt6375-tcpc",
 };
 
-static const struct software_node mt6375_tcpc_conn_swnode = {
+static struct software_node mt6375_tcpc_conn_swnode = {
 	.name = "connector",
 	.parent = &mt6375_tcpc_parent_swnode,
-	.properties = mt6375_tcpc_conn_props,
+	.properties = mt6375_tcpc_conn_props_norole,
 };
 
 static const struct software_node *mt6375_tcpc_swnodes[] = {
@@ -622,7 +637,12 @@ static void mt6375_unregister_tcpc_client(void *data)
 
 static void mt6375_unregister_tcpc_swnodes(void *data)
 {
+	struct device_node *usb_np = data;
+
 	software_node_unregister_node_group(mt6375_tcpc_swnodes);
+	mt6375_tcpc_role_refs[0] = SOFTWARE_NODE_REFERENCE(NULL);
+	mt6375_tcpc_conn_swnode.properties = mt6375_tcpc_conn_props_norole;
+	of_node_put(usb_np);
 }
 
 static void mt6375_maybe_spawn_stock_tcpc(struct i2c_client *client)
@@ -630,6 +650,7 @@ static void mt6375_maybe_spawn_stock_tcpc(struct i2c_client *client)
 	struct device *dev = &client->dev;
 	struct device_node *tcpc_np __free(device_node) =
 		of_get_child_by_name(dev->of_node, "tcpc");
+	struct device_node *usb_np;
 	struct i2c_board_info info = {
 		I2C_BOARD_INFO("mt6375-tcpc", 0x4e),
 	};
@@ -639,15 +660,41 @@ static void mt6375_maybe_spawn_stock_tcpc(struct i2c_client *client)
 	if (!tcpc_np)
 		return;
 
+	/*
+	 * Stock vendor_boot DT wires /soc/usb0@11210000's graph endpoint to
+	 * the unbound /soc/extcon_usb node instead of the TCPC connector.
+	 * Attach a direct fwnode usb-role-switch reference to the synthetic
+	 * connector software node so tcpm's fwnode_usb_role_switch_get()
+	 * resolves 11210000.usb0-role-switch directly.
+	 */
+	usb_np = of_find_compatible_node(NULL, NULL, "mediatek,mt6855-usb20");
+	if (usb_np && of_property_read_bool(usb_np, "usb-role-switch")) {
+		mt6375_tcpc_role_refs[0] =
+			SOFTWARE_NODE_REFERENCE(of_fwnode_handle(usb_np));
+		mt6375_tcpc_conn_swnode.properties = mt6375_tcpc_conn_props;
+	} else {
+		of_node_put(usb_np);
+		usb_np = NULL;
+		mt6375_tcpc_role_refs[0] = SOFTWARE_NODE_REFERENCE(NULL);
+		mt6375_tcpc_conn_swnode.properties = mt6375_tcpc_conn_props_norole;
+	}
+
 	ret = software_node_register_node_group(mt6375_tcpc_swnodes);
 	if (ret) {
 		dev_warn(dev, "failed to register mt6375-tcpc swnodes: %d\n", ret);
+		mt6375_tcpc_role_refs[0] = SOFTWARE_NODE_REFERENCE(NULL);
+		mt6375_tcpc_conn_swnode.properties = mt6375_tcpc_conn_props_norole;
+		of_node_put(usb_np);
 		return;
 	}
 
-	ret = devm_add_action_or_reset(dev, mt6375_unregister_tcpc_swnodes, NULL);
+	ret = devm_add_action_or_reset(dev, mt6375_unregister_tcpc_swnodes, usb_np);
 	if (ret)
 		return;
+
+	if (usb_np)
+		dev_info(dev, "linked mt6375-tcpc connector to %pOF (usb-role-switch)\n",
+			 usb_np);
 
 	info.swnode = &mt6375_tcpc_parent_swnode;
 	info.irq = client->irq;
