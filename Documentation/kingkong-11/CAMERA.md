@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Camera Subsystem Audit (`#30`)
 
-> **Status:** Stock camera hardware audit complete (`#30` closed; image capture blocked upstream on ISP6s/SENINF). **Flash/torch (`sgm3140` → `white:flash`) and NV IR LED (`GPIO4` → `ir:torch`) PROVEN LIVE & CLOSED (`#33`)** on `7.3.8-g2ef2115ca73d` (2026-12-14, `#48` overlay): default OFF at boot and safe 100 ms GPIO toggles verified on hardware.
+> **Status:** Stock camera hardware audit complete (`#30` closed) and **all four physical sensors verified live on I2C (`2026-12-14`, `7.3.8-g2ef2115ca73d`)**: `s5khm2sp` (`0x1ad2`, `#50`), `s5kgd1sp` (`0x0841`, `#51`), `imx350` (`0x0350`, `#52`), and `imx355` (`0x0355`, `#53`). Raw Bayer capture pipeline tracked in **`#55`** (blocked upstream on MT6855 SENINF/CAMSV/ISP6s). **Flash/torch (`sgm3140` → `white:flash`) and NV IR LED (`GPIO4` → `ir:torch`) PROVEN LIVE & CLOSED (`#33`)** on `7.3.8-g2ef2115ca73d` (2026-12-14, `#48` overlay): default OFF at boot and safe 100 ms GPIO toggles verified on hardware.
 
 ## Audited Stock Artifacts (Extracted to `/tmp`, Not Committed)
 
@@ -114,3 +114,48 @@ Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g2ef2115ca73d` (`
 - **Safe 100 ms toggle proof (`pinctrl_paris`):**
   - `ir:torch`: `brightness 0 → 1 → 0` drove `GPIO4` `0100001110 → 0111001110 → 0100001110`.
   - `white:flash` (torch mode): `brightness 0 → 1 → 0` drove `GPIO20` (EN) `0100001110 → 0111001110 → 0100001110` while `GPIO21` (FLASH/STROBE) remained `0100001110` (LOW).
+
+---
+
+## Live I2C Sensor Silicon Probe (`2026-12-14`, `7.3.8-g2ef2115ca73d`)
+
+Measured directly on Cubot KingKong 11 (`KINGKONG_11`) via `/dev/gpiochip0` + `/dev/i2c-{2,4,7,8}` (all camera power/reset GPIOs restored LOW immediately after each probe):
+
+- **Idle state (all camera LDO & RST/PDN GPIOs LOW):** `i2c-2`, `i2c-4`, `i2c-7`, `i2c-8` all return `-ENXIO` (`errno=6`) across every sensor/EEPROM/AF address, confirming controllers are healthy and rails are off at idle. `GPIO97..100` are muxed func `1` (`CMMCLK0..3`), with zero `camtg`/`seninf`/`camsys` clocks currently registered in `/sys/kernel/debug/clk/clk_summary`.
+- **On-module EEPROM scan under `VCAMIO` (`GPIO182=1`) alone:**
+  - `i2c-2 @ 0x50` (`cam0`): **ACK**, first 16 B (`0x0000`): `016900770000190a050a016300620098`.
+  - `i2c-8 @ 0x50` (`cam2`): **ACK**, first 16 B (`0x0000`): `ffffffffffffffffffffffffffffffff`.
+  - `i2c-4 @ 0x51` (`cam1`) & `i2c-7 @ 0x50` (`cam3`): no discrete EEPROM ACK.
+- **Per-sensor chip ID verification (rail GPIOs + RST pulsed HIGH, even without external MCLK):**
+
+| Slot | Role | Bus | Rails + RST pulsed | ACKed 7-bit addr | ID reg | Measured ID | Expected ID | Verdict |
+|---|---|---|---|---|---|---|---|---|
+| `cam0` | Rear 108 MP main | `i2c-2` | `GPIO182,121,120,119,32` | **`0x10`** *(DT `0x1a`)* | `0x0000` (16-bit) | **`0x1ad2`** | `0x1ad2` (`s5khm2sp`) | **Present & live** |
+| `cam1` | Front 32 MP selfie | `i2c-4` | `GPIO182,5,113,29` | **`0x10`** *(DT `0x12`)* | `0x0000` (16-bit) | **`0x0841`** | `0x0841` (`s5kgd1sp`) | **Present & live** |
+| `cam2` | Rear 20 MP night vision | `i2c-8` | `GPIO182,117,9,31` | **`0x10`** | `0x0016` (16-bit) | **`0x0350`** | `0x0350` (`imx350`) | **Present & live** |
+| `cam3` | Rear 8 MP ultrawide | `i2c-7` | `GPIO182,117,9,30` | **`0x1a`** | `0x0016` (16-bit) | **`0x0355`** | `0x0355` (`imx355`) | **Present & live** |
+
+---
+
+## Mainline Capture Gap Analysis & Milestone Plan (`#50`–`#53`, `#55`)
+
+### Exact Missing Kernel Pieces for Raw Capture on MT6855
+
+| Component | Upstream `v7.3.8` Status | MT6855 Hardware / Requirement |
+|---|---|---|
+| Sensor driver (`imx355`) | **Exists in-tree** (`drivers/media/i2c/imx355.c`, `CONFIG_VIDEO_IMX355`) | Requires 19.2/24 MHz extclk (`CMMCLK1` on `GPIO98`), `avdd`/`dvdd`/`dovdd` regulators (`GPIO117`/`9`/`182`), `reset-gpios` (`GPIO30`), and V4L2 fwnode endpoint |
+| Sensor drivers (`s5khm2sp`, `s5kgd1sp`, `imx350`) | **Missing upstream** | No in-tree drivers in `drivers/media/i2c/` |
+| Sensor MCLK clocks (`TOP_MUX_CAMTG[0..6]`) | **Missing in `clk-mt6855`** | Must expose 24 MHz clock output on `GPIO97..100` (`CMMCLK0..3`) |
+| Power domains (`CAM_MAIN`, `CAM_SUBA`, `CAM_SUBB`, `CSI_RX`) | **Missing in `mt6855-scpsys`** | SCPSYS PDs `9`, `10`, `11`, `15` (only `UFS0`/`DISP` wired today) |
+| CAMSYS & SENINF clocks | **Missing in `clk-mt6855`** | `CAMSYS_SENINF_CGPDN`, `TOP_MUX_SENINF[1..3]`, CAMSYS/CAMSV CG gates |
+| SMI LARB13/14/16/17 + M4U IOMMU | **Missing for MT6855 CAMSYS** | `LARB13` (`0x1a001000`), `LARB14` (`0x1a002000`), `LARB16` (`0x1a00f000`), `LARB17` (`0x1a010000`) DMA translation |
+| MIPI CSI-2 PHY + SENINF (`seninf1..8`) | **Missing upstream** | New V4L2 Media Controller subdev driver for `0x1a004000..0x1a00bfff` + `csi_efuse0..3` |
+| CAMSYS / CAMSV DMA (`camsv2..7`) | **Missing upstream** | New V4L2 raw video-device DMA driver (`0x1a092000..0x1a097fff`, SPIs `143..146,150,151`) |
+| ISP6s 3A / demosaic / tuning | **Closed vendor userspace** | Lives in `libcam.hal3a.v3.so`, `libcam.halisp.so`, `*_tuning.so`; mainline path uses raw Bayer + `libcamera` software ISP |
+
+### Two-Stage Milestone Plan (`#53` + `#55`)
+
+1. **Stage A — Sensor-only `imx355` milestone (Recommended first step, measurable without SENINF):**
+   - **Verdict: YES, worth doing.** Binding upstream `CONFIG_VIDEO_IMX355=m` to the live `i2c-7 @ 0x1a` node via our `#48` overlay (after adding `CMMCLK1` to `clk-mt6855` and GPIO-backed fixed regulators for `GPIO182`/`117`/`9`) is self-contained, testable today, verifies real V4L2 subdev probing + chip ID `0x0355` + register/control access (`v4l2-ctl --list-ctrls`) + clean idle power-down, and establishes the exact sensor-side fwnode graph that Stage B connects to.
+2. **Stage B — Smallest useful frame-capture milestone (raw Bayer, no ISP):**
+   - Capture raw Bayer frames from **`imx355`** via a new minimal MT6855 **SENINF + CAMSV** V4L2 Media Controller raw driver (`imx355 -> mt6855-seninf -> mt6855-camsv`, no ISP6s Pass-1/Pass-2), verified by `v4l2-ctl --stream-mmap --stream-count=5 --stream-to=/tmp/imx355.raw` producing non-zero Bayer frames with zero kernel faults/SErrors. Post-processing (demosaic/AWB/AE) is deferred to userspace (`libcamera` SoftISP).
