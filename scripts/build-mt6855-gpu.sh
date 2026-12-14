@@ -179,14 +179,59 @@ for p in BLD.rglob('*.[ch]'):
     if s != orig:
         p.write_text(s)
 
-# 4. pvr_drm.c: drop removed .date, add FOP_UNSIGNED_OFFSET, render-only DRM node
+# 4. pvr_drm.c: drop removed .date, add FOP_UNSIGNED_OFFSET, render+GEM PRIME import
 p = BLD / 'services/server/env/linux/pvr_drm.c'
 s = p.read_text()
 s = re.sub(r'^\s*\.date\s*=.*,\n', '', s, flags=re.M)
+s = s.replace('#include <drm/drm_crtc.h>',
+'''#include <drm/drm_crtc.h>
+#include <drm/drm_gem.h>
+#include <drm/drm_prime.h>
+#include <linux/dma-buf.h>''')
 s = s.replace('.read\t\t\t= drm_read,',
               '.read\t\t\t= drm_read,\n\t.fop_flags\t\t= FOP_UNSIGNED_OFFSET,')
+prime_gem_code = '''
+struct pvr_prime_gem_obj {
+\tstruct drm_gem_object base;
+\tstruct sg_table *sgt;
+};
+
+static void pvr_prime_gem_free(struct drm_gem_object *obj)
+{
+\tstruct pvr_prime_gem_obj *pobj =
+\t\tcontainer_of(obj, struct pvr_prime_gem_obj, base);
+
+\tdrm_prime_gem_destroy(obj, pobj->sgt);
+\tdrm_gem_object_release(obj);
+\tkfree(pobj);
+}
+
+static const struct drm_gem_object_funcs pvr_prime_gem_funcs = {
+\t.free = pvr_prime_gem_free,
+};
+
+static struct drm_gem_object *
+pvr_gem_prime_import_sg_table(struct drm_device *dev,
+\t\t\t      struct dma_buf_attachment *attach,
+\t\t\t      struct sg_table *sgt)
+{
+\tstruct pvr_prime_gem_obj *pobj;
+
+\tpobj = kzalloc(sizeof(*pobj), GFP_KERNEL);
+\tif (!pobj)
+\t\treturn ERR_PTR(-ENOMEM);
+
+\tpobj->base.funcs = &pvr_prime_gem_funcs;
+\tpobj->sgt = sgt;
+\tdrm_gem_private_object_init(dev, &pobj->base, attach->dmabuf->size);
+
+\treturn &pobj->base;
+}
+
+const struct drm_driver pvr_drm_generic_driver = {'''
+s = s.replace('const struct drm_driver pvr_drm_generic_driver = {', prime_gem_code, 1)
 s = s.replace('.driver_features\t= DRIVER_MODESET | DRIVER_RENDER,',
-              '.driver_features\t= DRIVER_RENDER,')
+              '.driver_features\t= DRIVER_RENDER | DRIVER_GEM,\n\t.gem_prime_import_sg_table = pvr_gem_prime_import_sg_table,')
 p.write_text(s)
 
 # 5. pvr_platform_drv.c: void platform_driver.remove + DMA_BUF ns + MODULE_DESCRIPTION

@@ -1,13 +1,16 @@
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/dma-heap.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -66,10 +69,32 @@ typedef void (*__eglMustCastToProperFunctionPointerType)(void);
 #define EGL_DRAW                0x3059
 #define EGL_READ                0x305A
 #define EGL_ALPHA_SIZE          0x3021
+#define EGL_PLATFORM_DEVICE_EXT 0x313F
 #define EGL_PLATFORM_WAYLAND_KHR 0x31D8
+#define EGL_DEVICE_EXT          0x322C
+#define EGL_NO_DEVICE_EXT       ((void *)0)
+#define EGL_DRM_DEVICE_FILE_EXT 0x3233
+#define EGL_DRM_RENDER_NODE_FILE_EXT 0x3377
+#define EGL_NO_IMAGE_KHR        ((EGLImage)0)
+#define EGL_LINUX_DMA_BUF_EXT   0x3270
+#define EGL_LINUX_DRM_FOURCC_EXT 0x3271
+#define EGL_DMA_BUF_PLANE0_FD_EXT 0x3272
+#define EGL_DMA_BUF_PLANE0_OFFSET_EXT 0x3273
+#define EGL_DMA_BUF_PLANE0_PITCH_EXT 0x3274
+#define EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT 0x3443
+#define EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT 0x3444
 
+#define GL_SCISSOR_TEST                 0x0C11
 #define GL_PACK_ALIGNMENT               0x0D05
+#define GL_NEAREST                      0x2600
+#define GL_COLOR_BUFFER_BIT             0x4000
+#define GL_FRAMEBUFFER                  0x8D40
+#define GL_RENDERBUFFER                 0x8D41
+#define GL_COLOR_ATTACHMENT0            0x8CE0
+#define GL_FRAMEBUFFER_COMPLETE         0x8CD5
+#define GL_DRAW_FRAMEBUFFER_BINDING     0x8CA6
 #define GL_READ_FRAMEBUFFER             0x8CA8
+#define GL_DRAW_FRAMEBUFFER             0x8CA9
 #define GL_READ_FRAMEBUFFER_BINDING     0x8CAA
 #define GL_PIXEL_PACK_BUFFER            0x88EB
 #define GL_PIXEL_PACK_BUFFER_BINDING    0x88ED
@@ -77,13 +102,21 @@ typedef void (*__eglMustCastToProperFunctionPointerType)(void);
 #define GL_UNSIGNED_BYTE                0x1401
 
 /* ---- Minimal Wayland client ABI (loaded dynamically via dlopen) ---- */
+struct wl_interface;
+
+struct wl_message {
+    const char *name;
+    const char *signature;
+    const struct wl_interface **types;
+};
+
 struct wl_interface {
     const char *name;
     int version;
     int method_count;
-    const void *methods;
+    const struct wl_message *methods;
     int event_count;
-    const void *events;
+    const struct wl_message *events;
 };
 
 /* ABI-frozen libwayland-egl v3 struct (verified 64 bytes on Debian arm64) */
@@ -116,6 +149,69 @@ struct wl_egl_window {
 
 #define WL_SHM_FORMAT_ABGR8888          0x34324241U /* 'AB24': R,G,B,A in mem */
 #define WL_SHM_FORMAT_XBGR8888          0x34324258U /* 'XB24': R,G,B,X in mem */
+#define DRM_FORMAT_ARGB8888             0x34325241U /* 'AR24' */
+#define DRM_FORMAT_XRGB8888             0x34325258U /* 'XR24' */
+#define DRM_FORMAT_ABGR8888             0x34324241U /* 'AB24' */
+#define DRM_FORMAT_XBGR8888             0x34324258U /* 'XB24' */
+
+/* zwp_linux_dmabuf_v1 / zwp_linux_buffer_params_v1 wire protocol (v1..v3) */
+#define ZWP_LINUX_DMABUF_V1_DESTROY             0U
+#define ZWP_LINUX_DMABUF_V1_CREATE_PARAMS       1U
+#define ZWP_LINUX_BUFFER_PARAMS_V1_DESTROY      0U
+#define ZWP_LINUX_BUFFER_PARAMS_V1_ADD          1U
+#define ZWP_LINUX_BUFFER_PARAMS_V1_CREATE       2U
+#define ZWP_LINUX_BUFFER_PARAMS_V1_CREATE_IMMED 3U
+
+struct zwp_linux_dmabuf_v1_listener {
+    void (*format)(void *data, void *dmabuf, uint32_t format);
+    void (*modifier)(void *data, void *dmabuf, uint32_t format,
+                     uint32_t modifier_hi, uint32_t modifier_lo);
+};
+
+static const struct wl_interface g_zwp_buffer_params_iface;
+static const struct wl_interface *g_dmabuf_create_params_types[] = {
+    &g_zwp_buffer_params_iface,
+};
+static const struct wl_interface *g_dmabuf_null_types[] = {
+    NULL, NULL, NULL, NULL, NULL, NULL,
+};
+static const struct wl_interface *g_params_create_immed_types[] = {
+    NULL, /* filled with wl_buffer_interface at runtime */
+    NULL, NULL, NULL, NULL,
+};
+static const struct wl_interface *g_params_created_types[] = {
+    NULL, /* filled with wl_buffer_interface at runtime */
+};
+
+static const struct wl_message g_zwp_dmabuf_requests[] = {
+    { "destroy", "", g_dmabuf_null_types },
+    { "create_params", "n", g_dmabuf_create_params_types },
+};
+static const struct wl_message g_zwp_dmabuf_events[] = {
+    { "format", "u", g_dmabuf_null_types },
+    { "modifier", "3uuu", g_dmabuf_null_types },
+};
+static const struct wl_interface g_zwp_dmabuf_iface = {
+    "zwp_linux_dmabuf_v1", 3,
+    2, g_zwp_dmabuf_requests,
+    2, g_zwp_dmabuf_events,
+};
+
+static const struct wl_message g_zwp_params_requests[] = {
+    { "destroy", "", g_dmabuf_null_types },
+    { "add", "huuuuu", g_dmabuf_null_types },
+    { "create", "iiuu", g_dmabuf_null_types },
+    { "create_immed", "2niiuu", g_params_create_immed_types },
+};
+static const struct wl_message g_zwp_params_events[] = {
+    { "created", "n", g_params_created_types },
+    { "failed", "", g_dmabuf_null_types },
+};
+static const struct wl_interface g_zwp_buffer_params_iface = {
+    "zwp_linux_buffer_params_v1", 3,
+    4, g_zwp_params_requests,
+    2, g_zwp_params_events,
+};
 
 struct wl_registry_listener {
     void (*global)(void *data, void *registry, uint32_t name,
@@ -197,6 +293,10 @@ static int ensure_wl_loaded(void) {
                g_wl.shm_pool_iface && g_wl.buffer_iface && g_wl.callback_iface &&
                g_wl.display_create_queue && g_wl.proxy_marshal_flags &&
                g_wl.proxy_create_wrapper && g_wl.proxy_add_listener);
+    if (g_wl.buffer_iface) {
+        g_params_create_immed_types[0] = g_wl.buffer_iface;
+        g_params_created_types[0] = g_wl.buffer_iface;
+    }
     return g_wl.ok;
 }
 
@@ -224,13 +324,28 @@ static struct {
     EGLSurface (*eglGetCurrentSurface)(EGLint);
     EGLBoolean (*eglSwapBuffers)(EGLDisplay, EGLSurface);
     __eglMustCastToProperFunctionPointerType (*eglGetProcAddress)(const char *);
+    EGLImage (*eglCreateImageKHR)(EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const EGLint *);
+    EGLBoolean (*eglDestroyImageKHR)(EGLDisplay, EGLImage);
 
     void (*glGetIntegerv)(unsigned int, int *);
+    unsigned char (*glIsEnabled)(unsigned int);
+    void (*glEnable)(unsigned int);
+    void (*glDisable)(unsigned int);
     void (*glPixelStorei)(unsigned int, int);
+    void (*glGenFramebuffers)(int, unsigned int *);
+    void (*glDeleteFramebuffers)(int, const unsigned int *);
     void (*glBindFramebuffer)(unsigned int, unsigned int);
+    void (*glGenRenderbuffers)(int, unsigned int *);
+    void (*glDeleteRenderbuffers)(int, const unsigned int *);
+    void (*glBindRenderbuffer)(unsigned int, unsigned int);
+    void (*glFramebufferRenderbuffer)(unsigned int, unsigned int, unsigned int, unsigned int);
+    unsigned int (*glCheckFramebufferStatus)(unsigned int);
+    void (*glBlitFramebuffer)(int, int, int, int, int, int, int, int, unsigned int, unsigned int);
     void (*glBindBuffer)(unsigned int, unsigned int);
     void (*glReadPixels)(int, int, int, int, unsigned int, unsigned int, void *);
     void (*glFinish)(void);
+    void (*glFlush)(void);
+    void (*glEGLImageTargetRenderbufferStorageOES)(unsigned int, void *);
 } g_pvr;
 
 static void ensure_egl_loaded(void) {
@@ -262,15 +377,133 @@ static void ensure_egl_loaded(void) {
         g_pvr.eglGetCurrentSurface           = dlsym(g_h_egl, "eglGetCurrentSurface");
         g_pvr.eglSwapBuffers                 = dlsym(g_h_egl, "eglSwapBuffers");
         g_pvr.eglGetProcAddress              = dlsym(g_h_egl, "eglGetProcAddress");
+        if (g_pvr.eglGetProcAddress) {
+            g_pvr.eglCreateImageKHR = (EGLImage (*)(EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const EGLint *))
+                g_pvr.eglGetProcAddress("eglCreateImageKHR");
+            g_pvr.eglDestroyImageKHR = (EGLBoolean (*)(EGLDisplay, EGLImage))
+                g_pvr.eglGetProcAddress("eglDestroyImageKHR");
+            g_pvr.glEGLImageTargetRenderbufferStorageOES = (void (*)(unsigned int, void *))
+                g_pvr.eglGetProcAddress("glEGLImageTargetRenderbufferStorageOES");
+        }
     }
     if (g_h_gles) {
-        g_pvr.glGetIntegerv     = dlsym(g_h_gles, "glGetIntegerv");
-        g_pvr.glPixelStorei     = dlsym(g_h_gles, "glPixelStorei");
-        g_pvr.glBindFramebuffer = dlsym(g_h_gles, "glBindFramebuffer");
-        g_pvr.glBindBuffer      = dlsym(g_h_gles, "glBindBuffer");
-        g_pvr.glReadPixels      = dlsym(g_h_gles, "glReadPixels");
-        g_pvr.glFinish          = dlsym(g_h_gles, "glFinish");
+        g_pvr.glGetIntegerv             = dlsym(g_h_gles, "glGetIntegerv");
+        g_pvr.glIsEnabled               = dlsym(g_h_gles, "glIsEnabled");
+        g_pvr.glEnable                  = dlsym(g_h_gles, "glEnable");
+        g_pvr.glDisable                 = dlsym(g_h_gles, "glDisable");
+        g_pvr.glPixelStorei             = dlsym(g_h_gles, "glPixelStorei");
+        g_pvr.glGenFramebuffers         = dlsym(g_h_gles, "glGenFramebuffers");
+        g_pvr.glDeleteFramebuffers      = dlsym(g_h_gles, "glDeleteFramebuffers");
+        g_pvr.glBindFramebuffer         = dlsym(g_h_gles, "glBindFramebuffer");
+        g_pvr.glGenRenderbuffers        = dlsym(g_h_gles, "glGenRenderbuffers");
+        g_pvr.glDeleteRenderbuffers     = dlsym(g_h_gles, "glDeleteRenderbuffers");
+        g_pvr.glBindRenderbuffer        = dlsym(g_h_gles, "glBindRenderbuffer");
+        g_pvr.glFramebufferRenderbuffer = dlsym(g_h_gles, "glFramebufferRenderbuffer");
+        g_pvr.glCheckFramebufferStatus  = dlsym(g_h_gles, "glCheckFramebufferStatus");
+        g_pvr.glBlitFramebuffer         = dlsym(g_h_gles, "glBlitFramebuffer");
+        g_pvr.glBindBuffer              = dlsym(g_h_gles, "glBindBuffer");
+        g_pvr.glReadPixels              = dlsym(g_h_gles, "glReadPixels");
+        g_pvr.glFinish                  = dlsym(g_h_gles, "glFinish");
+        g_pvr.glFlush                   = dlsym(g_h_gles, "glFlush");
+        if (!g_pvr.glEGLImageTargetRenderbufferStorageOES)
+            g_pvr.glEGLImageTargetRenderbufferStorageOES =
+                dlsym(g_h_gles, "glEGLImageTargetRenderbufferStorageOES");
     }
+}
+
+/* ---- EGL_EXT_device_* / EGL_EXT_platform_device (for wlroots/keel WLR_RENDERER=gles2) ---- */
+static int g_pvr_egl_device_sentinel = 1;
+static int g_drm_nodes_probed = 0;
+static char g_pvr_render_node[320] = "/dev/dri/renderD128";
+static char g_pvr_primary_node[320] = "/dev/dri/card1";
+
+static int uevent_is_pvr(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[256];
+    int match = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "DRIVER=pvrsrvkm", 15) == 0 ||
+            strncmp(line, "DRIVER=pvr", 10) == 0) {
+            match = 1;
+            break;
+        }
+    }
+    fclose(f);
+    return match;
+}
+
+static void pvr_discover_drm_nodes(void) {
+    if (g_drm_nodes_probed) return;
+    g_drm_nodes_probed = 1;
+
+    const char *env_r = getenv("PVR_DRM_RENDER_NODE");
+    const char *env_p = getenv("PVR_DRM_PRIMARY_NODE");
+    if (env_r && env_r[0]) {
+        snprintf(g_pvr_render_node, sizeof(g_pvr_render_node), "%s", env_r);
+    }
+    if (env_p && env_p[0]) {
+        snprintf(g_pvr_primary_node, sizeof(g_pvr_primary_node), "%s", env_p);
+    }
+    if ((env_r && env_r[0]) && (env_p && env_p[0]))
+        return;
+
+    DIR *dir = opendir("/sys/class/drm");
+    if (!dir) return;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        if (strncmp(de->d_name, "renderD", 7) == 0) {
+            if (env_r && env_r[0]) continue;
+            char upath[512];
+            snprintf(upath, sizeof(upath), "/sys/class/drm/%s/device/uevent", de->d_name);
+            if (uevent_is_pvr(upath))
+                snprintf(g_pvr_render_node, sizeof(g_pvr_render_node), "/dev/dri/%s", de->d_name);
+        } else if (strncmp(de->d_name, "card", 4) == 0 && !strchr(de->d_name, '-')) {
+            if (env_p && env_p[0]) continue;
+            char upath[512];
+            snprintf(upath, sizeof(upath), "/sys/class/drm/%s/device/uevent", de->d_name);
+            if (uevent_is_pvr(upath))
+                snprintf(g_pvr_primary_node, sizeof(g_pvr_primary_node), "/dev/dri/%s", de->d_name);
+        }
+    }
+    closedir(dir);
+}
+
+EGLBoolean eglQueryDevicesEXT(EGLint max_devices, void **devices, EGLint *num_devices) {
+    ensure_egl_loaded();
+    pvr_discover_drm_nodes();
+    if (!num_devices) return EGL_FALSE;
+    if (!devices || max_devices <= 0) {
+        *num_devices = 1;
+        return EGL_TRUE;
+    }
+    devices[0] = (void *)&g_pvr_egl_device_sentinel;
+    *num_devices = 1;
+    return EGL_TRUE;
+}
+
+const char *eglQueryDeviceStringEXT(void *device, EGLint name) {
+    ensure_egl_loaded();
+    pvr_discover_drm_nodes();
+    if (device != (void *)&g_pvr_egl_device_sentinel)
+        return NULL;
+    if (name == EGL_EXTENSIONS)
+        return "EGL_EXT_device_drm EGL_EXT_device_drm_render_node";
+    if (name == EGL_DRM_DEVICE_FILE_EXT)
+        return g_pvr_primary_node;
+    if (name == EGL_DRM_RENDER_NODE_FILE_EXT)
+        return g_pvr_render_node;
+    return NULL;
+}
+
+EGLBoolean eglQueryDisplayAttribEXT(EGLDisplay dpy, EGLint attribute, EGLAttrib *value) {
+    ensure_egl_loaded();
+    if (!dpy || !value) return EGL_FALSE;
+    if (attribute == EGL_DEVICE_EXT) {
+        *value = (EGLAttrib)(uintptr_t)&g_pvr_egl_device_sentinel;
+        return EGL_TRUE;
+    }
+    return EGL_FALSE;
 }
 
 /* ---- Wayland WSI Display & Surface State ---- */
@@ -286,8 +519,10 @@ struct pvr_wl_dpy {
     void *wl_dpy_wrap;
     void *registry;
     void *wl_shm;
+    void *dmabuf;
     int has_dmabuf;
     uint32_t dmabuf_ver;
+    uint32_t dmabuf_fmt_mask; /* bit0=XB24 bit1=AB24 bit2=XR24 bit3=AR24 */
     int swap_interval;
 };
 
@@ -296,6 +531,18 @@ struct wsi_shm_slot {
     size_t size;
     void *data;
     void *pool;
+    void *buffer;
+    int busy;
+};
+
+struct wsi_dmabuf_slot {
+    int fd;
+    size_t size;
+    uint32_t stride;
+    EGLImage egl_img;
+    unsigned int rbo;
+    unsigned int fbo;
+    EGLContext gl_ctx;
     void *buffer;
     int busy;
 };
@@ -310,12 +557,17 @@ struct pvr_wl_surface {
     void *wl_surf;
     void *wl_surf_wrap;
     void *wl_shm_wrap;
+    void *dmabuf_wrap;
     void *queue;
     int w;
     int h;
     int pending_resize;
+    int dmabuf_mode;
     uint32_t shm_fmt;
+    uint32_t dmabuf_fmt;
+    int heap_fd;
     struct wsi_shm_slot slots[WSI_SLOTS];
+    struct wsi_dmabuf_slot dslots[WSI_SLOTS];
     uint8_t *read_buf;
     size_t read_buf_size;
     void *frame_cb;
@@ -410,6 +662,32 @@ static struct pvr_wl_dpy *find_wl_dpy(EGLDisplay pvr_dpy) {
     return NULL;
 }
 
+static void wsi_dmabuf_record_fmt(struct pvr_wl_dpy *wd, uint32_t fmt) {
+    if (fmt == DRM_FORMAT_XBGR8888) wd->dmabuf_fmt_mask |= 1U << 0;
+    else if (fmt == DRM_FORMAT_ABGR8888) wd->dmabuf_fmt_mask |= 1U << 1;
+    else if (fmt == DRM_FORMAT_XRGB8888) wd->dmabuf_fmt_mask |= 1U << 2;
+    else if (fmt == DRM_FORMAT_ARGB8888) wd->dmabuf_fmt_mask |= 1U << 3;
+}
+
+static void wsi_dmabuf_format_cb(void *data, void *dmabuf, uint32_t format) {
+    (void)dmabuf;
+    struct pvr_wl_dpy *wd = (struct pvr_wl_dpy *)data;
+    if (wd) wsi_dmabuf_record_fmt(wd, format);
+}
+
+static void wsi_dmabuf_modifier_cb(void *data, void *dmabuf, uint32_t format,
+                                   uint32_t mod_hi, uint32_t mod_lo) {
+    (void)dmabuf;
+    struct pvr_wl_dpy *wd = (struct pvr_wl_dpy *)data;
+    if (wd && mod_hi == 0 && mod_lo == 0)
+        wsi_dmabuf_record_fmt(wd, format);
+}
+
+static const struct zwp_linux_dmabuf_v1_listener g_wsi_dmabuf_listener = {
+    .format = wsi_dmabuf_format_cb,
+    .modifier = wsi_dmabuf_modifier_cb,
+};
+
 static void wsi_registry_global(void *data, void *registry, uint32_t name,
                                 const char *interface, uint32_t version) {
     struct pvr_wl_dpy *wd = (struct pvr_wl_dpy *)data;
@@ -418,9 +696,19 @@ static void wsi_registry_global(void *data, void *registry, uint32_t name,
         wd->wl_shm = g_wl.proxy_marshal_flags(
             registry, WL_REGISTRY_BIND, g_wl.shm_iface, ver, 0,
             name, g_wl.shm_iface->name, ver, NULL);
-    } else if (strcmp(interface, "zwp_linux_dmabuf_v1") == 0) {
+    } else if (strcmp(interface, "zwp_linux_dmabuf_v1") == 0 && !wd->dmabuf) {
         wd->has_dmabuf = 1;
         wd->dmabuf_ver = version;
+        if (version >= 2) {
+            uint32_t ver = version < 3 ? version : 3;
+            wd->dmabuf = g_wl.proxy_marshal_flags(
+                registry, WL_REGISTRY_BIND, &g_zwp_dmabuf_iface, ver, 0,
+                name, g_zwp_dmabuf_iface.name, ver, NULL);
+            if (wd->dmabuf) {
+                g_wl.proxy_add_listener(wd->dmabuf,
+                                        (void (**)(void))&g_wsi_dmabuf_listener, wd);
+            }
+        }
     }
 }
 
@@ -467,9 +755,15 @@ static struct pvr_wl_dpy *register_wl_dpy(void *wl_dpy, EGLDisplay pvr_dpy) {
         g_wl.proxy_get_version(wd->wl_dpy_wrap), 0, NULL);
     g_wl.proxy_add_listener(wd->registry, (void (**)(void))&g_wsi_reg_listener, wd);
     g_wl.display_roundtrip_queue(wl_dpy, wd->queue);
+    if (wd->dmabuf) {
+        /* Second roundtrip to receive zwp_linux_dmabuf_v1 format/modifier events */
+        g_wl.display_roundtrip_queue(wl_dpy, wd->queue);
+    }
     if (wsi_log_enabled()) {
-        fprintf(stderr, "[pvr-wsi] bound Wayland display=%p (wl_shm=%p, zwp_linux_dmabuf_v1=%s)\n",
-                wl_dpy, wd->wl_shm, wd->has_dmabuf ? "yes" : "no (compositor pixman/wl_shm only)");
+        fprintf(stderr,
+                "[pvr-wsi] bound Wayland display=%p (wl_shm=%p, zwp_linux_dmabuf_v1=%s v%u fmt_mask=0x%x)\n",
+                wl_dpy, wd->wl_shm, wd->dmabuf ? "yes" : "no",
+                wd->dmabuf_ver, wd->dmabuf_fmt_mask);
     }
     pthread_mutex_unlock(&g_wsi_lock);
     return wd;
@@ -591,6 +885,124 @@ static int wsi_alloc_shm_slots(struct pvr_wl_surface *ws, int w, int h) {
     return 0;
 }
 
+static void wsi_dbuf_release(void *data, void *wl_buffer) {
+    (void)wl_buffer;
+    struct wsi_dmabuf_slot *slot = (struct wsi_dmabuf_slot *)data;
+    if (slot) slot->busy = 0;
+}
+
+static const struct wl_buffer_listener g_wsi_dbuf_listener = {
+    .release = wsi_dbuf_release,
+};
+
+static void wsi_free_dmabuf_slots(struct pvr_wl_surface *ws) {
+    EGLContext cur_ctx = g_pvr.eglGetCurrentContext ? g_pvr.eglGetCurrentContext() : EGL_NO_CONTEXT;
+    for (int i = 0; i < WSI_SLOTS; i++) {
+        struct wsi_dmabuf_slot *s = &ws->dslots[i];
+        if (cur_ctx != EGL_NO_CONTEXT && cur_ctx == s->gl_ctx) {
+            if (s->fbo && g_pvr.glDeleteFramebuffers)
+                g_pvr.glDeleteFramebuffers(1, &s->fbo);
+            if (s->rbo && g_pvr.glDeleteRenderbuffers)
+                g_pvr.glDeleteRenderbuffers(1, &s->rbo);
+        }
+        s->fbo = 0;
+        s->rbo = 0;
+        s->gl_ctx = EGL_NO_CONTEXT;
+        if (s->egl_img != EGL_NO_IMAGE_KHR && g_pvr.eglDestroyImageKHR) {
+            g_pvr.eglDestroyImageKHR(ws->pvr_dpy, s->egl_img);
+            s->egl_img = EGL_NO_IMAGE_KHR;
+        }
+        if (s->buffer) {
+            g_wl.proxy_marshal_flags(s->buffer, WL_BUFFER_DESTROY, NULL,
+                                     g_wl.proxy_get_version(s->buffer),
+                                     WL_MARSHAL_FLAG_DESTROY);
+            s->buffer = NULL;
+        }
+        if (s->fd >= 0) {
+            close(s->fd);
+            s->fd = -1;
+        }
+        s->size = 0;
+        s->stride = 0;
+        s->busy = 0;
+    }
+}
+
+static int wsi_alloc_dmabuf_slots(struct pvr_wl_surface *ws, int w, int h) {
+    wsi_free_dmabuf_slots(ws);
+    if (!ws->dmabuf_wrap || w <= 0 || h <= 0) return -1;
+    if (!g_pvr.eglCreateImageKHR || !g_pvr.glEGLImageTargetRenderbufferStorageOES ||
+        !g_pvr.glBlitFramebuffer || !g_pvr.glGenFramebuffers || !g_pvr.glGenRenderbuffers)
+        return -1;
+    if (ws->heap_fd < 0) {
+        ws->heap_fd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+        if (ws->heap_fd < 0) return -1;
+    }
+
+    uint32_t stride = (uint32_t)((w * 4 + 63) & ~63);
+    size_t size = (size_t)stride * (size_t)h;
+    uint32_t dmabuf_ver = g_wl.proxy_get_version(ws->dmabuf_wrap);
+
+    for (int i = 0; i < WSI_SLOTS; i++) {
+        struct wsi_dmabuf_slot *s = &ws->dslots[i];
+        struct dma_heap_allocation_data alloc = {
+            .len = size,
+            .fd_flags = O_RDWR | O_CLOEXEC,
+            .heap_flags = 0,
+        };
+        if (ioctl(ws->heap_fd, DMA_HEAP_IOCTL_ALLOC, &alloc) < 0) {
+            wsi_free_dmabuf_slots(ws);
+            return -1;
+        }
+        s->fd = (int)alloc.fd;
+        s->size = size;
+        s->stride = stride;
+
+        const EGLint img_attr[] = {
+            EGL_WIDTH, w,
+            EGL_HEIGHT, h,
+            EGL_LINUX_DRM_FOURCC_EXT, (EGLint)ws->dmabuf_fmt,
+            EGL_DMA_BUF_PLANE0_FD_EXT, s->fd,
+            EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+            EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)stride,
+            EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, 0,
+            EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, 0,
+            EGL_NONE,
+        };
+        s->egl_img = g_pvr.eglCreateImageKHR(ws->pvr_dpy, EGL_NO_CONTEXT,
+                                             EGL_LINUX_DMA_BUF_EXT, NULL, img_attr);
+        if (s->egl_img == EGL_NO_IMAGE_KHR) {
+            wsi_free_dmabuf_slots(ws);
+            return -1;
+        }
+
+        void *params = g_wl.proxy_marshal_flags(
+            ws->dmabuf_wrap, ZWP_LINUX_DMABUF_V1_CREATE_PARAMS,
+            &g_zwp_buffer_params_iface, dmabuf_ver, 0, NULL);
+        if (!params) {
+            wsi_free_dmabuf_slots(ws);
+            return -1;
+        }
+        g_wl.proxy_marshal_flags(
+            params, ZWP_LINUX_BUFFER_PARAMS_V1_ADD, NULL, dmabuf_ver, 0,
+            s->fd, (uint32_t)0, (uint32_t)0, stride, (uint32_t)0, (uint32_t)0);
+        s->buffer = g_wl.proxy_marshal_flags(
+            params, ZWP_LINUX_BUFFER_PARAMS_V1_CREATE_IMMED,
+            g_wl.buffer_iface, 1, 0,
+            NULL, (int32_t)w, (int32_t)h, ws->dmabuf_fmt, (uint32_t)0);
+        g_wl.proxy_marshal_flags(
+            params, ZWP_LINUX_BUFFER_PARAMS_V1_DESTROY, NULL, dmabuf_ver,
+            WL_MARSHAL_FLAG_DESTROY);
+        if (!s->buffer) {
+            wsi_free_dmabuf_slots(ws);
+            return -1;
+        }
+        g_wl.proxy_add_listener(s->buffer, (void (**)(void))&g_wsi_dbuf_listener, s);
+        s->busy = 0;
+    }
+    return 0;
+}
+
 static int wsi_resize_backing(struct pvr_wl_surface *ws, int new_w, int new_h) {
     if (new_w <= 0) new_w = 1;
     if (new_h <= 0) new_h = 1;
@@ -622,11 +1034,27 @@ static int wsi_resize_backing(struct pvr_wl_surface *ws, int new_w, int new_h) {
     if (old_pb != EGL_NO_SURFACE)
         g_pvr.eglDestroySurface(ws->pvr_dpy, old_pb);
 
+    if (ws->dmabuf_wrap && !getenv("PVR_WSI_FORCE_SHM")) {
+        if (wsi_alloc_dmabuf_slots(ws, new_w, new_h) == 0) {
+            ws->dmabuf_mode = 1;
+            wsi_free_shm_slots(ws);
+            if (wsi_log_enabled())
+                fprintf(stderr, "[pvr-wsi] resized surface %p -> %dx%d (zero-copy zwp_linux_dmabuf_v1 fmt=0x%x)\n",
+                        (void *)ws, new_w, new_h, ws->dmabuf_fmt);
+            return 0;
+        }
+        if (wsi_log_enabled())
+            fprintf(stderr, "[pvr-wsi] dmabuf slot alloc failed for %dx%d, falling back to wl_shm\n", new_w, new_h);
+    }
+
+    ws->dmabuf_mode = 0;
+    wsi_free_dmabuf_slots(ws);
     if (wsi_alloc_shm_slots(ws, new_w, new_h) != 0)
         return -1;
 
     if (wsi_log_enabled())
-        fprintf(stderr, "[pvr-wsi] resized surface %p -> %dx%d\n", (void *)ws, new_w, new_h);
+        fprintf(stderr, "[pvr-wsi] resized surface %p -> %dx%d (wl_shm fmt=0x%x)\n",
+                (void *)ws, new_w, new_h, ws->shm_fmt);
     return 0;
 }
 
@@ -665,8 +1093,130 @@ static void wsi_wait_queue_event(void *wl_dpy, void *queue, int timeout_ms) {
     }
 }
 
+static EGLBoolean wsi_present_dmabuf(struct pvr_wl_surface *ws) {
+    int w = ws->w;
+    int h = ws->h;
+    if (w <= 0 || h <= 0) return EGL_FALSE;
+
+    void *wl_dpy = ws->wdpy->wl_dpy;
+
+    /* Pace to Wayland frame callback when swap_interval > 0 */
+    if (ws->wdpy->swap_interval > 0 && ws->frame_pending) {
+        for (int tries = 0; tries < 2 && ws->frame_pending; tries++)
+            wsi_wait_queue_event(wl_dpy, ws->queue, 50);
+    } else {
+        g_wl.display_dispatch_queue_pending(wl_dpy, ws->queue);
+    }
+
+    /* Acquire free DMA-BUF slot */
+    int idx = -1;
+    for (int i = 0; i < WSI_SLOTS; i++) {
+        if (!ws->dslots[i].busy) { idx = i; break; }
+    }
+    if (idx < 0) {
+        wsi_wait_queue_event(wl_dpy, ws->queue, 30);
+        for (int i = 0; i < WSI_SLOTS; i++) {
+            if (!ws->dslots[i].busy) { idx = i; break; }
+        }
+    }
+    if (idx < 0) idx = (int)(ws->frame_count % WSI_SLOTS);
+
+    struct wsi_dmabuf_slot *slot = &ws->dslots[idx];
+    if (!slot->buffer || slot->egl_img == EGL_NO_IMAGE_KHR) return EGL_FALSE;
+
+    EGLContext cur_ctx = g_pvr.eglGetCurrentContext ? g_pvr.eglGetCurrentContext() : EGL_NO_CONTEXT;
+    int prev_rfbo = 0, prev_dfbo = 0;
+    unsigned char prev_scissor = 0;
+    if (g_pvr.glGetIntegerv) {
+        g_pvr.glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_rfbo);
+        g_pvr.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_dfbo);
+    }
+    if (g_pvr.glIsEnabled)
+        prev_scissor = g_pvr.glIsEnabled(GL_SCISSOR_TEST);
+
+    if (!slot->fbo || slot->gl_ctx != cur_ctx) {
+        unsigned int rbo = 0, fbo = 0;
+        g_pvr.glGenRenderbuffers(1, &rbo);
+        g_pvr.glBindRenderbuffer(GL_RENDERBUFFER, rbo);
+        g_pvr.glEGLImageTargetRenderbufferStorageOES(GL_RENDERBUFFER, slot->egl_img);
+        g_pvr.glGenFramebuffers(1, &fbo);
+        g_pvr.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+        g_pvr.glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                        GL_RENDERBUFFER, rbo);
+        unsigned int st = g_pvr.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+        if (st != GL_FRAMEBUFFER_COMPLETE) {
+            fprintf(stderr, "[pvr-wsi] dmabuf FBO incomplete: 0x%x\n", st);
+            g_pvr.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (unsigned int)prev_dfbo);
+            g_pvr.glDeleteFramebuffers(1, &fbo);
+            g_pvr.glDeleteRenderbuffers(1, &rbo);
+            return EGL_FALSE;
+        }
+        slot->rbo = rbo;
+        slot->fbo = fbo;
+        slot->gl_ctx = cur_ctx;
+    }
+
+    if (prev_scissor && g_pvr.glDisable)
+        g_pvr.glDisable(GL_SCISSOR_TEST);
+
+    /* Pure GPU-to-GPU Y-flipped blit from Pbuffer FBO 0 into zero-copy DMA-BUF FBO */
+    g_pvr.glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    g_pvr.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, slot->fbo);
+    g_pvr.glBlitFramebuffer(0, 0, w, h, 0, h, w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
+    g_pvr.glBindFramebuffer(GL_READ_FRAMEBUFFER, (unsigned int)prev_rfbo);
+    g_pvr.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (unsigned int)prev_dfbo);
+    if (prev_scissor && g_pvr.glEnable)
+        g_pvr.glEnable(GL_SCISSOR_TEST);
+
+    if (getenv("PVR_WSI_FLUSH_ONLY") && g_pvr.glFlush)
+        g_pvr.glFlush();
+    else if (g_pvr.glFinish)
+        g_pvr.glFinish();
+
+    /* Request next frame callback when vsync enabled */
+    if (ws->wdpy->swap_interval > 0 && !ws->frame_pending && ws->wl_surf_wrap) {
+        ws->frame_cb = g_wl.proxy_marshal_flags(
+            ws->wl_surf_wrap, WL_SURFACE_FRAME, g_wl.callback_iface,
+            g_wl.proxy_get_version(ws->wl_surf_wrap), 0, NULL);
+        if (ws->frame_cb) {
+            g_wl.proxy_add_listener(ws->frame_cb, (void (**)(void))&g_wsi_frame_listener, ws);
+            ws->frame_pending = 1;
+        }
+    }
+
+    slot->busy = 1;
+    uint32_t sver = g_wl.proxy_get_version(ws->wl_surf);
+    g_wl.proxy_marshal_flags(ws->wl_surf, WL_SURFACE_ATTACH, NULL, sver, 0,
+                             slot->buffer, (int32_t)0, (int32_t)0);
+    if (sver >= 4) {
+        g_wl.proxy_marshal_flags(ws->wl_surf, WL_SURFACE_DAMAGE_BUFFER, NULL, sver, 0,
+                                 (int32_t)0, (int32_t)0, (int32_t)w, (int32_t)h);
+    } else {
+        g_wl.proxy_marshal_flags(ws->wl_surf, WL_SURFACE_DAMAGE, NULL, sver, 0,
+                                 (int32_t)0, (int32_t)0, (int32_t)w, (int32_t)h);
+    }
+    g_wl.proxy_marshal_flags(ws->wl_surf, WL_SURFACE_COMMIT, NULL, sver, 0);
+    g_wl.display_flush(wl_dpy);
+
+    if (ws->win) {
+        ws->win->attached_width = w;
+        ws->win->attached_height = h;
+    }
+    ws->frame_count++;
+    wsi_record_frame_time(ws);
+
+    /* Apply deferred resize for next frame if window size changed */
+    if (ws->win && (ws->win->width != ws->w || ws->win->height != ws->h))
+        wsi_resize_backing(ws, ws->win->width, ws->win->height);
+
+    return EGL_TRUE;
+}
+
 static EGLBoolean wsi_present(struct pvr_wl_surface *ws) {
     if (!ws || !ws->wdpy || !ws->wl_surf) return EGL_FALSE;
+    if (ws->dmabuf_mode)
+        return wsi_present_dmabuf(ws);
 
     /* If resize was requested from another thread or before makeCurrent */
     if (ws->win && (ws->win->width != ws->w || ws->win->height != ws->h) && ws->pending_resize) {
@@ -836,6 +1386,10 @@ EGLDisplay eglGetPlatformDisplay(EGLenum platform, void *native_display, const E
             register_wl_dpy(native_display, dpy);
         return dpy;
     }
+    if (platform == EGL_PLATFORM_DEVICE_EXT) {
+        if (!g_pvr.eglGetDisplay) return EGL_NO_DISPLAY;
+        return g_pvr.eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    }
     if (g_pvr.eglGetPlatformDisplay)
         return g_pvr.eglGetPlatformDisplay(platform, native_display, attrib_list);
     return g_pvr.eglGetDisplay ? g_pvr.eglGetDisplay(EGL_DEFAULT_DISPLAY) : EGL_NO_DISPLAY;
@@ -855,6 +1409,11 @@ EGLBoolean eglTerminate(EGLDisplay dpy) {
     pthread_mutex_lock(&g_wsi_lock);
     struct pvr_wl_dpy *wd = find_wl_dpy(dpy);
     if (wd) {
+        if (wd->dmabuf) {
+            g_wl.proxy_marshal_flags(wd->dmabuf, ZWP_LINUX_DMABUF_V1_DESTROY, NULL,
+                                     g_wl.proxy_get_version(wd->dmabuf),
+                                     WL_MARSHAL_FLAG_DESTROY);
+        }
         if (wd->wl_shm) g_wl.proxy_destroy(wd->wl_shm);
         if (wd->registry) g_wl.proxy_destroy(wd->registry);
         if (wd->wl_dpy_wrap) g_wl.proxy_wrapper_destroy(wd->wl_dpy_wrap);
@@ -870,7 +1429,10 @@ const char *eglQueryString(EGLDisplay dpy, EGLint name) {
     const char *base = g_pvr.eglQueryString ? g_pvr.eglQueryString(dpy, name) : NULL;
     if (dpy == EGL_NO_DISPLAY && name == EGL_EXTENSIONS) {
         static char ext_buf[1024];
-        snprintf(ext_buf, sizeof(ext_buf), "%s%sEGL_KHR_platform_wayland EGL_EXT_platform_wayland",
+        snprintf(ext_buf, sizeof(ext_buf),
+                 "%s%sEGL_KHR_platform_wayland EGL_EXT_platform_wayland "
+                 "EGL_EXT_device_base EGL_EXT_device_enumeration "
+                 "EGL_EXT_device_query EGL_EXT_platform_device",
                  base ? base : "", (base && base[0]) ? " " : "");
         return ext_buf;
     }
@@ -938,7 +1500,11 @@ EGLSurface eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config,
 
     struct pvr_wl_surface *ws = calloc(1, sizeof(*ws));
     if (!ws) return EGL_NO_SURFACE;
-    for (int i = 0; i < WSI_SLOTS; i++) ws->slots[i].fd = -1;
+    ws->heap_fd = -1;
+    for (int i = 0; i < WSI_SLOTS; i++) {
+        ws->slots[i].fd = -1;
+        ws->dslots[i].fd = -1;
+    }
 
     ws->magic = PVR_WL_SURF_MAGIC;
     ws->wdpy = wd;
@@ -946,16 +1512,33 @@ EGLSurface eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config,
     ws->cfg = config;
     ws->win = win;
     ws->wl_surf = win->surface;
-    ws->shm_fmt = getenv("PVR_WSI_ALPHA") ? WL_SHM_FORMAT_ABGR8888 : WL_SHM_FORMAT_XBGR8888;
+    int want_alpha = getenv("PVR_WSI_ALPHA") ? 1 : 0;
+    ws->shm_fmt = want_alpha ? WL_SHM_FORMAT_ABGR8888 : WL_SHM_FORMAT_XBGR8888;
+    if (want_alpha) {
+        if (wd->dmabuf_fmt_mask & (1U << 1)) ws->dmabuf_fmt = DRM_FORMAT_ABGR8888;
+        else if (wd->dmabuf_fmt_mask & (1U << 3)) ws->dmabuf_fmt = DRM_FORMAT_ARGB8888;
+        else ws->dmabuf_fmt = DRM_FORMAT_ABGR8888;
+    } else {
+        if (wd->dmabuf_fmt_mask & (1U << 0)) ws->dmabuf_fmt = DRM_FORMAT_XBGR8888;
+        else if (wd->dmabuf_fmt_mask & (1U << 2)) ws->dmabuf_fmt = DRM_FORMAT_XRGB8888;
+        else ws->dmabuf_fmt = DRM_FORMAT_XBGR8888;
+    }
     ws->queue = g_wl.display_create_queue(wd->wl_dpy);
     ws->wl_surf_wrap = g_wl.proxy_create_wrapper(ws->wl_surf);
     g_wl.proxy_set_queue(ws->wl_surf_wrap, ws->queue);
     ws->wl_shm_wrap = g_wl.proxy_create_wrapper(wd->wl_shm);
     g_wl.proxy_set_queue(ws->wl_shm_wrap, ws->queue);
+    if (wd->dmabuf) {
+        ws->dmabuf_wrap = g_wl.proxy_create_wrapper(wd->dmabuf);
+        g_wl.proxy_set_queue(ws->dmabuf_wrap, ws->queue);
+    }
 
     if (wsi_resize_backing(ws, w, h) != 0) {
+        wsi_free_dmabuf_slots(ws);
         wsi_free_shm_slots(ws);
         free(ws->read_buf);
+        if (ws->heap_fd >= 0) close(ws->heap_fd);
+        if (ws->dmabuf_wrap) g_wl.proxy_wrapper_destroy(ws->dmabuf_wrap);
         if (ws->wl_surf_wrap) g_wl.proxy_wrapper_destroy(ws->wl_surf_wrap);
         if (ws->wl_shm_wrap) g_wl.proxy_wrapper_destroy(ws->wl_shm_wrap);
         if (ws->queue) g_wl.event_queue_destroy(ws->queue);
@@ -971,8 +1554,10 @@ EGLSurface eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config,
     g_last_ws = ws;
 
     if (wsi_log_enabled()) {
-        fprintf(stderr, "[pvr-wsi] created Wayland EGLSurface %p (%dx%d, wl_surface=%p, pbuf=%p, fmt=0x%x)\n",
-                (void *)ws, w, h, ws->wl_surf, ws->pbuffer, ws->shm_fmt);
+        fprintf(stderr, "[pvr-wsi] created Wayland EGLSurface %p (%dx%d, wl_surface=%p, pbuf=%p, transport=%s fmt=0x%x)\n",
+                (void *)ws, w, h, ws->wl_surf, ws->pbuffer,
+                ws->dmabuf_mode ? "zwp_linux_dmabuf_v1" : "wl_shm",
+                ws->dmabuf_mode ? ws->dmabuf_fmt : ws->shm_fmt);
     }
     return (EGLSurface)ws;
 }
@@ -1015,8 +1600,11 @@ EGLBoolean eglDestroySurface(EGLDisplay dpy, EGLSurface surface) {
     free(ws->dt_ms);
     ws->dt_ms = NULL;
     if (g_last_ws == ws) g_last_ws = NULL;
+    wsi_free_dmabuf_slots(ws);
     wsi_free_shm_slots(ws);
     free(ws->read_buf);
+    if (ws->heap_fd >= 0) close(ws->heap_fd);
+    if (ws->dmabuf_wrap) g_wl.proxy_wrapper_destroy(ws->dmabuf_wrap);
     if (ws->wl_surf_wrap) g_wl.proxy_wrapper_destroy(ws->wl_surf_wrap);
     if (ws->wl_shm_wrap) g_wl.proxy_wrapper_destroy(ws->wl_shm_wrap);
     if (ws->queue) g_wl.event_queue_destroy(ws->queue);
@@ -1143,6 +1731,13 @@ __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char *procname)
     if (strcmp(procname, "eglSwapBuffersWithDamageKHR") == 0 ||
         strcmp(procname, "eglSwapBuffersWithDamageEXT") == 0)
         return (__eglMustCastToProperFunctionPointerType)wsi_eglSwapBuffersWithDamage;
+    if (strcmp(procname, "eglQueryDevicesEXT") == 0)
+        return (__eglMustCastToProperFunctionPointerType)eglQueryDevicesEXT;
+    if (strcmp(procname, "eglQueryDeviceStringEXT") == 0)
+        return (__eglMustCastToProperFunctionPointerType)eglQueryDeviceStringEXT;
+    if (strcmp(procname, "eglQueryDisplayAttribEXT") == 0 ||
+        strcmp(procname, "eglQueryDisplayAttribKHR") == 0)
+        return (__eglMustCastToProperFunctionPointerType)eglQueryDisplayAttribEXT;
 
     __eglMustCastToProperFunctionPointerType p =
         g_pvr.eglGetProcAddress ? g_pvr.eglGetProcAddress(procname) : NULL;

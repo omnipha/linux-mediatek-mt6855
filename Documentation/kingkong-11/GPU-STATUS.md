@@ -3,7 +3,7 @@
 - **Hardware:** MediaTek MT6855 (Dimensity 7025) — **IMG BXM-8-256** (Volcanic architecture, **BVNC `35.3.408.101`**, `0x0023000301980065`)
 - **MMIO / IRQ (stock DTB `rgx@13000000`):** `0x13000000` (`0x100000`), GIC SPI 269 (`IRQ_TYPE_LEVEL_HIGH`), default `480 MHz`
 - **Measured on:** Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gb43e534ab6aa` (commit `b43e534ab` + `pvrsrvkm_mt6855.ko` `VM_MAYWRITE` fix, `boot_a`), 2026-12-14
-- **Current state:** 🟡 **HARDWARE 3D (EGL 1.5 / OpenGL ES 3.2) + WAYLAND WSI ON LIVE `keel` PANEL + VULKAN 1.1.170 LIVE ON SILICON (`HWR Event Count: 0`)**! Route C1 (`mt6855-mfg-pwr`) + Route B2 (`pvrsrvkm_mt6855.ko`, `1.15@6133110`, auto-loaded at cold boot via `kingkong11-gpu-init.service`) + Bionic-to-glibc shim & Wayland WSI adapter ([`tools/mt6855-pvr-shim/`](../../tools/mt6855-pvr-shim/)) bind KK11's own stock DDK `1.15@6133110` userspace blobs (staged out-of-git in `/opt/pvr-ddk-1.15/`) to `/dev/dri/renderD128` and present live 3D directly into the `keel` Wayland session: unmodified Debian `eglinfo -B` reports **Wayland platform** + **`PowerVR B-Series BXM-8-256 / OpenGL ES 3.2 build 1.15@6133110`**, `vulkaninfo --summary` enumerates **`GPU0: PowerVR BXM-8-256`** (Vulkan `1.1.170`), and unmodified Debian **`glmark2-es2-wayland`** renders live on the 1080×2306 panel inside `keel` (`30 FPS` on `shading:phong`/`texture`/`bump`/`ideas`, `14–16 FPS` on `terrain` vs `1 FPS` software `llvmpipe` — **~80× faster**, `p50=33.5 ms`, `p95=35.0 ms`, `HWR=0`, [`phong` capture](images/gpu-glmark2-keel-phong-2026-12-14.png), [`build` capture](images/gpu-glmark2-keel-build-2026-12-14.png), [`terrain` capture](images/gpu-glmark2-keel-terrain-2026-12-14.jpg)). Remaining open gaps: zero-copy `zwp_linux_dmabuf_v1` (requires moving `keel` off `WLR_RENDERER=pixman`) and long-term open-source Mesa `pvr` Volcanic driver. Display session (`deck`/`keel`/`rudder`) and Wi-Fi verified healthy post-3D and across cold boot (`NRestarts=0`).
+- **Current state:** 🟡 **HARDWARE 3D (EGL 1.5 / OpenGL ES 3.2) + ZERO-COPY `zwp_linux_dmabuf_v1` + GPU-COMPOSITED `keel` DESKTOP (`WLR_RENDERER=gles2`) + VULKAN 1.1.170 LIVE ON SILICON (`HWR Event Count: 0`)**! Route C1 (`mt6855-mfg-pwr`) + Route B2 (`pvrsrvkm_mt6855.ko`, `1.15@6133110` with DRM GEM PRIME import, auto-loaded before `deck.service` via `kingkong11-gpu-init.service`) + Bionic-to-glibc shim & EGL/Wayland WSI bridge ([`tools/mt6855-pvr-shim/`](../../tools/mt6855-pvr-shim/)) bind KK11's own stock DDK `1.15@6133110` userspace blobs (staged out-of-git in `/opt/pvr-ddk-1.15/`) to `/dev/dri/renderD128`. The live `keel` compositor runs **`WLR_RENDERER=gles2`** on PowerVR BXM-8-256, advertises **`zwp_linux_dmabuf_v1` v5** (16 linear formats), composites the entire `deck` desktop on GPU ([desktop capture](images/gpu-keel-gles2-desktop-2026-12-14.png)), and imports zero-copy DMA-BUF client frames directly into `mediatek-drm` scanout buffers: unmodified Debian **`glmark2-es2-wayland`** (`1080×2306`) hits **60.0 FPS locked vsync** (`p50=16.76 ms`, `p95=16.80 ms`, `p99=17.06 ms`, `12%` GPU util) and **166–196 FPS uncapped** (`build` 188 FPS, `phong` 180 FPS, `texture` 196 FPS, `bump` 178 FPS, `ideas` 166 FPS, `terrain` 29 FPS vs 1 FPS `llvmpipe` — **~168× faster**, 6-scene Score **155** vs **25** on `wl_shm`/pixman, `HWR=0`, [zero-copy `phong` capture](images/gpu-glmark2-zerocopy-dmabuf-phong-2026-12-14.png)). Remaining open gaps: Vulkan Wayland WSI probe (next) and long-term open-source Mesa `pvr` Volcanic driver / upstream OSDDK v3 firmware. Display session (`deck`/`keel`/`rudder`) and Wi-Fi verified healthy (`NRestarts=0`).
 - **Power/clock reference:** [GPU_MT6855_POWER.md](GPU_MT6855_POWER.md)
 
 ---
@@ -87,7 +87,7 @@ Filing a community firmware request at `https://gitlab.freedesktop.org/imaginati
 - **Exact DDK match (`RGX_FW_HEAP_SHIFT=26`, 64 MiB):** Testing `m1.15ED6070602` first showed a META MMU Page Directory fault at `0xE1C3FF0000` (`0xE1C0000000 + 64 MiB - 64 KiB`) because `m1.15ED6070602` capped `RGX_FW_HEAP_SHIFT` at `25` (32 MiB), whereas KK11's `1.15@6133110` `rgx.fw` expects 64 MiB (`SHIFT=26`). Switching to exact `m1.15RTM26133109` booted META firmware cleanly on the first attempt.
 - **Linux `7.3.8` port adaptations (applied cleanly by `scripts/build-mt6855-gpu.sh`):**
   - `sysconfig.c`: `platform_get_irq(gpsPVRCfgDev, 0)` (replaces removed `IORESOURCE_IRQ` OF resource lookup).
-  - `pvr_drm.c`: `.fop_flags = FOP_UNSIGNED_OFFSET` (required by Linux `6.12+` `drm_open_helper`), `.driver_features = DRIVER_RENDER` (render-only, prevents `keel`/`seatd` from mistaking `card1` for a modeset display).
+  - `pvr_drm.c`: `.fop_flags = FOP_UNSIGNED_OFFSET` (required by Linux `6.12+` `drm_open_helper`), `.driver_features = DRIVER_RENDER | DRIVER_GEM` + `pvr_gem_prime_import_sg_table` (render-only with GEM PRIME import so `DRM_IOCTL_PRIME_FD_TO_HANDLE` succeeds on `/dev/dri/renderD128` for wlroots `wlr_linux_dmabuf_v1`, while keeping `card1` non-modeset).
   - `pvr_platform_drv.c`: `void pvr_remove(...)` + `MODULE_IMPORT_NS("DMA_BUF")`.
   - `osfunc.c` / `pmr_os.c`: `vm_flags_set`/`vm_flags_clear`, `timer_container_of`, `timer_delete_sync`, `linux/pfn_t.h` stub.
   - `physmem_osmem_linux.c`: dynamic `shrinker_alloc`/`shrinker_register`/`shrinker_free`.
@@ -208,36 +208,39 @@ ELF inspection showed all 11 blobs use standard `DT_RELA` relocations (no `ANDRO
    - **Direct GPU framebuffer proof (800×800 PNG):** [`images/gpu-bxm8-256-gles32-triangle-2026-12-14.png`](images/gpu-bxm8-256-gles32-triangle-2026-12-14.png)
    - **Post-3D session regression check:** `deck.service` `active (running)`, `NRestarts=0`, `grim` screenshot `22K`, `wlan0 UP`.
 
-### 4.4 Wayland WSI on Live `keel` Panel & Cold-Boot Verification (`7.3.8-gb43e534ab6aa`, 2026-12-14)
+### 4.4 Zero-Copy `zwp_linux_dmabuf_v1` + GPU-Composited `keel` (`WLR_RENDERER=gles2`) (`7.3.8-gb43e534ab6aa`, 2026-12-14)
 
-[`tools/mt6855-pvr-shim/pvr_egl_bridge.c`](../../tools/mt6855-pvr-shim/pvr_egl_bridge.c) + [`pvr_gles2_bridge.c`](../../tools/mt6855-pvr-shim/pvr_gles2_bridge.c) implement a glibc-side `EGL_KHR_platform_wayland` / `EGL_EXT_platform_wayland` WSI adapter (`wl_egl_window` v3 + `wl_surface` + private `wl_event_queue` + dynamic resize + `eglSwapInterval` frame callbacks) and 358 hardware GLES 2.0/3.2 entry-point trampolines, launched via `/usr/local/bin/pvr-wayland-run`.
+[`tools/mt6855-pvr-shim/pvr_egl_bridge.c`](../../tools/mt6855-pvr-shim/pvr_egl_bridge.c) + [`pvr_gles2_bridge.c`](../../tools/mt6855-pvr-shim/pvr_gles2_bridge.c) + `pvrsrvkm_mt6855.ko` (DRM `DRIVER_GEM` + `pvr_gem_prime_import_sg_table`) enable **full hardware GPU composition in `keel` (`WLR_RENDERER=gles2`) and zero-copy `zwp_linux_dmabuf_v1` client presentation**:
 
-- **Measured DMA-BUF / Wayland protocol boundary (exact API facts):**
-  1. **Compositor side (`keel`):** `deck.service` runs `keel` with `WLR_RENDERER=pixman` (`LIBGL_ALWAYS_SOFTWARE=1`). Live `wayland-info` and our WSI `wl_registry` listener confirm `keel` exposes `wl_shm` v2 (`AB24`/`XB24`/`AR24`/`XR24`) and **does not advertise `zwp_linux_dmabuf_v1`** (`zwp_linux_dmabuf_v1=no`).
-  2. **EGL side (`libIMGegl.so` `1.15@6133110`):** live probe confirmed `EGL_EXT_image_dma_buf_import=1` (`DMA_HEAP_IOCTL_ALLOC` on `/dev/dma_heap/system` → `eglCreateImageKHR(EGL_LINUX_DMA_BUF_EXT, DRM_FORMAT_ABGR8888, 256×256) = 0xaaaad4f51fa0, EGL_SUCCESS`), while `EGL_MESA_image_dma_buf_export=0` (not advertised by DDK `1.15`).
-  3. **Active presentation transport:** hardware-rendered PowerVR Pbuffer → `glReadPixels(GL_RGBA)` → triple-buffered zero-swizzle `WL_SHM_FORMAT_XBGR8888` (`0x34324258`, matching `GL_RGBA` byte order with row Y-flip only) → `wl_surface_attach` / `wl_surface_damage_buffer` / `wl_surface_commit`.
+- **Measured EGL / DMA-BUF capabilities on stock `libIMGegl.so` (`1.15@6133110`):**
+  - `EGL_EXT_image_dma_buf_import` + `EGL_EXT_image_dma_buf_import_modifiers`: ✅ **Native.** `eglQueryDmaBufFormatsEXT` returns 16 formats (`AB30`, `AR24`, `AB24`, `XR24`, `XB24`, `RG16`, `NV12`, `NV21`, `YV12`, `YU12`, `YUYV`, `NV16`, `IMG2`, `YU24`, `IMG3`, `IMG4`) with `DRM_FORMAT_MOD_LINEAR` (`0x0`, `external_only=0` on all 6 RGB formats).
+  - `EGL_MESA_image_dma_buf_export`: ❌ **Not implemented** by stock DDK `1.15` (`eglGetProcAddress("eglExportDMABUFImageMESA") = NULL`, `eglExportDMABUFImageQueryMESA = NULL`). Not needed because DMA-BUFs allocated directly from `/dev/dma_heap/system` or `mediatek-drm` (`card0`) import directly into PVR EGL via `eglCreateImageKHR(EGL_LINUX_DMA_BUF_EXT)` and attach cleanly as both FBO render targets (`glEGLImageTargetRenderbufferStorageOES`, `GL_FRAMEBUFFER_COMPLETE`) and textures (`glEGLImageTargetTexture2DOES` on `GL_TEXTURE_2D` and `GL_TEXTURE_EXTERNAL_OES`).
+  - **Compositor (`keel` / wlroots) enablement:**
+    1. `pvr_egl_bridge.c` implements `EGL_EXT_device_base`, `EGL_EXT_device_enumeration`, `EGL_EXT_device_query`, `EGL_EXT_platform_device` (`EGL_DRM_RENDER_NODE_FILE_EXT=/dev/dri/renderD128`, `EGL_DRM_DEVICE_FILE_EXT=/dev/dri/card1`) so wlroots `WLR_RENDERER=gles2` + `WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128` initializes `PowerVR B-Series BXM-8-256` directly.
+    2. `pvr_gles2_bridge.c` appends `GL_EXT_unpack_subimage` to `glGetString(GL_EXTENSIONS)` (PowerVR DDK `1.15` exposes ES `3.2` even on ES `2.0` contexts and supports `GL_UNPACK_ROW_LENGTH`/`SKIP_ROWS`/`SKIP_PIXELS` natively with `GL_NO_ERROR`, omitting only the legacy ES 2.0 extension token wlroots checks).
+    3. `pvrsrvkm_mt6855.ko` (`scripts/build-mt6855-gpu.sh`) adds `DRIVER_GEM` + `pvr_gem_prime_import_sg_table` so wlroots's `wlr_linux_dmabuf_v1` `drmPrimeFDToHandle(/dev/dri/renderD128, fd)` validation succeeds (`handle=1`, `GEM_CLOSE OK`).
+    4. `deck.service` runs `WLR_RENDERER=gles2` + `WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128` (`After=kingkong11-gpu-init.service`, `kingkong11-gpu-init.service` `Before=deck.service`). Live `wayland-info` confirms **`zwp_linux_dmabuf_v1` v5** (`main device: 0xE280 /dev/dri/renderD128`, all 16 formats with `LINEAR`/`INVALID` modifiers).
+  - **Zero-copy client transport (`pvr_egl_bridge.c`):** When the compositor advertises `zwp_linux_dmabuf_v1`, allocates triple-buffered linear `/dev/dma_heap/system` DMA-BUFs (`stride` 64B-aligned, `DRM_FORMAT_XBGR8888`/`ABGR8888`), imports each via `eglCreateImageKHR(EGL_LINUX_DMA_BUF_EXT)` into an FBO renderbuffer, creates a `wl_buffer` via `zwp_linux_buffer_params_v1.create_immed`, and performs a pure GPU-to-GPU Y-flipped `glBlitFramebuffer` from the client's Pbuffer into the DMA-BUF (zero CPU `glReadPixels`, zero `memcpy`, automatic fallback to `wl_shm` if `zwp_linux_dmabuf_v1` is unavailable).
 
-- **Unmodified Debian `glmark2-es2-wayland` (`2023.01+dfsg-3+b1`) inside live `keel` session (`1080×2306` native window, `PowerVR B-Series BXM-8-256`, `OpenGL ES 3.2 build 1.15@6133110`) vs software `llvmpipe` (`Mesa 26.2.8-2`):**
+- **Unmodified Debian `glmark2-es2-wayland` (`2023.01+dfsg-3+b1`, `1080×2306` native window) inside live `keel` session — Zero-copy `zwp_linux_dmabuf_v1` + `keel` GLES2 vs previous `wl_shm` + `keel` pixman vs software `llvmpipe`:**
 
-| Scene (`1080×2306`, 4 s each) | PowerVR BXM-8-256 (WSI) | Software `llvmpipe` | Speedup |
-|---|---:|---:|---:|
-| `build:use-vbo=true` | **27 FPS** (`37.1 ms`) | 19 FPS (`53.2 ms`) | 1.4× |
-| `shading:shading=phong` | **30 FPS** (`33.4 ms`) | 13 FPS (`80.9 ms`) | 2.3× |
-| `texture:texture-filter=linear` | **30 FPS** (`33.4 ms`) | — | — |
-| `bump:bump-render=high-poly` | **30 FPS** (`33.4 ms`) | — | — |
-| `ideas:speed=duration` | **30 FPS** (`33.4 ms`) | — | — |
-| `terrain` (heavy fragment shader) | **14–16 FPS** (`65.9–75.5 ms`) | 1 FPS (`5,937.8 ms`) | **~80–90×** |
-| **glmark2 Score** | **25** (6-scene) / **29** (2-scene) | **10** (3-scene) | **2.5×** |
+| Scene (`1080×2306`, 4 s each) | Zero-copy `zwp_linux_dmabuf_v1` + `keel` GLES2 | Previous `wl_shm` + `keel` pixman | Software `llvmpipe` | Speedup (vs `wl_shm` / vs SW) |
+|---|---:|---:|---:|---:|
+| `build:use-vbo=true` | **188 FPS** (`5.32 ms`) | 27 FPS (`37.1 ms`) | 19 FPS (`53.2 ms`) | **7.0× / 9.9×** |
+| `shading:shading=phong` | **180 FPS** (`5.57 ms`) | 30 FPS (`33.4 ms`) | 13 FPS (`80.9 ms`) | **6.0× / 13.8×** |
+| `texture:texture-filter=linear` | **196 FPS** (`5.12 ms`) | 30 FPS (`33.4 ms`) | — | **6.5× / —** |
+| `bump:bump-render=high-poly` | **178 FPS** (`5.63 ms`) | 30 FPS (`33.4 ms`) | — | **5.9× / —** |
+| `ideas:speed=duration` | **166 FPS** (`6.05 ms`) | 30 FPS (`33.4 ms`) | — | **5.5× / —** |
+| `terrain` (heavy fragment shader) | **29 FPS** (`35.42 ms`) | 14–16 FPS (`65.9–75.5 ms`) | 1 FPS (`5,937.8 ms`) | **1.9× / ~168×** |
+| **glmark2 Score (6-scene)** | **155** | 25 | 10 *(3-scene)* | **6.2× vs `wl_shm`** |
 
-- **Cold-boot persistence & per-frame jank telemetry (`PVR_WSI_STATS=1`, measured right after full reboot, `up 0 min`):**
-  - On-device boot wiring: `/etc/systemd/system/kingkong11-gpu-init.service` (`After=local-fs.target deck.service`) loads `mt6855-mfg-pwr` + `pvrsrvkm_mt6855.ko`; `/etc/udev/rules.d/60-pvr-mt6855.rules` sets `/dev/pvr_sync` and `/dev/dma_heap/system` to `root:render 0660`.
-  - Cold-boot verification: `kingkong11-gpu-init.service` `active (success)`, `deck.service` `active` (`NRestarts=0`), `wlan0 UP`, `/proc/pvr/status` `Driver Status: OK`, `Firmware Status: OK`, `HWR Event Count: 0`.
-  - `glmark2-es2-wayland` (`1080×2306`, `shading:phong` + `bump:high-poly`, vsync `swap_interval=1`, 294 intervals): `avg=34.39 ms` (**29.1 FPS**), `min=12.22 ms`, **`p50=33.53 ms`**, **`p95=34.99 ms`**, `p99=75.59 ms`, `max=128.31 ms`, `jank >50 ms = 7/294 (2.4%)` (scene transitions).
-  - `glmark2-es2-wayland --swap-mode=immediate` (`1080×2306`, `shading:phong` + `ideas`, 298 intervals): `avg=34.35 ms` (**29.1 FPS**), `min=12.12 ms`, **`p50=33.50 ms`**, **`p95=36.85 ms`**, `p99=54.92 ms`, `max=216.40 ms`, `jank >50 ms = 5/298 (1.7%)`. The ~33.4 ms (~30 FPS) floor at full `1080×2306` (`9.96 MiB/frame`) is the `glReadPixels` + `wl_shm` + `keel` CPU `pixman` composite bandwidth ceiling.
-  - **Live `grim` captures on the actual `keel`/`deck` panel:**
-    - [`images/gpu-glmark2-keel-build-2026-12-14.png`](images/gpu-glmark2-keel-build-2026-12-14.png) (`build` 3D horse)
-    - [`images/gpu-glmark2-keel-phong-2026-12-14.png`](images/gpu-glmark2-keel-phong-2026-12-14.png) (`shading:phong` specular blue cat)
-    - [`images/gpu-glmark2-keel-terrain-2026-12-14.jpg`](images/gpu-glmark2-keel-terrain-2026-12-14.jpg) (`terrain` procedural 3D landscape)
+- **Vsync (`--swap-mode=fifo`, `swap_interval=1`) & uncapped per-frame telemetry (`PVR_WSI_STATS=1`, `1080×2306`):**
+  - **Vsync (`shading:phong` + `bump:high-poly`, 599 intervals):** **60.0 FPS locked** (`shading:phong` `60 FPS / 16.83 ms`, `bump:high-poly` `60 FPS / 16.68 ms`), `avg=16.90 ms`, `min=7.19 ms`, **`p50=16.76 ms`**, **`p95=16.80 ms`**, **`p99=17.06 ms`**, `max=84.77 ms` (scene transition), `jank >50 ms = 1/599 (0.17%)`, `GPU Utilisation: 12%`, `HWR Event Count: 0`, zero `keel` errors.
+  - **Uncapped 6-scene run (3,742 intervals):** `avg=6.62 ms` (**151.2 FPS**), `min=4.52 ms`, **`p50=5.38 ms`**, **`p95=7.36 ms`**, `p99=35.45 ms` (`terrain`), `GPU Utilisation: 61%`, `HWR Event Count: 0`.
+  - **Live `grim` captures on the actual GPU-composited `keel`/`deck` panel:**
+    - [`images/gpu-keel-gles2-desktop-2026-12-14.png`](images/gpu-keel-gles2-desktop-2026-12-14.png) (live `deck` desktop composited by `keel` `WLR_RENDERER=gles2` on PowerVR BXM-8-256)
+    - [`images/gpu-glmark2-zerocopy-dmabuf-phong-2026-12-14.png`](images/gpu-glmark2-zerocopy-dmabuf-phong-2026-12-14.png) (`shading:phong` specular blue cat over zero-copy `zwp_linux_dmabuf_v1` inside `keel` GLES2)
+    - Previous `wl_shm`/pixman captures: [`build`](images/gpu-glmark2-keel-build-2026-12-14.png), [`phong`](images/gpu-glmark2-keel-phong-2026-12-14.png), [`terrain`](images/gpu-glmark2-keel-terrain-2026-12-14.jpg)
 
 ### 4.5 Low-Level `/dev/dri/renderD128` Bridge + META FW KCCB Verification (`7.3.8-gb43e534ab6aa`)
 
@@ -289,7 +292,7 @@ Checked live against `gitlab.freedesktop.org/mesa/mesa` `main` (commit `dbfb907`
    - `MR !45578` patched `winsys/pvrsrvkm` for **DDK `25.1` (`m25.1RTM6715691`)** PMR bridge ABI (`PVR_SRV_BRIDGE_MM_PMRUNREFPMR_V25` Func 7; `PHYSMEMNEWRAMBACKEDPMR` Func 8 with 56-byte in / 20-byte out structs).
    - **Hard blocker on KK11:** KingKong 11's own stock `vendor_a` ships **DDK `1.15@6133110` (`m1.15RTM26133109`)** `rgx.fw`, **not** DDK `25.1`. A DDK `25.1` `rgx.fw` for `35.3.408.101` does not exist on KK11's partitions (and cannot be borrowed from another phone such as `beryl` under repo provenance rules).
 5. **Summary of tracks going forward:**
-   - **Live usable GPU stack (DDK `1.15` + `tools/mt6855-pvr-shim/`):** ✅ **Live on panel** via `EGL_KHR_platform_wayland` + `wl_shm` (`glmark2-es2-wayland` @ `1080×2306`, see §4.4) + Vulkan `1.1.170`. Zero-copy `zwp_linux_dmabuf_v1` awaits moving `keel` off `WLR_RENDERER=pixman`.
+   - **Live usable GPU stack (DDK `1.15` + `tools/mt6855-pvr-shim/`):** ✅ **Zero-copy `zwp_linux_dmabuf_v1` + GPU-composited `keel` (`WLR_RENDERER=gles2`) live on panel** (`glmark2-es2-wayland` @ `1080×2306` **60 FPS locked vsync** / **166–196 FPS uncapped**, Score **155**, see §4.4) + Vulkan `1.1.170`.
    - **Track L1 (Mesa `main` `pvr` + live DDK `1.15` KM):** 🔴 **Measured & blocked upstream** (DDK `1.17` vs `1.15` bridge mismatch + no Volcanic compiler/CSB/Vulkan backend in Mesa `main` `dbfb907`).
    - **Track L2 (pure mainline `drivers/gpu/drm/imagination` + Mesa `winsys/powervr`):** 🔴 **Blocked externally** on (a) Imagination publishing OSDDK v3 firmware `powervr/rogue_35.3.408.101_v1.fw` (owner GitLab issue on `imagination/linux-firmware`), (b) upstream Linux kernel Volcanic support in `drivers/gpu/drm/imagination`, and (c) upstream Mesa Volcanic `pco`/CSB/Vulkan backend completion.
 
