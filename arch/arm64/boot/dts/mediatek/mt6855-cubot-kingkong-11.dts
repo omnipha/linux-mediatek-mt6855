@@ -64,10 +64,48 @@
 		num-interpolated-steps = <1023>;
 		default-brightness-level = <806>;
 	};
+
+	/*
+	 * Cubot KingKong 11 single-cell 4.45 V / 9998 mAh Li-Po profile
+	 * extracted from archived stock vendor_boot_a DTB (battery0_profile_t1,
+	 * 25 C, battery_cv = 4.45 V, g_Q_MAX = 9998 mAh).
+	 */
+	battery_cell: battery {
+		compatible = "simple-battery";
+		device-chemistry = "lithium-ion-polymer";
+		voltage-min-design-microvolt = <3367000>;
+		voltage-max-design-microvolt = <4450000>;
+		constant-charge-voltage-max-microvolt = <4450000>;
+		charge-full-design-microamp-hours = <9998000>;
+		ocv-capacity-celsius = <25>;
+		ocv-capacity-table-0 = <4432000 100>, <4406000 98>,
+				       <4376000 95>,  <4314000 90>,
+				       <4268000 85>,  <4210000 80>,
+				       <4152000 75>,  <4086000 70>,
+				       <4033000 65>,  <3979000 60>,
+				       <3922000 55>,  <3882000 50>,
+				       <3852000 45>,  <3827000 40>,
+				       <3806000 35>,  <3787000 30>,
+				       <3767000 25>,  <3743000 20>,
+				       <3718000 15>,  <3689000 10>,
+				       <3669000 5>,   <3558000 2>,
+				       <3367000 0>;
+	};
 };
 
 &disp_pwm0 {
 	status = "okay";
+};
+
+&i2c5 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	mt6375_battery: battery@34 {
+		compatible = "mediatek,mt6375-battery";
+		reg = <0x34>;
+		monitored-battery = <&battery_cell>;
+	};
 };
 
 &i2c6 {

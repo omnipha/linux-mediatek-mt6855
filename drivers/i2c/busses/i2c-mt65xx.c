@@ -527,6 +527,8 @@ static const struct of_device_id mtk_i2c_of_match[] = {
 	{ .compatible = "mediatek,mt2712-i2c", .data = &mt2712_compat },
 	{ .compatible = "mediatek,mt6577-i2c", .data = &mt6577_compat },
 	{ .compatible = "mediatek,mt6589-i2c", .data = &mt6589_compat },
+	{ .compatible = "mediatek,mt6855-i2c", .data = &mt8188_compat },
+	{ .compatible = "mediatek,mt6983-i2c", .data = &mt8188_compat },
 	{ .compatible = "mediatek,mt7622-i2c", .data = &mt7622_compat },
 	{ .compatible = "mediatek,mt7981-i2c", .data = &mt7981_compat },
 	{ .compatible = "mediatek,mt7986-i2c", .data = &mt7986_compat },
@@ -1437,14 +1439,24 @@ static int mtk_i2c_probe(struct platform_device *pdev)
 	/* Get clocks one by one, some may be optional */
 	i2c->clocks[I2C_MT65XX_CLK_MAIN].clk = devm_clk_get(&pdev->dev, "main");
 	if (IS_ERR(i2c->clocks[I2C_MT65XX_CLK_MAIN].clk)) {
-		dev_err(&pdev->dev, "cannot get main clock\n");
-		return PTR_ERR(i2c->clocks[I2C_MT65XX_CLK_MAIN].clk);
+		if (!of_machine_is_compatible("mediatek,mt6855") &&
+		    !of_machine_is_compatible("mediatek,MT6855")) {
+			dev_err(&pdev->dev, "cannot get main clock\n");
+			return PTR_ERR(i2c->clocks[I2C_MT65XX_CLK_MAIN].clk);
+		}
+		dev_warn(&pdev->dev, "no main clock on MT6855, assuming 26MHz\n");
+		i2c->clocks[I2C_MT65XX_CLK_MAIN].clk = NULL;
 	}
 
 	i2c->clocks[I2C_MT65XX_CLK_DMA].clk = devm_clk_get(&pdev->dev, "dma");
 	if (IS_ERR(i2c->clocks[I2C_MT65XX_CLK_DMA].clk)) {
-		dev_err(&pdev->dev, "cannot get dma clock\n");
-		return PTR_ERR(i2c->clocks[I2C_MT65XX_CLK_DMA].clk);
+		if (!of_machine_is_compatible("mediatek,mt6855") &&
+		    !of_machine_is_compatible("mediatek,MT6855")) {
+			dev_err(&pdev->dev, "cannot get dma clock\n");
+			return PTR_ERR(i2c->clocks[I2C_MT65XX_CLK_DMA].clk);
+		}
+		dev_warn(&pdev->dev, "no dma clock on MT6855, assuming 26MHz\n");
+		i2c->clocks[I2C_MT65XX_CLK_DMA].clk = NULL;
 	}
 
 	i2c->clocks[I2C_MT65XX_CLK_ARB].clk = devm_clk_get_optional(&pdev->dev, "arb");
@@ -1469,7 +1481,14 @@ static int mtk_i2c_probe(struct platform_device *pdev)
 
 	strscpy(i2c->adap.name, I2C_DRV_NAME, sizeof(i2c->adap.name));
 
-	mtk_i2c_set_speed(i2c, clk_get_rate(i2c->clocks[speed_clk].clk));
+	{
+		unsigned long rate = clk_get_rate(i2c->clocks[speed_clk].clk);
+
+		if (!rate && (of_machine_is_compatible("mediatek,mt6855") ||
+			      of_machine_is_compatible("mediatek,MT6855")))
+			rate = 26000000;
+		mtk_i2c_set_speed(i2c, rate);
+	}
 
 	if (i2c->dev_comp->max_dma_support > 32) {
 		ret = dma_set_mask(&pdev->dev,
