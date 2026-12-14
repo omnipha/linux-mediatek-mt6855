@@ -39,9 +39,9 @@ Verified directly from the archived stock Cubot KingKong 11 (`KINGKONG_11`) `ven
 | `CONFIG_USB_OTG` | `=y` | Core USB OTG support (`drivers/usb/core/{hub,hcd}.c`). |
 | `CONFIG_USB_OTG_WHITELIST` | **N/A** | Symbol does **not** exist in `v7.3.8` (renamed upstream to `CONFIG_USB_OTG_PRODUCTLIST`). |
 | `CONFIG_USB_OTG_PRODUCTLIST` | **unset** | Deliberately disabled (`# CONFIG_USB_OTG_PRODUCTLIST is not set`); enabling it rejects USB peripherals absent from `otg_productlist.h`. |
-| `CONFIG_USB_STORAGE` | `=y` | USB Mass Storage (BBB). |
-| `CONFIG_USB_UAS` | `=m` | USB Attached SCSI (`uas.ko`) for UAS-capable flash drives / SSD enclosures. |
-| `CONFIG_USB_HID` / `CONFIG_HID_GENERIC` / `CONFIG_USB_HIDDEV` | `=y` | Standard USB keyboards/mice plus `/dev/usb/hiddevX` raw USB HID device interface. |
+| `CONFIG_USB_STORAGE` / `CONFIG_USB_UAS` | `=y` | Built-in USB Mass Storage (BBB) and USB Attached SCSI (UAS) for flash drives / SSD enclosures. |
+| `CONFIG_USB_HID` / `CONFIG_HID_GENERIC` / `CONFIG_USB_HIDDEV` / `CONFIG_HIDRAW` | `=y` | Standard USB keyboards/mice plus `/dev/usb/hiddevX` and `/dev/hidraw*` raw USB HID interfaces. |
+| `CONFIG_VFAT_FS` / `CONFIG_EXFAT_FS` + `CONFIG_NLS_{CODEPAGE_437,ISO8859_1,UTF8}` | `=m` / `=y` | FAT32 / exFAT USB flash-drive filesystem modules with built-in required NLS codepages. |
 | `CONFIG_USB_CONFIGFS_F_HID` / `CONFIG_USB_F_HID` | `=y` | ConfigFS HID gadget function (alongside ECM/ACM/RNDIS/FFS/mass-storage). |
 | `CONFIG_USB_ACM`, `CONFIG_USB_SERIAL_*`, `CONFIG_USB_USBNET`, `CONFIG_USB_NET_*`, `CONFIG_USB_RTL8152` | `=m` | Host CDC-ACM, USB-serial (FTDI/CP210x/CH341), and USB Ethernet adapters. |
 
@@ -122,4 +122,8 @@ Measured over `wlan0` SSH on `7.3.8-gf63f3fcd3fd8` (`f63f3fcd3`, uptime `64–87
   - `mt6375-battery 5-0034` linked `mt6375-tcpc/connector` to `/soc/usb0@11210000` (`PROPERTY_ENTRY_REF_ARRAY("usb-role-switch", ...)`), creating `/sys/class/typec/port0/supplier:platform:11210000.usb0` (`status=available`, `waiting_for_supplier=0`) and `/sys/devices/platform/soc/11210000.usb0/consumer:typec:port0`.
   - Masking `VENDOR_DEFINED` (`BIT(15)`) in `TCPC_ALERT_MASK` (`0x0e7f`) and `MTMASK1..7 = 0x00` cleared the previously wedged `TCPC_ALERT=0x8003` (`0x10..0x11 = 0x0000`).
   - `/sys/kernel/debug/usb/tcpm-5-004e/log` confirmed live TCPM -> MUSB auto-switching: `PORT_RESET` (`t=12.721 s`, `usb-role 0`) -> `TOGGLING` (`t=13.655 s`) -> `SNK_ATTACH_WAIT` (`CC1=4`) -> `SNK_DEBOUNCED` -> `SNK_ATTACHED` (`t=13.862 s`, `Requesting mux state 1, usb-role 2, orientation 1`) -> `SNK_READY` (`5000 mV / 1500 mA`), automatically restoring `11210000.usb0-role-switch/role=device` and USB gadget SSH; `port0-partner` registered (`orientation=normal`, `power_operation_mode=1.5A`).
+- **Host defconfig, power-supply telemetry, and role-switch regression (`#42`):**
+  - Live `/proc/config.gz` verified: `CONFIG_USB_UAS=y`, `CONFIG_HIDRAW=y`, `CONFIG_NLS_CODEPAGE_437=y`, `CONFIG_NLS_ISO8859_1=y`, `CONFIG_NLS_UTF8=y`, `CONFIG_USB_OTG=y`, `CONFIG_USB_STORAGE=y`, `CONFIG_USB_HID=y`, `CONFIG_HID_GENERIC=y`, `CONFIG_USB_HIDDEV=y`, `CONFIG_USB_CONFIGFS_F_HID=y`, `CONFIG_USB_F_HID=y`, `# CONFIG_USB_OTG_PRODUCTLIST is not set`; vermagic-matched `vfat.ko`/`exfat.ko`/`cdc-acm.ko`/`usbnet.ko`/`r8152.ko` installed (`modprobe -n` OK).
+  - Power-supply readings (tethered to host PC; 5 V OTG boost intentionally not forced while tethered): `tcpm-source-psy-5-004e` now live (`online=1`, `usb_type=[C]`, `voltage_now=5000000 µV`, `current_now=1500000 µA`, `current_max=1500000 µA`); `mt6375-usb` (`online=1`, `voltage_now=4993000–5025000 µV`, `current_now=415000–505000 µA`, `input_current_limit=2000000 µA`).
+  - Manual role-switch regression `device` (`b_peripheral`) -> `host` (`write_rc=0`, `a_wait_vrise`, `usb1` `1d6b:0002` 480 Mbps) -> `device` (`write_rc=0`, `b_peripheral`, `usb0=up`, USB gadget SSH recovered cleanly).
 - **Remaining physical hardware gap:** untethered passive USB-C OTG adapter + downstream USB mass-storage/HID enumeration (`lsusb`, `dmesg`, mount + read throughput) and untethered 5 V OTG VBUS boost measurement (`#25`, `#42` remain **OPEN**).
