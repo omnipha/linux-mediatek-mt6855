@@ -8,6 +8,36 @@ Rule: only measured results land here, with model, kernel version, commit and da
 
 ## Measured
 
+- **2026-12-14 `21:08Z`–`21:14Z`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g2ef2115ca73d` (`0be2afa6f` + `2ef2115ca`) — `#48` stock-FDT boot-time DTBO overlay PROVEN & CLOSED; `#33` flash/torch/IR LED & `#36` vibrator PROVEN & CLOSED; `#32` sensors, `#35` microSD, `#40` rugged key bound & measured:**
+  - **Build & single `boot_a` flash (`kingkong-11-kernel-update`, `vendor_boot_a` + `dtbo_a` untouched):**
+    - Built `7.3.8-g2ef2115ca73d` (`LLVM=1`, `W=1` 0 warnings on `mt6855-cubot-kingkong-11-overlay.o` + `mt6855-cubot-kingkong-11-overlay.dtbo`, `4,025 B`, SHA-256 `3cb40df88a98066d6cbd049e4a673e2c6a5d678834c2f99e304f18112cd41c58`; pre-flash `fdtoverlay` dry-run against live `/sys/firmware/fdt` succeeded with exit code 0).
+    - Pre-flash rollback dump saved on host: `/home/gregor/firmware/cubot-kingkong-11/rollback/boot_a-7.3.8-ge50e1a9d50a8.img` (SHA-256 `98e1bb2bb7abde494733aad59d478499194d7289dfaadb763b936120f49cde47`) and on device at `/var/backups/kingkong11-ota/boot_a.prev.img`.
+    - Flashed `boot_a` (`/dev/sdc30`) once with `boot.img` SHA-256 `4ab111c7b60629f76c128ffd31817d8ce046da1d361abe8debf2056aef109b7c` (readback-verified; `modules-7.3.8-g2ef2115ca73d.tar.gz` SHA-256 `8360f35763673e4a20c2a7fe9f9f64a11876f3a4252371961744939fd298e582`; `pvrsrvkm_mt6855.ko` SHA-256 `4e468798d2acbb6de7e3134ab3068da9628c6d87457d81a89284b2907eb7514b`; matching vermagic `7.3.8-g2ef2115ca73d SMP preempt mod_unload aarch64` across all in-tree, Wi-Fi, and GPU `.ko` modules).
+  - **Boot-survival gates (ALL PASSED at `151.38–398.76 s`+ continuous uptime):**
+    - `0` `[STP] <ASSERT>`, `0` SError, `0` `Kernel panic`; CONNSYS RF calibration passed (`CONSYS-HW-PWR-ON, finish(0)`, `tx done (iRet=0)`, `rx done (iRet=0)`, `wmt call wlan probe ok`); `93fd2c380` deferral intact (zero CONNSYS/RF rails in `regulator_summary`).
+    - `ufshcd-mtk 112b0000.ufshci` `rc=0` (`82873 µs`), `/dev/sdc66` `ext4 rw`, `systemd running` (`0` failed units after post-DHCP `kingkong11-time-sync` start), key-only SSH live over both `wlan0` and `usb0`.
+    - `deck.service` `active (running)` (`NRestarts=0`), `/proc/pvr/status` `Driver Status: OK` / `Firmware Status: OK` / `HWR Event Count: 0`, `watchdog0` `active` `60 s`, `card0-DSI-1` `connected` `1080x2400` (`atag,videolfb*` & `mblock-13-framebuffer` intact), `lcd-backlight` `805/1023`, `Chipone ICNL9922C Touchscreen` (`event3`), audio card `0 [mt6855mt6369]` (`pcmC0D0p..D4c`) intact.
+  - **`#48` Stock-FDT overlay (CLOSED, see [DT-BINDING.md](DT-BINDING.md)):** `mt6855-cubot-kingkong-11-overlay.dtbo` applied at `postcore_initcall` before `of_platform_default_populate_init()`; all 5 previously unbound subsystems bound cleanly.
+  - **`#32` Sensors (PARTIAL, kept OPEN on `stk3a5x` `0x46` `-ENXIO`):**
+    - `pinctrl_paris`: `GPIO139`/`GPIO140` remuxed to mode `1` (`SCL1`/`SDA1`, `1001001111 (7)`); `GPIO69..72` remuxed to mode `2` (`SPI2_CLK/CSB/MO/MI`).
+    - `i2c-1 @ 0x30` (`mmc5603`): `mmc5633_i2c` bound `1-0030` (`rc=0`, `9459 µs`) → `/sys/bus/iio/devices/iio:device1` (`name=mmc5603`); reg `0x39` = `0x12`; live readings `in_magn_{x,y,z}_raw = 548779/549782/530802` → `548810/549772/530866` (`in_magn_scale=0.000062500`, `in_temp_raw=61`, `in_temp_scale=0.800000000`, `in_temp_offset=-75`).
+    - `spi2.0` (`sh5001`): bound temporarily to `spidev` via `driver_override` (`/dev/spidev2.0`); reg `0x1F` (`0x9F`) returned **`0xA1`** in both SPI mode 0 (`[0x7f, 0xa1]`) and mode 3 (`[0xff, 0xa1]`); reg `0x00` returned `0xF3`.
+    - `i2c-1 @ 0x46` (`stk3a5x`): `I2C_RDWR` reg `0x3E` returned `-ENXIO` (`errno=6`, NACK — bus live, no longer `-ETIMEDOUT`); full `i2c-1` scan (`0x08..0x77`) found only `0x30`, and `0x46..0x49` scans across all other `/dev/i2c-*` buses returned no ACK.
+  - **`#33` Flash / torch / IR LED (VERIFIED — CLOSED):**
+    - `sgm3140` bound `flash-led-controller` (`rc=0`, `175 µs`) → `/sys/class/leds/white:flash` (`brightness=0`, `max=1`, `flash_timeout=250000`, `max_flash_timeout=250000`, `trigger=[none]`).
+    - `leds-gpio` bound `ir-led` → `/sys/class/leds/ir:torch` (`brightness=0`, `max=1`, `trigger=[none]`) alongside `/sys/class/leds/red` (`brightness=0`).
+    - Safe 100 ms toggles verified via `pinctrl_paris`: `ir:torch` (`GPIO4`) `0100001110 → 0111001110 → 0100001110`; `white:flash` torch mode (`GPIO20` EN `0100001110 → 0111001110 → 0100001110`, `GPIO21` FLASH constant `0100001110`).
+  - **`#35` microSD (PARTIAL, kept OPEN — no card on bench):**
+    - `mtk-msdc` bound `11240000.mmc` (`rc=0`, `36454 µs`, `Got CD GPIO`) → `/sys/class/mmc_host/mmc0`.
+    - `/sys/kernel/debug/gpio`: `gpio-14 (|cd) in hi IRQ ACTIVE LOW` (card absent → `mmc0/ios`: `power mode: 0 (off)`, `clock: 0 Hz`).
+    - `regulator_summary`: `mt6369_vmch` (`open=1, use=0`, `11240000.mmc-vmmc`) & `mt6369_vmc` (`open=1, use=0`, `11240000.mmc-vqmmc`). No `/dev/mmcblk*` (no card inserted).
+  - **`#36` Vibrator (VERIFIED — CLOSED):**
+    - `regulator-haptic` bound `vibrator` (`rc=0`, `38618 µs`) → `/dev/input/event2` (`name="regulator-haptic"`, `evtest` confirms `EV_FF` `FF_RUMBLE` `80`).
+    - Safe 160 ms `FF_RUMBLE` probe (`strong_magnitude=0x4000`) verified live `mt6369_vibr` transitions in `regulator_summary`: before `use=0 open=1 2800mV` → during `use=1 open=1 3000mV` (`vibrator-haptic 2975..3500 mV`) → after `use=0 open=1 2800mV`.
+  - **`#40` Rugged custom key (PARTIAL, kept OPEN):**
+    - `gpio-keys` bound `gpio-keys` (`rc=0`, `1993 µs`) → `/dev/input/event0` (`name="gpio-keys"`, `evtest` confirms `EV_KEY` `KEY_F1` `59`).
+    - Live `/sys/kernel/debug/gpio`: `gpio-60 (|customkey_f1) in lo IRQ ACTIVE LOW` (`pinctrl_paris` `060: 0000001100 (0 0)`) because `bias-disable` removed the stock R0 pull-up; needs `bias-pull-up = <MTK_PUPD_SET_R1R0_01>` + physical press proof.
+
 - **2026-12-14 `20:28Z`–`20:43Z`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gff47de154272` (read-only sweep) & `7.3.8-ge50e1a9d50a8` (`665fe5fbe` + `e50e1a9d5`) — `#27` audio playback PROVEN & CLOSED, Task 1 post-soak sweep (`#32`/`#33`/`#35`/`#36`/`#38`/`#39`/`#40`), `#45` Stage B/C verdict:**
   - **Task 1 read-only verification sweep (`7.3.8-gff47de154272`, uptime `>1000 s`, running stock `vendor_boot_a` + `dtbo_a` FDT `model="MT6855"`):**
     - `#32` sensors (reopened): `/i2c@11ed1000` (`i2c-1`) and `/soc/spi2@11012000` (`spi2`) have no sensor children on stock FDT; `GPIO139/140` = mode `2` (`SCP_SCL0`/`SCP_SDA0`), `GPIO69..72` = mode `1` (`SCP_SPI2_*`), `GPIO17` = input HIGH. AP `/dev/i2c-1` probes of `0x30` (reg `0x39`) and `0x46` (reg `0x3e`) returned `-ETIMEDOUT` (`errno=110`); `spi2` has no `spi2.0`; `/sys/bus/iio/devices/` has only `mt6363-auxadc`.
