@@ -8,6 +8,27 @@ Rule: only measured results land here, with model, kernel version, commit and da
 
 ## Measured
 
+- **2026-12-14 `04:05`–`04:11`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g4906f547ef70` (`4906f547e`) — `mtk-cpufreq-hw` dual-cluster CPU scaling + CPU LVTS thermal cooling VERIFIED (`#21` CLOSED):**
+  - **Flashed on `boot_a`:** commit `4906f547e` (`7.3.8-g4906f547ef70`, `boot.img` SHA-256 `db07f4e9f757848615b496b3d5c18bed7e1e0d0d021da0704a1710e9de192a5a`, 64 MiB AVB 1.0, stock `vendor_boot_a` + `dtbo_a` untouched; Wi-Fi + `pvrsrvkm_mt6855.ko` rebuilt against `7.3.8-g4906f547ef70`).
+  - **CSRAM LUT & policies (`mediatek-cpufreq-hw`, `+0x114` latency = `1000 ns`, `schedutil` default, Energy Model `/sys/kernel/debug/energy_model/{cpu0,cpu6}` active):**
+    - `policy0` (`cpu0..5`, 6× Cortex-A55, `0x11bc10`): **30 OPPs** (`500–2000 MHz`, `HW_STATE=0x3` SVS active, `EM_POWER 10.97–72.52 mW`), `cooling_device0` (`cpufreq-cpu0`, `max_state=29`), bound to `cpu_little1..8` (`70/85 °C` passive RW, `105 °C` critical).
+    - `policy6` (`cpu6..7`, 2× Cortex-A78, `0x11bd30`): **24 OPPs** (`550–2500 MHz`, `HW_STATE=0x3` SVS active, `EM_POWER 62.60–603.53 mW`), `cooling_device1` (`cpufreq-cpu6`, `max_state=23`), bound to `cpu_big1..4` (`70/85 °C` passive RW, `105 °C` critical).
+    - `cooling_device2` (`mt6855-gpu`, `max_state=3`) remains bound to `gpu1`/`gpu2` (`65/75/85/105 °C`).
+  - **Hardware clock scaling proof (`userspace` governor, fixed 5M-iter integer workload):**
+    - `policy0` (`cpu0`): `500 MHz` → `4.9198 s` (`1.00×`), `1250 MHz` → `2.0223 s` (`2.43×`, expected `2.50×`), `2000 MHz` → `1.2236 s` (`4.02×`, expected `4.00×`).
+    - `policy6` (`cpu6`): `550 MHz` → `1.1485 s` (`1.00×`), `1450 MHz` → `0.4360 s` (`2.63×`, expected `2.64×`), `2500 MHz` → `0.2541 s` (`4.52×`, expected `4.55×`).
+  - **Idle vs stress (`schedutil`, live `deck`/`keel` session):**
+    - Idle: `policy0 = 1250–1300 MHz`, `policy6 = 650 MHz`, `cpu_big1 = 33.8–33.9 °C`, `cpu_little1 = 34.2–34.5 °C`.
+    - Little-cluster 6T (`cpu0-5`): `policy0 = 2000 MHz`, `cpu_little1 = 39.9 °C`.
+    - Big-cluster 2T (`cpu6-7`): `policy6 = 2500 MHz`, `cpu_big1 = 64.6 °C`.
+    - All-core 8T (`cpu0-7`): `policy0 = 2000 MHz`, `policy6 = 2450–2500 MHz`, `cpu_big1 = 66.4 °C`, `cpu_little1 = 53.9 °C`.
+    - Observed hardware transitions: `policy0 total_trans = 11,124`, `policy6 total_trans = 2,554`.
+  - **Closed-loop LVTS CPU cooling verification (`step_wise`):**
+    - Big cluster (`cpu_big1` trips lowered to `43/50 °C` under 2T A78 load): crossed at `63.9 °C` → `cpufreq-cpu6` actuated `cur_state 0 → 11 → 12/23` (`scaling_max_freq 2500 → 1750 → 1650 MHz`), pulling `cpu_big1` down to `47.4 °C` and stabilizing at `47.9–48.1 °C` (`1750 MHz`); after load stop, cooled to `37.2 °C` and auto-recovered `cur_state = 0/23` (`scaling_max_freq = 2500 MHz`, `cur = 650 MHz`).
+    - Little cluster (`cpu_little1` trips lowered to `42/48 °C` under 6T A55 load): crossed at `42.2 °C` → `cpufreq-cpu0` actuated `cur_state 0 → 1 → 2/29` (`scaling_max_freq 2000 → 1900 → 1850 MHz`), holding `41.3–41.8 °C`; after load stop, cooled to `36.8 °C` and auto-recovered `cur_state = 0/29` (`scaling_max_freq = 2000 MHz`).
+    - Default trips restored (`70/85/105 °C`), all 3 cooling devices at `cur_state = 0`.
+  - **Cold-boot regression (`7.3.8-g4906f547ef70`):** `deck.service` `active (NRestarts=0)`, `DSI-1 1080x2400` connected/enabled, `wlan0 UP` (`1.1.1.1` ping `3/3`, `0%` loss, `13.88 ms` avg), `glmark2-es2-wayland terrain 46 FPS`, `vkcube` PowerVR BXM-8-256 OK, `HWR=0`, `APM=1`.
+
 - **2026-12-13 `20:20`–`20:31`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g464777ed4dd6` (`a485996a9` + rootfs session stability fix) — `deck.service` PAM/logind race & VT7 recovery FIXED & VERIFIED (`#12`):**
   - **Currently flashed on `boot_a`:** unchanged commit `464777ed4` (`7.3.8-g464777ed4dd6`, `boot.img` SHA-256 `741d1edc7d552e817685c62f38cf1184a057871bb1e71afeee8b2ec50ff6179a`, zero kernel changes).
   - **Root causes diagnosed from persistent `journald`:**
