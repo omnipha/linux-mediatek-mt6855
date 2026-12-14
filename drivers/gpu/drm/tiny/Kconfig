@@ -98,6 +98,21 @@ config DRM_PIXPAPER
 
 	  If M is selected, the module will be built as pixpaper.ko.
 
+config TINYDRM_HXYTECH_SPI_LCD
+	tristate "DRM support for HxyTech 360x360 SPI tiny LCD (GC9C01/ST77916)"
+	depends on DRM && SPI
+	select BACKLIGHT_CLASS_DEVICE
+	select DRM_CLIENT_SELECTION
+	select DRM_GEM_DMA_HELPER
+	select DRM_KMS_HELPER
+	select DRM_MIPI_DBI
+	help
+	  DRM MIPI DBI driver for HxyTech 360x360 SPI secondary displays
+	  (GalaxyCore GC9C01 and Sitronix ST77916, selected via lcd_id GPIO)
+	  as fitted on Cubot KingKong 11.
+
+	  If M is selected the module will be called hxytech-spi-lcd.
+
 config TINYDRM_HX8357D
 	tristate "DRM support for HX8357D display panels"
 	depends on DRM && SPI
