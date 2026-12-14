@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Camera Subsystem Audit (`#30`)
 
-> **Status:** Stock camera hardware audit complete (`#30` closed; image capture blocked upstream on ISP6s/SENINF). Flash/torch (`sgm3140`) and NV IR LED (`GPIO4`) are wired in mainline DTS (`#33`); live read-only probe on `7.3.8-gff47de154272` (2026-12-14) verified hardware `GPIO4`/`GPIO20`/`GPIO21` default-OFF (LOW) while stock `6-0063` (`mediatek,sgm3140`) stays UNBOUND on stock FDT (`#33` reopened, blocked on `#48`).
+> **Status:** Stock camera hardware audit complete (`#30` closed; image capture blocked upstream on ISP6s/SENINF). **Flash/torch (`sgm3140` → `white:flash`) and NV IR LED (`GPIO4` → `ir:torch`) PROVEN LIVE & CLOSED (`#33`)** on `7.3.8-g2ef2115ca73d` (2026-12-14, `#48` overlay): default OFF at boot and safe 100 ms GPIO toggles verified on hardware.
 
 ## Audited Stock Artifacts (Extracted to `/tmp`, Not Committed)
 
@@ -103,11 +103,14 @@ Audited from `vendor_boot_a_fdt0.dtb`. MT6855 implements MediaTek **ISP6s** (leg
 | **Rear Flash / Torch** | `/flash-led-controller` (`flash_led: led`) | `sgmicro,sgm3140` (`drivers/leds/flash/leds-sgm3140.c`) | `enable-gpios = <&pio 20 GPIO_ACTIVE_HIGH>`, `flash-gpios = <&pio 21 GPIO_ACTIVE_HIGH>` (`flash_led_pins`: GPIO20/21 func 0, schmitt, pull-down, output-low) | OFF (`GPIOD_OUT_LOW`); `/sys/class/leds/white:flash` (`brightness` torch, `flash_strobe`/`flash_timeout` max `250000 us`) | `CONFIG_NEW_LEDS=y`, `CONFIG_LEDS_CLASS=y`, `CONFIG_LEDS_CLASS_FLASH=y`, `CONFIG_LEDS_SGM3140=y` |
 | **Night-Vision IR LED** | `/leds` (`ir_led: led-0`) | `gpio-leds` (`drivers/leds/leds-gpio.c`) | `gpios = <&pio 4 GPIO_ACTIVE_HIGH>` (`ir_led_pins`: GPIO4 func 0, schmitt, pull-down, output-low) | OFF (`default-state = "off"`); `/sys/class/leds/ir:torch` | `CONFIG_LEDS_GPIO=y` |
 
-## Live Flash / IR LED Read-Only Probe (`2026-12-14`, `7.3.8-gff47de154272`, `#33` Reopened)
+## Live Flash / IR LED Verification (`2026-12-14`, `7.3.8-g2ef2115ca73d`, `#33` Closed)
 
-Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gff47de154272` (running stock `vendor_boot_a` + `dtbo_a` FDT):
+Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g2ef2115ca73d` (`0be2afa6f` + `2ef2115ca`, `#48` boot-time DTBO overlay active):
 
-- `/sys/class/leds/`: contains only `red` (`GPIO115`). Neither `white:flash` nor `ir:torch` is instantiated.
-- Live DT: stock FDT defines `/i2c@11db1000/sgm3140@63` (`compatible = "mediatek,sgm3140"`, pinctrl states `en_{high,low}`, `strobe_{high,low}`, `irled_{high,low}`), leaving `6-0063` UNBOUND despite `CONFIG_LEDS_SGM3140=y` and `CONFIG_LEDS_GPIO=y`.
-- Default-off hardware state (`pinctrl_paris`): `GPIO4` (IR LED), `GPIO20` (SGM3140 EN), `GPIO21` (SGM3140 STROBE) are all mode `0` (GPIO), output LOW (OFF).
-- **Remaining gap:** instantiate `/sys/class/leds/{white:flash,ir:torch}` on the live device (`#33`, `#48`) and verify safe torch/flash + IR LED toggle.
+- **Driver binding:** `sgm3140` probed `flash-led-controller` (`rc=0`, `175 µs`) → `/sys/class/leds/white:flash`; `leds-gpio` bound `ir-led` → `/sys/class/leds/ir:torch` alongside `/sys/class/leds/red` (`GPIO115`).
+- **Default state at boot (all OFF):**
+  - `/sys/class/leds/white:flash`: `brightness=0`, `max_brightness=1`, `flash_timeout=250000`, `max_flash_timeout=250000`, `trigger=[none]`; `GPIO20` (EN) & `GPIO21` (FLASH) = `0100001110` (mode 0 output LOW).
+  - `/sys/class/leds/ir:torch`: `brightness=0`, `max_brightness=1`, `trigger=[none]`; `GPIO4` = `0100001110` (mode 0 output LOW).
+- **Safe 100 ms toggle proof (`pinctrl_paris`):**
+  - `ir:torch`: `brightness 0 → 1 → 0` drove `GPIO4` `0100001110 → 0111001110 → 0100001110`.
+  - `white:flash` (torch mode): `brightness 0 → 1 → 0` drove `GPIO20` (EN) `0100001110 → 0111001110 → 0100001110` while `GPIO21` (FLASH/STROBE) remained `0100001110` (LOW).
