@@ -133,11 +133,11 @@ for soname in \
         -o "$OUT/$soname"
 done
 
-# 8. Build Vulkan ICD bridge (for Debian vulkaninfo / libvulkan1)
+# 8. Build Vulkan ICD bridge (for Debian vulkaninfo / vkcube / libvulkan1)
 $CC $CFLAGS -shared \
     -Wl,-soname,libvulkan_pvr_ddk115.so \
     "$DIR/pvr_vk_icd.c" \
-    -o "$OUT/libvulkan_pvr_ddk115.so" -ldl
+    -o "$OUT/libvulkan_pvr_ddk115.so" -ldl -lpthread
 
 cat > "$OUT/pvr_ddk115_icd.json" << EOF
 {
