@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · USB-C Host Mode / OTG Role Switch (`#25`, `#42`)
 
-> **Status:** Repo-side driver, DT, defconfig, and build prepared (`pending device verification` — blocked on active 12 h unattended soak `#22`/`#23` reaching `h=12`). Host mode, role switching, and 5 V VBUS sourcing have **not** been measured on hardware yet.
+> **Status:** Partial on-device verification complete on `7.3.8-gf63f3fcd3fd8` (`f63f3fcd3`, 2026-12-14): MUSB dual-role `device -> host -> device` switching, `usb0` gadget SSH recovery, and `mt6375-tcpc` `/sys/class/typec/port0` are live; untethered physical OTG peripheral enumeration, 5 V VBUS boost, and stock-DT `port0 -> usb_role` swnode linkage remain open (`#25`, `#42`).
 
 ## Stock Hardware Verification (`vendor_boot_a` DTB + `dtbo_a`)
 
@@ -101,3 +101,16 @@ Captured live on Cubot KingKong 11 (`KINGKONG_11`) before rolling back `boot_a` 
 - **Role-switch sysfs:** `/sys/class/usb_role/11210000.usb0-role-switch/role` = `device`.
 - **Type-C TCPC (`mt6375-tcpc 5-004e`, irq 22):** `/sys/class/typec/port0/`: `power_role=source [sink]`, `data_role=host [device]`, `port_type=[dual] source sink`, `preferred_role=sink`, `power_operation_mode=default`, `orientation=unknown`.
 - **Still pending full Debian cold boot (after `#26` UFS fix):** host-side module load check (`uas.ko`, `usb-storage`, `hid`), physical USB-C OTG adapter + USB device attachment, 5 V OTG VBUS boost measurement, and `lsusb` host enumeration proof (`#25`, `#42`).
+
+## Live Re-Verification (`2026-12-14`, `7.3.8-gf63f3fcd3fd8`, Debian `forky`)
+
+Measured over `wlan0` SSH on `7.3.8-gf63f3fcd3fd8` (`f63f3fcd3`, uptime `64–87 s`):
+
+- **Role switch (`device -> host -> device`):**
+  - `BEFORE`: `role=device`, `mode=b_peripheral`, `vbus="Vbus on, timeout 1100 msec"`, `mt6375-usb/voltage_now=5025000 µV`, `tcpm-source-psy-5-004e/voltage_now=0 µV` (`online=0`), `usb0=up`.
+  - `echo host > /sys/class/usb_role/11210000.usb0-role-switch/role` (`rc=0`): `role=host`, `mode=a_wait_vrise`, `mt6375-usb/voltage_now=5006000 µV`, `usb1` (`1d6b:0002`, 480 Mbps root hub) active.
+  - `echo device > /sys/class/usb_role/11210000.usb0-role-switch/role` (`rc=0`): `role=device`, `mode=b_peripheral`, `mt6375-usb/voltage_now=5031000 µV`, `usb0=up`, USB gadget SSH (`172.16.42.1`) recovered cleanly.
+- **Stock-DT `port0 -> usb_role` swnode linkage state:**
+  - `/sys/class/typec/port0/software_node` points to `/sys/kernel/software_nodes/mt6375-tcpc/connector` (`port_type=[dual] source sink`, `power_role=source [sink]`, `data_role=host [device]`, `preferred_role=sink`, `power_operation_mode=default`, `usb_typec_revision=1.2`, `usb_power_delivery_revision=3.0`).
+  - Confirmed **no `usb-role-switch` symlink** under `/sys/class/typec/port0/` (stock DT `/soc/usb0@11210000/port/endpoint@0` points to unbound `/soc/extcon_usb`, and synthetic `mt6375-tcpc/connector` swnode has no `usb-role-switch` reference).
+- **Physical OTG peripheral & 5 V VBUS boost:** no physical OTG peripheral attached (unit remained tethered to host PC USB port, so only `usb1` `1d6b:0002` root hub enumerated); 5 V OTG boost intentionally not forced while tethered to avoid back-powering host VBUS (`tcpm-source-psy-5-004e` `online=0`, `0 µV`). `#25` remains **OPEN**.
