@@ -106,4 +106,15 @@ config MTK_MT6855_MFG_PWR
 	  MTCMOS, bus-protection, MFG_RPC, HWAPM, and TF-A SMC power-on
 	  sequence for IMG BXM-8-256 GPU bring-up.
 
+config MTK_MT6855_CUBOT_KINGKONG_11_STOCK_OVERLAY
+	bool "Cubot KingKong 11 (MT6855) stock-FDT boot-time DT overlay"
+	depends on ARCH_MEDIATEK && ARM64 && OF_OVERLAY
+	help
+	  Embeds a compiled Device Tree overlay for the Cubot KingKong 11
+	  and applies it via of_overlay_fdt_apply() at postcore_initcall
+	  when booting from boot_a alone with the stock vendor_boot_a +
+	  dtbo_a FDT, preserving LK dynamic /chosen, framebuffer, and
+	  mblock memory nodes while enabling mainline bindings for sensors,
+	  flash/IR LEDs, microSD, vibrator, and the rugged custom key.
+
 endmenu

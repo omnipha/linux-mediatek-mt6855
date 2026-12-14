@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Cubot KingKong 11 (KINGKONG_11, MT6855) runtime DT overlay for stock
+ * vendor_boot_a + dtbo_a FDT boots (#48).
+ *
+ * Under Android boot header v4 (boot_a-only flashing, stock vendor_boot_a
+ * and dtbo_a untouched), MediaTek LK passes the stock FDT (model "MT6855",
+ * compatible "mediatek,MT6855") with dynamically patched /chosen,
+ * atag,videolfb, /memory/mblock_info, and 38 /reserved-memory/mblock-*
+ * nodes. This overlay augments that live FDT at postcore_initcall (before
+ * of_platform_default_populate_init) so mainline Linux drivers bind cleanly
+ * for:
+ *   - #32 sensors: AP i2c1 remux (GPIO139/140 -> SCL1/SDA1) with
+ *     mmc5633@30 and stk3a5x@46; AP spi2 remux (GPIO69..72 -> SPI2_*) with
+ *     sh5001@0
+ *   - #33 flash/torch/IR LED: sgmicro,sgm3140 (GPIO20/21 -> white:flash)
+ *     and gpio-leds child ir-led (GPIO4 -> ir:torch)
+ *   - #35 microSD: mmc1 compatible ("mediatek,mt6855-mmc", "mediatek,mt8183-mmc")
+ *     and active-low cd-gpios (GPIO14)
+ *   - #36 vibrator: regulator-haptic on &mt6369_vibr (2.8-3.5 V)
+ *   - #40 rugged key: gpio-keys on GPIO60 (active-low, KEY_F1, 10 ms debounce)
+ */
+
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/linux-event-codes.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/leds/common.h>
+#include <dt-bindings/pinctrl/mt65xx.h>
+#include <dt-bindings/pinctrl/mt6855-pinfunc.h>
+
+&pio {
+	kk11_customkey_f1_pins: kk11-customkey-f1-pins {
+		pins-customkey-f1 {
+			pinmux = <PINMUX_GPIO60__FUNC_GPIO60>;
+			input-enable;
+			bias-disable;
+		};
+	};
+
+	kk11_flash_led_pins: kk11-flash-led-pins {
+		pins-flash-led {
+			pinmux = <PINMUX_GPIO20__FUNC_GPIO20>,
+				 <PINMUX_GPIO21__FUNC_GPIO21>;
+			output-low;
+		};
+	};
+
+	kk11_ir_led_pins: kk11-ir-led-pins {
+		pins-ir-led {
+			pinmux = <PINMUX_GPIO4__FUNC_GPIO4>;
+			output-low;
+		};
+	};
+
+	kk11_i2c1_pins: kk11-i2c1-pins {
+		pins-i2c1 {
+			pinmux = <PINMUX_GPIO139__FUNC_SCL1>,
+				 <PINMUX_GPIO140__FUNC_SDA1>;
+			input-enable;
+			bias-pull-up = <MTK_PULL_SET_RSEL_111>;
+		};
+	};
+
+	kk11_spi2_pins: kk11-spi2-pins {
+		pins-spi2-clk-cs-mo {
+			pinmux = <PINMUX_GPIO69__FUNC_SPI2_CLK>,
+				 <PINMUX_GPIO70__FUNC_SPI2_CSB>,
+				 <PINMUX_GPIO71__FUNC_SPI2_MO>;
+			bias-disable;
+		};
+
+		pins-spi2-mi {
+			pinmux = <PINMUX_GPIO72__FUNC_SPI2_MI>;
+			input-enable;
+			bias-pull-down;
+		};
+	};
+
+	kk11_stk3a5x_pins: kk11-stk3a5x-pins {
+		pins-stk3a5x-int {
+			pinmux = <PINMUX_GPIO17__FUNC_GPIO17>;
+			input-enable;
+			bias-pull-up;
+		};
+	};
+};
+
+&i2c1 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&kk11_i2c1_pins>;
+	status = "okay";
+
+	mmc5633@30 {
+		compatible = "memsic,mmc5603";
+		reg = <0x30>;
+	};
+
+	stk3a5x@46 {
+		compatible = "sensortek,stk3a5x";
+		reg = <0x46>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&kk11_stk3a5x_pins>;
+		interrupt-parent = <&pio>;
+		interrupts = <17 IRQ_TYPE_LEVEL_LOW>;
+		status = "okay";
+	};
+};
+
+&spi2 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&kk11_spi2_pins>;
+	status = "okay";
+
+	sh5001@0 {
+		compatible = "senodia,sh5001";
+		reg = <0>;
+		spi-max-frequency = <10000000>;
+		status = "okay";
+	};
+};
+
+&mmc1 {
+	compatible = "mediatek,mt6855-mmc", "mediatek,mt8183-mmc";
+	cd-gpios = <&pio 14 GPIO_ACTIVE_LOW>;
+	status = "okay";
+};
+
+&leds {
+	pinctrl-names = "default";
+	pinctrl-0 = <&kk11_ir_led_pins>;
+
+	ir-led {
+		function = LED_FUNCTION_TORCH;
+		color = <LED_COLOR_ID_IR>;
+		gpios = <&pio 4 GPIO_ACTIVE_HIGH>;
+		default-state = "off";
+	};
+};
+
+&{/} {
+	flash-led-controller {
+		compatible = "sgmicro,sgm3140";
+		enable-gpios = <&pio 20 GPIO_ACTIVE_HIGH>;
+		flash-gpios = <&pio 21 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&kk11_flash_led_pins>;
+
+		led {
+			function = LED_FUNCTION_FLASH;
+			color = <LED_COLOR_ID_WHITE>;
+			flash-max-timeout-us = <250000>;
+		};
+	};
+
+	vibrator {
+		compatible = "regulator-haptic";
+		haptic-supply = <&mt6369_vibr>;
+		min-microvolt = <2800000>;
+		max-microvolt = <3500000>;
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&kk11_customkey_f1_pins>;
+
+		button-custom-f1 {
+			label = "customkey_f1";
+			linux,code = <KEY_F1>;
+			gpios = <&pio 60 GPIO_ACTIVE_LOW>;
+			debounce-interval = <10>;
+			wakeup-source;
+		};
+	};
+};
+
+&{/i2c@11db1000/sgm3140@63} {
+	status = "disabled";
+};
+
+&{/soc/regulator_vibrator} {
+	status = "disabled";
+};
+
+&{/yft_customkey_f1} {
+	status = "disabled";
+};

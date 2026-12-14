@@ -11,3 +11,6 @@ obj-$(CONFIG_MTK_SVS) += mtk-svs.o
 obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
 obj-$(CONFIG_MTK_VIDEOLFB_SIMPLEFB) += mtk-videolfb.o
 obj-$(CONFIG_MTK_MT6855_MFG_PWR) += mt6855-mfg-pwr.o
+obj-$(CONFIG_MTK_MT6855_CUBOT_KINGKONG_11_STOCK_OVERLAY) += \
+	mt6855-cubot-kingkong-11-overlay.o \
+	mt6855-cubot-kingkong-11-overlay.dtbo.o
