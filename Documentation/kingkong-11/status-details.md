@@ -8,6 +8,30 @@ Rule: only measured results land here, with model, kernel version, commit and da
 
 ## Measured
 
+- **2026-12-14 `16:58Z`–`17:05Z`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g93fd2c380f7a-dirty` (`93fd2c380`) — Boot-reset fix verified live (`>= 276 s` continuous uptime), `#26` (PMIC base) & `#24` (battery/charger) CLOSED, `#25` (USB host) partial:**
+  - **Build & single `boot_a` flash (`kingkong-11-kernel-update`):**
+    - Built `Image`, `Image.gz`, `mt6855-cubot-kingkong-11.dtb`, in-tree modules, and `boot.img` with `LLVM=1` (`0` kernel/DT warnings; `-dirty` suffix solely from concurrent doc edits in `d83fef32c`), plus matching out-of-tree Wi-Fi modules (`extra/*.ko`) and `pvrsrvkm_mt6855.ko`.
+    - Flashed `boot_a` (`/dev/sdc30`) once with `out/dist/boot.img` SHA-256 `874ab6907b7cd865568bc9e8fc85ec39a1ad163fb019183e2d91e13a86403fdd` (readback-verified; rollback image preserved at `/home/gregor/firmware/cubot-kingkong-11/rollback/boot_a-7.3.8-g4906f547ef70.img` and `/var/backups/kingkong11-ota/boot_a.prev.img`, SHA-256 `db07f4e9f757848615b496b3d5c18bed7e1e0d0d021da0704a1710e9de192a5a`).
+  - **Task 1 boot-survival gates (all 5 PASSED, timestamped `/dev/ttyACM0` serial capture active across reboot and `> 150 s` post-login):**
+    1. Continuous uptime `>= 276.9 s` (`> 120 s` post-login at `t=26.86 s`); `0` `[STP] <ASSERT>`, `0` `SError`, `0` `dump_peri_bus_log`, `0` `panic=10` resets; CONNSYS RF calibration passed (`Calibration start` -> `Calibration end`, `Backup success`).
+    2. `ufshcd-mtk 112b0000.ufshci` probed with `0` (`86563 usecs`, no VEMC `-517` stall), `/dev/sdc66` mounted `ext4 rw`, `systemd` reached `running` with `0` failed units.
+    3. Key-only SSH verified live over both `wlan0` and USB gadget `usb0` (`172.16.42.1`).
+    4. `93fd2c380` PMIC/CONNSYS deferral behaved as designed: `mtk-spmi-pmic` skipped `mt6363-consys`, `mt6369-consys`, and `mt6685_consys`; `mt6363-regulator` skipped `VRFIO18`/`VCN13` on stock DT; `wmt_drv` ran its full MT6855 SPMI path (`MT6685 CONCK` + `VRFIO18` + `MT6369 VCN33_1/VCN33_2`); `regulator_init_complete` disabled zero active rails.
+    5. `deck.service` `active (running)` on VT7 (`fgconsole=7`, `NRestarts=0`, `wayland-0` present); PVR `HWR Event Count: 0`; `watchdog0` `active` (`timeout=60s`, `bootstatus=0`); `lcd-backlight` (`805/1023`, `bl_power=0`) + `Chipone ICNL9922C Touchscreen` (`event1`) working.
+  - **`#26` PMIC base (CLOSED; follow-up `#45` filed for `mt6369-regulator`):**
+    - `spmi-mtk 1c804000.spmi` (`rc=0`, `3156 µs`); `mtk-spmi-pmic` bound `0-04` (`mt6363`, `CID=0x6340`, `rc=0`), `0-05` (`mt6369`, `CID=0x6921`, `rc=0`), `0-09` (`mt6685`, `CID=0x2800`, `rc=0`).
+    - `mt6363-regulator` (`rc=0`, `23338 µs`) exposed 33 live rails (`regulator.1..regulator.33`), including UFS `mt6363_vemc` (`2550 mV`, `112b0000.ufshci-vcc`), `mt6363_vufs12` (`1200 mV`, `vccq`), `mt6363_vufs18` (`1860 mV`, `vccq2`), `mt6363_vbuck1..7`, `mt6363_vs1..3`, `mt6363_vsram_*`, `mt6363_vio18`, etc.
+    - `mt6363-auxadc` (`rc=0`, `145 µs`, `iio:device0` `MT6363`), `mt6363-keys` (`rc=0`, `5426 µs`, `event0`, `TOPSTATUS=0x1e, power=116 home=114`), and `mt6685-rtc` (`rc=0`, `35089 µs`, `/dev/rtc0`, ticking `00:36:03 -> 00:37:19`) all verified live.
+  - **`#24` Battery/charger monitoring (CLOSED; `#43` tracks `SC853x` / LED triggers):**
+    - `mt6375-battery 5-0034` (`rc=0`, `44335 µs`, `DEV_INFO=0x72`) + `mt6375-tcpc 5-004e` (`rc=0`, `10751 µs`, irq 22) exposed 3 supplies:
+      - Reading 1 (`2026-12-14T18:02:50+01:00`, uptime `201.48 s`): `battery` `capacity=93%`, `status=Charging`, `charge_type=Fast`, `voltage_now=4360000 µV`, `current_now=22000 µA`, `temp=330` (`33.0 °C` `TEMPJC`), `ICHG=2000 mA`, `CV=4350 mV`; `mt6375-usb` `online=1`, `VBUS=5012000 µV`, `IBUS=397000 µA`, `AICR=2000 mA`; `tcpm-source-psy-5-004e` `online=0`.
+      - Reading 2 (`2026-12-14T18:04:05+01:00`, uptime `276.57 s`, `+75.1 s`): `battery` `capacity=93%`, `status=Charging`, `charge_type=Fast`, `voltage_now=4360000 µV`, `current_now=30000 µA`, `temp=330`; `mt6375-usb` `online=1`, `VBUS=5012000 µV`, `IBUS=492000 µA`.
+      - Live `charge_enable` toggle (`1 -> 0 -> 1` on `5-0034/charge_enable`): `Charging / Fast / 27 mA` -> `Not charging / N/A / 2 mA` -> `Charging / Fast / 22 mA`.
+  - **`#25` USB-A host mode / role switch (PARTIAL — left OPEN):**
+    - `11210000.usb0` (`musb-mtk`, `rc=0`, `37043 µs`, `musb-hdrc.2.auto` `usb1` `1d6b:0002` 480 Mbps root hub) + `/sys/class/usb_role/11210000.usb0-role-switch/role` live.
+    - Role-switch test via WLAN SSH: `device` (`b_peripheral`) -> `host` (`write_rc=0`, `role=host`, `mode=a_wait_vrise`) -> `device` (`write_rc=0`, `role=device`, `mode=b_peripheral`, `usb0 operstate=up`, USB gadget SSH `172.16.42.1` recovered cleanly).
+    - Remaining gaps: no physical OTG adapter + downstream USB storage/HID attached while tethered to host PC; 5 V OTG VBUS boost not forced against host PC port; `/sys/class/typec/port0` (synthetic `mt6375-tcpc/connector` software_node) lacks a `usb-role-switch` link to `11210000.usb0-role-switch` on stock DT.
+
 - **2026-12-14 `15:32Z`–`15:37Z`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g25ba6febbc43` (`25ba6febb`) — Single `boot_a` flash test for `#26/#24/#25/#42/#43` -> UFS regulator deferral blocker -> immediate rollback to `7.3.8-g4906f547ef70` verified healthy:**
   - **Last-known-good rollback image backed up pre-flash:** `/home/gregor/firmware/cubot-kingkong-11/rollback/boot_a-7.3.8-g4906f547ef70.img` (`64 MiB`, SHA-256 `db07f4e9f757848615b496b3d5c18bed7e1e0d0d021da0704a1710e9de192a5a`, also backed up on device at `/var/backups/kingkong11-ota/boot_a.prev.img`).
   - **Flashed once to `boot_a` (`/dev/sdc30`):** `7.3.8-g25ba6febbc43` (`boot.img` SHA-256 `cfbd04750d007f740d1f96daf4682a3b20d0a046d158eac58fb9cae5135bcadf`, 0 warnings, rebuilt Wi-Fi + `pvrsrvkm_mt6855.ko` modules) via `kingkong-11-kernel-update` (watchdog cleanly disarmed to `inactive` before write).
