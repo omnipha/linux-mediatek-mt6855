@@ -473,6 +473,141 @@ chmod 0644 "${ROOT}/etc/systemd/system/kingkong-11-watchdog.service"
 ln -sf ../kingkong-11-watchdog.service \
 	"${ROOT}/etc/systemd/system/sysinit.target.wants/kingkong-11-watchdog.service"
 
+cat > "${ROOT}/etc/systemd/system/kingkong11-screen-idle.service" <<'EOF'
+[Unit]
+Description=kingkong-11 screen idle blank (black after idle, wake on input)
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/kingkong11-screen-idle
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+chmod 0644 "${ROOT}/etc/systemd/system/kingkong11-screen-idle.service"
+ln -sf ../kingkong11-screen-idle.service \
+	"${ROOT}/etc/systemd/system/multi-user.target.wants/kingkong11-screen-idle.service"
+
+cat > "${ROOT}/usr/local/sbin/kingkong11-screen-idle" <<'PYEOF'
+#!/usr/bin/python3
+# kingkong-11 screen idle blank (user space)
+# Blacks out the panel after KINGKONG11_SCREEN_IDLE_S seconds of input inactivity
+# by setting the backlight to 0. The DRM output stays enabled, so the touchscreen
+# keeps delivering events and any input restores the previous brightness.
+# No lock screen, no suspend, no power-save mode.
+import glob, os, select, signal, sys, time
+
+BL_DIR = "/sys/class/backlight/lcd-backlight"
+IDLE_S = float(os.environ.get("KINGKONG11_SCREEN_IDLE_S", "300"))
+POLL_MAX = 1.0
+
+
+def bl_read():
+    with open(os.path.join(BL_DIR, "brightness"), "r") as f:
+        return int(f.read().strip())
+
+
+def bl_write(v):
+    with open(os.path.join(BL_DIR, "brightness"), "w") as f:
+        f.write(str(int(v)))
+
+
+fds = {}
+saved = None
+blanked = False
+
+
+def open_devices():
+    for path in sorted(glob.glob("/dev/input/event*")):
+        if path in fds:
+            continue
+        try:
+            fds[path] = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            pass
+
+
+def close_devices():
+    for fd in fds.values():
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    fds.clear()
+
+
+def blank():
+    global saved, blanked
+    if blanked:
+        return
+    cur = bl_read()
+    if cur > 0:
+        saved = cur
+    bl_write(0)
+    blanked = True
+    print("blanked (saved brightness %s)" % saved, flush=True)
+
+
+def unblank():
+    global saved, blanked, last
+    if not blanked:
+        return
+    last = time.monotonic()
+    if saved:
+        bl_write(saved)
+    blanked = False
+    print("unblanked (restored %s)" % saved, flush=True)
+
+
+def restore(signum=None, frame=None):
+    try:
+        unblank()
+    except OSError:
+        pass
+    close_devices()
+    sys.exit(0)
+
+
+signal.signal(signal.SIGTERM, restore)
+signal.signal(signal.SIGINT, restore)
+signal.signal(signal.SIGUSR1, lambda *a: unblank())
+
+last = time.monotonic()
+open_devices()
+while True:
+    open_devices()
+    now = time.monotonic()
+    if not blanked and now - last >= IDLE_S:
+        blank()
+        last = time.monotonic()
+    remaining = 0.0 if blanked else max(0.0, IDLE_S - (time.monotonic() - last))
+    timeout = min(POLL_MAX, remaining) if remaining > 0 else POLL_MAX
+    readable = []
+    if fds:
+        try:
+            readable, _, _ = select.select(list(fds.values()), [], [], timeout)
+        except (OSError, ValueError):
+            close_devices()
+            time.sleep(timeout)
+            continue
+    else:
+        time.sleep(timeout)
+    if readable:
+        last = time.monotonic()
+        for fd in readable:
+            try:
+                while os.read(fd, 4096):
+                    pass
+            except (OSError, BlockingIOError):
+                pass
+        if blanked:
+            unblank()
+PYEOF
+chmod 0755 "${ROOT}/usr/local/sbin/kingkong11-screen-idle"
+
 for helper in kingkong-11-kernel-update kingkong-11-ufs-verify kingkong-11-rootfs-grow kingkong-11-watchdog; do
 	src="${SRC_DIR}/${helper}"
 	dst="${ROOT}/usr/local/sbin/${helper}"

@@ -174,6 +174,29 @@ explicitly ignores).
   lockscreen, no PIN pad. Preceded by `images/screen-lockscreen-time-correct-
   2026-12-13.png` (slide-up lockscreen only, no PIN, correct clock).
 
+### Screen Idle Blank (2026-12-14, 5 min, black only, wake on input)
+
+- Owner request: after 5 min of inactivity the panel goes **black** (no lock
+  screen, no suspend, no power-save mode); touch or keypress turns it back on.
+- Root cause of the first attempt failing: the `deck`/`keel` blanking path
+  (`org.gnome.desktop.session idle-delay` → screensaver → power-save) does
+  **DPMS-off** on the DRM output. `keel` ignores touch while the output is
+  disabled ("Touch down ignored since output is disabled (activity notified)"),
+  so the screen could not be woken by touch — only the power key had a wake
+  path, and it was not delivered on this device.
+- Solution: user-space daemon `kingkong11-screen-idle` (`/usr/local/sbin/`,
+  systemd `kingkong11-screen-idle.service`) blanks via the **PWM backlight**
+  (`brightness = 0`, `max 1023`) while the DRM output stays `On`, and restores
+  the saved brightness on any input from `/dev/input/event*`. Input is read
+  directly with `evdev`, so no `uinput` module is needed (not present).
+  Timeout via `KINGKONG11_SCREEN_IDLE_S` (default `300`).
+- Compositor blanking disabled so it cannot fight the daemon:
+  `idle-delay = 0`, `idle-activation-enabled = false`, `lock-enabled = false`,
+  `idle-dim = false`, `require-unlock = false` (all `dconf` in the `user`
+  session; `sleep-inactive-*-type = nothing` was already set).
+- Verified: `brightness 805 → 0` after the timeout with `dpms` still `On`;
+  `SIGUSR1`/input restores `805`; `systemctl is-active` green.
+
 ### Time Sync (no RTC: NTP from build host)
 
 - MT6855 exposes no `/dev/rtc` and stock has no `hwclock`; boot time defaults
