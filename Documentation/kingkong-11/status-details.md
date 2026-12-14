@@ -8,6 +8,13 @@ Rule: only measured results land here, with model, kernel version, commit and da
 
 ## Measured
 
+- **2026-12-14 `17:12Z`–`17:20Z`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g93fd2c380f7a-dirty` (`93fd2c380`, `boot_id f9c3cdc7-bb2c-4b0e-a474-b316a3d08ce3`, uptime `990–1087.5 s`) & repo commit `bfd389102` — Extended boot survival + `#45` `mt6369-regulator` repo build:**
+  - **Extended `93fd2c380` boot survival:** `uptime = 1087.48 s` (`18 min`), `systemd = running`, `0` `[STP] <ASSERT>`, `0` `SError`, `0` `panic=10` resets, USB gadget SSH live throughout.
+  - **`#45` `mt6369-regulator` (repo-side landed in `bfd389102`, OPEN pending on-device enablement):**
+    - Implemented `drivers/regulator/mt6369-regulator.c`, `include/linux/regulator/mt6369-regulator.h`, `Documentation/devicetree/bindings/regulator/mediatek,mt6369-regulator.yaml`, Kconfig/Makefile, `CONFIG_REGULATOR_MT6369=y` in `omnipha_mt6855_defconfig`, and all 18 stock `vendor_boot_a` `second_pmic@5/regulators` rails in `arch/arm64/boot/dts/mediatek/mt6855-cubot-kingkong-11.dts` (`pmic@5/regulators`, `status = "disabled"`).
+    - Verified `make O=out ARCH=arm64 LLVM=1 W=1 drivers/regulator/mt6369-regulator.o` (`0` warnings), `make O=out ARCH=arm64 LLVM=1 W=1 dtbs` (`0` warnings on `pmic@5`), full `Image`/`Image.gz`/`mt6855-cubot-kingkong-11.dtb` (`0` warnings), and YAML schema parse.
+    - Kept `pmic@5/regulators` disabled and `mtk-spmi-pmic.c` stock-DT auto-spawn omitted to preserve `93fd2c380` CONNSYS deferral (`VCN33_1` `0x1c3f` / `VCN33_2` `0x1c4d` stay safe from `regulator_late_cleanup()`).
+
 - **2026-12-14 `16:58Z`–`17:05Z`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g93fd2c380f7a-dirty` (`93fd2c380`) — Boot-reset fix verified live (`>= 276 s` continuous uptime), `#26` (PMIC base) & `#24` (battery/charger) CLOSED, `#25` (USB host) partial:**
   - **Build & single `boot_a` flash (`kingkong-11-kernel-update`):**
     - Built `Image`, `Image.gz`, `mt6855-cubot-kingkong-11.dtb`, in-tree modules, and `boot.img` with `LLVM=1` (`0` kernel/DT warnings; `-dirty` suffix solely from concurrent doc edits in `d83fef32c`), plus matching out-of-tree Wi-Fi modules (`extra/*.ko`) and `pvrsrvkm_mt6855.ko`.

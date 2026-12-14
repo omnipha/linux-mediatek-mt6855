@@ -99,9 +99,13 @@ kernel: Kernel panic - not syncing: Asynchronous SError Interrupt
 
 ## Fix Verification on Silicon (`2026-12-14`, `93fd2c380` / `7.3.8-g93fd2c380f7a-dirty`)
 
-- **Flashed once to `boot_a` (`/dev/sdc30`):** `boot.img` SHA-256 `874ab6907b7cd865568bc9e8fc85ec39a1ad163fb019183e2d91e13a86403fdd` via `kingkong-11-kernel-update` (readback-verified, timestamped `/dev/ttyACM0` serial capture active across reboot and `> 150 s` post-login).
-- **Measured outcome (all 5 survival gates passed):**
-  - `mtk-spmi-pmic` skipped `mt6363-consys`, `mt6369-consys`, and `mt6685_consys`; `mt6363-regulator` probed cleanly (`0`, `23338 µs`) exposing 33 rails (including UFS `mt6363_vemc`/`vufs12`/`vufs18`) while skipping `VRFIO18`/`VCN13`.
-  - `wmt_drv` took its MT6855 SPMI fallback (`MT6685 BBCK2=0x31 RFCK1B=0x01`, `VRFIO18`, `VCN33_1`, `VCN33_2`) and completed RF calibration cleanly (`Calibration start` -> `Calibration end`, `Backup success`).
-  - Zero `[STP] <ASSERT>`, zero `SError`, zero `dump_peri_bus_log`, zero `panic=10` resets; continuous uptime verified `>= 276.9 s` (`> 120 s` post-login); `ufshcd-mtk` probed cleanly (`0`, `86563 µs`), `/dev/sdc66` `rw`, `systemd` `running` (`0` failed units), SSH live over both `wlan0` and `usb0`, `deck` active on VT7 (`NRestarts=0`), PVR `HWR Event Count: 0`, `watchdog0` armed (`60 s`).
-  - Follow-up for `mt6369-regulator` and full CONNSYS PMIC handoff tracked in `#45`.
+- **Final verified status:** **FIXED & SURVIVED** (extended continuous uptime **`>= 1087 s`** / `18 min` on `boot_id f9c3cdc7-bb2c-4b0e-a474-b316a3d08ce3`, `systemd` `running` with `0` failed units).
+- **Fix applied:** Commit `93fd2c380` (`drivers/mfd/mtk-spmi-pmic.c` skips `mediatek,mt6363-consys`, `mediatek,mt6369-consys`, `mediatek,mt6685-consys`; `drivers/regulator/mt6363-regulator.c` skips `MT6363_ID_VRFIO18` and `MT6363_ID_VCN13` on stock `vendor_boot_a` DT).
+- **Flashed once to `boot_a` (`/dev/sdc30`):** `boot.img` SHA-256 `874ab6907b7cd865568bc9e8fc85ec39a1ad163fb019183e2d91e13a86403fdd` via `kingkong-11-kernel-update` (readback-verified; rollback image preserved at `db07f4e9f757848615b496b3d5c18bed7e1e0d0d021da0704a1710e9de192a5a`; timestamped `/dev/ttyACM0` serial capture active across reboot and `> 150 s` post-login).
+- **Measured gates passed (5/5):**
+  1. **Boot survival & CONNSYS RF calibration:** Continuous uptime verified `>= 276.9 s` -> `>= 480 s` -> **`>= 1087.5 s`** (`0` `[STP] <ASSERT>`, `0` `SError`, `0` `dump_peri_bus_log`, `0` `panic=10` resets); `wmt_drv` ran its MT6855 SPMI fallback (`MT6685 BBCK2=0x31 RFCK1B=0x01`, `VRFIO18` `0x1bcd`, `VCN33_1` `0x1c3f`, `VCN33_2` `0x1c4d`) and completed RF calibration cleanly (`Calibration start` -> `Calibration end`, `Backup success`).
+  2. **Storage & init:** `ufshcd-mtk` probed cleanly (`0`, `86563 µs`, UFS `VEMC`/`VUFS12`/`VUFS18` satisfied by `mt6363-regulator`), `/dev/sdc66` mounted `ext4 rw`, `systemd` reached `running` (`0` failed units).
+  3. **Connectivity:** Key-only SSH verified live over both `wlan0` and USB gadget `usb0`.
+  4. **PMIC deferral & `regulator_late_cleanup()` safety:** `mtk-spmi-pmic` skipped `mt6363-consys`, `mt6369-consys`, and `mt6685_consys`; `mt6363-regulator` probed cleanly (`0`, `23338 µs`) exposing 33 rails while leaving `VRFIO18`/`VCN13` unbound; `regulator_init_complete` disabled zero active rails across `t + 30 s` and beyond (`1087 s`).
+  5. **Display, GPU & watchdog:** `deck.service` `active (running)` on VT7 (`NRestarts=0`, `wayland-0` live), PVR `HWR Event Count: 0`, `watchdog0` armed (`60 s`, `bootstatus=0`), backlight + `ICNL9922C` touch active.
+- **Follow-up (`#45`):** `mt6369-regulator` driver and 18-rail DT map landed repo-side in commit `bfd389102` (0 warnings) with `pmic@5/regulators` kept `status = "disabled"` and stock-DT auto-spawn omitted so `VCN33_1`/`VCN33_2` remain safe from `regulator_late_cleanup()` until full CONNSYS PMIC handoff.
