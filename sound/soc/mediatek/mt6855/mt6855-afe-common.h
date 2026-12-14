@@ -67,6 +67,8 @@ struct mt6855_afe_private {
 
 	void *dai_priv[MT6855_DAI_NUM];
 
+	struct mutex dram_resource_lock;
+	int dram_resource_counter;
 	int mck_ref_cnt[MT6855_MCK_NUM];
 	bool pm_runtime_bypass_reg_ctl;
 };

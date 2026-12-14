@@ -599,6 +599,40 @@ static int mt6855_afe_runtime_resume(struct device *dev)
 	return 0;
 }
 
+static int mt6855_afe_dram_request(struct device *dev)
+{
+	struct mtk_base_afe *afe = dev_get_drvdata(dev);
+	struct mt6855_afe_private *afe_priv = afe->platform_priv;
+	struct arm_smccc_res res;
+
+	mutex_lock(&afe_priv->dram_resource_lock);
+	if (afe_priv->dram_resource_counter == 0)
+		arm_smccc_smc(MTK_SIP_AUDIO_CONTROL,
+			      MTK_AUDIO_SMC_OP_DRAM_REQUEST,
+			      0, 0, 0, 0, 0, 0, &res);
+	afe_priv->dram_resource_counter++;
+	mutex_unlock(&afe_priv->dram_resource_lock);
+	return 0;
+}
+
+static int mt6855_afe_dram_release(struct device *dev)
+{
+	struct mtk_base_afe *afe = dev_get_drvdata(dev);
+	struct mt6855_afe_private *afe_priv = afe->platform_priv;
+	struct arm_smccc_res res;
+
+	mutex_lock(&afe_priv->dram_resource_lock);
+	if (afe_priv->dram_resource_counter > 0) {
+		afe_priv->dram_resource_counter--;
+		if (afe_priv->dram_resource_counter == 0)
+			arm_smccc_smc(MTK_SIP_AUDIO_CONTROL,
+				      MTK_AUDIO_SMC_OP_DRAM_RELEASE,
+				      0, 0, 0, 0, 0, 0, &res);
+	}
+	mutex_unlock(&afe_priv->dram_resource_lock);
+	return 0;
+}
+
 static int mt6855_dai_memif_register(struct mtk_base_afe *afe)
 {
 	struct mtk_base_afe_dai *dai;
@@ -637,6 +671,7 @@ static int mt6855_afe_pcm_dev_probe(struct platform_device *pdev)
 	afe->platform_priv = afe_priv;
 	afe->dev = dev;
 	afe->preallocate_buffers = true;
+	mutex_init(&afe_priv->dram_resource_lock);
 
 	ret = mt6855_init_clock(afe);
 	if (ret)
@@ -729,6 +764,8 @@ static int mt6855_afe_pcm_dev_probe(struct platform_device *pdev)
 	afe->irq_fs = mt6855_irq_fs;
 	afe->get_dai_fs = mt6855_get_dai_fs;
 	afe->get_memif_pbuf_size = mt6855_get_memif_pbuf_size;
+	afe->request_dram_resource = mt6855_afe_dram_request;
+	afe->release_dram_resource = mt6855_afe_dram_release;
 	afe->memif_32bit_supported = 1;
 
 	afe->runtime_resume = mt6855_afe_runtime_resume;

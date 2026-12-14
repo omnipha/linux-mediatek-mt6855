@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Audio Pipeline (`#27`)
 
-> **Status:** Live on silicon on `7.3.8-gb76e7b369464` (`01c920141`, 2026-12-14): `MT6855_POWER_DOMAIN_AUDIO` (`id=3`) registered, `HL1280` USB-C analog audio switch (`i2c-3 @ 0x42`) **bound live** to `fsa4480` (`rc=0`, `15.58 ms`), and mono `AW88395` (`i2c-6 @ 0x35`) matched natively (`chip id = 2049`, `aw88395_acf.bin` `35,398 B` loaded). In-tree `mt6855-afe` (`snd-soc-mt6855-afe`), `mt6855-mt6369` machine driver, `apmixedsys` APLL1/APLL2 + `topckgen` audio mux/div + `afe` clock providers, and the `AW88395` `DSPMADD` SRAM readback flush fix are ported and pending on-device boot verification (`#27`).
+> **Status:** Live on silicon on `7.3.8-gff47de154272` (`5f9efa60a`, 2026-12-14): `clk-mt6855-apmixed`/`afe`/`topckgen`, `aw88395` (`6-0035`, `CHIP_ID=0x2049`, `aw88395_acf.bin` `35,398 B` loaded, SRAM check **PASSED**, `rc=0`), `11050000.mt6855-afe-pcm` (`7 DAIs`, `IRQ 198`, `rc=0`), `soc:sound` (`mt6855-mt6369`, `7 links`, `rc=0`), and `fsa4480` (`3-0042`, `rc=0`) all probed cleanly. `/proc/asound/cards` populated (`0 [mt6855mt6369]`, `pcmC0D0p..pcmC0D4c`, 14 mixer controls), and `hw:0,0` playback brought up `aw88395 6-0035: start success` with `6` `asys-isr` period IRQs at `25.00 ms` spacing before failing `-EIO` (`hw_ptr or hw_base = 0 err`) due to swapped `AFE_*_BASE_MSB`/`AFE_*_CUR` offsets (+ missing `MTK_AUDIO_SMC_OP_DRAM_REQUEST`) — fixed in-tree, pending next single-flash playback proof (`#27`).
 
 ## Stock Hardware Verification (`vendor_boot_a` DTB + `dtbo_a` + `lk_a.bin`)
 
@@ -139,3 +139,24 @@ Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gb76e7b369464` (c
     - `aw88395 6-0035: loaded aw88395_acf.bin - size: 35398` (ACF check, profile parse, register init, and `DSPMADD` `0x40` odd/even bit tests all passed).
     - Failed at `aw_dev_check_sram()`: `aw88395 6-0035: check dsp fw addr failed, read[0xb109] != write[0xaaaa]` (`fw update failed ret = -1`), indicating an `AW88394`/`AW88395` DSP SRAM/ROM address or `memclk` quirk (ACF project string is `"0630AW88394"`).
 - **ALSA & non-regression:** `/proc/asound/cards` = `--- no soundcards ---` (`/dev/snd/timer` only; `asoc/components` = `snd-soc-dummy`). Zero regression: `deck.service` active (`NRestarts=0`), `/proc/pvr/status` `Firmware Status: OK` / `HWR Event Count: 0`, `wlan0` + `usb0` up. `#27` remains **OPEN**.
+
+## Live `mt6855-afe` + `mt6855-mt6369` + `AW88395` Verification (`2026-12-14`, `7.3.8-gff47de154272`)
+
+Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gff47de154272` (`5f9efa60a`, `boot.img` SHA-256 `713cde1618fa6acacb74e99383f05319df7da3a0e85eede8b9bc677671386396`, continuous uptime `>= 224.6 s`, `systemd running`, `0` failed units):
+
+- **All audio drivers probed cleanly (`rc=0`):**
+  - `aw88395 6-0035`: `chip id = 2049`, `loaded aw88395_acf.bin - size: 35398`, `DSPMADD` prefetch readback fix passed `aw_dev_check_sram()` cleanly (`probe of 6-0035 with driver aw88395 returned 0 after 233815 usecs`; unfitted `6-0034` cleanly `-ENXIO`).
+  - `11050000.mt6855-afe-pcm` (`mt6855-audio`): `MT6855 AFE registered (7 DAIs, IRQ 198)` (`returned 0 after 28897 usecs`).
+  - `soc:sound` (`mt6855-mt6369`): `MT6855 audio card registered (7 links)` (`returned 0 after 12535 usecs`).
+  - `3-0042` (`fsa4480`): `returned 0 after 56337 usecs`.
+- **ALSA card & controls populated:**
+  - `/proc/asound/cards`: `0 [mt6855mt6369   ]: mt6855-mt6369 - mt6855-mt6369`
+  - `/dev/snd/`: `controlC0`, `pcmC0D0p` (`Playback_1`), `pcmC0D1p` (`Playback_2`), `pcmC0D2p` (`Playback_3`), `pcmC0D3c` (`Capture_1`), `pcmC0D4c` (`Capture_2`), `timer`.
+  - `/sys/kernel/debug/asoc/components`: `aw88395.6-0035`, `11050000.mt6855-afe-pcm`, `snd-soc-dummy`.
+  - 14 mixer controls live on `hw:0`: `I2S0_HD_Mux=Low_Jitter`, `I2S3_HD_Mux=Low_Jitter`, `I2S3_CH1/CH2 DL1..3`, `PCM Playback Volume [0..720]`, `Fade Step`, `Volume Ramp Up/Down Step`, `Calib`, `Profile Set` (`['Music', 'Receiver']`).
+- **Playback test (`hw:0,0`, `48000 Hz`, 2 ch, `S16_LE`, 440 Hz sine, `I2S3_CH1 DL1_CH1=1`, `I2S3_CH2 DL1_CH2=1`, `PCM Playback Volume=160`):**
+  - APLL2 → I2S3 BCLK/LRCK/MCLK + `aud_gpio_i2s3_on` started and locked the AW88395 PLL: **`[  106.633479] aw88395 6-0035: start success`**.
+  - AFE hardware period IRQ (`IRQ 198 / GICv3 424 asys-isr`) incremented `0 -> 6` at exact `25.00 ms` intervals (`106.692`..`106.842 s`, matching `1200 frames / 48000 Hz`).
+  - `snd_pcm_writei` stopped with `-EIO` (`-5`) after 6 IRQs with `mt6855-audio 11050000.mt6855-afe-pcm: hw_ptr or hw_base = 0 err`.
+  - **Root cause verified directly against stock `snd-soc-mt6855-afe.ko` `memif_data`:** MT6855 memif register order is `[CON0, BASE_MSB, BASE, CUR_MSB, CUR, END_MSB, END]` (`DL1`: `BASE_MSB=0x50`, `BASE=0x54`, `CUR_MSB=0x58`, `CUR=0x5c`, `END_MSB=0x60`, `END=0x64`), so `BASE_MSB` and `CUR` were swapped in `mt6855-reg.h` (causing `mtk_afe_pcm_pointer()` to read `0x50` = `0`), and `request_dram_resource`/`release_dram_resource` (`MTK_AUDIO_SMC_OP_DRAM_REQUEST`/`RELEASE`) were omitted. Both fixes are committed in-tree (`W=1` 0 warnings) and ready for playback proof on the next single-flash package.
+  - Zero regression to display (`deck` `NRestarts=0`), GPU (`HWR=0`), WLAN (`wlan0`), USB (`usb0`), touch, backlight, or `watchdog0` (`60 s`). `#27` remains **OPEN** until full playback completion is measured on-device.

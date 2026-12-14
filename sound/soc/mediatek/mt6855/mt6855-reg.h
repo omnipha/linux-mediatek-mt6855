@@ -51,28 +51,28 @@
 
 /* DL1 memif */
 #define AFE_DL1_CON0			0x004c
-#define AFE_DL1_CUR			0x0050
+#define AFE_DL1_BASE_MSB		0x0050
 #define AFE_DL1_BASE			0x0054
 #define AFE_DL1_CUR_MSB			0x0058
-#define AFE_DL1_BASE_MSB		0x005c
+#define AFE_DL1_CUR			0x005c
 #define AFE_DL1_END_MSB			0x0060
 #define AFE_DL1_END			0x0064
 
 /* DL2 memif */
 #define AFE_DL2_CON0			0x0068
-#define AFE_DL2_CUR			0x006c
+#define AFE_DL2_BASE_MSB		0x006c
 #define AFE_DL2_BASE			0x0070
 #define AFE_DL2_CUR_MSB			0x0074
-#define AFE_DL2_BASE_MSB		0x0078
+#define AFE_DL2_CUR			0x0078
 #define AFE_DL2_END_MSB			0x007c
 #define AFE_DL2_END			0x0080
 
 /* DL3 memif */
 #define AFE_DL3_CON0			0x0084
-#define AFE_DL3_CUR			0x0088
+#define AFE_DL3_BASE_MSB		0x0088
 #define AFE_DL3_BASE			0x008c
 #define AFE_DL3_CUR_MSB			0x0090
-#define AFE_DL3_BASE_MSB		0x0094
+#define AFE_DL3_CUR			0x0094
 #define AFE_DL3_END_MSB			0x0098
 #define AFE_DL3_END			0x009c
 
@@ -82,10 +82,10 @@
 
 /* VUL2 memif */
 #define AFE_VUL2_CON0			0x020c
-#define AFE_VUL2_CUR			0x0210
+#define AFE_VUL2_BASE_MSB		0x0210
 #define AFE_VUL2_BASE			0x0214
 #define AFE_VUL2_CUR_MSB		0x0218
-#define AFE_VUL2_BASE_MSB		0x021c
+#define AFE_VUL2_CUR			0x021c
 #define AFE_VUL2_END_MSB		0x0220
 #define AFE_VUL2_END			0x0224
 
@@ -98,10 +98,10 @@
 
 /* VUL12 memif */
 #define AFE_VUL12_CON0			0x0374
-#define AFE_VUL12_CUR			0x0378
+#define AFE_VUL12_BASE_MSB		0x0378
 #define AFE_VUL12_BASE			0x037c
 #define AFE_VUL12_CUR_MSB		0x0380
-#define AFE_VUL12_BASE_MSB		0x0384
+#define AFE_VUL12_CUR			0x0384
 #define AFE_VUL12_END_MSB		0x0388
 #define AFE_VUL12_END			0x038c
 
