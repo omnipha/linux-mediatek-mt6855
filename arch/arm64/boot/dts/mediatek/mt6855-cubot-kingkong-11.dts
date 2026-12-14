@@ -14,6 +14,7 @@
 
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/linux-event-codes.h>
+#include <dt-bindings/leds/common.h>
 #include <dt-bindings/pinctrl/mt6855-pinfunc.h>
 #include <dt-bindings/spmi/spmi.h>
 #include "mt6855.dtsi"
@@ -64,6 +65,43 @@
 		brightness-levels = <0 1023>;
 		num-interpolated-steps = <1023>;
 		default-brightness-level = <806>;
+	};
+
+	/*
+	 * Rear camera flash/torch charge-pump driver (SGM3140) verified from
+	 * stock dtbo_a fragments 15/16 and sgm3140.ko: GPIO20 EN, GPIO21
+	 * FLASH/STROBE (both active-high, driven low on probe).
+	 */
+	flash-led-controller {
+		compatible = "sgmicro,sgm3140";
+		enable-gpios = <&pio 20 GPIO_ACTIVE_HIGH>;
+		flash-gpios = <&pio 21 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&flash_led_pins>;
+
+		flash_led: led {
+			function = LED_FUNCTION_FLASH;
+			color = <LED_COLOR_ID_WHITE>;
+			flash-max-timeout-us = <250000>;
+		};
+	};
+
+	/*
+	 * Rear night-vision IR illuminator LED (paired with IMX350 NV camera),
+	 * verified from stock dtbo_a fragment 16 (flashlight_irled_high/low):
+	 * GPIO4 active-high, default OFF.
+	 */
+	leds {
+		compatible = "gpio-leds";
+		pinctrl-names = "default";
+		pinctrl-0 = <&ir_led_pins>;
+
+		ir_led: led-0 {
+			function = LED_FUNCTION_TORCH;
+			color = <LED_COLOR_ID_IR>;
+			gpios = <&pio 4 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
 	};
 
 	/*
@@ -177,6 +215,25 @@
 				 <PINMUX_GPIO181__FUNC_AUD_DAT_MISO2>;
 			input-schmitt-enable;
 			bias-disable;
+		};
+	};
+
+	flash_led_pins: flash-led-pins {
+		pins-flash-led {
+			pinmux = <PINMUX_GPIO20__FUNC_GPIO20>,
+				 <PINMUX_GPIO21__FUNC_GPIO21>;
+			input-schmitt-enable;
+			bias-pull-down;
+			output-low;
+		};
+	};
+
+	ir_led_pins: ir-led-pins {
+		pins-ir-led {
+			pinmux = <PINMUX_GPIO4__FUNC_GPIO4>;
+			input-schmitt-enable;
+			bias-pull-down;
+			output-low;
 		};
 	};
 

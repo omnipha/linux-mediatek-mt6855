@@ -91,5 +91,16 @@ Audited from `vendor_boot_a_fdt0.dtb`. MT6855 implements MediaTek **ISP6s** (leg
    - Three of the four sensors (`s5khm2sp`, `s5kgd1sp`, `imx350`) also have **no** in-tree `drivers/media/i2c/` drivers. Only **`imx355`** (`drivers/media/i2c/imx355.c`, `CONFIG_VIDEO_IMX355`) is in-tree, and without an MT6855 MIPI CSI-2 PHY + SENINF + CAMSYS/CAMSV DMA driver (plus `CAM_MAIN`/`CAM_SUBA`/`CAM_SUBB`/`CSI_RX` power domains, CAMSYS clocks, and SMI LARB13/14/16/17 IOMMU wiring), even `imx355` cannot capture frames.
    - Furthermore, stock ISP6s 3A/demosaic/tuning lives in closed-source userspace libraries (`libcam.hal3a.v3.so`, `*_tuning.so`). Full camera capture would require writing a new V4L2/Media-Controller SENINF+CAMSV raw capture driver from scratch and pairing it with `libcamera` software ISP.
 2. **Smallest realistic mainline scope (independent of ISP6s):**
-   - **Flash / Torch & Night-Vision IR LED (viable now, post-soak):** Upstream `v7.3.8` already ships **`drivers/leds/flash/leds-sgm3140.c`** (`CONFIG_LEDS_SGM3140`, `sgmicro,sgm3140`) matching `GPIO20` (`enable-gpios`) + `GPIO21` (`flash-gpios`), and **`drivers/leds/leds-gpio.c`** (`CONFIG_LEDS_GPIO`) for the `GPIO4` night-vision IR LED. Both require zero ISP6s/CSI infrastructure and can be wired cleanly into `mt6855-cubot-kingkong-11.dts` in a small follow-up once the soak completes.
+   - **Flash / Torch & Night-Vision IR LED (`#33`, repo-side wired; on-device probe gated post-soak):** Wired in `arch/arm64/boot/dts/mediatek/mt6855-cubot-kingkong-11.dts` and `arch/arm64/configs/omnipha_mt6855_defconfig` using upstream `drivers/leds/flash/leds-sgm3140.c` (`CONFIG_LEDS_SGM3140=y`) and `drivers/leds/leds-gpio.c` (`CONFIG_LEDS_GPIO=y`).
    - **Optional diagnostic step:** Enabling `i2c7` (`0x11db2000`) + `imx355` + `at24` (`camera_eeprom3@50`) + `CMMCLK1` (`GPIO98`) can verify I2C bus/ID/EEPROM liveness on silicon, but will not produce frames until an MT6855 SENINF/CAMSV receiver exists.
+
+---
+
+## Mainline DT & Kernel Wiring (`#33`, Repo-Side Prep)
+
+| Function | DT Node (`mt6855-cubot-kingkong-11.dts`) | Compatible & Driver | GPIOs & Pinctrl (`&pio`) | Default State & Sysfs Target | Kernel Config (`omnipha_mt6855_defconfig`) |
+|---|---|---|---|---|---|
+| **Rear Flash / Torch** | `/flash-led-controller` (`flash_led: led`) | `sgmicro,sgm3140` (`drivers/leds/flash/leds-sgm3140.c`) | `enable-gpios = <&pio 20 GPIO_ACTIVE_HIGH>`, `flash-gpios = <&pio 21 GPIO_ACTIVE_HIGH>` (`flash_led_pins`: GPIO20/21 func 0, schmitt, pull-down, output-low) | OFF (`GPIOD_OUT_LOW`); `/sys/class/leds/white:flash` (`brightness` torch, `flash_strobe`/`flash_timeout` max `250000 us`) | `CONFIG_NEW_LEDS=y`, `CONFIG_LEDS_CLASS=y`, `CONFIG_LEDS_CLASS_FLASH=y`, `CONFIG_LEDS_SGM3140=y` |
+| **Night-Vision IR LED** | `/leds` (`ir_led: led-0`) | `gpio-leds` (`drivers/leds/leds-gpio.c`) | `gpios = <&pio 4 GPIO_ACTIVE_HIGH>` (`ir_led_pins`: GPIO4 func 0, schmitt, pull-down, output-low) | OFF (`default-state = "off"`); `/sys/class/leds/ir:torch` | `CONFIG_LEDS_GPIO=y` |
+
+> **Verification gate:** Repo-side DTS + defconfig build cleanly with 0 warnings. On-device `/sys/class/leds/{white:flash,ir:torch}` default-off and torch/flash toggle proof wait until the active 12 h soak (`#22`/`#23`) finishes and the next authorized flash occurs.
