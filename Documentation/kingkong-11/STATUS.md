@@ -52,12 +52,12 @@ state: 2026-12-14 Debian `deck` session live on clean 1080×2400 panel (`NRestar
 | | Area | State | Open |
 |---|---|---|---|
 | ⚪ | Audio | Stock-audited & repo-wired (0 warnings): AFE `0x11050000` (SPI 392) + mono Awinic `AW883xx` Smart PA (`i2c6 @ 0x35`, I2S3 TX / I2S0 RX, RST `GPIO35`, IRQ `GPIO10`) + `MT6369` PMIC codec/ACCDET (`MTKAIF`) + `HL1280` USB-C analog switch (`i2c3 @ 0x42`, no 3.5 mm jack); `CONFIG_SND_*` (`aw88395`/`aw88399`/`snd-usb-audio`) + DTS wired ([details](AUDIO.md)) | Post-soak `AW883xx` chip-ID probe + `mt6855-afe` driver & playback proof (#27) |
-| ⚪ | Cameras | Not measured | |
+| ⚪ | Cameras | Stock-audited (4 MIPI-RAW sensors, ISP6s `0x1a000000`/`0x15020000`): `s5khm2sp` 108 MP (`i2c2`, `CMMCLK3`), `s5kgd1sp` 32 MP (`i2c4`, `CMMCLK0`), `imx350` 20 MP NV (`i2c8`, `CMMCLK2`), `imx355` 8 MP UW (`i2c7`, `CMMCLK1`, only in-tree sensor driver); per-module I2C EEPROMs (no `cam_cal` partition); `sgm3140` flash (`GPIO20`/`21`) + NV IR LED (`GPIO4`) ([details](CAMERA.md)) | Capture blocked upstream (no mainline MT6855 `seninf`/ISP6s or `s5khm2sp`/`s5kgd1sp`/`imx350`); `leds-sgm3140` + IR LED viable post-soak (#30) |
 | ⚪ | Sensors | Not measured | |
 | ⚪ | Battery, charger | Not measured | |
 
 ## 🔗 Evidence
 
-[Full measurements](status-details.md) · [Debian rootfs](ROOTFS.md) · [Display bring-up](DISPLAY.md) · [GPU bring-up](GPU-STATUS.md) · [Agent runtime](AGENT-RUNTIME.md) · [Audio](AUDIO.md) · [Modem / GPS / NFC](MODEM-GPS-NFC.md) · [Open issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
+[Full measurements](status-details.md) · [Debian rootfs](ROOTFS.md) · [Display bring-up](DISPLAY.md) · [GPU bring-up](GPU-STATUS.md) · [Agent runtime](AGENT-RUNTIME.md) · [Audio](AUDIO.md) · [Cameras](CAMERA.md) · [Modem / GPS / NFC](MODEM-GPS-NFC.md) · [Open issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
 
 Firmware and calibration come from the device's own partitions and stay out of this repository. Not an installer: flashing can brick the phone or erase data.
