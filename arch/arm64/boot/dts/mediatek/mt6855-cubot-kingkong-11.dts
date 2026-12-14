@@ -141,7 +141,6 @@
 	 * drivers/input/misc/regulator-haptic.c (compatible "regulator-haptic",
 	 * haptic-supply, min/max-microvolt) rather than stock Android's
 	 * "regulator-vibrator" / vib-supply / min-volt / max-volt.
-	 * Defers cleanly until an MT6369 regulator driver provides mt6369_vibr.
 	 */
 	vibrator {
 		compatible = "regulator-haptic";
@@ -974,16 +973,18 @@
 		 * MT6369 regulator map verified from stock KingKong 11
 		 * vendor_boot_a FDT (second_pmic@5/regulators, 18 rails).
 		 *
-		 * Kept disabled until full CONNSYS PMIC handoff (#45): while
-		 * *-consys nodes stay deferred per 93fd2c380, out-of-tree
-		 * wmt_drv enables VCN33_1 (0x1c3f) and VCN33_2 (0x1c4d) over
-		 * raw SPMI after probe with regulator use_count == 0, so
-		 * enabling this node prematurely risks regulator_late_cleanup()
-		 * (t + 30 s) powering down live MT6631 RF rails.
+		 * Conservative enablement (#45): only the 3 rails proven OFF at
+		 * boot with zero CONNSYS/RF, GPU/GPUEB, modem, TEE, or active
+		 * core coupling are active here (vibr for #36 haptic, vmch/vmc
+		 * for #35 microSD). All CONNSYS/RF rails (vcn33-1, vcn33-2,
+		 * vdigrf, vant18) and boot-on / dual-owned / TEE / OTP / alias
+		 * rails remain status = "disabled" and gated in
+		 * drivers/regulator/mt6369-regulator.c while the 93fd2c380
+		 * CONNSYS deferral stays intact.
 		 */
 		mt6369_regulators: regulators {
 			compatible = "mediatek,mt6369-regulator";
-			status = "disabled";
+			status = "okay";
 
 			mt6369_vbuck1: vbuck1 {
 				regulator-name = "mt6369_vbuck1";
@@ -992,6 +993,7 @@
 				regulator-enable-ramp-delay = <180>;
 				regulator-allowed-modes = <0 1 2>;
 				regulator-always-on;
+				status = "disabled";
 			};
 
 			mt6369_vsram_core: vsram-core {
@@ -1001,6 +1003,7 @@
 				regulator-enable-ramp-delay = <180>;
 				regulator-allowed-modes = <0 2>;
 				regulator-always-on;
+				status = "disabled";
 			};
 
 			mt6369_vdigrf: vdigrf {
@@ -1010,6 +1013,7 @@
 				regulator-enable-ramp-delay = <180>;
 				regulator-allowed-modes = <0 2>;
 				regulator-always-on;
+				status = "disabled";
 			};
 
 			mt6369_vaux18: vaux18 {
@@ -1019,6 +1023,7 @@
 				regulator-enable-ramp-delay = <240>;
 				regulator-allowed-modes = <0 2>;
 				regulator-always-on;
+				status = "disabled";
 			};
 
 			mt6369_vusb: vusb {
@@ -1028,6 +1033,7 @@
 				regulator-enable-ramp-delay = <720>;
 				regulator-allowed-modes = <0 2>;
 				regulator-always-on;
+				status = "disabled";
 			};
 
 			mt6369_vibr: vibr {
@@ -1045,6 +1051,7 @@
 				regulator-enable-ramp-delay = <680>;
 				regulator-allowed-modes = <0 2>;
 				regulator-always-on;
+				status = "disabled";
 			};
 
 			mt6369_vfp: vfp {
@@ -1053,6 +1060,7 @@
 				regulator-max-microvolt = <3500000>;
 				regulator-enable-ramp-delay = <680>;
 				regulator-allowed-modes = <0 2>;
+				status = "disabled";
 			};
 
 			mt6369_vtp: vtp {
@@ -1061,6 +1069,7 @@
 				regulator-max-microvolt = <3500000>;
 				regulator-enable-ramp-delay = <680>;
 				regulator-allowed-modes = <0 2>;
+				status = "disabled";
 			};
 
 			mt6369_vmch: vmch {
@@ -1085,6 +1094,7 @@
 				regulator-max-microvolt = <3500000>;
 				regulator-enable-ramp-delay = <680>;
 				regulator-allowed-modes = <0 2>;
+				status = "disabled";
 			};
 
 			mt6369_vcn33_2: vcn33-2 {
@@ -1093,6 +1103,7 @@
 				regulator-max-microvolt = <3500000>;
 				regulator-enable-ramp-delay = <680>;
 				regulator-allowed-modes = <0 2>;
+				status = "disabled";
 			};
 
 			mt6369_vaud28: vaud28 {
@@ -1102,6 +1113,7 @@
 				regulator-enable-ramp-delay = <240>;
 				regulator-allowed-modes = <0 2>;
 				regulator-always-on;
+				status = "disabled";
 			};
 
 			mt6369_vant18: vant18 {
@@ -1110,6 +1122,7 @@
 				regulator-max-microvolt = <2100000>;
 				regulator-enable-ramp-delay = <680>;
 				regulator-allowed-modes = <0 2>;
+				status = "disabled";
 			};
 
 			mt6369_vefuse: vefuse {
@@ -1118,6 +1131,7 @@
 				regulator-max-microvolt = <3500000>;
 				regulator-enable-ramp-delay = <680>;
 				regulator-allowed-modes = <0 2>;
+				status = "disabled";
 			};
 
 			mt6369_vmch_eint_high: vmch-eint-high {
@@ -1126,6 +1140,7 @@
 				regulator-max-microvolt = <3500000>;
 				regulator-enable-ramp-delay = <680>;
 				regulator-allowed-modes = <0 2>;
+				status = "disabled";
 			};
 
 			mt6369_vmch_eint_low: vmch-eint-low {
@@ -1134,6 +1149,7 @@
 				regulator-max-microvolt = <3500000>;
 				regulator-enable-ramp-delay = <680>;
 				regulator-allowed-modes = <0 2>;
+				status = "disabled";
 			};
 		};
 

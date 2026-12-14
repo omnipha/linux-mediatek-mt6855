@@ -495,6 +495,37 @@ static struct device_node *mt6369_find_stock_reg_node(struct device_node *reg_np
 	return NULL;
 }
 
+/*
+ * Conservative safe-rail allowlist (#45):
+ *
+ * Only enable rails proven OFF at boot on KingKong 11 (verified via live SPMI
+ * regmap 0-05) with zero CONNSYS/RF, GPU/GPUEB, modem, TEE, or active core
+ * coupling, so regulator_late_cleanup() (t + 30 s) is a guaranteed no-op:
+ *   - VIBR (0x1bc1=0x00): exclusive consumer /soc/regulator_vibrator (#36)
+ *   - VMCH (0x1c95=0x00): exclusive consumer /soc/mmc@11240000 vmmc (#35)
+ *   - VMC  (0x1ca4=0x00): exclusive consumer /soc/mmc@11240000 vqmmc (#35)
+ *
+ * Explicitly kept unbound (hard exclusions & deferred rails):
+ *   - CONNSYS/RF: VCN33_1 (0x1c3f), VCN33_2 (0x1c4d), VDIGRF (0x1d21),
+ *     VANT18 (0x1cb2, boot-on without stock always-on), VPA (0x0243, absent
+ *     from stock KingKong 11 DT).
+ *   - Active boot-on / dual-owned / TEE / OTP / alias rails: VBUCK1,
+ *     VSRAM_CORE (mt6855_mfg_pwr + GPUEB DVFS), VAUX18, VUSB, VIO28, VFP
+ *     (TEE fingerprint), VTP (unused on KK11), VAUD28, VEFUSE (OTP),
+ *     VMCH_EINT_HIGH/LOW (alias VMCH).
+ */
+static bool mt6369_rail_is_safe(unsigned int id)
+{
+	switch (id) {
+	case MT6369_ID_VIBR:
+	case MT6369_ID_VMCH:
+	case MT6369_ID_VMC:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static int mt6369_regulator_probe(struct platform_device *pdev)
 {
 	struct device_node *stock_reg_np = NULL;
@@ -503,7 +534,7 @@ static int mt6369_regulator_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct regulator_dev *rdev;
 	unsigned int val;
-	int i;
+	int i, registered = 0;
 
 	config.regmap = mt6369_get_regmap(dev);
 	if (IS_ERR(config.regmap))
@@ -520,34 +551,34 @@ static int mt6369_regulator_probe(struct platform_device *pdev)
 	for (i = 0; i < ARRAY_SIZE(mt6369_regulators); i++) {
 		struct device_node *child_np = NULL;
 
-		/*
-		 * While CONNSYS PMIC handoff stays deferred (see 93fd2c380),
-		 * wmt_drv drives VCN33_1 (0x1c3f) and VCN33_2 (0x1c4d) directly
-		 * over SPMI after probe. Skip registering them on stock DTs so
-		 * regulator_late_cleanup() (t + 30 s) cannot power down live
-		 * MT6631 RF rails underneath Wi-Fi.
-		 */
-		if (!dev->of_node &&
-		    (i == MT6369_ID_VCN33_1 || i == MT6369_ID_VCN33_2))
+		if (!mt6369_rail_is_safe(i))
 			continue;
 
 		info = &mt6369_regulators[i];
 		config.init_data = NULL;
 		config.of_node = NULL;
 
-		if (stock_reg_np) {
+		if (dev->of_node) {
+			child_np = of_get_child_by_name(dev->of_node,
+							info->desc.name);
+			if (!child_np || !of_device_is_available(child_np)) {
+				of_node_put(child_np);
+				continue;
+			}
+		} else if (stock_reg_np) {
 			child_np = mt6369_find_stock_reg_node(stock_reg_np,
 							      info->desc.name);
+			if (!child_np)
+				continue;
 			config.of_node = child_np;
-			if (child_np)
-				config.init_data =
-					of_get_regulator_init_data(dev, child_np,
-								   &info->desc);
+			config.init_data =
+				of_get_regulator_init_data(dev, child_np,
+							   &info->desc);
 		}
 
 		/*
-		 * On stock DTs without explicit mainline constraints, preserve
-		 * rails already enabled by the bootloader from late cleanup.
+		 * Defense-in-depth on stock DTs: preserve any rail already
+		 * enabled by the bootloader from regulator_late_cleanup().
 		 */
 		if (!dev->of_node && info->desc.enable_reg && info->desc.enable_mask) {
 			unsigned int en_val = 0;
@@ -580,24 +611,12 @@ static int mt6369_regulator_probe(struct platform_device *pdev)
 					     "failed to register %s\n",
 					     info->desc.name);
 		}
+		registered++;
 	}
 
 	of_node_put(stock_reg_np);
+	dev_info(dev, "registered %d safe MT6369 rails\n", registered);
 	return 0;
-}
-
-static void mt6369_regulator_shutdown(struct platform_device *pdev)
-{
-	struct regmap *regmap;
-
-	if (!pdev->dev.parent)
-		return;
-
-	regmap = dev_get_regmap(pdev->dev.parent, NULL);
-	if (!regmap)
-		return;
-
-	regmap_write(regmap, MT6369_TOP_CFG_ELR5, 0x1);
 }
 
 static const struct of_device_id mt6369_regulator_match[] = {
@@ -619,7 +638,6 @@ static struct platform_driver mt6369_regulator_driver = {
 		.of_match_table = mt6369_regulator_match,
 	},
 	.probe = mt6369_regulator_probe,
-	.shutdown = mt6369_regulator_shutdown,
 	.id_table = mt6369_regulator_id,
 };
 module_platform_driver(mt6369_regulator_driver);

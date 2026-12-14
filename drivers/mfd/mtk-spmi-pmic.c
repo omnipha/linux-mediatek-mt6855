@@ -142,24 +142,27 @@ static int mtk_spmi_pmic_probe(struct spmi_device *sdev)
 		return ret;
 
 	/*
-	 * Stock vendor_boot DTs place MT6363 regulators in a child "regulators"
-	 * node without a compatible string, so devm_of_platform_populate() skips
-	 * it. Spawn the regulator platform device explicitly in that case.
+	 * Stock vendor_boot DTs place MT6363 and MT6369 regulators in a child
+	 * "regulators" node without a compatible string, so
+	 * mtk_spmi_pmic_populate_children() skips it. Spawn the matching
+	 * regulator platform device explicitly in that case (while keeping
+	 * *-consys children skipped per mtk_spmi_pmic_skip_children).
 	 */
-	if (!strcmp(info->name, "mt6363")) {
+	if (!strcmp(info->name, "mt6363") || !strcmp(info->name, "mt6369")) {
+		const char *reg_drv = !strcmp(info->name, "mt6363") ?
+				      "mt6363-regulator" : "mt6369-regulator";
 		struct device_node *reg_np __free(device_node) =
 			of_get_child_by_name(dev->of_node, "regulators");
 
 		if (reg_np && !of_property_present(reg_np, "compatible")) {
 			struct platform_device *reg_pdev;
 
-			reg_pdev = platform_device_register_data(dev,
-								 "mt6363-regulator",
+			reg_pdev = platform_device_register_data(dev, reg_drv,
 								 PLATFORM_DEVID_NONE,
 								 NULL, 0);
 			if (IS_ERR(reg_pdev)) {
-				dev_warn(dev, "failed to register mt6363-regulator: %ld\n",
-					 PTR_ERR(reg_pdev));
+				dev_warn(dev, "failed to register %s: %ld\n",
+					 reg_drv, PTR_ERR(reg_pdev));
 			} else {
 				ret = devm_add_action_or_reset(dev,
 							       mtk_spmi_pmic_unregister_pdev,
