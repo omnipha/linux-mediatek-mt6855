@@ -106,6 +106,43 @@
 		reg = <0x34>;
 		monitored-battery = <&battery_cell>;
 	};
+
+	/*
+	 * MT6375 TCPC (I2C 0x4e, shared PMU IRQ on GPIO 7 active-low).
+	 * Stock vendor_boot_a DTB sets tcpc,role_def = <5> (DRP Try.SNK) and
+	 * tcpc,rp_level = <0> (default USB Rp); extcon_usb configures the
+	 * MT6375 OTG boost to 5.0 V / 1.8 A.
+	 */
+	mt6375_tcpc: tcpc@4e {
+		compatible = "mediatek,mt6375-tcpc";
+		reg = <0x4e>;
+		interrupt-parent = <&pio>;
+		interrupts = <7 IRQ_TYPE_LEVEL_LOW>;
+		wakeup-source;
+
+		connector {
+			compatible = "usb-c-connector";
+			label = "USB-C";
+			power-role = "dual";
+			data-role = "dual";
+			try-power-role = "sink";
+			pd-disable;
+			typec-power-opmode = "default";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					mt6375_tcpc_role_ep: endpoint {
+						remote-endpoint = <&musb_role_ep>;
+					};
+				};
+			};
+		};
+	};
 };
 
 &i2c6 {
@@ -477,8 +514,16 @@
 };
 
 &usb0 {
-	dr_mode = "peripheral";
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
 	status = "okay";
+
+	port {
+		musb_role_ep: endpoint {
+			remote-endpoint = <&mt6375_tcpc_role_ep>;
+		};
+	};
 };
 
 /*

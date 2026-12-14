@@ -13,6 +13,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/string.h>
 #include <linux/usb/role.h>
 #include <linux/usb/usb_phy_generic.h>
 #include "musb_core.h"
@@ -51,6 +52,7 @@ struct mtk_glue {
 	int num_clks;
 	struct clk_bulk_data legacy_clks[MTK_MUSB_CLKS_NUM];
 	enum usb_role role;
+	enum usb_role default_role;
 	struct usb_role_switch *role_sw;
 };
 
@@ -261,6 +263,16 @@ static int mtk_musb_set_mode(struct musb *musb, u8 mode)
 		return -EINVAL;
 	}
 
+	/*
+	 * musb_core requests MUSB_OTG once right after platform init. Do not
+	 * let that request undo role-switch-default-mode; a later explicit
+	 * OTG request still goes through.
+	 */
+	if (mode == MUSB_OTG && glue->default_role != USB_ROLE_NONE) {
+		glue->default_role = USB_ROLE_NONE;
+		return 0;
+	}
+
 	mtk_otg_switch_set(glue, new_role);
 	return 0;
 }
@@ -296,6 +308,23 @@ static int mtk_musb_init(struct musb *musb)
 		goto err_phy_power_on;
 
 	phy_set_mode(glue->phy, glue->phy_mode);
+
+	/*
+	 * Honour role-switch-default-mode so dr_mode = "otg" boots into
+	 * device mode cleanly (preserving CDC-ECM/CDC-ACM gadget SSH) until
+	 * the Type-C port controller or userspace switches to host mode.
+	 */
+	if (musb->port_mode == MUSB_OTG &&
+	    glue->default_role == USB_ROLE_DEVICE) {
+		if (glue->role_sw) {
+			usb_role_switch_set_role(glue->role_sw,
+						 USB_ROLE_DEVICE);
+		} else {
+			glue->role = USB_ROLE_DEVICE;
+			glue->phy_mode = PHY_MODE_USB_DEVICE;
+			phy_set_mode(glue->phy, glue->phy_mode);
+		}
+	}
 
 #if defined(CONFIG_USB_INVENTRA_DMA)
 	musb_writel(musb->mregs, MUSB_HSDMA_INTR,
@@ -410,6 +439,26 @@ static const struct platform_device_info mtk_dev_info = {
 	.dma_mask = DMA_BIT_MASK(32),
 };
 
+static void mtk_musb_parse_default_mode(struct mtk_glue *glue,
+					struct device_node *np)
+{
+	const char *mode;
+	int ret;
+
+	glue->default_role = USB_ROLE_NONE;
+
+	ret = of_property_read_string(np, "role-switch-default-mode", &mode);
+	if (ret)
+		return;
+
+	if (!strcmp(mode, "peripheral"))
+		glue->default_role = USB_ROLE_DEVICE;
+	else
+		dev_warn(glue->dev,
+			 "role-switch-default-mode '%s' not supported, keeping OTG\n",
+			 mode);
+}
+
 static int mtk_musb_probe(struct platform_device *pdev)
 {
 	struct musb_hdrc_platform_data *pdata;
@@ -458,6 +507,7 @@ static int mtk_musb_probe(struct platform_device *pdev)
 	case USB_DR_MODE_OTG:
 		glue->phy_mode = PHY_MODE_USB_OTG;
 		glue->role = USB_ROLE_NONE;
+		mtk_musb_parse_default_mode(glue, np);
 		break;
 	default:
 		return dev_err_probe(&pdev->dev, -EINVAL,
