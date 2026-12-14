@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · USB-C Host Mode / OTG Role Switch (`#25`, `#42`)
 
-> **Status:** Partial on-device verification complete on `7.3.8-gf63f3fcd3fd8` (`f63f3fcd3`, 2026-12-14): MUSB dual-role `device -> host -> device` switching, `usb0` gadget SSH recovery, and `mt6375-tcpc` `/sys/class/typec/port0` are live; untethered physical OTG peripheral enumeration, 5 V VBUS boost, and stock-DT `port0 -> usb_role` swnode linkage remain open (`#25`, `#42`).
+> **Status:** Partial on-device verification complete on `7.3.8-g287cb1379eb1` (`630f127d4` + `287cb1379`, 2026-12-14): stock-DT `port0 -> 11210000.usb0-role-switch` swnode linkage, `tcpci_mt6375` vendor-alert IRQ fix, live TCPM `SNK_READY` (`port0-partner`, `orientation=normal`, `1.5A`) with automatic `usb-role` switching, manual `device -> host -> device` switching, and `usb0` gadget SSH recovery are verified on silicon; untethered physical OTG peripheral enumeration and 5 V VBUS boost remain open (`#25`, `#42`).
 
 ## Stock Hardware Verification (`vendor_boot_a` DTB + `dtbo_a`)
 
@@ -58,16 +58,17 @@ Two distinct sysfs interfaces exist post-probe; they do **not** have identical e
    - Registered by `drivers/usb/musb/mediatek.c` (`mtk_otg_switch_init()`, `allow_userspace_control = true`).
    - `role` (read/write): accepts `host`, `device`, or `none`.
    - **Important:** Writing `host` here invokes `mtk_otg_switch_set()` directly (reconfigures MUSB + T-PHY only) and does **not** invoke `tcpci_mt6375`'s `mt6375_set_vbus()`. Use this only for manual controller role testing or with externally powered hubs; do not expect 5 V VBUS sourcing from a bare `usb_role` write alone.
-   - Component symlink `connector` links back to `/sys/class/typec/port0`.
+   - Note: on non-ACPI ARM64 kernels (`v7.3.8`), `drivers/usb/typec/port-mapper.c` is not built (`typec-$(CONFIG_ACPI) += port-mapper.o`), so `connector` / `usb-role-switch` component symlinks are ACPI-only. Instead, `fw_devlink` exposes `/sys/devices/platform/soc/11210000.usb0/consumer:typec:port0` and `/sys/class/typec/port0/supplier:platform:11210000.usb0`.
 2. **USB Type-C Connector class (`/sys/class/typec/port0/`):**
    - Registered by `tcpm` for `mt6375_tcpc` (`power-role = "dual"`, `data-role = "dual"`, `try-power-role = "sink"`, `pd-disable`, `typec-power-opmode = "default"`).
+   - On stock `vendor_boot_a` FDT boots, `drivers/power/supply/mt6375-battery.c` attaches `PROPERTY_ENTRY_REF_ARRAY("usb-role-switch", ...)` (`SOFTWARE_NODE_REFERENCE(of_fwnode_handle(usb_np))`) to `/sys/kernel/software_nodes/mt6375-tcpc/connector`, so `tcpm_register_port()`'s `fwnode_usb_role_switch_get(tcpc->fwnode)` resolves `11210000.usb0-role-switch` directly.
    - `port_type` (read/write): shows `[dual] source sink`. Writing `source` forces Source/DFP (`Rp` on CC, enabling 5 V VBUS via `mt6375_set_vbus()` once a sink attaches); writing `dual` restores DRP toggling; writing `sink` forces Sink/UFP.
    - `preferred_role` (read/write): initialized to `sink` (`try-power-role = "sink"`). Accepts `source`, `sink`, or `none` via `tcpm_try_role()`.
    - `power_role` (read, shows `source [sink]` / `[source] sink`): live writes return `-EIO` while `pd-disable` is set (`power_role_store()` requires `TYPEC_PWR_MODE_PD`).
    - `data_role` (read/write, shows `host [device]` / `[host] device`): with `pd-disable`, `tcpm_dr_set()` only triggers a non-PD `PORT_RESET` swap when `preferred_role` differs from the current `power_role`.
    - `power_operation_mode` (read-only): `default` / `1.5A` / `3.0A` / `usb_power_delivery` — reports CC Rp advertisement from an attached charger/host (see `BATTERY.md`).
    - `orientation` (read-only): `normal` / `reverse` / `unknown`.
-   - `usb-role-switch` symlink points to `/sys/class/usb_role/11210000.usb-role-switch`.
+   - `supplier:platform:11210000.usb0` (`fw_devlink`) links `port0` to `/sys/devices/platform/soc/11210000.usb0`.
 
 ## Unmeasured / Pending On-Device Verification (after 12 h soak finishes)
 
@@ -114,3 +115,11 @@ Measured over `wlan0` SSH on `7.3.8-gf63f3fcd3fd8` (`f63f3fcd3`, uptime `64–87
   - `/sys/class/typec/port0/software_node` points to `/sys/kernel/software_nodes/mt6375-tcpc/connector` (`port_type=[dual] source sink`, `power_role=source [sink]`, `data_role=host [device]`, `preferred_role=sink`, `power_operation_mode=default`, `usb_typec_revision=1.2`, `usb_power_delivery_revision=3.0`).
   - Confirmed **no `usb-role-switch` symlink** under `/sys/class/typec/port0/` (stock DT `/soc/usb0@11210000/port/endpoint@0` points to unbound `/soc/extcon_usb`, and synthetic `mt6375-tcpc/connector` swnode has no `usb-role-switch` reference).
 - **Physical OTG peripheral & 5 V VBUS boost:** no physical OTG peripheral attached (unit remained tethered to host PC USB port, so only `usb1` `1d6b:0002` root hub enumerated); 5 V OTG boost intentionally not forced while tethered to avoid back-powering host VBUS (`tcpm-source-psy-5-004e` `online=0`, `0 µV`). `#25` remains **OPEN**.
+
+## Live Verification (`2026-12-14`, `7.3.8-g287cb1379eb1`, Debian `forky`, commits `630f127d4` + `287cb1379`)
+
+- **Stock-DT `port0 -> 11210000.usb0-role-switch` linkage & `tcpci_mt6375` IRQ fix (`#25`):**
+  - `mt6375-battery 5-0034` linked `mt6375-tcpc/connector` to `/soc/usb0@11210000` (`PROPERTY_ENTRY_REF_ARRAY("usb-role-switch", ...)`), creating `/sys/class/typec/port0/supplier:platform:11210000.usb0` (`status=available`, `waiting_for_supplier=0`) and `/sys/devices/platform/soc/11210000.usb0/consumer:typec:port0`.
+  - Masking `VENDOR_DEFINED` (`BIT(15)`) in `TCPC_ALERT_MASK` (`0x0e7f`) and `MTMASK1..7 = 0x00` cleared the previously wedged `TCPC_ALERT=0x8003` (`0x10..0x11 = 0x0000`).
+  - `/sys/kernel/debug/usb/tcpm-5-004e/log` confirmed live TCPM -> MUSB auto-switching: `PORT_RESET` (`t=12.721 s`, `usb-role 0`) -> `TOGGLING` (`t=13.655 s`) -> `SNK_ATTACH_WAIT` (`CC1=4`) -> `SNK_DEBOUNCED` -> `SNK_ATTACHED` (`t=13.862 s`, `Requesting mux state 1, usb-role 2, orientation 1`) -> `SNK_READY` (`5000 mV / 1500 mA`), automatically restoring `11210000.usb0-role-switch/role=device` and USB gadget SSH; `port0-partner` registered (`orientation=normal`, `power_operation_mode=1.5A`).
+- **Remaining physical hardware gap:** untethered passive USB-C OTG adapter + downstream USB mass-storage/HID enumeration (`lsusb`, `dmesg`, mount + read throughput) and untethered 5 V OTG VBUS boost measurement (`#25`, `#42` remain **OPEN**).

@@ -8,6 +8,23 @@ Rule: only measured results land here, with model, kernel version, commit and da
 
 ## Measured
 
+- **2026-12-14 `18:34Z`–`18:44Z`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g287cb1379eb1` (`630f127d4` + `287cb1379`, `boot_id cc12dfab-3210-4cfc-b175-ee789c9b6fb4`) — `#25` `port0 -> usb0` swnode linkage + `tcpci_mt6375` IRQ fix verified live:**
+  - **Build & single `boot_a` flash (`kingkong-11-kernel-update`):**
+    - Fresh clean build from `287cb1379` (`LLVM=1`, `0` kernel/DT warnings; single vermagic `7.3.8-g287cb1379eb1 SMP preempt mod_unload aarch64` across `Image`, `boot.img`, 87 in-tree + Wi-Fi + GPU `.ko` modules).
+    - Pre-flash on-device `boot_a` rollback dump saved to `/var/backups/kingkong11-ota/boot_a-7.3.8-gf63f3fcd3fd8.rollback.img` (SHA-256 `d2624f84ac00e28133cf40400816ddfcf0e47892bbec87b3231a9987332b8cf2`, verified equal to `/dev/sdc30`).
+    - Flashed `boot_a` (`/dev/sdc30`) once with `boot.img` SHA-256 `285b822e1209f4d86460fac7f2e5766768c15e25c350ce39b35f537a9f5eb244` (readback-verified; `modules.tar.gz` SHA-256 `7590263472f436efa1c8ff90feeef1801b3421bedc02a93b556fb80fca965f1a`; `pvrsrvkm_mt6855.ko` SHA-256 `5185729cb24747c5328c622f4f78948b1bdbacf575268d643d8c75854fc7c23f`; timestamped `/dev/ttyACM0` serial capture active across reboot, `1447` lines, `0` errors).
+  - **Boot-survival gates (ALL PASSED at `>= 209 s` continuous uptime):**
+    - `0` `[STP] <ASSERT>`, `0` SError, `0` `dump_peri_bus_log`, `0` `panic=10` resets; CONNSYS RF calibration passed (`Calibration start` -> `Calibration end`, `Backup success`).
+    - `93fd2c380` PMIC/CONNSYS deferral intact (`mtk-spmi-pmic` skipped `mt6363-consys`/`mt6369-consys`/`mt6685_consys`; `mt6363-regulator` `rc=0` `21270 µs`; `mt6369-regulator` `rc=0` `14315 µs`, 3 safe rails; `regulator_init_complete` dropped 0 rails).
+    - `ufshcd-mtk 112b0000.ufshci` `rc=0` (`83743 µs`), `/dev/sdc66` `ext4 rw`, `systemd running` (`0` failed units), key-only SSH live over both `wlan0` and USB gadget `usb0` (`172.16.42.1`).
+    - `deck.service` `active (running)` on VT7 (`fgconsole=7`, `NRestarts=0`, `/run/user/1000/wayland-0`), `/proc/pvr/status` `Driver Status: OK`, `Firmware Status: OK`, `HWR Event Count: 0`, `APM Event Count: 7`, `watchdog0` `active` (`timeout=60`, `bootstatus=0`), `lcd-backlight` (`805/1023`, `bl_power=0`), `Chipone ICNL9922C Touchscreen` (`event1`).
+  - **`#25` USB-C `port0 -> 11210000.usb0-role-switch` swnode linkage & TCPC IRQ fix (PARTIAL — kept OPEN on untethered physical peripheral):**
+    - `dmesg`: `mt6375-battery 5-0034: linked mt6375-tcpc connector to /soc/usb0@11210000 (usb-role-switch)` (`PROPERTY_ENTRY_REF_ARRAY("usb-role-switch", ...)` with `SOFTWARE_NODE_REFERENCE(of_fwnode_handle(usb_np))`).
+    - Sysfs `fw_devlink` live: `/sys/class/typec/port0/supplier:platform:11210000.usb0 -> .../virtual/devlink/platform:11210000.usb0--typec:port0` (`status=available`, `waiting_for_supplier=0`) and `/sys/devices/platform/soc/11210000.usb0/consumer:typec:port0`. (Mainline `v7.3.8` compiles `drivers/usb/typec/port-mapper.c` only under `CONFIG_ACPI`, so `usb-role-switch`/`connector` component symlinks are ACPI-only.)
+    - `tcpci_mt6375` `5-004e` registers verified clean: `TCPC_ALERT` (`0x10..0x11`) = `0x0000` (previously wedged at `0x8003`), `TCPC_ALERT_MASK` = `0x0e7f` (`VENDOR_DEFINED` masked), `MTMASK1..7` = `0x00`.
+    - Live TCPM state machine (`/sys/kernel/debug/usb/tcpm-5-004e/log`): `PORT_RESET` (`t=12.721 s`, `usb-role 0`) -> `TOGGLING` (`t=13.655 s`) -> `SNK_ATTACH_WAIT` (`CC1=4`) -> `SNK_DEBOUNCED` -> `SNK_ATTACHED` (`t=13.862 s`, `Requesting mux state 1, usb-role 2, orientation 1`) -> `SNK_READY` (`5000 mV / 1500 mA`), automatically restoring `11210000.usb0-role-switch/role=device` and USB gadget SSH; `/sys/class/typec/port0/port0-partner/` registered (`orientation=normal`, `power_operation_mode=1.5A`).
+    - Remaining hardware gap: no physical untethered USB-C OTG adapter + USB mass-storage/HID peripheral attached while tethered to host PC.
+
 - **2026-12-14 `17:51Z`–`18:02Z`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gf63f3fcd3fd8` (`f63f3fcd3`) — `#45` conservative MT6369 3-rail enablement verified live + `#25`/`#27`/`#29` ordered device verification:**
   - **Build & single `boot_a` flash (`kingkong-11-kernel-update`):**
     - Fresh clean build from `f63f3fcd3` (`LLVM=1`, `0` kernel/DT warnings; single vermagic `7.3.8-gf63f3fcd3fd8 SMP preempt mod_unload aarch64` across `Image`, `boot.img`, 87 in-tree + Wi-Fi `.ko` modules, and `pvrsrvkm_mt6855.ko`).
