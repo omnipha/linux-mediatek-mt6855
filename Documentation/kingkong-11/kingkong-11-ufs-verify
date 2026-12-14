@@ -22,7 +22,7 @@ echo "=== /dev/disk/by-partlabel (linux / boot_a / userdata) ==="
 ls -la /dev/disk/by-partlabel/linux /dev/disk/by-partlabel/boot_a /dev/disk/by-partlabel/userdata 2>/dev/null || true
 
 echo "=== watchdog & entropy ==="
-echo "watchdog0: $(cat /sys/class/watchdog/watchdog0/state 2>/dev/null || echo n/a)"
+echo "watchdog0: state=$(cat /sys/class/watchdog/watchdog0/state 2>/dev/null || echo n/a) timeout=$(cat /sys/class/watchdog/watchdog0/timeout 2>/dev/null || echo n/a)s timeleft=$(cat /sys/class/watchdog/watchdog0/timeleft 2>/dev/null || echo n/a)s bootstatus=$(cat /sys/class/watchdog/watchdog0/bootstatus 2>/dev/null || echo n/a)"
 echo "entropy_avail: $(cat /proc/sys/kernel/random/entropy_avail 2>/dev/null || echo n/a)"
 
 echo "=== display & touch ==="
@@ -40,7 +40,7 @@ done
 
 echo "=== systemd services ==="
 if command -v systemctl >/dev/null 2>&1; then
-	for svc in systemd-journald systemd-networkd NetworkManager seatd ssh kingkong-11-early-setup deck; do
+	for svc in systemd-journald systemd-networkd NetworkManager seatd ssh kingkong-11-early-setup kingkong-11-watchdog deck; do
 		printf "%-26s %s\n" "${svc}" "$(systemctl is-active "${svc}.service" 2>&1 || true)"
 	done
 	echo "failed units: $(systemctl --failed --no-legend --no-pager 2>/dev/null | wc -l)"

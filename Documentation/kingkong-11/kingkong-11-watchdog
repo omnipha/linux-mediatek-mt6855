@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""Userspace hardware watchdog keepalive for Cubot KingKong 11 (MT6855 mtk_wdt).
+
+Opens /dev/watchdog0, configures the watchdog timeout via WDIOC_SETTIMEOUT,
+and pings via WDIOC_KEEPALIVE at a fixed interval.
+
+Clean stop (SIGTERM / SIGINT, e.g., during kingkong-11-kernel-update flash or
+clean reboot/shutdown) writes magic close 'V' to disarm mtk_wdt cleanly.
+Ungraceful termination (SIGKILL), process freeze (SIGSTOP), or a kernel hang
+leaves mtk_wdt armed so TOPRGU (0x1c007000) hard-resets the SoC back to Debian.
+"""
+
+import argparse
+import fcntl
+import os
+import signal
+import struct
+import sys
+import time
+
+WDIOC_KEEPALIVE = 0x80045705
+WDIOC_SETTIMEOUT = 0xC0045706
+WDIOC_GETTIMEOUT = 0x80045707
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="mtk_wdt hardware watchdog keepalive daemon for KingKong 11"
+    )
+    ap.add_argument("--device", default="/dev/watchdog0", help="Watchdog device path")
+    ap.add_argument("--timeout", type=int, default=60, help="Watchdog timeout in seconds")
+    ap.add_argument("--interval", type=int, default=15, help="Keepalive ping interval in seconds")
+    args = ap.parse_args()
+
+    if args.timeout < 4:
+        print("ERROR: --timeout must be >= 4 s", file=sys.stderr, flush=True)
+        return 2
+    if args.interval < 1 or args.interval >= args.timeout:
+        print("ERROR: --interval must be in [1, timeout-1]", file=sys.stderr, flush=True)
+        return 2
+
+    stop = False
+
+    def handle_stop(signum: int, _frame: object) -> None:
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, handle_stop)
+    signal.signal(signal.SIGINT, handle_stop)
+
+    fd = os.open(args.device, os.O_RDWR | os.O_CLOEXEC)
+    try:
+        buf = bytearray(struct.pack("I", args.timeout))
+        fcntl.ioctl(fd, WDIOC_SETTIMEOUT, buf, True)
+        actual_timeout = struct.unpack("I", buf)[0]
+        fcntl.ioctl(fd, WDIOC_KEEPALIVE, 0)
+        print(
+            f"kingkong-11-watchdog: armed {args.device} "
+            f"(requested={args.timeout}s actual={actual_timeout}s interval={args.interval}s)",
+            flush=True,
+        )
+
+        while not stop:
+            deadline = time.monotonic() + args.interval
+            while not stop:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                time.sleep(min(rem, 0.5))
+            if stop:
+                break
+            fcntl.ioctl(fd, WDIOC_KEEPALIVE, 0)
+
+        os.write(fd, b"V")
+        print(
+            f"kingkong-11-watchdog: disarmed {args.device} via magic close 'V'",
+            flush=True,
+        )
+    finally:
+        os.close(fd)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

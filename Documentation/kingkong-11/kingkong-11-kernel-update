@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 
@@ -30,6 +31,8 @@ AVB_META_MAGIC = b"AVB0"
 BOOT_V4 = struct.Struct("<8s9I1536sI")
 BOOT_PARTITION_SIZE = 64 * 1024 * 1024
 CHUNK_SIZE = 1024 * 1024
+WDT_STATE_PATH = "/sys/class/watchdog/watchdog0/state"
+WDT_SERVICE = "kingkong-11-watchdog.service"
 
 
 def active_slot() -> str:
@@ -124,6 +127,65 @@ def validate_boot_v4_avb(path: str, require_panic: bool) -> str:
     return cmdline
 
 
+def read_watchdog_state() -> str:
+    try:
+        return open(WDT_STATE_PATH, "r", encoding="utf-8").read().strip()
+    except OSError:
+        return "absent"
+
+
+def disarm_watchdog_for_flash(allow_armed: bool) -> bool:
+    """Stop kingkong-11-watchdog.service and verify watchdog0 is inactive before UFS boot_a writes.
+
+    Returns True if this updater stopped the watchdog service (so the caller should re-arm it
+    when --reboot is not requested or if an error occurs before reboot).
+    """
+    stopped_service = False
+    svc_active = (
+        subprocess.run(
+            ["systemctl", "is-active", "--quiet", WDT_SERVICE],
+            check=False,
+        ).returncode
+        == 0
+    )
+    if svc_active:
+        print(f"Stopping {WDT_SERVICE} before boot_a flash (flash-path watchdog safety)...")
+        subprocess.run(["systemctl", "stop", WDT_SERVICE], check=False)
+        stopped_service = True
+
+    deadline = time.monotonic() + 5.0
+    state = read_watchdog_state()
+    while state == "active" and time.monotonic() < deadline:
+        time.sleep(0.1)
+        state = read_watchdog_state()
+
+    if state == "active":
+        if not allow_armed:
+            raise RuntimeError(
+                f"REFUSING boot_a flash: {WDT_STATE_PATH} is still 'active' "
+                "(a watchdog bite mid-write could corrupt boot_a; stop the holder "
+                "or pass --allow-armed-watchdog)"
+            )
+        print(f"WARNING: proceeding with {WDT_STATE_PATH}=active (--allow-armed-watchdog)")
+    else:
+        print(f"Watchdog flash-path guard: {WDT_STATE_PATH}={state} (safe to write boot_a)")
+
+    return stopped_service
+
+
+def rearm_watchdog_after_flash(was_stopped: bool) -> None:
+    if not was_stopped:
+        return
+    print(f"Re-arming {WDT_SERVICE} after boot_a flash...")
+    subprocess.run(["systemctl", "start", WDT_SERVICE], check=False)
+    deadline = time.monotonic() + 5.0
+    state = read_watchdog_state()
+    while state != "active" and time.monotonic() < deadline:
+        time.sleep(0.1)
+        state = read_watchdog_state()
+    print(f"Watchdog post-flash state: {WDT_STATE_PATH}={state}")
+
+
 def flash_and_verify(img_path: str, blk_dev: str, expected_sha: str) -> None:
     size = os.path.getsize(img_path)
     with open(img_path, "rb") as src, open(blk_dev, "r+b", buffering=0) as dst:
@@ -169,6 +231,11 @@ def main() -> int:
         help="Allow boot.img without panic= cmdline",
     )
     ap.add_argument(
+        "--allow-armed-watchdog",
+        action="store_true",
+        help="Override flash-path guard and allow writing boot_a while watchdog0 is active",
+    )
+    ap.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate and stage without writing to UFS",
@@ -197,7 +264,11 @@ def main() -> int:
         print(f"Cmdline: {cmdline}")
 
         if args.dry_run:
-            print(f"DRY-RUN OK: would write ONLY {boot_dev} (PARTLABEL=boot_{args.slot})")
+            wdt_state = read_watchdog_state()
+            print(
+                f"DRY-RUN OK: would disarm watchdog (current={wdt_state}) and "
+                f"write ONLY {boot_dev} (PARTLABEL=boot_{args.slot})"
+            )
             return 0
 
         os.makedirs(args.backup_dir, exist_ok=True)
@@ -205,32 +276,52 @@ def main() -> int:
         shutil.copyfile(boot_dev, backup_path)
         print(f"Backed up {boot_dev} -> {backup_path}")
 
-        if args.modules:
-            mod_tar = os.path.join(work, "modules.tar.gz")
-            fetch_to_file(args.modules, mod_tar)
-            krels: set[str] = set()
-            with tarfile.open(mod_tar, "r:gz") as tf:
-                for m in tf.getmembers():
-                    parts = [p for p in m.name.lstrip("./").split("/") if p]
-                    if len(parts) >= 3 and parts[0] in ("lib", "usr") and "modules" in parts:
+        wdt_stopped = disarm_watchdog_for_flash(allow_armed=args.allow_armed_watchdog)
+        flash_succeeded = False
+        try:
+            if args.modules:
+                mod_tar = os.path.join(work, "modules.tar.gz")
+                fetch_to_file(args.modules, mod_tar)
+                krels: set[str] = set()
+                with tarfile.open(mod_tar, "r:gz") as tf:
+                    for m in tf.getmembers():
+                        parts = [p for p in m.name.lstrip("./").split("/") if p]
+                        if "modules" not in parts:
+                            continue
                         idx = parts.index("modules")
-                        if idx + 1 < len(parts):
-                            krels.add(parts[idx + 1])
+                        # Never touch top-level /, /lib, /usr, /usr/lib, or /usr/lib/modules
+                        # metadata (preserves usrmerge /usr/lib 0755 root:root against host umask).
+                        if idx + 1 >= len(parts):
+                            continue
+                        krel = parts[idx + 1]
+                        krels.add(krel)
                         if len(parts) == idx + 3 and parts[-1] in ("build", "source") and m.issym():
                             continue
-                    tf.extract(m, "/", filter="fully_trusted")
-            for krel in sorted(krels) or [""]:
-                cmd = ["depmod", "-a"] + ([krel] if krel else [])
-                subprocess.run(cmd, check=False)
-            print(f"Installed kernel modules and updated depmod ({', '.join(sorted(krels)) or 'current'}).")
+                        m.uid = 0
+                        m.gid = 0
+                        m.uname = "root"
+                        m.gname = "root"
+                        if m.isdir():
+                            m.mode = 0o755
+                        elif m.isfile():
+                            m.mode = 0o644
+                        tf.extract(m, "/", filter="fully_trusted")
+                for krel in sorted(krels) or [""]:
+                    cmd = ["depmod", "-a"] + ([krel] if krel else [])
+                    subprocess.run(cmd, check=False)
+                print(f"Installed kernel modules and updated depmod ({', '.join(sorted(krels)) or 'current'}).")
 
-        flash_and_verify(boot_img, boot_dev, boot_sha)
-        print(f"Flashed and verified {boot_dev} (sha256={boot_sha})")
+            flash_and_verify(boot_img, boot_dev, boot_sha)
+            print(f"Flashed and verified {boot_dev} (sha256={boot_sha})")
 
-        os.makedirs("/boot", exist_ok=True)
-        with open("/boot/SHA256SUMS", "w", encoding="utf-8") as sf:
-            sf.write(f"{boot_sha}  boot.img\n")
-        os.sync()
+            os.makedirs("/boot", exist_ok=True)
+            with open("/boot/SHA256SUMS", "w", encoding="utf-8") as sf:
+                sf.write(f"{boot_sha}  boot.img\n")
+            os.sync()
+            flash_succeeded = True
+        finally:
+            if not (flash_succeeded and args.reboot):
+                rearm_watchdog_after_flash(wdt_stopped)
 
     if args.reboot:
         subprocess.run(["systemctl", "reboot"], check=False)

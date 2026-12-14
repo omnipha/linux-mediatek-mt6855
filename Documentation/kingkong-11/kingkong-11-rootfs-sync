@@ -449,7 +449,31 @@ PubkeyAuthentication yes
 EOF
 chmod 0644 "${ROOT}/etc/ssh/sshd_config.d/99-kingkong11-ssh.conf"
 
-for helper in kingkong-11-kernel-update kingkong-11-ufs-verify kingkong-11-rootfs-grow; do
+cat > "${ROOT}/etc/systemd/system/kingkong-11-watchdog.service" <<'EOF'
+[Unit]
+Description=Cubot KingKong 11 (MT6855) mtk_wdt hardware watchdog keepalive
+DefaultDependencies=no
+After=local-fs.target systemd-udevd.service
+Before=shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/kingkong-11-watchdog --device /dev/watchdog0 --timeout 60 --interval 15
+Restart=on-failure
+RestartSec=5s
+OOMScoreAdjust=-900
+CPUSchedulingPolicy=rr
+CPUSchedulingPriority=50
+
+[Install]
+WantedBy=sysinit.target
+EOF
+chmod 0644 "${ROOT}/etc/systemd/system/kingkong-11-watchdog.service"
+ln -sf ../kingkong-11-watchdog.service \
+	"${ROOT}/etc/systemd/system/sysinit.target.wants/kingkong-11-watchdog.service"
+
+for helper in kingkong-11-kernel-update kingkong-11-ufs-verify kingkong-11-rootfs-grow kingkong-11-watchdog; do
 	src="${SRC_DIR}/${helper}"
 	dst="${ROOT}/usr/local/sbin/${helper}"
 	if [ -f "${src}" ]; then

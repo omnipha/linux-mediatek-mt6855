@@ -211,12 +211,37 @@ sudo /usr/local/sbin/kingkong-11-kernel-update \
    v4, exact 64 MiB AVB 1.0 `AVBf`/`AVB0` hash footer (required by stock
    `vbmeta_a`), and `panic=` recovery safety (unless `--allow-no-panic`).
 2. Backs up prior `boot_a` to `/var/backups/kingkong11-ota/boot_a.prev.img`.
-3. Installs `/usr/lib/modules/<krel>` (including `extra/mtk-wifi/*.ko`) and
-   runs `depmod -a <krel>` when `--modules` is supplied.
-4. Writes **ONLY `boot_a`** (`/dev/disk/by-partlabel/boot_a`, leaving stock
+3. **Watchdog flash-path guard:** stops `kingkong-11-watchdog.service` (sending
+   magic close `'V'` to `/dev/watchdog0`) and verifies
+   `/sys/class/watchdog/watchdog0/state == inactive` before touching
+   `/usr/lib/modules` or `/dev/disk/by-partlabel/boot_a` (refusing to flash if
+   the hardware watchdog remains active, unless `--allow-armed-watchdog` is
+   explicitly passed). On completion without `--reboot` (or on error prior to
+   reboot), automatically restarts `kingkong-11-watchdog.service` and verifies
+   `state == active`. (Preloader/Antumbra USB flashing via `flash-kingkong11.sh`
+   runs inside Preloader/DA2 outside Linux where DA2 manages TOPRGU directly.)
+4. Installs `/usr/lib/modules/<krel>` (strictly below `modules/<krel>/` with
+   normalized `root:root` `0755`/`0644` permissions so `/usr/lib` metadata is
+   never touched) and runs `depmod -a <krel>` when `--modules` is supplied.
+5. Writes **ONLY `boot_a`** (`/dev/disk/by-partlabel/boot_a`, leaving stock
    `vendor_boot_a` and `dtbo_a` untouched), verifies readback SHA-256 directly
    from UFS, records `/boot/SHA256SUMS`, and reboots cleanly when `--reboot` is
-   set.
+   set (systemd then re-arms `kingkong-11-watchdog.service` on the new boot).
+
+### Hardware Watchdog Keepalive (`kingkong-11-watchdog.service`, Issue `#22`)
+
+- Reconciled by [kingkong-11-rootfs-sync](kingkong-11-rootfs-sync) via
+  [kingkong-11-watchdog](kingkong-11-watchdog) (`/usr/local/sbin/kingkong-11-watchdog`)
+  and `/etc/systemd/system/kingkong-11-watchdog.service` (`WantedBy=sysinit.target`).
+- Arms mainline `mtk_wdt` (`/dev/watchdog0`, TOPRGU `0x1c007000`, `WDT_MAX_TIMEOUT=31s`)
+  with a `60 s` userspace timeout and `15 s` `WDIOC_KEEPALIVE` interval
+  (`OOMScoreAdjust=-900`, `SCHED_RR` priority `50`):
+  - **Kernel hang / hard lockup:** TOPRGU hardware counter expires in `<= 31 s`
+    and resets the SoC cleanly back to Debian.
+  - **Userspace / keepalive hang (`SIGSTOP` / `SIGKILL` without `'V'`):** kernel
+    stops reloading TOPRGU after `60 s`, resetting the SoC back to Debian.
+  - **Clean stop (`SIGTERM` / reboot / OTA flash):** daemon writes magic close
+    `'V'` and closes `/dev/watchdog0`, disarming TOPRGU (`state=inactive`).
 
 Verify persistent rootfs, watchdog, entropy, display, touch, WiFi, `journald`
 boots, and `deck.service` state at any time with:
