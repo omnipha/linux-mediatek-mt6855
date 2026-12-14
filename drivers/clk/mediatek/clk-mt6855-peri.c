@@ -98,10 +98,17 @@ static const struct mtk_fixed_clk topck_ufs_clks[] = {
 	FIXED_CLK(CLK_TOP_UFS_SEL, "ufs_ck", "clk26m", 208000000),
 	FIXED_CLK(CLK_TOP_SPI_PARENT, "spi_parent_ck", "clk26m", 208000000),
 	FIXED_CLK(CLK_TOP_MAINPLL_D4_D4, "mainpll_d4_d4", "clk26m", 136500000),
+	FIXED_CLK(CLK_TOP_UNIVPLL_D6_D8, "univpll_d6_d8", "clk26m", 52000000),
+	FIXED_CLK(CLK_TOP_UNIVP_192M_CK, "univpll_192m_ck", "clk26m", 192000000),
 };
 
 static const struct mtk_fixed_factor topck_factors[] = {
 	FACTOR(CLK_TOP_SPI_SEL, "spi_sel", "spi_parent_ck", 1, 1),
+	FACTOR(CLK_TOP_UNIVP_192M_D4, "univpll_192m_d4", "univpll_192m_ck", 1, 4),
+	FACTOR(CLK_TOP_UNIVP_192M_D8, "univpll_192m_d8", "univpll_192m_ck", 1, 8),
+	FACTOR(CLK_TOP_UNIVP_192M_D10, "univpll_192m_d10", "univpll_192m_ck", 1, 10),
+	FACTOR(CLK_TOP_UNIVP_192M_D16, "univpll_192m_d16", "univpll_192m_ck", 1, 16),
+	FACTOR(CLK_TOP_UNIVP_192M_D32, "univpll_192m_d32", "univpll_192m_ck", 1, 32),
 	FACTOR(CLK_TOP_APLL1, "apll1_ck", "apll1", 1, 1),
 	FACTOR(CLK_TOP_APLL1_D2, "apll1_d2", "apll1", 1, 2),
 	FACTOR(CLK_TOP_APLL1_D4, "apll1_d4", "apll1", 1, 4),
@@ -111,11 +118,23 @@ static const struct mtk_fixed_factor topck_factors[] = {
 	FACTOR(CLK_TOP_APLL2_D4, "apll2_d4", "apll2", 1, 4),
 	FACTOR(CLK_TOP_APLL2_D8, "apll2_d8", "apll2", 1, 8),
 	FACTOR(CLK_TOP_TCK_26M_MX9, "tck_26m_mx9_ck", "clk26m", 1, 1),
+	FACTOR(CLK_TOP_F26M_CK_D2, "f26m_d2", "clk26m", 1, 2),
 	FACTOR(CLK_TOP_AUDIO_CK, "audio_ck", "audio_sel", 1, 1),
 	FACTOR(CLK_TOP_AUD_ENGEN1_CK, "aud_engen1_ck", "aud_engen1_sel", 1, 1),
 	FACTOR(CLK_TOP_AUD_ENGEN2_CK, "aud_engen2_ck", "aud_engen2_sel", 1, 1),
 	FACTOR(CLK_TOP_AUD_1_CK, "aud_1_ck", "aud_1_sel", 1, 1),
 	FACTOR(CLK_TOP_AUDIO_H_CK, "audio_h_ck", "audio_h_sel", 1, 1),
+};
+
+static const char *const camtg_parents[] = {
+	"tck_26m_mx9_ck",
+	"univpll_192m_d8",
+	"univpll_d6_d8",
+	"univpll_192m_d4",
+	"f26m_d2",
+	"univpll_192m_d10",
+	"univpll_192m_d16",
+	"univpll_192m_d32",
 };
 
 static const char *const audio_parents[] = {
@@ -168,6 +187,21 @@ static const char *const apll_i2s_mck_parents[] = {
 };
 
 static const struct mtk_mux topck_audio_muxes[] = {
+	/*
+	 * Camera sensor MCLK muxes (CLK_CFG_3 @ 0x0030, CLK_CFG_UPDATE @ 0x0004):
+	 * camtg_sel = CMMCLK0 (GPIO97), camtg2_sel = CMMCLK1 (GPIO98),
+	 * camtg3_sel = CMMCLK2 (GPIO99), camtg4_sel = CMMCLK3 (GPIO100).
+	 * Offsets, shifts, and parent table verified directly against stock
+	 * MT6855 clk-mt6855.ko (vendor_boot_a ramdisk) and clk-mt8192.c.
+	 */
+	MUX_GATE_CLR_SET_UPD(CLK_TOP_CAMTG_SEL, "camtg_sel", camtg_parents,
+			     0x0030, 0x0034, 0x0038, 0, 3, 7, 0x0004, 8),
+	MUX_GATE_CLR_SET_UPD(CLK_TOP_CAMTG2_SEL, "camtg2_sel", camtg_parents,
+			     0x0030, 0x0034, 0x0038, 8, 3, 15, 0x0004, 9),
+	MUX_GATE_CLR_SET_UPD(CLK_TOP_CAMTG3_SEL, "camtg3_sel", camtg_parents,
+			     0x0030, 0x0034, 0x0038, 16, 3, 23, 0x0004, 10),
+	MUX_GATE_CLR_SET_UPD(CLK_TOP_CAMTG4_SEL, "camtg4_sel", camtg_parents,
+			     0x0030, 0x0034, 0x0038, 24, 3, 31, 0x0004, 11),
 	MUX_GATE_CLR_SET_UPD(CLK_TOP_AUDIO_SEL, "audio_sel", audio_parents,
 			     0x0060, 0x0064, 0x0068, 16, 2, 23, 0x0004, 22),
 	MUX_GATE_CLR_SET_UPD(CLK_TOP_AUD_INTBUS_SEL, "aud_intbus_sel",
