@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Motion & Environment Sensors Audit (`#31`)
 
-> **Status:** Stock hardware audit (`#31` closed) and mainline DTS AP-remux wiring (`#32`) complete; post-soak live read-only probe on `7.3.8-gff47de154272` (2026-12-14) confirmed stock `vendor_boot_a` FDT keeps `GPIO139/140` on `SCP_I2C0` (mode 2) and `GPIO69..72` on `SCP_SPI2` (mode 1) with no AP sensor children, leaving AP `i2c-1` `0x30`/`0x46` at `-ETIMEDOUT` and `mmc5633` unbound (`#32` reopened, blocked on `#48`). LVTS thermal zones (`#19`) and NFC (`#29`) are excluded.
+> **Status:** Stock hardware audit (`#31` closed) and AP-remux live bring-up (`7.3.8-g2ef2115ca73d`, 2026-12-14, `#48` overlay) verified on silicon: `GPIO139/140` remuxed to `SCL1/SDA1` (mode 1), `GPIO69..72` remuxed to `SPI2_*` (mode 2), `MMC5603` (`i2c-1 @ 0x30`, ID `0x12`) bound live as `/sys/bus/iio/devices/iio:device1`, and `SH5001` (`spi2.0`) WHO_AM_I `0x1F = 0xA1` confirmed via `spidev`; `STK3A5X` (`i2c-1 @ 0x46`) returned `-ENXIO` (`#32` stays OPEN). LVTS thermal zones (`#19`) and NFC (`#29`) are excluded.
 
 ## Audited Stock Artifacts (Reused from `#30` in `/tmp`, Not Committed)
 
@@ -92,12 +92,12 @@ Bringing up the MT6855 SCP remoteproc (`drivers/remoteproc/mtk_scp.c` has no `mt
 | **AP `spi2`** | `mt6855.dtsi` (`spi@11012000`) + `mt6855-cubot-kingkong-11.dts` (`&spi2`) | `mediatek,mt6983-spi`, `mediatek,mt6855-spi`; GIC SPI `461`; `CLK_PERAO_SPI2_BCLK`; `pad-select = <0>` | `spi2_pins`: `GPIO69..71` (`FUNC_SPI2_{CLK,CSB,MO}`, schmitt, `bias-disable`), `GPIO72` (`FUNC_SPI2_MI`, schmitt, `bias-pull-down`) (remuxed from `SCP_SPI2` mode 1) | **None** (zero existing `mt6855.dtsi`/board users; SCP not booted) | `status = "okay"`; `CONFIG_SPI_MT65XX=y`, `CONFIG_SPI_SPIDEV=m` |
 | **`SH5001` 6-axis IMU** | `&spi2/sh5001@0` | `senodia,sh5001`, `reg = <0>`, `spi-max-frequency = <10000000>` | Shares `spi2_pins` (**no IRQ wired**: stock `eint_num = 4` conflicts with `GPIO4` NV IR LED `#33`) | `GPIO4` kept exclusively on NV IR LED (`#33`) | `status = "disabled"` placeholder until post-soak WHO_AM_I `0x1F=0xA1` probe & driver |
 
-## Live Read-Only Probe (`2026-12-14`, `7.3.8-gff47de154272`, `#32` Reopened)
+## Live AP-Remux Probe (`2026-12-14`, `7.3.8-g2ef2115ca73d`, `#48` Overlay Active, `#32` Partial)
 
-Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gff47de154272` (running stock `vendor_boot_a` + `dtbo_a` FDT):
+Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g2ef2115ca73d` (`0be2afa6f` + `2ef2115ca`, built-in stock-FDT DTBO overlay active):
 
-- Live DT: `/i2c@11ed1000` (`i2c-1`, `mediatek,mt6983-i2c`) and `/soc/spi2@11012000` (`spi2`, bound to `mtk-spi`) contain zero sensor child nodes.
-- Live `pinctrl_paris`: `GPIO139`/`GPIO140` = mode `2` (`SCP_SCL0`/`SCP_SDA0`, not AP `SCL1`/`SDA1` mode `1`); `GPIO69..72` = mode `1` (`SCP_SPI2_CK/CS/MO/MI`, not AP `SPI2` mode `2`); `GPIO17` = mode `0` input HIGH (unclaimed).
-- AP `/dev/i2c-1` probe: `0x30` reg `0x39` (`mmc5633`) → `-ETIMEDOUT` (`errno=110`); `0x46` reg `0x3e` (`stk3a5x`) → `-ETIMEDOUT` (`errno=110`).
-- `/sys/bus/spi/devices/`: `spi0.0`, `spi1.0`, `spi3.0` only (no `spi2.0`); `/sys/bus/iio/devices/`: `iio:device0` (`mt6363-auxadc`) only; `CONFIG_MMC5633=m` unbound.
-- **Remaining gap:** remux `GPIO139/140` → `i2c1` and `GPIO69..72` → `spi2` on the live device (via mainline DTB / stock-FDT binding path `#48`), measure `0x30`/`0x46`/`sh5001` (`0xA1`) chip IDs, and bind `mmc5633` (`#32`).
+- **Pinmux (`pinctrl_paris`):** `GPIO139`/`GPIO140` = mode `1` (`SCL1`/`SDA1`, `1001001111 (7)`); `GPIO69..72` = mode `2` (`SPI2_CLK/CSB/MO/MI`).
+- **`MMC5603` (`i2c-1 @ 0x30` — LIVE & BOUND):** `mmc5633_i2c` bound `1-0030` (`rc=0`, `9459 µs`) → `/sys/bus/iio/devices/iio:device1` (`name = mmc5603`). Direct `I2C_RDWR` reg `0x39` = **`0x12`**. Live IIO readback: sample 1 `X=548779 Y=549782 Z=530802 T=61`, sample 2 `X=548810 Y=549772 Z=530866 T=61` (`in_magn_scale=0.000062500`, `in_temp_scale=0.800000000`, `in_temp_offset=-75`).
+- **`SH5001` (`spi2.0` — WHO_AM_I `0xA1` PROVEN):** temporarily bound `spidev` to `spi2.0` via `driver_override` (`/dev/spidev2.0`); reg `0x1F` (`0x9F`) returned **`0xA1`** in both SPI mode 0 (`[0x7f, 0xa1]`) and mode 3 (`[0xff, 0xa1]`); reg `0x00` returned `0xF3`.
+- **`STK3A5X` (`i2c-1 @ 0x46` — `-ENXIO` NACK):** `I2C_RDWR` reg `0x3E` returned `-ENXIO` (`errno=6`, NACK — bus live, no longer `-ETIMEDOUT`). Full `i2c-1` scan (`0x08..0x77`) found only `0x30`, and `0x46..0x49` probes across all other AP `/dev/i2c-*` buses returned no ACK.
+- **Remaining gap (`#32` OPEN):** determine why `stk3a5x` did not ACK at `0x46` (check `SCP_I2C4` `GPIO155/156` → `i2c-9` or gated supply rail) and add an in-tree `senodia,sh5001` IIO SPI driver (tracked in `#49`).
