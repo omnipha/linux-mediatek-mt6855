@@ -22,6 +22,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
+#include <linux/property.h>
 
 #define MT6375_PMU_DEV_INFO		0x00
 #define MT6375_PMU_VID_MASK		0xf0
@@ -94,17 +95,56 @@ struct mt6375_battery {
 	int ichg_ma;
 	int cv_mv;
 	int aicr_ma;
+	bool hv_cell_4450;
 };
 
-static const struct {
+struct mt6375_ocv_pt {
 	int mv;
 	int pct;
-} mt6375_fallback_ocv[] = {
+};
+
+static const struct mt6375_ocv_pt mt6375_fallback_ocv[] = {
 	{ 3450, 0 },  { 3500, 3 },  { 3550, 6 },  { 3600, 10 },
 	{ 3650, 15 }, { 3700, 21 }, { 3750, 28 }, { 3800, 36 },
 	{ 3850, 45 }, { 3900, 54 }, { 3950, 63 }, { 4000, 71 },
 	{ 4050, 78 }, { 4100, 84 }, { 4150, 90 }, { 4200, 95 },
 	{ 4250, 98 }, { 4300, 100 },
+};
+
+/* Stock KingKong 11 4.45 V / 9998 mAh Li-Po 25 C OCV curve (battery_cv=4450 mV) */
+static const struct mt6375_ocv_pt mt6375_hv4450_ocv[] = {
+	{ 3367, 0 },  { 3558, 2 },  { 3669, 5 },  { 3689, 10 },
+	{ 3718, 15 }, { 3743, 20 }, { 3767, 25 }, { 3787, 30 },
+	{ 3806, 35 }, { 3827, 40 }, { 3852, 45 }, { 3882, 50 },
+	{ 3922, 55 }, { 3979, 60 }, { 4033, 65 }, { 4086, 70 },
+	{ 4152, 75 }, { 4210, 80 }, { 4268, 85 }, { 4314, 90 },
+	{ 4376, 95 }, { 4406, 98 }, { 4432, 100 },
+};
+
+static const struct property_entry mt6375_tcpc_conn_props[] = {
+	PROPERTY_ENTRY_STRING("compatible", "usb-c-connector"),
+	PROPERTY_ENTRY_STRING("power-role", "dual"),
+	PROPERTY_ENTRY_STRING("data-role", "dual"),
+	PROPERTY_ENTRY_STRING("try-power-role", "sink"),
+	PROPERTY_ENTRY_STRING("typec-power-opmode", "default"),
+	PROPERTY_ENTRY_BOOL("pd-disable"),
+	{ }
+};
+
+static const struct software_node mt6375_tcpc_parent_swnode = {
+	.name = "mt6375-tcpc",
+};
+
+static const struct software_node mt6375_tcpc_conn_swnode = {
+	.name = "connector",
+	.parent = &mt6375_tcpc_parent_swnode,
+	.properties = mt6375_tcpc_conn_props,
+};
+
+static const struct software_node *mt6375_tcpc_swnodes[] = {
+	&mt6375_tcpc_parent_swnode,
+	&mt6375_tcpc_conn_swnode,
+	NULL
 };
 
 static int mt6375_read(struct mt6375_battery *b, u8 reg, void *buf, size_t len)
@@ -192,25 +232,21 @@ static int mt6375_adc_scaled(struct mt6375_battery *b, int chan, int scale_u)
 	return (int)((u64)raw * scale_u / 1000);
 }
 
-static int mt6375_fallback_ocv_to_cap(int mv)
+static int mt6375_table_ocv_to_cap(const struct mt6375_ocv_pt *tbl, int n, int mv)
 {
-	int i, n = ARRAY_SIZE(mt6375_fallback_ocv);
+	int i;
 
-	if (mv <= mt6375_fallback_ocv[0].mv)
+	if (mv <= tbl[0].mv)
 		return 0;
-	if (mv >= mt6375_fallback_ocv[n - 1].mv)
+	if (mv >= tbl[n - 1].mv)
 		return 100;
 
 	for (i = 0; i < n - 1; i++) {
-		if (mv >= mt6375_fallback_ocv[i].mv &&
-		    mv < mt6375_fallback_ocv[i + 1].mv) {
-			int dv = mt6375_fallback_ocv[i + 1].mv -
-				 mt6375_fallback_ocv[i].mv;
-			int dp = mt6375_fallback_ocv[i + 1].pct -
-				 mt6375_fallback_ocv[i].pct;
+		if (mv >= tbl[i].mv && mv < tbl[i + 1].mv) {
+			int dv = tbl[i + 1].mv - tbl[i].mv;
+			int dp = tbl[i + 1].pct - tbl[i].pct;
 
-			return mt6375_fallback_ocv[i].pct +
-			       (mv - mt6375_fallback_ocv[i].mv) * dp / dv;
+			return tbl[i].pct + (mv - tbl[i].mv) * dp / dv;
 		}
 	}
 
@@ -227,7 +263,14 @@ static int mt6375_calc_capacity(struct mt6375_battery *b)
 			return clamp(cap, 0, 100);
 	}
 
-	return mt6375_fallback_ocv_to_cap(b->vbat_mv);
+	if (b->hv_cell_4450)
+		return mt6375_table_ocv_to_cap(mt6375_hv4450_ocv,
+					       ARRAY_SIZE(mt6375_hv4450_ocv),
+					       b->vbat_mv);
+
+	return mt6375_table_ocv_to_cap(mt6375_fallback_ocv,
+				       ARRAY_SIZE(mt6375_fallback_ocv),
+				       b->vbat_mv);
 }
 
 static int mt6375_charge_enabled(struct mt6375_battery *b)
@@ -383,6 +426,8 @@ static int mt6375_bat_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
 		if (b->bat_info && b->bat_info->constant_charge_voltage_max_uv > 0)
 			val->intval = b->bat_info->constant_charge_voltage_max_uv;
+		else if (b->hv_cell_4450)
+			val->intval = 4450000;
 		else
 			val->intval = 4350000;
 		break;
@@ -398,18 +443,24 @@ static int mt6375_bat_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
 		if (b->bat_info && b->bat_info->voltage_max_design_uv > 0)
 			val->intval = b->bat_info->voltage_max_design_uv;
+		else if (b->hv_cell_4450)
+			val->intval = 4450000;
 		else
 			val->intval = 4350000;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
 		if (b->bat_info && b->bat_info->voltage_min_design_uv > 0)
 			val->intval = b->bat_info->voltage_min_design_uv;
+		else if (b->hv_cell_4450)
+			val->intval = 3367000;
 		else
 			val->intval = 3400000;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
 		if (b->bat_info && b->bat_info->charge_full_design_uah > 0)
 			val->intval = b->bat_info->charge_full_design_uah;
+		else if (b->hv_cell_4450)
+			val->intval = 9998000;
 		else
 			return -ENODATA;
 		break;
@@ -564,6 +615,53 @@ static void mt6375_put_bat_info(void *data)
 		power_supply_put_battery_info(b->bat_psy, b->bat_info);
 }
 
+static void mt6375_unregister_tcpc_client(void *data)
+{
+	i2c_unregister_device(data);
+}
+
+static void mt6375_unregister_tcpc_swnodes(void *data)
+{
+	software_node_unregister_node_group(mt6375_tcpc_swnodes);
+}
+
+static void mt6375_maybe_spawn_stock_tcpc(struct i2c_client *client)
+{
+	struct device *dev = &client->dev;
+	struct device_node *tcpc_np __free(device_node) =
+		of_get_child_by_name(dev->of_node, "tcpc");
+	struct i2c_board_info info = {
+		I2C_BOARD_INFO("mt6375-tcpc", 0x4e),
+	};
+	struct i2c_client *tcpc_client;
+	int ret;
+
+	if (!tcpc_np)
+		return;
+
+	ret = software_node_register_node_group(mt6375_tcpc_swnodes);
+	if (ret) {
+		dev_warn(dev, "failed to register mt6375-tcpc swnodes: %d\n", ret);
+		return;
+	}
+
+	ret = devm_add_action_or_reset(dev, mt6375_unregister_tcpc_swnodes, NULL);
+	if (ret)
+		return;
+
+	info.swnode = &mt6375_tcpc_parent_swnode;
+	info.irq = client->irq;
+
+	tcpc_client = i2c_new_client_device(client->adapter, &info);
+	if (IS_ERR(tcpc_client)) {
+		dev_warn(dev, "failed to instantiate stock mt6375-tcpc@4e: %ld\n",
+			 PTR_ERR(tcpc_client));
+		return;
+	}
+
+	devm_add_action_or_reset(dev, mt6375_unregister_tcpc_client, tcpc_client);
+}
+
 static int mt6375_battery_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -608,7 +706,17 @@ static int mt6375_battery_probe(struct i2c_client *client)
 		if (b->bat_info->voltage_max_design_uv > 3500000)
 			b->full_mv = (b->bat_info->voltage_max_design_uv / 1000) - 75;
 	} else {
+		struct device_node *chg_np __free(device_node) =
+			of_find_node_by_path("/charger");
+		u32 cv_uv = 0;
+
 		b->bat_info = NULL;
+		if (chg_np &&
+		    !of_property_read_u32(chg_np, "battery_cv", &cv_uv) &&
+		    cv_uv >= 4450000) {
+			b->hv_cell_4450 = true;
+			b->full_mv = 4375;
+		}
 	}
 
 	usb_cfg.drv_data = b;
@@ -623,11 +731,15 @@ static int mt6375_battery_probe(struct i2c_client *client)
 		 dev_info, b->vbat_mv, mt6375_calc_capacity(b),
 		 b->ibat_ma, b->vbus_mv, b->temp_c, mt6375_charge_enabled(b));
 
+	if (of_device_is_compatible(dev->of_node, "mediatek,mt6375"))
+		mt6375_maybe_spawn_stock_tcpc(client);
+
 	return 0;
 }
 
 static const struct of_device_id mt6375_battery_of_match[] = {
 	{ .compatible = "mediatek,mt6375-battery" },
+	{ .compatible = "mediatek,mt6375" },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, mt6375_battery_of_match);

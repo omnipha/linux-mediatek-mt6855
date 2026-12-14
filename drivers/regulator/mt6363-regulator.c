@@ -767,7 +767,7 @@ static struct regmap *mt6363_spmi_register_regmap(struct device *dev)
 
 	ret = device_property_read_u32(dev, "reg", &base);
 	if (ret)
-		return ERR_PTR(ret);
+		base = 0;
 
 	sparent = to_spmi_device(dev->parent);
 	if (!sparent)
@@ -825,30 +825,54 @@ static int mt6363_regulator_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to select VEMC bank\n");
 
-	interrupt_parent = of_irq_find_parent(dev->of_node);
-	if (!interrupt_parent)
-		return dev_err_probe(dev, -EINVAL, "Cannot find IRQ parent\n");
-
-	domain = irq_find_host(interrupt_parent);
+	interrupt_parent = dev->of_node ? of_irq_find_parent(dev->of_node) : NULL;
+	domain = interrupt_parent ? irq_find_host(interrupt_parent) : NULL;
 	of_node_put(interrupt_parent);
-	fwspec.fwnode = domain->fwnode;
 
-	fwspec.param_count = 3;
-	fwspec.param[0] = sdev->usid;
-	fwspec.param[2] = IRQ_TYPE_LEVEL_HIGH;
+	if (domain) {
+		fwspec.fwnode = domain->fwnode;
+		fwspec.param_count = 3;
+		fwspec.param[0] = sdev->usid;
+		fwspec.param[2] = IRQ_TYPE_LEVEL_HIGH;
+	}
 
 	for (i = 0; i < ARRAY_SIZE(mt6363_regulators); i++) {
 		info = &mt6363_regulators[i];
+		config.init_data = NULL;
 
-		fwspec.param[1] = info->hwirq;
-		info->virq = irq_create_fwspec_mapping(&fwspec);
-		if (!info->virq)
-			return dev_err_probe(dev, -EINVAL,
-					     "Failed to map IRQ%d\n", info->hwirq);
+		if (domain) {
+			fwspec.param[1] = info->hwirq;
+			info->virq = irq_create_fwspec_mapping(&fwspec);
+			if (!info->virq)
+				return dev_err_probe(dev, -EINVAL,
+						     "Failed to map IRQ%d\n", info->hwirq);
 
-		ret = devm_add_action_or_reset(dev, mt6363_irq_remove, &info->virq);
-		if (ret)
-			return ret;
+			ret = devm_add_action_or_reset(dev, mt6363_irq_remove, &info->virq);
+			if (ret)
+				return ret;
+		} else {
+			info->virq = 0;
+		}
+
+		if (!dev->of_node && info->desc.enable_reg && info->desc.enable_mask) {
+			unsigned int en_val = 0;
+			bool hw_on;
+
+			if (!regmap_read(config.regmap, info->desc.enable_reg, &en_val)) {
+				en_val &= info->desc.enable_mask;
+				hw_on = info->desc.enable_val ?
+					(en_val == info->desc.enable_val) : (en_val != 0);
+				if (hw_on) {
+					struct regulator_init_data *idata;
+
+					idata = devm_kzalloc(dev, sizeof(*idata), GFP_KERNEL);
+					if (!idata)
+						return -ENOMEM;
+					idata->constraints.always_on = 1;
+					config.init_data = idata;
+				}
+			}
+		}
 
 		config.driver_data = info;
 		INIT_DELAYED_WORK(&info->oc_work, mt6363_oc_irq_enable_work);
@@ -877,6 +901,12 @@ static const struct of_device_id mt6363_regulator_match[] = {
 };
 MODULE_DEVICE_TABLE(of, mt6363_regulator_match);
 
+static const struct platform_device_id mt6363_regulator_id[] = {
+	{ "mt6363-regulator", 0 },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(platform, mt6363_regulator_id);
+
 static struct platform_driver mt6363_regulator_driver = {
 	.driver = {
 		.name = "mt6363-regulator",
@@ -884,6 +914,7 @@ static struct platform_driver mt6363_regulator_driver = {
 		.of_match_table = mt6363_regulator_match,
 	},
 	.probe = mt6363_regulator_probe,
+	.id_table = mt6363_regulator_id,
 };
 module_platform_driver(mt6363_regulator_driver);
 

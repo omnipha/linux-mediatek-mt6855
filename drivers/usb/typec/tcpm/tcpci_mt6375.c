@@ -622,18 +622,22 @@ static int mt6375_tcpc_probe(struct i2c_client *client)
 
 	if (priv->irq > 0) {
 		ret = devm_request_threaded_irq(dev, priv->irq, NULL,
-						mt6375_irq, IRQF_ONESHOT,
+						mt6375_irq,
+						IRQF_ONESHOT | IRQF_SHARED,
 						dev_name(dev), priv);
-		if (ret)
-			return dev_err_probe(dev, ret, "failed to request irq %d\n",
-					     priv->irq);
+		if (ret) {
+			dev_warn(dev, "failed to request irq %d (%d), falling back to 100 ms polling\n",
+				 priv->irq, ret);
+			priv->irq = 0;
+			schedule_delayed_work(&priv->poll_work, msecs_to_jiffies(100));
+		} else {
+			ret = mt6375_pmu_unmask_pd_evt(priv);
+			if (ret)
+				dev_warn(dev, "failed to unmask PD_EVT: %d\n", ret);
 
-		ret = mt6375_pmu_unmask_pd_evt(priv);
-		if (ret)
-			dev_warn(dev, "failed to unmask PD_EVT: %d\n", ret);
-
-		device_init_wakeup(dev, true);
-		dev_pm_set_wake_irq(dev, priv->irq);
+			device_init_wakeup(dev, true);
+			dev_pm_set_wake_irq(dev, priv->irq);
+		}
 	} else {
 		dev_warn(dev, "no interrupt, polling TCPC every 100 ms\n");
 		schedule_delayed_work(&priv->poll_work, msecs_to_jiffies(100));

@@ -12,6 +12,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/spmi.h>
 
@@ -42,6 +43,11 @@ static const struct mtk_spmi_pmic_info mt6685_info = {
 	.cid_reg_hi = 0x0001,
 	.max_register = 0x2000,
 };
+
+static void mtk_spmi_pmic_unregister_pdev(void *data)
+{
+	platform_device_unregister(data);
+}
 
 static int mtk_spmi_pmic_probe(struct spmi_device *sdev)
 {
@@ -83,7 +89,40 @@ static int mtk_spmi_pmic_probe(struct spmi_device *sdev)
 		dev_info(dev, "%s (USID 0x%x): SPMI bound, CID=0x%02x%02x\n",
 			 info->name, sdev->usid, hi, lo);
 
-	return devm_of_platform_populate(dev);
+	ret = devm_of_platform_populate(dev);
+	if (ret)
+		return ret;
+
+	/*
+	 * Stock vendor_boot DTs place MT6363 regulators in a child "regulators"
+	 * node without a compatible string, so devm_of_platform_populate() skips
+	 * it. Spawn the regulator platform device explicitly in that case.
+	 */
+	if (!strcmp(info->name, "mt6363")) {
+		struct device_node *reg_np __free(device_node) =
+			of_get_child_by_name(dev->of_node, "regulators");
+
+		if (reg_np && !of_property_present(reg_np, "compatible")) {
+			struct platform_device *reg_pdev;
+
+			reg_pdev = platform_device_register_data(dev,
+								 "mt6363-regulator",
+								 PLATFORM_DEVID_NONE,
+								 NULL, 0);
+			if (IS_ERR(reg_pdev)) {
+				dev_warn(dev, "failed to register mt6363-regulator: %ld\n",
+					 PTR_ERR(reg_pdev));
+			} else {
+				ret = devm_add_action_or_reset(dev,
+							       mtk_spmi_pmic_unregister_pdev,
+							       reg_pdev);
+				if (ret)
+					return ret;
+			}
+		}
+	}
+
+	return 0;
 }
 
 static const struct of_device_id mtk_spmi_pmic_of_match[] = {

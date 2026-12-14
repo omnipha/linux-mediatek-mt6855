@@ -693,7 +693,14 @@ static int mtk_spmi_irq_init(struct device_node *node,
 
 	pbus->irq = of_irq_get_byname(node, "rcs");
 	if (pbus->irq <= 0)
+		pbus->irq = of_irq_get_byname(node, "rcs_irq");
+	if (pbus->irq <= 0) {
+		if (of_device_is_compatible(node, "mediatek,mt6855-spmi")) {
+			pbus->dom = NULL;
+			return 0;
+		}
 		return pbus->irq ? : -ENXIO;
+	}
 
 	pbus->dom = irq_domain_create_tree(of_fwnode_handle(node),
 					   &mtk_spmi_rcs_irq_domain_ops, pbus);
@@ -762,6 +769,12 @@ static int mtk_spmi_bus_probe(struct platform_device *pdev,
 		pbus->clks[i].clk = of_clk_get_by_name(node, pbus->clks[i].id);
 		if (IS_ERR(pbus->clks[i].clk)) {
 			clk_bulk_put(i, pbus->clks);
+			if (of_device_is_compatible(node, "mediatek,mt6855-spmi")) {
+				dev_warn(&pdev->dev,
+					 "SPMI clocks not found on MT6855, assuming bootloader-enabled\n");
+				pbus->nclks = 0;
+				break;
+			}
 			return dev_err_probe(&pdev->dev, PTR_ERR(pbus->clks[i].clk),
 					     "Failed to get clocks\n");
 		}

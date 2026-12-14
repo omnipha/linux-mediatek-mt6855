@@ -448,8 +448,11 @@ static void mtk_musb_parse_default_mode(struct mtk_glue *glue,
 	glue->default_role = USB_ROLE_NONE;
 
 	ret = of_property_read_string(np, "role-switch-default-mode", &mode);
-	if (ret)
+	if (ret) {
+		if (of_device_is_compatible(np, "mediatek,mt6855-usb20"))
+			glue->default_role = USB_ROLE_DEVICE;
 		return;
+	}
 
 	if (!strcmp(mode, "peripheral"))
 		glue->default_role = USB_ROLE_DEVICE;
