@@ -22,8 +22,10 @@
 #include <linux/kobject.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/soc/mediatek/mt6855-mfg-pwr.h>
 #include <linux/sysfs.h>
+#include <linux/thermal.h>
 
 #define MT6855_PMIF_BASE		0x1c804000UL
 #define MT6855_PMIF_SIZE		0x1000UL
@@ -182,6 +184,16 @@ static const struct mt6855_gpu_opp mt6855_gpu_opp_table[] = {
 #define MT6855_GPU_OPP_NUM	ARRAY_SIZE(mt6855_gpu_opp_table)
 #define MT6855_GPU_DEFAULT_OPP	31 /* 502 MHz (matches LK CON1=0x02134ec5) */
 
+/*
+ * Thermal cooling states -> minimum allowed OPP index (max frequency ceiling):
+ *   state 0: OPP  0 (950 MHz, unclamped)
+ *   state 1: OPP 20 (720 MHz)
+ *   state 2: OPP 32 (480 MHz)
+ *   state 3: OPP 36 (390 MHz)
+ */
+static const int mt6855_gpu_cool_opps[] = { 0, 20, 32, 36 };
+#define MT6855_GPU_COOL_MAX_STATE	(ARRAY_SIZE(mt6855_gpu_cool_opps) - 1)
+
 static unsigned int step_limit = 9;
 module_param(step_limit, uint, 0444);
 MODULE_PARM_DESC(step_limit, "Last power-on step to execute (1..9, default 9)");
@@ -208,11 +220,15 @@ struct mt6855_mfg_state {
 	void __iomem *eb_sram;
 	void __iomem *eb_irq;
 	struct kobject *kobj;
+	struct thermal_cooling_device *cdev;
 	struct mutex lock;
 	bool gpueb_alive;
 	bool hw_powered;
 	int power_count;
 	int cur_opp;
+	int thermal_min_opp;
+	unsigned long thermal_state;
+	unsigned long thermal_clamp_count;
 	unsigned int cur_freq_khz;
 	unsigned int cur_vgpu_10uv;
 	unsigned int cur_vsram_10uv;
@@ -950,6 +966,8 @@ int mt6855_mfg_set_opp(int oppidx)
 		return -EINVAL;
 
 	mutex_lock(&g_mfg.lock);
+	if (oppidx < g_mfg.thermal_min_opp)
+		oppidx = g_mfg.thermal_min_opp;
 	opp = &mt6855_gpu_opp_table[oppidx];
 
 	if (!g_mfg.hw_powered) {
@@ -1025,6 +1043,12 @@ int mt6855_mfg_get_opp_count(void)
 }
 EXPORT_SYMBOL_GPL(mt6855_mfg_get_opp_count);
 
+int mt6855_mfg_get_thermal_min_opp(void)
+{
+	return READ_ONCE(g_mfg.thermal_min_opp);
+}
+EXPORT_SYMBOL_GPL(mt6855_mfg_get_thermal_min_opp);
+
 unsigned int mt6855_mfg_get_cur_freq_khz(void)
 {
 	return READ_ONCE(g_mfg.cur_freq_khz);
@@ -1070,6 +1094,111 @@ void mt6855_mfg_register_dvfs_cb(mt6855_mfg_dvfs_cb_t cb)
 	mutex_unlock(&g_mfg.lock);
 }
 EXPORT_SYMBOL_GPL(mt6855_mfg_register_dvfs_cb);
+
+/* --- Thermal cooling device (clamps max GPU frequency on LVTS trips) --- */
+
+#if IS_REACHABLE(CONFIG_THERMAL)
+static int mt6855_mfg_cdev_get_max_state(struct thermal_cooling_device *cdev,
+					 unsigned long *state)
+{
+	*state = MT6855_GPU_COOL_MAX_STATE;
+	return 0;
+}
+
+static int mt6855_mfg_cdev_get_cur_state(struct thermal_cooling_device *cdev,
+					 unsigned long *state)
+{
+	*state = READ_ONCE(g_mfg.thermal_state);
+	return 0;
+}
+
+static int mt6855_mfg_cdev_set_cur_state(struct thermal_cooling_device *cdev,
+					 unsigned long state)
+{
+	mt6855_mfg_dvfs_cb_t cb = NULL;
+	unsigned long old_state;
+	bool need_clamp = false;
+	int min_opp;
+
+	if (state > MT6855_GPU_COOL_MAX_STATE)
+		return -EINVAL;
+
+	min_opp = mt6855_gpu_cool_opps[state];
+
+	mutex_lock(&g_mfg.lock);
+	old_state = g_mfg.thermal_state;
+	g_mfg.thermal_state = state;
+	g_mfg.thermal_min_opp = min_opp;
+
+	if (old_state != state) {
+		g_mfg.thermal_clamp_count++;
+		pr_info("mt6855-mfg-pwr: thermal cooling state %lu -> %lu (max %u kHz, OPP >= %d)\n",
+			old_state, state, mt6855_gpu_opp_table[min_opp].freq_khz, min_opp);
+	}
+
+	if (g_mfg.cur_opp < min_opp) {
+		if (g_mfg.hw_powered) {
+			cb = g_mfg.dvfs_cb;
+			need_clamp = true;
+		} else {
+			g_mfg.cur_opp = min_opp;
+			g_mfg.cur_freq_khz = mt6855_gpu_opp_table[min_opp].freq_khz;
+		}
+	}
+	mutex_unlock(&g_mfg.lock);
+
+	if (need_clamp) {
+		int ret = cb ? cb(min_opp) : mt6855_mfg_set_opp(min_opp);
+
+		if (ret)
+			pr_warn("mt6855-mfg-pwr: thermal clamp to OPP %d (%u kHz) returned %d\n",
+				min_opp, mt6855_gpu_opp_table[min_opp].freq_khz, ret);
+	}
+
+	return 0;
+}
+
+static const struct thermal_cooling_device_ops mt6855_mfg_cdev_ops = {
+	.get_max_state = mt6855_mfg_cdev_get_max_state,
+	.get_cur_state = mt6855_mfg_cdev_get_cur_state,
+	.set_cur_state = mt6855_mfg_cdev_set_cur_state,
+};
+
+static void mt6855_mfg_register_cdev(void)
+{
+	struct device_node *gpu_np;
+
+	gpu_np = of_find_compatible_node(NULL, NULL, "mediatek,mt6855-gpu");
+	if (gpu_np) {
+		g_mfg.cdev = thermal_of_cooling_device_register(
+			gpu_np, 0, "mt6855-gpu", &g_mfg, &mt6855_mfg_cdev_ops);
+		of_node_put(gpu_np);
+	} else {
+		g_mfg.cdev = thermal_cooling_device_register(
+			"mt6855-gpu", &g_mfg, &mt6855_mfg_cdev_ops);
+	}
+
+	if (IS_ERR(g_mfg.cdev)) {
+		pr_warn("mt6855-mfg-pwr: thermal cooling device register failed: %ld\n",
+			PTR_ERR(g_mfg.cdev));
+		g_mfg.cdev = NULL;
+	} else {
+		pr_info("mt6855-mfg-pwr: registered thermal cooling device 'mt6855-gpu' (states 0..%zu: 950/720/480/390 MHz)\n",
+			MT6855_GPU_COOL_MAX_STATE);
+	}
+}
+
+static void mt6855_mfg_unregister_cdev(void)
+{
+	if (g_mfg.cdev) {
+		thermal_cooling_device_unregister(g_mfg.cdev);
+		g_mfg.cdev = NULL;
+	}
+}
+#else
+static inline void mt6855_mfg_register_cdev(void) {}
+static inline void mt6855_mfg_unregister_cdev(void) {}
+#endif
 
 /* --- sysfs interface (/sys/kernel/mt6855_gpu/) --- */
 
@@ -1200,6 +1329,7 @@ static ssize_t power_state_show(struct kobject *kobj, struct kobj_attribute *att
 			 "power_on_count: %lu\n"
 			 "power_off_count: %lu\n"
 			 "dvfs_count: %lu\n"
+			 "thermal_state: %lu (min_opp=%d, max=%u kHz, changes=%lu)\n"
 			 "governor: %s\n"
 			 "cur_opp: %d (%u kHz, hw=%u kHz, CON1=0x%08x)\n"
 			 "vbuck5: en=%d vosel=0x%02x (%u.%02u mV)\n"
@@ -1214,6 +1344,9 @@ static ssize_t power_state_show(struct kobject *kobj, struct kobj_attribute *att
 			 g_mfg.power_on_count,
 			 g_mfg.power_off_count,
 			 g_mfg.dvfs_count,
+			 g_mfg.thermal_state, g_mfg.thermal_min_opp,
+			 mt6855_gpu_opp_table[g_mfg.thermal_min_opp].freq_khz,
+			 g_mfg.thermal_clamp_count,
 			 g_mfg.governor == MT6855_GPU_GOV_ONDEMAND ? "ondemand" : "userspace",
 			 g_mfg.cur_opp, g_mfg.cur_freq_khz, hw_khz, con1,
 			 !!(buck_en & MT6363_VBUCK5_EN_BIT), vosel,
@@ -1250,6 +1383,18 @@ static ssize_t force_power_store(struct kobject *kobj, struct kobj_attribute *at
 	return ret ? ret : count;
 }
 
+static ssize_t thermal_state_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%lu\n", READ_ONCE(g_mfg.thermal_state));
+}
+
+static ssize_t thermal_max_freq_khz_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	int min_opp = READ_ONCE(g_mfg.thermal_min_opp);
+
+	return sysfs_emit(buf, "%u\n", mt6855_gpu_opp_table[min_opp].freq_khz);
+}
+
 static struct kobj_attribute attr_opp_table = __ATTR_RO(opp_table);
 static struct kobj_attribute attr_cur_opp = __ATTR_RO(cur_opp);
 static struct kobj_attribute attr_cur_freq_khz = __ATTR_RO(cur_freq_khz);
@@ -1259,6 +1404,8 @@ static struct kobj_attribute attr_target_opp = __ATTR_RW(target_opp);
 static struct kobj_attribute attr_governor = __ATTR_RW(governor);
 static struct kobj_attribute attr_power_state = __ATTR_RO(power_state);
 static struct kobj_attribute attr_force_power = __ATTR_WO(force_power);
+static struct kobj_attribute attr_thermal_state = __ATTR_RO(thermal_state);
+static struct kobj_attribute attr_thermal_max_freq_khz = __ATTR_RO(thermal_max_freq_khz);
 
 static struct attribute *mt6855_gpu_attrs[] = {
 	&attr_opp_table.attr,
@@ -1270,6 +1417,8 @@ static struct attribute *mt6855_gpu_attrs[] = {
 	&attr_governor.attr,
 	&attr_power_state.attr,
 	&attr_force_power.attr,
+	&attr_thermal_state.attr,
+	&attr_thermal_max_freq_khz.attr,
 	NULL,
 };
 
@@ -1337,6 +1486,8 @@ static int __init mt6855_mfg_pwr_init(void)
 		}
 	}
 
+	mt6855_mfg_register_cdev();
+
 	return 0;
 
 err_unmap:
@@ -1361,6 +1512,7 @@ err_unmap:
 
 static void __exit mt6855_mfg_pwr_exit(void)
 {
+	mt6855_mfg_unregister_cdev();
 	if (g_mfg.kobj) {
 		sysfs_remove_group(g_mfg.kobj, &mt6855_gpu_attr_group);
 		kobject_put(g_mfg.kobj);

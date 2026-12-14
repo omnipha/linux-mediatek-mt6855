@@ -447,6 +447,8 @@ static void mt6855_dvfs_poll_fn(struct work_struct *work)
 \t\telse if (util <= 20)
 \t\t\tnext_opp = min(max_opp, cur_opp + 2);
 
+\t\tnext_opp = max(next_opp, mt6855_mfg_get_thermal_min_opp());
+
 \t\tif (next_opp != cur_opp)
 \t\t\tmt6855_pvr_dvfs_commit(next_opp);
 \t}

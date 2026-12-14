@@ -238,6 +238,71 @@ static struct platform_driver clk_mt6855_dispsys_drv = {
 	},
 };
 
+/*
+ * Stock vendor_boot_a DTBs point lvts@10315000 at <&infracfg_ao 0>
+ * (CLK_IFRAO_THERM).  LK leaves the LVTS thermal gate enabled and
+ * clk_ignore_unused preserves it; expose index 0 as a fixed 26 MHz
+ * stub without claiming or writing 0x10001000 MMIO so syscon users
+ * and live gates remain untouched.
+ */
+#define MT6855_INFRACFG_AO_STUB_NR_CLK	1
+#define MT6855_INFRACFG_AO_THERM_HZ	26000000UL
+
+static int clk_mt6855_infracfg_ao_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct clk_hw_onecell_data *clk_data;
+	struct clk_hw *hw;
+	int r;
+
+	clk_data = mtk_alloc_clk_data(MT6855_INFRACFG_AO_STUB_NR_CLK);
+	if (!clk_data)
+		return -ENOMEM;
+
+	hw = devm_clk_hw_register_fixed_rate(dev, "ifrao_therm", NULL, 0,
+					     MT6855_INFRACFG_AO_THERM_HZ);
+	if (IS_ERR(hw)) {
+		r = PTR_ERR(hw);
+		mtk_free_clk_data(clk_data);
+		return r;
+	}
+	clk_data->hws[0] = hw;
+
+	r = of_clk_add_hw_provider(dev->of_node, of_clk_hw_onecell_get,
+				   clk_data);
+	if (r) {
+		mtk_free_clk_data(clk_data);
+		return r;
+	}
+
+	platform_set_drvdata(pdev, clk_data);
+	dev_info(dev, "registered infracfg_ao stub clock 0 (ifrao_therm 26 MHz)\n");
+	return 0;
+}
+
+static void clk_mt6855_infracfg_ao_remove(struct platform_device *pdev)
+{
+	struct clk_hw_onecell_data *clk_data = platform_get_drvdata(pdev);
+
+	of_clk_del_provider(pdev->dev.of_node);
+	mtk_free_clk_data(clk_data);
+}
+
+static const struct of_device_id of_match_clk_mt6855_infracfg_ao[] = {
+	{ .compatible = "mediatek,mt6855-infracfg_ao" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, of_match_clk_mt6855_infracfg_ao);
+
+static struct platform_driver clk_mt6855_infracfg_ao_drv = {
+	.probe = clk_mt6855_infracfg_ao_probe,
+	.remove = clk_mt6855_infracfg_ao_remove,
+	.driver = {
+		.name = "clk-mt6855-infracfg-ao",
+		.of_match_table = of_match_clk_mt6855_infracfg_ao,
+	},
+};
+
 static int __init clk_mt6855_peri_init(void)
 {
 	int ret;
@@ -256,6 +321,14 @@ static int __init clk_mt6855_peri_init(void)
 	if (ret) {
 		platform_driver_unregister(&clk_mt6855_topckgen_drv);
 		platform_driver_unregister(&clk_mt6855_peri_drv);
+		return ret;
+	}
+
+	ret = platform_driver_register(&clk_mt6855_infracfg_ao_drv);
+	if (ret) {
+		platform_driver_unregister(&clk_mt6855_dispsys_drv);
+		platform_driver_unregister(&clk_mt6855_topckgen_drv);
+		platform_driver_unregister(&clk_mt6855_peri_drv);
 	}
 
 	return ret;
@@ -264,6 +337,7 @@ arch_initcall(clk_mt6855_peri_init);
 
 static void __exit clk_mt6855_peri_exit(void)
 {
+	platform_driver_unregister(&clk_mt6855_infracfg_ao_drv);
 	platform_driver_unregister(&clk_mt6855_dispsys_drv);
 	platform_driver_unregister(&clk_mt6855_topckgen_drv);
 	platform_driver_unregister(&clk_mt6855_peri_drv);

@@ -7,6 +7,33 @@
 #ifndef __MEDIATEK_LVTS_DT_H
 #define __MEDIATEK_LVTS_DT_H
 
+/*
+ * MT6855 has 21 hardware sensors spread over six controllers (AP + MCU banks).
+ * Stock thermal zones reserve sensor id 0 for the "soc_max" aggregate zone,
+ * so the hardware sensors use ids 1..21 (hardware index + 1).
+ */
+#define MT6855_TS1_0		1
+#define MT6855_TS1_1		2
+#define MT6855_TS1_2		3
+#define MT6855_TS1_3		4
+#define MT6855_TS2_0		5
+#define MT6855_TS2_1		6
+#define MT6855_TS2_2		7
+#define MT6855_TS2_3		8
+#define MT6855_TS3_0		9
+#define MT6855_TS3_1		10
+#define MT6855_TS3_2		11
+#define MT6855_TS3_3		12
+#define MT6855_TS4_0		13
+#define MT6855_TS4_1		14
+#define MT6855_TS5_0		15
+#define MT6855_TS5_1		16
+#define MT6855_TS5_2		17
+#define MT6855_TS5_3		18
+#define MT6855_TS6_0		19
+#define MT6855_TS6_1		20
+#define MT6855_TS6_2		21
+
 #define MT7987_CPU		0
 #define MT7987_ETH2P5G		1
 

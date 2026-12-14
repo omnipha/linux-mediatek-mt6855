@@ -21,6 +21,7 @@ int mt6855_mfg_power_control(bool on);
 int mt6855_mfg_set_opp(int oppidx);
 int mt6855_mfg_get_cur_opp(void);
 int mt6855_mfg_get_opp_count(void);
+int mt6855_mfg_get_thermal_min_opp(void);
 unsigned int mt6855_mfg_get_cur_freq_khz(void);
 unsigned int mt6855_mfg_get_opp_freq_khz(int oppidx);
 unsigned int mt6855_mfg_get_cur_volt_10uv(void);

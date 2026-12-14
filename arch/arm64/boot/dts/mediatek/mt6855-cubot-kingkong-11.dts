@@ -149,6 +149,10 @@
 	status = "okay";
 };
 
+&lvts {
+	status = "okay";
+};
+
 &watchdog {
 	status = "okay";
 };

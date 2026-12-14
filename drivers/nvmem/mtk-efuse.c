@@ -8,15 +8,19 @@
 #include <linux/module.h>
 #include <linux/io.h>
 #include <linux/nvmem-provider.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 
 struct mtk_efuse_pdata {
 	bool uses_post_processing;
+	bool uses_atag_devinfo;
 };
 
 struct mtk_efuse_priv {
 	void __iomem *base;
+	const u8 *atag_data;
+	size_t atag_size;
 };
 
 static int mtk_reg_read(void *context,
@@ -26,6 +30,13 @@ static int mtk_reg_read(void *context,
 	void __iomem *addr = priv->base + reg;
 	u8 *val = _val;
 	int i;
+
+	if (priv->atag_data) {
+		if (reg >= priv->atag_size || bytes > priv->atag_size - reg)
+			return -EINVAL;
+		memcpy(val, priv->atag_data + reg, bytes);
+		return 0;
+	}
 
 	for (i = 0; i < bytes; i++, val++)
 		*val = readb(addr + i);
@@ -78,11 +89,26 @@ static int mtk_efuse_probe(struct platform_device *pdev)
 		return PTR_ERR(priv->base);
 
 	pdata = device_get_match_data(dev);
+	if (pdata->uses_atag_devinfo) {
+		struct device_node *chosen;
+		int len = 0;
+		const void *prop;
+
+		chosen = of_find_node_by_path("/chosen");
+		if (chosen) {
+			prop = of_get_property(chosen, "atag,devinfo", &len);
+			if (prop && len > sizeof(u32)) {
+				priv->atag_data = (const u8 *)prop + sizeof(u32);
+				priv->atag_size = len - sizeof(u32);
+			}
+			of_node_put(chosen);
+		}
+	}
 	econfig.add_legacy_fixed_of_cells = true;
 	econfig.stride = 1;
 	econfig.word_size = 1;
 	econfig.reg_read = mtk_reg_read;
-	econfig.size = resource_size(res);
+	econfig.size = priv->atag_data ? priv->atag_size : resource_size(res);
 	econfig.priv = priv;
 	econfig.dev = dev;
 	if (pdata->uses_post_processing)
@@ -108,7 +134,13 @@ static const struct mtk_efuse_pdata mtk_efuse_pdata = {
 	.uses_post_processing = false,
 };
 
+static const struct mtk_efuse_pdata mtk_devinfo_pdata = {
+	.uses_post_processing = false,
+	.uses_atag_devinfo = true,
+};
+
 static const struct of_device_id mtk_efuse_of_match[] = {
+	{ .compatible = "mediatek,devinfo", .data = &mtk_devinfo_pdata },
 	{ .compatible = "mediatek,mt6855-efuse", .data = &mtk_efuse_pdata },
 	{ .compatible = "mediatek,mt8173-efuse", .data = &mtk_efuse_pdata },
 	{ .compatible = "mediatek,mt8186-efuse", .data = &mtk_mt8186_efuse_pdata },
