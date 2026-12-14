@@ -27,15 +27,23 @@
 #define AFE_I2S_CON_HD_EN_SFT		12
 #define AFE_I2S_CON_IN_PAD_SEL_SFT	28
 
-/* Interconnection switches for I2S3 (O00/O01 -> I2S3_CH1 / I2S3_CH2) */
+/* Interconnection switches for I2S3 (O00/O01) and ADDA DL (O03/O04) */
 #define AFE_CONN0			0x0020
 #define AFE_CONN1			0x0024
+#define AFE_CONN3			0x002c
+#define AFE_CONN4			0x0030
 #define AFE_CONN0_I05_O00_SFT		5	/* DL1_CH1 -> I2S3_CH1 */
 #define AFE_CONN0_I07_O00_SFT		7	/* DL2_CH1 -> I2S3_CH1 */
 #define AFE_CONN0_I23_O00_SFT		23	/* DL3_CH1 -> I2S3_CH1 */
 #define AFE_CONN1_I06_O01_SFT		6	/* DL1_CH2 -> I2S3_CH2 */
 #define AFE_CONN1_I08_O01_SFT		8	/* DL2_CH2 -> I2S3_CH2 */
 #define AFE_CONN1_I24_O01_SFT		24	/* DL3_CH2 -> I2S3_CH2 */
+#define AFE_CONN3_I05_O03_SFT		5	/* DL1_CH1 -> ADDA_DL_CH1 */
+#define AFE_CONN3_I07_O03_SFT		7	/* DL2_CH1 -> ADDA_DL_CH1 */
+#define AFE_CONN3_I23_O03_SFT		23	/* DL3_CH1 -> ADDA_DL_CH1 */
+#define AFE_CONN4_I06_O04_SFT		6	/* DL1_CH2 -> ADDA_DL_CH2 */
+#define AFE_CONN4_I08_O04_SFT		8	/* DL2_CH2 -> ADDA_DL_CH2 */
+#define AFE_CONN4_I24_O04_SFT		24	/* DL3_CH2 -> ADDA_DL_CH2 */
 
 /* I2S3 output control */
 #define AFE_I2S_CON3			0x0040
@@ -75,6 +83,41 @@
 #define AFE_DL3_CUR			0x0094
 #define AFE_DL3_END_MSB			0x0098
 #define AFE_DL3_END			0x009c
+
+/* ADDA DL / UL / MTKAIF registers (verified against stock snd-soc-mt6855-afe.ko) */
+#define AFE_ADDA_DL_SRC2_CON0		0x0108
+#define AFE_ADDA_DL_SRC2_CON1		0x010c
+#define AFE_ADDA_UL_SRC_CON0		0x0114
+#define AFE_ADDA_UL_SRC_CON1		0x0118
+#define AFE_ADDA_TOP_CON0		0x0120
+#define AFE_ADDA_UL_DL_CON0		0x0124
+#define AFE_ADDA_PREDIS_CON0		0x0260
+#define AFE_ADDA_PREDIS_CON1		0x0264
+#define AFE_ADDA_IIR_COEF_02_01		0x0290
+#define AFE_ADDA_IIR_COEF_04_03		0x0294
+#define AFE_ADDA_IIR_COEF_06_05		0x0298
+#define AFE_ADDA_IIR_COEF_08_07		0x029c
+#define AFE_ADDA_IIR_COEF_10_09		0x02a0
+#define AFE_ADDA_MTKAIF_SYNCWORD_CFG	0x032c
+#define AFE_ADDA_MTKAIF_MON0		0x0330
+
+/* UL1 (VUL12) interconnection switches (O21/O22 from ADDA_UL I03/I04) */
+#define AFE_CONN21			0x0470
+#define AFE_CONN22			0x0474
+#define AFE_CONN21_I03_O21_SFT		3	/* ADDA_UL_CH1 -> UL1_CH1 */
+#define AFE_CONN21_I04_O21_SFT		4	/* ADDA_UL_CH2 -> UL1_CH1 */
+#define AFE_CONN22_I03_O22_SFT		3	/* ADDA_UL_CH1 -> UL1_CH2 */
+#define AFE_CONN22_I04_O22_SFT		4	/* ADDA_UL_CH2 -> UL1_CH2 */
+
+/* ADDA DL SDM & MTKAIF RX/PAD control */
+#define AFE_ADDA_DL_SDM_DCCOMP_CON	0x0c50
+#define AFE_ADDA_DL_SDM_AUTO_RESET_CON	0x0c74
+#define AFE_ADDA_MTKAIF_CFG0		0x0e00
+#define AFE_ADDA_MTKAIF_RX_CFG0		0x0e20
+#define AFE_ADDA_MTKAIF_RX_CFG2		0x0e28
+#define AFE_AUD_PAD_TOP			0x0e40
+#define AFE_ADDA6_MTKAIF_CFG0		0x0e70
+#define AFE_ADDA6_MTKAIF_RX_CFG2	0x0e7c
 
 /* Sinegen (reset during suspend) */
 #define AFE_SINEGEN_CON2		0x01dc

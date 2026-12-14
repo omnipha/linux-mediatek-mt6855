@@ -78,11 +78,14 @@ config SND_SOC_MT6855_AFE
 	  If unsure select "N".
 
 config SND_SOC_MT6855_MT6369
-	tristate "ASoC Audio driver for MT6855 with I2S speaker amplifier"
+	tristate "ASoC Audio driver for MT6855 with MT6369 codec and I2S speaker amplifier"
 	depends on SND_SOC_MT6855_AFE && I2C
+	select SND_SOC_MT6369
+	select SND_SOC_MT6369_ACCDET
 	help
 	  This adds support for the ASoC machine driver for MediaTek MT6855
-	  boards binding the AFE I2S back-end to the speaker amplifier DAI.
+	  boards binding the AFE I2S back-end to the speaker amplifier DAI
+	  and the ADDA/MTKAIF back-end to the MT6369 PMIC codec + ACCDET.
 	  Select M or Y if you have such device.
 	  If unsure select "N".
 

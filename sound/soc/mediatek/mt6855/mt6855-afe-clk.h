@@ -13,6 +13,11 @@ struct mtk_base_afe;
 
 enum {
 	CLK_AFE,
+	CLK_DAC,
+	CLK_DAC_PREDIS,
+	CLK_ADC,
+	CLK_DAC_HIRES,
+	CLK_ADC_HIRES,
 	CLK_APLL22M,
 	CLK_APLL24M,
 	CLK_APLL1_TUNER,

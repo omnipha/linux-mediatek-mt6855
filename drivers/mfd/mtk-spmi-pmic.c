@@ -34,7 +34,7 @@ static const struct mtk_spmi_pmic_info mt6369_info = {
 	.name = "mt6369",
 	.cid_reg_lo = 0x0008,
 	.cid_reg_hi = 0x0009,
-	.max_register = 0x2000,
+	.max_register = 0x2800,
 };
 
 static const struct mtk_spmi_pmic_info mt6685_info = {
@@ -169,6 +169,27 @@ static int mtk_spmi_pmic_probe(struct spmi_device *sdev)
 							       reg_pdev);
 				if (ret)
 					return ret;
+			}
+		}
+
+		/*
+		 * Stock MT6369 audio nodes (mt6369codec, accdet) reference
+		 * mt6369-auxadc (no mainline driver yet) and VANT18 (left
+		 * boot-on by LK; deferred in Stage A regulator bring-up #45).
+		 * Mark those unbound supplier fwnodes initialized so fw_devlink
+		 * does not defer mt6369codec or mt6369-accdet indefinitely.
+		 */
+		if (!strcmp(info->name, "mt6369")) {
+			struct device_node *aux_np __free(device_node) =
+				of_get_child_by_name(dev->of_node, "mt6369-auxadc");
+			if (aux_np)
+				fwnode_dev_initialized(of_fwnode_handle(aux_np), true);
+
+			if (reg_np) {
+				struct device_node *vant_np __free(device_node) =
+					of_get_child_by_name(reg_np, "VANT18");
+				if (vant_np)
+					fwnode_dev_initialized(of_fwnode_handle(vant_np), true);
 			}
 		}
 	}

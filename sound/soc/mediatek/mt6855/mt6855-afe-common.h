@@ -22,6 +22,7 @@ enum {
 	MT6855_MEMIF_NUM,
 	MT6855_DAI_I2S_0 = MT6855_MEMIF_NUM,
 	MT6855_DAI_I2S_3,
+	MT6855_DAI_ADDA,
 	MT6855_DAI_NUM,
 };
 
@@ -57,7 +58,24 @@ enum {
 	MT6855_AFE_GPIO_I2S0_ON,
 	MT6855_AFE_GPIO_I2S3_OFF,
 	MT6855_AFE_GPIO_I2S3_ON,
+	MT6855_AFE_GPIO_CLK_MOSI_OFF,
+	MT6855_AFE_GPIO_CLK_MOSI_ON,
+	MT6855_AFE_GPIO_DAT_MOSI_OFF,
+	MT6855_AFE_GPIO_DAT_MOSI_ON,
+	MT6855_AFE_GPIO_DAT_MISO0_OFF,
+	MT6855_AFE_GPIO_DAT_MISO0_ON,
+	MT6855_AFE_GPIO_DAT_MISO1_OFF,
+	MT6855_AFE_GPIO_DAT_MISO1_ON,
+	MT6855_AFE_GPIO_DAT_MISO2_OFF,
+	MT6855_AFE_GPIO_DAT_MISO2_ON,
 	MT6855_AFE_GPIO_NUM,
+};
+
+enum {
+	MT6855_MTKAIF_MISO_0 = 0,
+	MT6855_MTKAIF_MISO_1,
+	MT6855_MTKAIF_MISO_2,
+	MT6855_MTKAIF_MISO_NUM,
 };
 
 struct mt6855_afe_private {
@@ -71,9 +89,16 @@ struct mt6855_afe_private {
 	int dram_resource_counter;
 	int mck_ref_cnt[MT6855_MCK_NUM];
 	bool pm_runtime_bypass_reg_ctl;
+
+	/* MTKAIF protocol & calibration results */
+	int mtkaif_protocol;
+	int mtkaif_chosen_phase[MT6855_MTKAIF_MISO_NUM];
+	int mtkaif_phase_cycle[MT6855_MTKAIF_MISO_NUM];
+	bool mtkaif_calibration_ok;
 };
 
 int mt6855_general_rate_transform(struct device *dev, unsigned int rate);
+int mt6855_dai_adda_register(struct mtk_base_afe *afe);
 int mt6855_dai_i2s_register(struct mtk_base_afe *afe);
 int mt6855_afe_gpio_select(struct mtk_base_afe *afe, int gpio_state);
 

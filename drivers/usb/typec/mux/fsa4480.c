@@ -10,9 +10,31 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/regmap.h>
+#include <linux/usb/fsa4480.h>
 #include <linux/usb/typec_dp.h>
 #include <linux/usb/typec_mux.h>
 #include <linux/regulator/consumer.h>
+
+static BLOCKING_NOTIFIER_HEAD(fsa4480_audio_nh);
+static bool fsa4480_audio_attached;
+
+int fsa4480_register_audio_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_register(&fsa4480_audio_nh, nb);
+}
+EXPORT_SYMBOL_GPL(fsa4480_register_audio_notifier);
+
+int fsa4480_unregister_audio_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_unregister(&fsa4480_audio_nh, nb);
+}
+EXPORT_SYMBOL_GPL(fsa4480_unregister_audio_notifier);
+
+bool fsa4480_is_audio_accessory_attached(void)
+{
+	return READ_ONCE(fsa4480_audio_attached);
+}
+EXPORT_SYMBOL_GPL(fsa4480_is_audio_accessory_attached);
 
 #define FSA4480_DEVICE_ID	0x00
  #define FSA4480_DEVICE_ID_VENDOR_ID	GENMASK(7, 6)
@@ -161,11 +183,15 @@ static int fsa4480_switch_set(struct typec_switch_dev *sw,
 static int fsa4480_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
 {
 	struct fsa4480 *fsa = typec_mux_get_drvdata(mux);
+	bool notify_audio = false;
+	bool audio_on = false;
 	int ret = 0;
 
 	mutex_lock(&fsa->lock);
 
 	if (fsa->mode != state->mode) {
+		bool was_audio = (fsa->mode == TYPEC_MODE_AUDIO);
+
 		fsa->mode = state->mode;
 
 		if (state->alt)
@@ -174,9 +200,22 @@ static int fsa4480_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *st
 			fsa->svid = 0; // No SVID
 
 		ret = fsa4480_set(fsa);
+		if (!ret) {
+			audio_on = (fsa->mode == TYPEC_MODE_AUDIO);
+			if (audio_on != was_audio) {
+				WRITE_ONCE(fsa4480_audio_attached, audio_on);
+				notify_audio = true;
+			}
+		}
 	}
 
 	mutex_unlock(&fsa->lock);
+
+	if (notify_audio)
+		blocking_notifier_call_chain(&fsa4480_audio_nh,
+					     audio_on ? FSA4480_AUDIO_ATTACHED :
+							FSA4480_AUDIO_DETACHED,
+					     fsa->client);
 
 	return ret;
 }

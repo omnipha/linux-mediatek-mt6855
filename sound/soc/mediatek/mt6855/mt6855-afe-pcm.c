@@ -429,6 +429,7 @@ static bool mt6855_is_volatile_reg(struct device *dev, unsigned int reg)
 	case AFE_IRQ_MCU_CLR:
 	case AFE_IRQ_MCU_STATUS:
 	case AFE_IRQ_MCU_MISS_CLR:
+	case AFE_ADDA_MTKAIF_MON0:
 		return true;
 	default:
 		return false;
@@ -450,6 +451,16 @@ static const char *const mt6855_afe_gpio_names[MT6855_AFE_GPIO_NUM] = {
 	[MT6855_AFE_GPIO_I2S0_ON] = "aud_gpio_i2s0_on",
 	[MT6855_AFE_GPIO_I2S3_OFF] = "aud_gpio_i2s3_off",
 	[MT6855_AFE_GPIO_I2S3_ON] = "aud_gpio_i2s3_on",
+	[MT6855_AFE_GPIO_CLK_MOSI_OFF] = "aud_clk_mosi_off",
+	[MT6855_AFE_GPIO_CLK_MOSI_ON] = "aud_clk_mosi_on",
+	[MT6855_AFE_GPIO_DAT_MOSI_OFF] = "aud_dat_mosi_off",
+	[MT6855_AFE_GPIO_DAT_MOSI_ON] = "aud_dat_mosi_on",
+	[MT6855_AFE_GPIO_DAT_MISO0_OFF] = "aud_dat_miso0_off",
+	[MT6855_AFE_GPIO_DAT_MISO0_ON] = "aud_dat_miso0_on",
+	[MT6855_AFE_GPIO_DAT_MISO1_OFF] = "aud_dat_miso1_off",
+	[MT6855_AFE_GPIO_DAT_MISO1_ON] = "aud_dat_miso1_on",
+	[MT6855_AFE_GPIO_DAT_MISO2_OFF] = "aud_dat_miso2_off",
+	[MT6855_AFE_GPIO_DAT_MISO2_ON] = "aud_dat_miso2_on",
 };
 
 static void mt6855_afe_gpio_init(struct mtk_base_afe *afe)
@@ -492,6 +503,7 @@ int mt6855_afe_gpio_select(struct mtk_base_afe *afe, int gpio_state)
 	return pinctrl_select_state(afe_priv->pinctrl,
 				    afe_priv->pinctrl_states[gpio_state]);
 }
+EXPORT_SYMBOL_GPL(mt6855_afe_gpio_select);
 
 static irqreturn_t mt6855_afe_irq_handler(int irq_id, void *dev)
 {
@@ -752,6 +764,10 @@ static int mt6855_afe_pcm_dev_probe(struct platform_device *pdev)
 		return ret;
 
 	ret = mt6855_dai_i2s_register(afe);
+	if (ret)
+		return ret;
+
+	ret = mt6855_dai_adda_register(afe);
 	if (ret)
 		return ret;
 
