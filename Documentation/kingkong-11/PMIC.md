@@ -25,10 +25,10 @@ Verified from stock `vendor_boot_a` FDT, `dtbo_a` fragments 27/28/32/38, and `yf
 
 | Physical button | Hardware path | Stock DT / driver | Linux keycode | Debounce | Mainline status |
 |---|---|---|---|---|---|
-| Power | MT6363 PMIC `PWRKEY` (SPMI USID 4) | `mt6363keys/power` | `KEY_POWER` (`116` / `0x74`, wakeup) | PMIC HW | Live (`/dev/input/event0`, `mt6363-keys`, `evtest`-verified) |
-| Volume Down | MT6363 PMIC `HOMEKEY` (SPMI USID 4) | `mt6363keys/home` (KK11 maps `HOMEKEY` to `KEY_VOLUMEDOWN`; `beryl` uses `KEY_VOLUMEUP`) | `KEY_VOLUMEDOWN` (`114` / `0x72`) | PMIC HW | Live (`/dev/input/event0`, `mt6363-keys`, `evtest`-verified) |
+| Power | MT6363 PMIC `PWRKEY` (SPMI USID 4) | `mt6363keys/power` | `KEY_POWER` (`116` / `0x74`, wakeup) | PMIC HW | Live (`/dev/input/event1`, `mt6363-keys`, `evtest`-verified) |
+| Volume Down | MT6363 PMIC `HOMEKEY` (SPMI USID 4) | `mt6363keys/home` (KK11 maps `HOMEKEY` to `KEY_VOLUMEDOWN`; `beryl` uses `KEY_VOLUMEUP`) | `KEY_VOLUMEDOWN` (`114` / `0x72`) | PMIC HW | Live (`/dev/input/event1`, `mt6363-keys`, `evtest`-verified) |
 | Volume Up | AP keypad `kp@1c00e000` (`mtk-kpd`) | `dtbo_a` fragment 38 `hw-init-map[0] = 0x73` | `KEY_VOLUMEUP` (`115` / `0x73`) | `0x400` = `1024` ticks @ `32 kHz` = **`32 ms`** (KPD HW register, not `1024 ms`) | Stock `/soc/kp@1c00e000` (`mediatek,kp`) UNBOUND (#40) |
-| Rugged custom key | AP `GPIO60` (`0x3c`, active-low) | `dtbo_a` fragments 27/28 (`yft_customkey_f1`) + `yft_customkey_f1.ko` (`cmp raw, #0; cset eq` → active-low; emits `0x3b`) | `KEY_F1` (`59` / `0x3b`, wakeup) | `debounce = <0x3c 0x0a>` → index 1 = **`10 ms`** (`10000 µs` HW / 10 ms SW fallback) | Mainline DTS `gpio-keys` wired; stock `/yft_customkey_f1` (`mediatek,yft_customkey`) UNBOUND on stock FDT (`GPIO60` input HIGH, #40, #48) |
+| Rugged custom key | AP `GPIO60` (`0x3c`, active-low) | `dtbo_a` fragments 27/28 (`yft_customkey_f1`) + `yft_customkey_f1.ko` (`cmp raw, #0; cset eq` → active-low; emits `0x3b`) | `KEY_F1` (`59` / `0x3b`, wakeup) | `debounce = <0x3c 0x0a>` → index 1 = **`10 ms`** (`10000 µs` HW / 10 ms SW fallback) | Bound via `#48` overlay (`/dev/input/event0`, `gpio-keys`, `rc=0`, `EV_KEY` `KEY_F1`); note `GPIO60` reads `in lo` under `bias-disable` and needs `bias-pull-up = <MTK_PUPD_SET_R1R0_01>` + physical press proof (#40) |
 | AEE MRDUMP ext reset | AP `GPIO13` (`0x0d`) | `dtbo_a` fragment 32 (`target = mrdump_ext_rst`) | N/A (MediaTek AEE crash-dump trigger, **not** custom key) | `0x7d000` = `512000 µs` (`512 ms`) | Not needed on mainline |
 
 ## Live vs Placeholder Rails (MT6363)
@@ -115,3 +115,7 @@ Re-audited all 18 stock MT6369 rails against live SPMI regmap `0-05`, live FDT c
   - In `consys_hw_vcn18_ctrl()` (L1774–1796), enabling `mt6363-consys` / `VRFIO18` (`reg_VCN18 != NULL`) bypasses the entire `else` raw-SPMI fallback that brings up `MT6685 CONCK`, `MT6369 VCN33_1/2`, and MT6369 RC6..9, deterministically reproducing the `0ce64c879` RF-cal `[STP] <ASSERT>` → `dump_peri_bus_log` SError → `panic=10` reset.
   - Exposing `VCN33_1` or `VCN33_2` alone in `mt6369-regulator` while keeping `mt6363-consys` deferred leaves `use_count == 0` (stock DT has no `regulator-always-on`) while `wmt_drv` toggles them over raw SPMI, causing `regulator_late_cleanup()` (`t + 30 s`) to disable live RF rails mid-operation.
   - Therefore Stage B ("one CONNSYS/RF rail at a time") and Stage C are **hard-blocked** until `wmt_drv` gains native `mediatek,mt6369-consys` support or a mainline CONNSYS driver replaces it. `mt6363-consys`, `mt6369-consys`, `mt6685_consys`, `VRFIO18`, `VCN13`, `VCN33_1`, `VCN33_2`, `VDIGRF`, `VANT18`, `VPA`, `VSRAM_CORE`, `VFP`, `VEFUSE`, `VTP`, and `VMCH_EINT_{HIGH,LOW}` remain intentionally unbound.
+- **Live Stage A consumer binding (`7.3.8-g2ef2115ca73d`, 2026-12-14, `#48` overlay active):**
+  - `mt6369_vibr`: bound to `vibrator-haptic` (`regulator-haptic` `/dev/input/event2`, `#36` closed); live `FF_RUMBLE` (`0x4000`) probe verified `use_count 0→1→0` (`2800 mV` disabled → `3000 mV` enabled → `2800 mV` disabled).
+  - `mt6369_vmch` & `mt6369_vmc`: bound to `11240000.mmc-vmmc` & `11240000.mmc-vqmmc` (`mtk-msdc` `mmc0`, `open=1, use=0`, `#35`).
+  - `93fd2c380` CONNSYS/RF deferral verified intact (zero CONNSYS/RF rails in `regulator_summary`).
