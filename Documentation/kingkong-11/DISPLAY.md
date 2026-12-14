@@ -187,3 +187,15 @@ Live and visually verified on Cubot KingKong 11 as of commit `f7a03601f` (`7.3.8
 
 - **Backlight & DPMS follow-ups:** `disp_pwm0` (`CONFIG_PWM_MTK_DISP` + clock wiring), I2C6 `i2c_lcd_bias@3e` (`i2c-mt65xx` MT6855 support), and runtime display-off/re-init (DPMS) testing.
 - **Mainline DTB migration:** When `vendor_boot_a` is eventually replaced with our standalone `mt6855-cubot-kingkong-11.dtb`, the OF-graph DDP path (`dispsys_config -> disp_ovl0 -> disp_dsc_wrap0 -> dsi0`) is already wired and compiles with zero `dtc` warnings.
+
+## Rear Tiny LCD (`spi0`) & IR Blaster (`irtx_pwm`) Repo-Side Audit (`#41`)
+
+- **Our tree today:**
+  - `arch/arm64/boot/dts/mediatek/mt6855.dtsi` has **no `spi0` node** (only `spi1`/`spi2`/`spi3`; `CLK_PERAO_SPI0_BCLK` = `10` is already defined in `mediatek,mt6855-clk.h`).
+  - `arch/arm64/boot/dts/mediatek/mt6855-cubot-kingkong-11.dts` has **no `tiny_lcd` node** and **no `irtx_pwm` node**.
+- **Stock DT & module evidence (`vendor_boot_a` + `dtbo_a`):**
+  - `spi0@11010000` (GIC SPI `459` / `0x1cb`, `CLK_PERAO_SPI0_BCLK`, GPIO61..64 func 1) + `dtbo_a` fragment@1 `tiny_lcd@0` (`compatible = "hxytech, spi_tiny_lcd"`, 24 MHz, reset GPIO109, DC GPIO64, 12 V-en GPIO37, `lcd_id` GPIO102). Stock vendor module archive includes `spi_tiny_lcd_gc9c01.ko` (GC9C01 360×360 SPI panel) and `dtbo_a` fragment@24 lists `360×360` touch nodes (`cap_touch_tls@2e`, `cst8xx@15`), but `HardwareConfig.txt` leaves `LCD:`/`TP:` empty and `spi_tiny_lcd_gc9c01.ko` was not in the captured stock live module list.
+  - `irtx_pwm` (`compatible = "mediatek,irtx-pwm"`, `pwm_ch = <0>`, `pwm-supply = "mt6369_vio28"`) exists only in base `vendor_boot_a`; **no DTBO fragment** consumes or configures pins for it (`irtx_pwm` unused in `dtbo_a`), and no IR-blaster app is present in the stock vendor manifest.
+- **Mainline verdict & remaining step:**
+  - Upstream `v7.3.8` has no `hxytech,spi_tiny_lcd` / `gc9c01` driver and no `mediatek,irtx-pwm` driver.
+  - **Remaining:** owner physical presence check on this KingKong 11 unit (rear display and IR emitter present vs unpopulated SKU option), followed (only if fitted) by a post-soak `lcd_id` (GPIO102) / `spi0` read-only probe and wiring `spi0` in `mt6855.dtsi`.
