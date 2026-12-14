@@ -30,6 +30,41 @@
 #define MT6375_PMU_CHG_TOP1		0x20
 #define MT6375_CHG_TOP1_EN		BIT(0)
 
+#define MT6375_PMU_CHG_AICR		0x22
+#define MT6375_CHG_IAICR_MASK		GENMASK(6, 0)
+#define MT6375_CHG_IAICR_MIN_MA		100
+#define MT6375_CHG_IAICR_STEP_MA	25
+#define MT6375_CHG_IAICR_OFF		2
+
+#define MT6375_PMU_CHG_VCHG		0x25
+#define MT6375_CHG_CV_MASK		GENMASK(6, 0)
+#define MT6375_CHG_CV_MIN_MV		3900
+#define MT6375_CHG_CV_MAX_MV		4710
+#define MT6375_CHG_CV_STEP_MV		10
+
+#define MT6375_PMU_CHG_ICHG		0x26
+#define MT6375_CHG_ICHG_MASK		GENMASK(5, 0)
+#define MT6375_CHG_ICHG_MIN_MA		300
+#define MT6375_CHG_ICHG_MAX_MA		3150
+#define MT6375_CHG_ICHG_STEP_MA		50
+#define MT6375_CHG_ICHG_OFF		6
+
+#define MT6375_PMU_CHG_STAT0		0x34
+#define MT6375_CHG_IC_STAT_MASK		GENMASK(3, 0)
+
+enum mt6375_ic_stat {
+	MT6375_IC_STAT_SLEEP = 0,
+	MT6375_IC_STAT_VBUS_RDY = 1,
+	MT6375_IC_STAT_TRICKLE = 2,
+	MT6375_IC_STAT_PRE = 3,
+	MT6375_IC_STAT_FAST = 4,
+	MT6375_IC_STAT_IEOC = 5,
+	MT6375_IC_STAT_BG_CHG = 6,
+	MT6375_IC_STAT_CHG_DONE = 7,
+	MT6375_IC_STAT_CHG_FAULT = 8,
+	MT6375_IC_STAT_OTG = 15,
+};
+
 #define MT6375_PMU_ADC_CFG3		0xa6
 #define MT6375_PMU_ADC_CH1RPTH		0xaa
 
@@ -55,6 +90,10 @@ struct mt6375_battery {
 	int ibus_ma;
 	int temp_c;
 	int full_mv;
+	int ic_stat;
+	int ichg_ma;
+	int cv_mv;
+	int aicr_ma;
 };
 
 static const struct {
@@ -238,6 +277,44 @@ static void mt6375_sample(struct mt6375_battery *b)
 	if (!mt6375_adc_raw(b, MT6375_ADC_CH_TEMPJC, &raw))
 		b->temp_c = (int)raw - 56;
 
+	{
+		u8 reg = 0;
+
+		if (!mt6375_read8(b, MT6375_PMU_CHG_STAT0, &reg))
+			b->ic_stat = reg & MT6375_CHG_IC_STAT_MASK;
+
+		if (!mt6375_read8(b, MT6375_PMU_CHG_ICHG, &reg)) {
+			unsigned int sel = reg & MT6375_CHG_ICHG_MASK;
+
+			if (sel <= MT6375_CHG_ICHG_OFF)
+				b->ichg_ma = MT6375_CHG_ICHG_MIN_MA;
+			else
+				b->ichg_ma = min(MT6375_CHG_ICHG_MIN_MA +
+						 (int)(sel - MT6375_CHG_ICHG_OFF) *
+						 MT6375_CHG_ICHG_STEP_MA,
+						 MT6375_CHG_ICHG_MAX_MA);
+		}
+
+		if (!mt6375_read8(b, MT6375_PMU_CHG_VCHG, &reg)) {
+			unsigned int sel = reg & MT6375_CHG_CV_MASK;
+
+			b->cv_mv = min(MT6375_CHG_CV_MIN_MV +
+				       (int)sel * MT6375_CHG_CV_STEP_MV,
+				       MT6375_CHG_CV_MAX_MV);
+		}
+
+		if (!mt6375_read8(b, MT6375_PMU_CHG_AICR, &reg)) {
+			unsigned int sel = reg & MT6375_CHG_IAICR_MASK;
+
+			if (sel <= MT6375_CHG_IAICR_OFF)
+				b->aicr_ma = MT6375_CHG_IAICR_MIN_MA;
+			else
+				b->aicr_ma = MT6375_CHG_IAICR_MIN_MA +
+					     (int)(sel - MT6375_CHG_IAICR_OFF) *
+					     MT6375_CHG_IAICR_STEP_MA;
+		}
+	}
+
 out:
 	mutex_unlock(&b->lock);
 }
@@ -263,6 +340,51 @@ static int mt6375_bat_get_property(struct power_supply *psy,
 			val->intval = POWER_SUPPLY_STATUS_FULL;
 		else
 			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_TYPE:
+		if (!online || chg_en <= 0) {
+			val->intval = POWER_SUPPLY_CHARGE_TYPE_NONE;
+		} else {
+			switch (b->ic_stat) {
+			case MT6375_IC_STAT_TRICKLE:
+			case MT6375_IC_STAT_PRE:
+				val->intval = POWER_SUPPLY_CHARGE_TYPE_TRICKLE;
+				break;
+			case MT6375_IC_STAT_FAST:
+			case MT6375_IC_STAT_IEOC:
+			case MT6375_IC_STAT_BG_CHG:
+				val->intval = POWER_SUPPLY_CHARGE_TYPE_FAST;
+				break;
+			case MT6375_IC_STAT_SLEEP:
+			case MT6375_IC_STAT_VBUS_RDY:
+			case MT6375_IC_STAT_CHG_DONE:
+			case MT6375_IC_STAT_CHG_FAULT:
+			case MT6375_IC_STAT_OTG:
+				val->intval = POWER_SUPPLY_CHARGE_TYPE_NONE;
+				break;
+			default:
+				val->intval = POWER_SUPPLY_CHARGE_TYPE_UNKNOWN;
+				break;
+			}
+		}
+		break;
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+		val->intval = b->ichg_ma * 1000;
+		break;
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
+		if (b->bat_info && b->bat_info->constant_charge_current_max_ua > 0)
+			val->intval = b->bat_info->constant_charge_current_max_ua;
+		else
+			val->intval = MT6375_CHG_ICHG_MAX_MA * 1000;
+		break;
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+		val->intval = b->cv_mv * 1000;
+		break;
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
+		if (b->bat_info && b->bat_info->constant_charge_voltage_max_uv > 0)
+			val->intval = b->bat_info->constant_charge_voltage_max_uv;
+		else
+			val->intval = 4350000;
 		break;
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = 1;
@@ -319,6 +441,7 @@ static int mt6375_bat_get_property(struct power_supply *psy,
 
 static enum power_supply_property mt6375_bat_props[] = {
 	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_CHARGE_TYPE,
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
@@ -326,6 +449,10 @@ static enum power_supply_property mt6375_bat_props[] = {
 	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
 	POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_CAPACITY,
 	POWER_SUPPLY_PROP_HEALTH,
@@ -358,6 +485,9 @@ static int mt6375_usb_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		val->intval = b->ibus_ma * 1000;
 		break;
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		val->intval = b->aicr_ma * 1000;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -369,6 +499,7 @@ static enum power_supply_property mt6375_usb_props[] = {
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 };
 
 static const struct power_supply_desc mt6375_usb_desc = {
@@ -406,12 +537,15 @@ static ssize_t charge_enable_store(struct device *dev,
 	if (!ret) {
 		v = en ? (v | MT6375_CHG_TOP1_EN) : (v & ~MT6375_CHG_TOP1_EN);
 		ret = mt6375_write8(b, MT6375_PMU_CHG_TOP1, v);
+		if (!ret)
+			b->last_update = 0;
 	}
 	mutex_unlock(&b->lock);
 	if (ret)
 		return ret;
 
 	power_supply_changed(b->bat_psy);
+	power_supply_changed(b->usb_psy);
 	return count;
 }
 static DEVICE_ATTR_RW(charge_enable);
@@ -446,6 +580,7 @@ static int mt6375_battery_probe(struct i2c_client *client)
 	b->client = client;
 	b->dev = dev;
 	b->full_mv = 4250;
+	b->ic_stat = -1;
 	mutex_init(&b->lock);
 	i2c_set_clientdata(client, b);
 
