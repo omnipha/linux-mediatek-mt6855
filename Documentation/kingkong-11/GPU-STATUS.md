@@ -397,3 +397,18 @@ Verified using `echo freeze > /sys/power/state` (`/sys/power/mem_sleep = [s2idle
 | **Mid-render `s2idle` during live `glmark2 terrain` @ `950 MHz`** | `1/1` | `success=4, fail=0` | `hw_powered=1 (OPP 0, 950 MHz, 756 mV)` → `RGX suspend` → `s2idle` → `RGX resume` | Running `glmark2` **survived suspend/resume (`exit=0`, `46 FPS`)**, `HWR=0`, `NRestarts=0` |
 | 3× back-to-back `s2idle` (`musb` wakeup disabled, 3 s HW wake) | `3/3` | **`success=7, fail=0`** | Cycles 2–3 held full `3 s` `s2idle` residency | `glmark2` `phong 263` / `terrain 49 FPS` (Score `155`), `vkcube OK`, `HWR=0`, `APM=17`, `NRestarts=0` |
 | **Clean cold-boot regression** (`enable_apm=1` default) | `1/1` | — | Boots directly into `gpueb_alive=1`, `APM=1` (`hw_powered=0`, `VBUCK5=0` at idle) | `deck.service` `active (NRestarts=0)`, `wlan0 UP`, `glmark2` `phong 256` / `terrain 49 FPS`, `vkcube OK`, auto re-gates to `VBUCK5=0`, `HWR=0` |
+
+### 7.4 LVTS Thermal Zones & MFG GPU Thermal Cooling (`7.3.8-gfaefd9f1b96e`, 2026-12-14, #19)
+
+Enabled mainline MediaTek LVTS (`drivers/thermal/mediatek/lvts_thermal.c`, dual-bank AP `0x10315000` + MCU `0x10316000`, `SPARE0=0x555` LK handoff preserving factory calibration and the `113.5 °C` hardware protection trip), `mediatek,devinfo` `/chosen/atag,devinfo` efuse backing (`drivers/nvmem/mtk-efuse.c`, real factory `golden temp=60 °C`), `ifrao_therm` stub clock (`drivers/clk/mediatek/clk-mt6855-peri.c`), and `mt6855-gpu` cooling device registration in `drivers/soc/mediatek/mt6855-mfg-pwr.c` (`cooling_device0`, states `0..3` → `950 / 720 / 480 / 390 MHz`, bound to `gpu1` and `gpu2` `step_wise` trips `65 / 75 / 85 °C` passive + `105 °C` critical):
+
+- **Sensor readback reliability (`21/21` zones):** `thermal_zone0..20` (`gpu1`, `gpu2`, `soc1..4`, `md1..3`, `cpu_big1..4`, `cpu_little1..8`) passed **`210/210` consecutive reads with `0` errors** (`10 ms` valid-bit poll covering LK's `MONCTL1=0x0010000C` 4-sensor filtered scan cycle).
+- **MT6375 PMU ADC (`i2c5` `0x34`, `ADC_CH_TEMPJC`) cross-check & closed-loop clamp verification (`7.3.8-gfaefd9f1b96e`, `boot_a sha256=a1c734d0…`):**
+
+| Condition | `gpu1` LVTS | `gpu2` LVTS | `cpu_big1` LVTS | MT6375 PMU ADC | `P_bus` | `cdev` State | GPU Freq / `VGPU` | `glmark2 terrain` / Health |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| Idle (`APM=1`, `VBUCK5=0`) | `35.52 °C` | `36.71 °C` | `38.21 °C` | `37 °C` | `2,775 mW` | `0` (`950 MHz` cap) | `390 MHz` (`575.00 mV`) | Delta vs PMU `-1.48..+1.21 °C` (within `±5 °C`) |
+| Unclamped 950 MHz (`20 s`, `65/75/85 °C` trips) | `49.2 °C` | `47.3 °C` | `40.6 °C` | `38 °C` | `4,086–4,341 mW` | `0` (`950 MHz` cap) | `950 MHz` (`756.25 mV`) | `49 FPS` (`20.60 ms`), `HWR=0` |
+| Live Stage-1 clamp (`43/46 °C` trip test, `24 s`) | `44.8–45.3 °C` | `44.2–44.6 °C` | `39.9 °C` | `39 °C` | `3,312–3,900 mW` | **`1` (`720 MHz` cap)** | **`720 MHz` (`656.25 mV`)** | **`40 FPS` (`25.51 ms`), stabilized below 46 °C, `HWR=0`** |
+| Live Stage-2 clamp (`41/43 °C` trip test, `18 s`) | `40.3–42.3 °C` | `40.5–41.5 °C` | `38.0 °C` | `38 °C` | `3,230–3,702 mW` | **`2` (`480 MHz` cap)** | **`480 MHz` (`593.75 mV`)** | **`31 FPS` (`32.47 ms`), `480↔720 MHz` closed-loop, `HWR=0`** |
+| Cooldown & default trips restored (`65/75/85 °C`) | `36.17 °C` | `37.37 °C` | `36.86 °C` | `37 °C` | `2,447 mW` | **`0` (`950 MHz` cap)** | `390 MHz` (`575.00 mV`) | Auto-unclamped `state 2→1→0`; post-clamp 4-scene Score **212** (`terrain 49 FPS`), `vkcube` **975.5 FPS IMM**, `grim 21,988 B`, `HWR=0`, `deck NRestarts=0`, `wlan0 UP` |
