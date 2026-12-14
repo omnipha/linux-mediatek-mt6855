@@ -113,6 +113,20 @@ source "drivers/iio/imu/inv_icm42607/Kconfig"
 source "drivers/iio/imu/inv_icm45600/Kconfig"
 source "drivers/iio/imu/inv_mpu6050/Kconfig"
 
+config SENSORS_SH5001
+	tristate "Senodia SH5001 6-axis Inertial Measurement Unit"
+	depends on SPI
+	select IIO_BUFFER
+	select IIO_TRIGGERED_BUFFER
+	imply IIO_SW_TRIGGER
+	imply IIO_HRTIMER_TRIGGER
+	help
+	  Say yes here to build support for the Senodia SH5001 6-axis
+	  accelerometer and gyroscope connected over SPI.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called sh5001.
+
 config SMI240
 	tristate "Bosch Sensor SMI240 Inertial Measurement Unit"
 	depends on SPI
