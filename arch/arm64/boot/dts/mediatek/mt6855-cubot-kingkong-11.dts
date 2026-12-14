@@ -795,9 +795,13 @@
 &seninf {
 	status = "okay";
 
-	port {
-		seninf_ep0: endpoint {
-			remote-endpoint = <&imx355_ep>;
+	seninf@0 {
+		reg = <0>;
+
+		port {
+			seninf_ep0: endpoint {
+				remote-endpoint = <&imx355_ep>;
+			};
 		};
 	};
 };

@@ -11,6 +11,7 @@
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/phy/phy.h>
+#include <dt-bindings/power/mediatek,mt6855-power.h>
 #include <dt-bindings/thermal/mediatek,lvts-thermal.h>
 #include <dt-bindings/thermal/thermal.h>
 
@@ -583,9 +584,99 @@
 			status = "disabled";
 		};
 
+		camsys_main: syscon@1a000000 {
+			compatible = "mediatek,mt6855-camsys_main", "syscon";
+			reg = <0 0x1a000000 0 0x1000>;
+			#clock-cells = <1>;
+			power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_MAIN>;
+		};
+
+		camsys_rawa: syscon@1a04f000 {
+			compatible = "mediatek,mt6855-camsys_rawa", "syscon";
+			reg = <0 0x1a04f000 0 0x1000>;
+			#clock-cells = <1>;
+			power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_SUBA>;
+		};
+
+		camsys_rawb: syscon@1a06f000 {
+			compatible = "mediatek,mt6855-camsys_rawb", "syscon";
+			reg = <0 0x1a06f000 0 0x1000>;
+			#clock-cells = <1>;
+			power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_SUBB>;
+		};
+
 		seninf: seninf@1a004000 {
 			compatible = "mediatek,mt6855-seninf";
-			reg = <0 0x1a004000 0 0x1000>;
+			reg = <0 0x1a004000 0 0x4000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_MAIN>,
+					<&scpsys MT6855_POWER_DOMAIN_CSI_RX>;
+			power-domain-names = "cam_main", "csi_rx";
+			clocks = <&camsys_main CLK_CAM_M_SENINF>,
+				 <&topckgen CLK_TOP_SENINF_SEL>,
+				 <&topckgen CLK_TOP_SENINF1_SEL>,
+				 <&topckgen CLK_TOP_SENINF2_SEL>,
+				 <&topckgen CLK_TOP_SENINF3_SEL>;
+			clock-names = "CAMSYS_SENINF_CGPDN",
+				      "TOP_MUX_SENINF",
+				      "TOP_MUX_SENINF1",
+				      "TOP_MUX_SENINF2",
+				      "TOP_MUX_SENINF3";
+			status = "disabled";
+		};
+
+		camsv2: camsv@1a092000 {
+			compatible = "mediatek,mt6855-camsv";
+			reg = <0 0x1a092000 0 0x1000>;
+			interrupts = <GIC_SPI 143 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_MAIN>;
+			clocks = <&camsys_main CLK_CAM_M_CAMSV0>;
+			status = "disabled";
+		};
+
+		camsv3: camsv@1a093000 {
+			compatible = "mediatek,mt6855-camsv";
+			reg = <0 0x1a093000 0 0x1000>;
+			interrupts = <GIC_SPI 144 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_MAIN>;
+			clocks = <&camsys_main CLK_CAM_M_CAMSV1>;
+			status = "disabled";
+		};
+
+		camsv4: camsv@1a094000 {
+			compatible = "mediatek,mt6855-camsv";
+			reg = <0 0x1a094000 0 0x1000>;
+			interrupts = <GIC_SPI 145 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_MAIN>;
+			clocks = <&camsys_main CLK_CAM_M_CAMSV2>;
+			status = "disabled";
+		};
+
+		camsv5: camsv@1a095000 {
+			compatible = "mediatek,mt6855-camsv";
+			reg = <0 0x1a095000 0 0x1000>;
+			interrupts = <GIC_SPI 146 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_MAIN>;
+			clocks = <&camsys_main CLK_CAM_M_CAMSV3>;
+			status = "disabled";
+		};
+
+		camsv6: camsv@1a096000 {
+			compatible = "mediatek,mt6855-camsv";
+			reg = <0 0x1a096000 0 0x1000>;
+			interrupts = <GIC_SPI 150 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_MAIN>;
+			clocks = <&camsys_main CLK_CAM_M_CAMSV4>;
+			status = "disabled";
+		};
+
+		camsv7: camsv@1a097000 {
+			compatible = "mediatek,mt6855-camsv";
+			reg = <0 0x1a097000 0 0x1000>;
+			interrupts = <GIC_SPI 151 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_MAIN>;
+			clocks = <&camsys_main CLK_CAM_M_CAMSV4>;
 			status = "disabled";
 		};
 
@@ -800,11 +891,34 @@
 				#power-domain-cells = <1>;
 				mediatek,infracfg = <&infracfg_ao>;
 
+				power-domain@9 {
+					reg = <MT6855_POWER_DOMAIN_CAM_MAIN>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+					#power-domain-cells = <1>;
+					mediatek,infracfg = <&infracfg_ao>;
+
+					power-domain@a {
+						reg = <MT6855_POWER_DOMAIN_CAM_SUBA>;
+						#power-domain-cells = <0>;
+					};
+
+					power-domain@b {
+						reg = <MT6855_POWER_DOMAIN_CAM_SUBB>;
+						#power-domain-cells = <0>;
+					};
+				};
+
 				power-domain@c {
-					reg = <12>;
+					reg = <MT6855_POWER_DOMAIN_DISP>;
 					#power-domain-cells = <0>;
 					mediatek,infracfg = <&infracfg_ao>;
 				};
+			};
+
+			power-domain@f {
+				reg = <MT6855_POWER_DOMAIN_CSI_RX>;
+				#power-domain-cells = <0>;
 			};
 
 			power-domain@10 {

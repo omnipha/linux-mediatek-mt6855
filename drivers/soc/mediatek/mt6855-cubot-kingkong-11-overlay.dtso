@@ -34,6 +34,7 @@
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/pinctrl/mt65xx.h>
 #include <dt-bindings/pinctrl/mt6855-pinfunc.h>
+#include <dt-bindings/power/mediatek,mt6855-power.h>
 
 &pio {
 	kk11_customkey_f1_pins: kk11-customkey-f1-pins {
@@ -200,6 +201,9 @@
 };
 
 &{/} {
+	#address-cells = <2>;
+	#size-cells = <2>;
+
 	flash-led-controller {
 		compatible = "sgmicro,sgm3140";
 		enable-gpios = <&pio 20 GPIO_ACTIVE_HIGH>;
@@ -271,15 +275,47 @@
 		pinctrl-0 = <&kk11_cam3_vcamd_pins>;
 	};
 
-	kk11_seninf: mt6855-seninf {
+	kk11_seninf: seninf@1a004000 {
 		compatible = "mediatek,mt6855-seninf";
+		reg = <0x0 0x1a004000 0x0 0x4000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_MAIN>,
+				<&scpsys MT6855_POWER_DOMAIN_CSI_RX>;
+		power-domain-names = "cam_main", "csi_rx";
+		clocks = <&camsys_main_clk CLK_CAM_M_SENINF>,
+			 <&topckgen_clk CLK_TOP_SENINF_SEL>,
+			 <&topckgen_clk CLK_TOP_SENINF1_SEL>,
+			 <&topckgen_clk CLK_TOP_SENINF2_SEL>,
+			 <&topckgen_clk CLK_TOP_SENINF3_SEL>;
+		clock-names = "CAMSYS_SENINF_CGPDN",
+			      "TOP_MUX_SENINF",
+			      "TOP_MUX_SENINF1",
+			      "TOP_MUX_SENINF2",
+			      "TOP_MUX_SENINF3";
 
-		port {
-			kk11_seninf_ep0: endpoint {
-				remote-endpoint = <&kk11_imx355_ep>;
+		seninf@0 {
+			reg = <0>;
+
+			port {
+				kk11_seninf_ep0: endpoint {
+					remote-endpoint = <&kk11_imx355_ep>;
+				};
 			};
 		};
 	};
+};
+
+&camsys_main_clk {
+	power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_MAIN>;
+};
+
+&camsys_rawa_clk {
+	power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_SUBA>;
+};
+
+&camsys_rawb_clk {
+	power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_SUBB>;
 };
 
 &i2c7 {

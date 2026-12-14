@@ -48,11 +48,17 @@
 #define CLK_TOP_CAMTG2_SEL		9
 #define CLK_TOP_CAMTG3_SEL		10
 #define CLK_TOP_CAMTG4_SEL		11
+#define CLK_TOP_CAMTG5_SEL		12
+#define CLK_TOP_CAMTG6_SEL		13
 #define CLK_TOP_SPI_SEL			15
 #define CLK_TOP_MSDC30_1_SEL		21
 #define CLK_TOP_AUDIO_SEL		22
 #define CLK_TOP_AUD_INTBUS_SEL		23
 #define CLK_TOP_DISP_PWM_SEL		25
+#define CLK_TOP_SENINF_SEL		29
+#define CLK_TOP_SENINF1_SEL		30
+#define CLK_TOP_SENINF2_SEL		31
+#define CLK_TOP_SENINF3_SEL		32
 #define CLK_TOP_AUD_ENGEN1_SEL		34
 #define CLK_TOP_AUD_ENGEN2_SEL		35
 #define CLK_TOP_AES_UFSFDE_SEL		36
@@ -60,6 +66,8 @@
 #define CLK_TOP_AUD_1_SEL		39
 #define CLK_TOP_AUD_2_SEL		40
 #define CLK_TOP_AUDIO_H_SEL		45
+#define CLK_TOP_CAM_SEL			56
+#define CLK_TOP_CAMTM_SEL		57
 #define CLK_TOP_APLL_I2S0_MCK_SEL	59
 #define CLK_TOP_APLL_I2S1_MCK_SEL	60
 #define CLK_TOP_APLL_I2S2_MCK_SEL	61
@@ -73,8 +81,16 @@
 #define CLK_TOP_APLL12_DIV4		73
 #define CLK_TOP_APLL12_DIVB		74
 #define CLK_TOP_APLL12_DIV5		75
+#define CLK_TOP_MAINPLL_D4		81
+#define CLK_TOP_MAINPLL_D4_D2		82
 #define CLK_TOP_MAINPLL_D4_D4		83
-#define CLK_TOP_SPI_PARENT		108
+#define CLK_TOP_UNIVPLL_D4		100
+#define CLK_TOP_UNIVPLL_D4_D2		101
+#define CLK_TOP_UNIVPLL_D5		104
+#define CLK_TOP_UNIVPLL_D6		107
+#define CLK_TOP_UNIVPLL_D6_D2		108
+#define CLK_TOP_SPI_PARENT		CLK_TOP_UNIVPLL_D6_D2
+#define CLK_TOP_UNIVPLL_D6_D4		109
 #define CLK_TOP_UNIVPLL_D6_D8		110
 #define CLK_TOP_UNIVP_192M_CK		113
 #define CLK_TOP_UNIVP_192M_D4		115
@@ -90,14 +106,20 @@
 #define CLK_TOP_APLL2_D2		125
 #define CLK_TOP_APLL2_D4		126
 #define CLK_TOP_APLL2_D8		127
+#define CLK_TOP_IMGPLL_CK		129
+#define CLK_TOP_MMPLL_D4		130
+#define CLK_TOP_MMPLL_D6		134
+#define CLK_TOP_MMPLL_D7		136
 #define CLK_TOP_TCK_26M_MX9		143
 #define CLK_TOP_F26M_CK_D2		144
+#define CLK_TOP_OSC_D2			146
 #define CLK_TOP_AUDIO_CK		163
 #define CLK_TOP_AUD_ENGEN1_CK		168
 #define CLK_TOP_AUD_ENGEN2_CK		169
 #define CLK_TOP_AUD_1_CK		172
 #define CLK_TOP_AUDIO_H_CK		177
-#define CLK_TOP_NR_CLK			180
+#define CLK_TOP_CAM_CK			183
+#define CLK_TOP_NR_CLK			186
 
 /* APMIXEDSYS (0x1000c000) — IDs verified from stock MT6855 DTB & clk-mt6855 */
 #define CLK_APMIXED_APLL1		8
@@ -141,5 +163,38 @@
 #define CLK_AFE_ETDM_IN1_BCLK		33
 #define CLK_AFE_ETDM_OUT1_BCLK		34
 #define CLK_AFE_NR_CLK			35
+
+/* CAMSYS_MAIN (0x1a000000) — IDs verified from stock clk-mt6855-cam_m.ko */
+#define CLK_CAM_M_LARB13		0
+#define CLK_CAM_M_DFP_VAD		1
+#define CLK_CAM_M_LARB14		2
+#define CLK_CAM_M_CAM			3
+#define CLK_CAM_M_CAMTG			4
+#define CLK_CAM_M_SENINF		5
+#define CLK_CAM_M_CAMSV0		6
+#define CLK_CAM_M_CAMSV1		7
+#define CLK_CAM_M_CAMSV2		8
+#define CLK_CAM_M_CAMSV3		9
+#define CLK_CAM_M_CCU0			10
+#define CLK_CAM_M_CCU1			11
+#define CLK_CAM_M_MRAW0			12
+#define CLK_CAM_M_FAKE_ENG		13
+#define CLK_CAM_M_CCU_GALS		14
+#define CLK_CAM_M_CAM2MM_GALS		15
+#define CLK_CAM_M_CAMSV4		16
+#define CLK_CAM_M_PDA			17
+#define CLK_CAM_M_NR_CLK		18
+
+/* CAMSYS_RAWA (0x1a04f000) — IDs verified from stock clk-mt6855-cam.ko */
+#define CLK_CAM_RA_LARBX		0
+#define CLK_CAM_RA_CAM			1
+#define CLK_CAM_RA_CAMTG		2
+#define CLK_CAM_RA_NR_CLK		3
+
+/* CAMSYS_RAWB (0x1a06f000) — IDs verified from stock clk-mt6855-cam.ko */
+#define CLK_CAM_RB_LARBX		0
+#define CLK_CAM_RB_CAM			1
+#define CLK_CAM_RB_CAMTG		2
+#define CLK_CAM_RB_NR_CLK		3
 
 #endif /* _DT_BINDINGS_CLK_MT6855_H */

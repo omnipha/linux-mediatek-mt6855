@@ -96,14 +96,26 @@ static const struct mtk_fixed_clk topck_ufs_clks[] = {
 	FIXED_CLK(CLK_TOP_DISP_PWM_SEL, "disp_pwm_sel", "ulposc", 130000000),
 	FIXED_CLK(CLK_TOP_AES_UFSFDE_SEL, "aes_ufsfde_ck", "clk26m", 273000000),
 	FIXED_CLK(CLK_TOP_UFS_SEL, "ufs_ck", "clk26m", 208000000),
-	FIXED_CLK(CLK_TOP_SPI_PARENT, "spi_parent_ck", "clk26m", 208000000),
+	FIXED_CLK(CLK_TOP_MAINPLL_D4, "mainpll_d4", "clk26m", 546000000),
+	FIXED_CLK(CLK_TOP_MAINPLL_D4_D2, "mainpll_d4_d2", "clk26m", 273000000),
 	FIXED_CLK(CLK_TOP_MAINPLL_D4_D4, "mainpll_d4_d4", "clk26m", 136500000),
+	FIXED_CLK(CLK_TOP_UNIVPLL_D4, "univpll_d4", "clk26m", 624000000),
+	FIXED_CLK(CLK_TOP_UNIVPLL_D4_D2, "univpll_d4_d2", "clk26m", 312000000),
+	FIXED_CLK(CLK_TOP_UNIVPLL_D5, "univpll_d5", "clk26m", 499200000),
+	FIXED_CLK(CLK_TOP_UNIVPLL_D6, "univpll_d6", "clk26m", 416000000),
+	FIXED_CLK(CLK_TOP_UNIVPLL_D6_D2, "univpll_d6_d2", "clk26m", 208000000),
+	FIXED_CLK(CLK_TOP_UNIVPLL_D6_D4, "univpll_d6_d4", "clk26m", 104000000),
 	FIXED_CLK(CLK_TOP_UNIVPLL_D6_D8, "univpll_d6_d8", "clk26m", 52000000),
 	FIXED_CLK(CLK_TOP_UNIVP_192M_CK, "univpll_192m_ck", "clk26m", 192000000),
+	FIXED_CLK(CLK_TOP_IMGPLL_CK, "imgpll_ck", "clk26m", 650000000),
+	FIXED_CLK(CLK_TOP_MMPLL_D4, "mmpll_d4", "clk26m", 687500000),
+	FIXED_CLK(CLK_TOP_MMPLL_D6, "mmpll_d6", "clk26m", 458333333),
+	FIXED_CLK(CLK_TOP_MMPLL_D7, "mmpll_d7", "clk26m", 392857143),
+	FIXED_CLK(CLK_TOP_OSC_D2, "osc_d2", "ulposc", 130000000),
 };
 
 static const struct mtk_fixed_factor topck_factors[] = {
-	FACTOR(CLK_TOP_SPI_SEL, "spi_sel", "spi_parent_ck", 1, 1),
+	FACTOR(CLK_TOP_SPI_SEL, "spi_sel", "univpll_d6_d2", 1, 1),
 	FACTOR(CLK_TOP_UNIVP_192M_D4, "univpll_192m_d4", "univpll_192m_ck", 1, 4),
 	FACTOR(CLK_TOP_UNIVP_192M_D8, "univpll_192m_d8", "univpll_192m_ck", 1, 8),
 	FACTOR(CLK_TOP_UNIVP_192M_D10, "univpll_192m_d10", "univpll_192m_ck", 1, 10),
@@ -124,6 +136,7 @@ static const struct mtk_fixed_factor topck_factors[] = {
 	FACTOR(CLK_TOP_AUD_ENGEN2_CK, "aud_engen2_ck", "aud_engen2_sel", 1, 1),
 	FACTOR(CLK_TOP_AUD_1_CK, "aud_1_ck", "aud_1_sel", 1, 1),
 	FACTOR(CLK_TOP_AUDIO_H_CK, "audio_h_ck", "audio_h_sel", 1, 1),
+	FACTOR(CLK_TOP_CAM_CK, "cam_ck", "cam_sel", 1, 1),
 };
 
 static const char *const camtg_parents[] = {
@@ -135,6 +148,39 @@ static const char *const camtg_parents[] = {
 	"univpll_192m_d10",
 	"univpll_192m_d16",
 	"univpll_192m_d32",
+};
+
+static const char *const seninf_parents[] = {
+	"tck_26m_mx9_ck",
+	"osc_d2",
+	"univpll_d6_d2",
+	"imgpll_ck",
+	"univpll_d4_d2",
+	"mmpll_d7",
+	"mmpll_d6",
+	"univpll_d5",
+};
+
+static const char *const cam_parents[] = {
+	"tck_26m_mx9_ck",
+	"mainpll_d4",
+	"mmpll_d4",
+	"univpll_d4",
+	"univpll_d5",
+	"mmpll_d7",
+	"mmpll_d6",
+	"univpll_d6",
+	"univpll_d4_d2",
+	"imgpll_ck",
+	"mainpll_d4_d2",
+	"osc_d2",
+};
+
+static const char *const camtm_parents[] = {
+	"tck_26m_mx9_ck",
+	"osc_d2",
+	"univpll_d6_d2",
+	"univpll_d6_d4",
 };
 
 static const char *const audio_parents[] = {
@@ -202,11 +248,24 @@ static const struct mtk_mux topck_audio_muxes[] = {
 			     0x0030, 0x0034, 0x0038, 16, 3, 23, 0x0004, 10),
 	MUX_GATE_CLR_SET_UPD(CLK_TOP_CAMTG4_SEL, "camtg4_sel", camtg_parents,
 			     0x0030, 0x0034, 0x0038, 24, 3, 31, 0x0004, 11),
+	MUX_GATE_CLR_SET_UPD(CLK_TOP_CAMTG5_SEL, "camtg5_sel", camtg_parents,
+			     0x0040, 0x0044, 0x0048, 0, 3, 7, 0x0004, 12),
+	MUX_GATE_CLR_SET_UPD(CLK_TOP_CAMTG6_SEL, "camtg6_sel", camtg_parents,
+			     0x0040, 0x0044, 0x0048, 8, 3, 15, 0x0004, 13),
 	MUX_GATE_CLR_SET_UPD(CLK_TOP_AUDIO_SEL, "audio_sel", audio_parents,
 			     0x0060, 0x0064, 0x0068, 16, 2, 23, 0x0004, 22),
 	MUX_GATE_CLR_SET_UPD(CLK_TOP_AUD_INTBUS_SEL, "aud_intbus_sel",
 			     aud_intbus_parents,
 			     0x0060, 0x0064, 0x0068, 24, 2, 31, 0x0004, 23),
+	/* SENINF CSI-2 receiver clocks (CLK_CFG_8/9, verified against clk-mt6855.ko) */
+	MUX_GATE_CLR_SET_UPD(CLK_TOP_SENINF_SEL, "seninf_sel", seninf_parents,
+			     0x0080, 0x0084, 0x0088, 8, 3, 15, 0x0004, 29),
+	MUX_GATE_CLR_SET_UPD(CLK_TOP_SENINF1_SEL, "seninf1_sel", seninf_parents,
+			     0x0080, 0x0084, 0x0088, 16, 3, 23, 0x0004, 30),
+	MUX_GATE_CLR_SET_UPD(CLK_TOP_SENINF2_SEL, "seninf2_sel", seninf_parents,
+			     0x0080, 0x0084, 0x0088, 24, 3, 31, 0x0008, 0),
+	MUX_GATE_CLR_SET_UPD(CLK_TOP_SENINF3_SEL, "seninf3_sel", seninf_parents,
+			     0x0090, 0x0094, 0x0098, 0, 3, 7, 0x0008, 1),
 	MUX_GATE_CLR_SET_UPD(CLK_TOP_AUD_ENGEN1_SEL, "aud_engen1_sel",
 			     aud_engen1_parents,
 			     0x0090, 0x0094, 0x0098, 16, 2, 23, 0x0008, 3),
@@ -220,6 +279,11 @@ static const struct mtk_mux topck_audio_muxes[] = {
 	MUX_GATE_CLR_SET_UPD(CLK_TOP_AUDIO_H_SEL, "audio_h_sel",
 			     audio_h_parents,
 			     0x00c0, 0x00c4, 0x00c8, 8, 2, 15, 0x0008, 14),
+	/* CAMSYS main & timer clocks (CLK_CFG_15, verified against clk-mt6855.ko) */
+	MUX_GATE_CLR_SET_UPD(CLK_TOP_CAM_SEL, "cam_sel", cam_parents,
+			     0x00f0, 0x00f4, 0x00f8, 0, 4, 7, 0x0008, 25),
+	MUX_GATE_CLR_SET_UPD(CLK_TOP_CAMTM_SEL, "camtm_sel", camtm_parents,
+			     0x00f0, 0x00f4, 0x00f8, 8, 2, 15, 0x0008, 26),
 };
 
 static const struct mtk_composite topck_audio_composites[] = {
@@ -695,6 +759,93 @@ static struct platform_driver clk_mt6855_afe_drv = {
 	},
 };
 
+/*
+ * MT6855 CAMSYS_MAIN (0x1a000000), CAMSYS_RAWA (0x1a04f000), and
+ * CAMSYS_RAWB (0x1a06f000) CG gate drivers.
+ * Offsets and shifts verified directly against stock clk-mt6855-cam_m.ko
+ * and clk-mt6855-cam.ko.  need_runtime_pm ensures CAM_MAIN / CAM_SUBA /
+ * CAM_SUBB power domains are powered on around every MMIO access.
+ */
+static const struct mtk_gate_regs cam_cg_regs = {
+	.sta_ofs = 0x0,
+	.set_ofs = 0x4,
+	.clr_ofs = 0x8,
+};
+
+#define GATE_CAM_M(_id, _name, _parent, _shift) \
+	GATE_MTK(_id, _name, _parent, &cam_cg_regs, _shift, &mtk_clk_gate_ops_setclr)
+
+static const struct mtk_gate cam_m_clks[] = {
+	GATE_CAM_M(CLK_CAM_M_LARB13, "cam_m_larb13", "cam_ck", 0),
+	GATE_CAM_M(CLK_CAM_M_DFP_VAD, "cam_m_dfp_vad", "cam_ck", 1),
+	GATE_CAM_M(CLK_CAM_M_LARB14, "cam_m_larb14", "cam_ck", 2),
+	GATE_CAM_M(CLK_CAM_M_CAM, "cam_m_cam", "cam_ck", 6),
+	GATE_CAM_M(CLK_CAM_M_CAMTG, "cam_m_camtg", "cam_ck", 7),
+	GATE_CAM_M(CLK_CAM_M_SENINF, "cam_m_seninf", "cam_ck", 8),
+	GATE_CAM_M(CLK_CAM_M_CAMSV0, "cam_m_camsv0", "cam_ck", 9),
+	GATE_CAM_M(CLK_CAM_M_CAMSV1, "cam_m_camsv1", "cam_ck", 10),
+	GATE_CAM_M(CLK_CAM_M_CAMSV2, "cam_m_camsv2", "cam_ck", 11),
+	GATE_CAM_M(CLK_CAM_M_CAMSV3, "cam_m_camsv3", "cam_ck", 12),
+	GATE_CAM_M(CLK_CAM_M_CCU0, "cam_m_ccu0", "cam_ck", 13),
+	GATE_CAM_M(CLK_CAM_M_CCU1, "cam_m_ccu1", "cam_ck", 14),
+	GATE_CAM_M(CLK_CAM_M_MRAW0, "cam_m_mraw0", "cam_ck", 15),
+	GATE_CAM_M(CLK_CAM_M_FAKE_ENG, "cam_m_fake_eng", "cam_ck", 17),
+	GATE_CAM_M(CLK_CAM_M_CCU_GALS, "cam_m_ccu_gals", "cam_ck", 18),
+	GATE_CAM_M(CLK_CAM_M_CAM2MM_GALS, "cam_m_cam2mm_gals", "cam_ck", 19),
+	GATE_CAM_M(CLK_CAM_M_CAMSV4, "cam_m_camsv4", "cam_ck", 20),
+	GATE_CAM_M(CLK_CAM_M_PDA, "cam_m_pda", "cam_ck", 21),
+};
+
+static const struct mtk_clk_desc cam_m_desc = {
+	.clks = cam_m_clks,
+	.num_clks = ARRAY_SIZE(cam_m_clks),
+	.shared_io = true,
+	.need_runtime_pm = true,
+};
+
+static const struct mtk_gate cam_ra_clks[] = {
+	GATE_CAM_M(CLK_CAM_RA_LARBX, "cam_ra_larbx", "cam_ck", 0),
+	GATE_CAM_M(CLK_CAM_RA_CAM, "cam_ra_cam", "cam_ck", 1),
+	GATE_CAM_M(CLK_CAM_RA_CAMTG, "cam_ra_camtg", "cam_ck", 2),
+};
+
+static const struct mtk_clk_desc cam_ra_desc = {
+	.clks = cam_ra_clks,
+	.num_clks = ARRAY_SIZE(cam_ra_clks),
+	.shared_io = true,
+	.need_runtime_pm = true,
+};
+
+static const struct mtk_gate cam_rb_clks[] = {
+	GATE_CAM_M(CLK_CAM_RB_LARBX, "cam_rb_larbx", "cam_ck", 0),
+	GATE_CAM_M(CLK_CAM_RB_CAM, "cam_rb_cam", "cam_ck", 1),
+	GATE_CAM_M(CLK_CAM_RB_CAMTG, "cam_rb_camtg", "cam_ck", 2),
+};
+
+static const struct mtk_clk_desc cam_rb_desc = {
+	.clks = cam_rb_clks,
+	.num_clks = ARRAY_SIZE(cam_rb_clks),
+	.shared_io = true,
+	.need_runtime_pm = true,
+};
+
+static const struct of_device_id of_match_clk_mt6855_cam[] = {
+	{ .compatible = "mediatek,mt6855-camsys_main", .data = &cam_m_desc },
+	{ .compatible = "mediatek,mt6855-camsys_rawa", .data = &cam_ra_desc },
+	{ .compatible = "mediatek,mt6855-camsys_rawb", .data = &cam_rb_desc },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, of_match_clk_mt6855_cam);
+
+static struct platform_driver clk_mt6855_cam_drv = {
+	.probe = mtk_clk_simple_probe,
+	.remove = mtk_clk_simple_remove,
+	.driver = {
+		.name = "clk-mt6855-cam",
+		.of_match_table = of_match_clk_mt6855_cam,
+	},
+};
+
 static int __init clk_mt6855_peri_init(void)
 {
 	int ret;
@@ -715,9 +866,13 @@ static int __init clk_mt6855_peri_init(void)
 	if (ret)
 		goto err_topck;
 
-	ret = platform_driver_register(&clk_mt6855_dispsys_drv);
+	ret = platform_driver_register(&clk_mt6855_cam_drv);
 	if (ret)
 		goto err_afe;
+
+	ret = platform_driver_register(&clk_mt6855_dispsys_drv);
+	if (ret)
+		goto err_cam;
 
 	ret = platform_driver_register(&clk_mt6855_infracfg_ao_drv);
 	if (ret)
@@ -727,6 +882,8 @@ static int __init clk_mt6855_peri_init(void)
 
 err_disp:
 	platform_driver_unregister(&clk_mt6855_dispsys_drv);
+err_cam:
+	platform_driver_unregister(&clk_mt6855_cam_drv);
 err_afe:
 	platform_driver_unregister(&clk_mt6855_afe_drv);
 err_topck:
@@ -743,6 +900,7 @@ static void __exit clk_mt6855_peri_exit(void)
 {
 	platform_driver_unregister(&clk_mt6855_infracfg_ao_drv);
 	platform_driver_unregister(&clk_mt6855_dispsys_drv);
+	platform_driver_unregister(&clk_mt6855_cam_drv);
 	platform_driver_unregister(&clk_mt6855_afe_drv);
 	platform_driver_unregister(&clk_mt6855_topckgen_drv);
 	platform_driver_unregister(&clk_mt6855_apmixed_drv);
