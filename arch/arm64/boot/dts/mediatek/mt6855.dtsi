@@ -341,6 +341,20 @@
 			status = "disabled";
 		};
 
+		spi2: spi@11012000 {
+			compatible = "mediatek,mt6983-spi", "mediatek,mt6855-spi";
+			reg = <0 0x11012000 0 0x1000>;
+			interrupts = <GIC_SPI 461 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&topckgen CLK_TOP_SPI_PARENT>,
+				 <&topckgen CLK_TOP_SPI_SEL>,
+				 <&pericfg_ao CLK_PERAO_SPI2_BCLK>;
+			clock-names = "parent-clk", "sel-clk", "spi-clk";
+			mediatek,pad-select = <0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		spi3: spi@11013000 {
 			compatible = "mediatek,mt6983-spi", "mediatek,mt6855-spi";
 			reg = <0 0x11013000 0 0x1000>;
@@ -469,6 +483,17 @@
 			lvts_calib_data2: calib@2f8 {
 				reg = <0x2f8 0x50>;
 			};
+		};
+
+		i2c1: i2c@11ed1000 {
+			compatible = "mediatek,mt6855-i2c", "mediatek,mt6983-i2c";
+			reg = <0 0x11ed1000 0 0x1000>,
+			      <0 0x11300100 0 0x80>;
+			interrupts = <GIC_SPI 401 IRQ_TYPE_LEVEL_HIGH>;
+			clock-div = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
 		};
 
 		i2c3: i2c@11db0000 {

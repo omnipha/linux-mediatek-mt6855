@@ -69,13 +69,27 @@ Audited from `scp_a.bin` (`sensor_dts` @ `dram+0x0d000..0x0d100`, driver overlay
 
 Bringing up the MT6855 SCP remoteproc (`drivers/remoteproc/mtk_scp.c` has no `mt6855` support) plus an out-of-tree `hf_manager` IPI bridge is unnecessary because **both sensor buses can be pinmuxed directly to the AP**:
 
-1. **Step 1 — Magnetometer (`MMC5603`, immediate in-tree win) + ALS/PS bus probe (`STK3A5X`):**
-   - Add `imp_iic_wrap1` (`0x11ed5000`) clock gate and `i2c1: i2c@11ed1000` (GIC SPI `401`) to `arch/arm64/boot/dts/mediatek/mt6855.dtsi`.
-   - In `mt6855-cubot-kingkong-11.dts`, pinmux `GPIO139`/`GPIO140` to `PINMUX_GPIO139__FUNC_SCL1` / `PINMUX_GPIO140__FUNC_SDA1`, enable `&i2c1`, and add `magnetometer@30 { compatible = "memsic,mmc5603"; reg = <0x30>; };`.
-   - Enable `CONFIG_IIO=y` and `CONFIG_MMC5633=m` in `omnipha_mt6855_defconfig`.
-   - On silicon (post-soak): confirm `/sys/bus/iio/devices/iio:device*/in_magn_*` readings from `MMC5603 @ 0x30`, and probe `0x46` reg `0x3E` on the same `i2c1` bus to record the exact `STK3A5X` chip ID.
+1. **Step 1 — Magnetometer (`MMC5603`, immediate in-tree win) + ALS/PS bus probe (`STK3A5X`) (`#32`, repo-side wired; on-device probe gated post-soak):**
+   - Added SoC-wide `i2c1: i2c@11ed1000` (AP_DMA `0x11300100`, GIC SPI `401`) to `arch/arm64/boot/dts/mediatek/mt6855.dtsi` (matching `i2c3`/`i2c5`/`i2c6`, relying on `i2c-mt65xx` MT6855 26 MHz fallback until an `imp_iic_wrap` clock driver lands).
+   - Wired `i2c1_pins` (`GPIO139`/`GPIO140` remuxed from `SCP_SCL0`/`SCP_SDA0` mode 2 to `SCL1`/`SDA1` mode 1), `stk3a5x_pins` (`GPIO17` input pull-up), and `&i2c1` (`400 kHz`) with `mmc5633@30` (`memsic,mmc5603`) and `stk3a5x@46` (`sensortek,stk3a5x`, `status = "okay"`) in `mt6855-cubot-kingkong-11.dts`.
+   - Enabled `CONFIG_MMC5633=m` (alongside existing `CONFIG_IIO=y` and `CONFIG_I2C_CHARDEV=y`) in `omnipha_mt6855_defconfig`.
+   - On silicon (post-soak): confirm `/sys/bus/iio/devices/iio:device*/in_magn_*` readings from `MMC5603 @ 0x30`, and probe `0x46` reg `0x3E` on `i2c1` to record the exact `STK3A5X` chip ID.
 2. **Step 2 — Ambient Light & Proximity (`STK3A5X` on `i2c1 @ 0x46`, optional IRQ `GPIO17`):**
    - Using the measured reg `0x3E` chip ID from Step 1, either add a small `stk3a5x` variant entry to `drivers/iio/light/stk3310.c` (if register-compatible) or write a minimal IIO driver for `STK3A5X`.
-3. **Step 3 — 6-Axis Accel/Gyro (`SH5001` on `spi2@11012000`, `GPIO69..72`):**
-   - Add `spi2: spi@11012000` (GIC SPI `461`, `CLK_PERAO_SPI2_BCLK`) to `mt6855.dtsi` and pinmux `GPIO69..72` to `FUNC_SPI2_{CLK,CSB,MO,MI}`.
-   - Verify SPI WHO_AM_I (`reg 0x1F == 0xA1`) on silicon and add a minimal IIO SPI driver for Senodia `SH5001` to enable screen auto-rotation (`iio-sensor-proxy`) in `deck`.
+3. **Step 3 — 6-Axis Accel/Gyro (`SH5001` on `spi2@11012000`, `GPIO69..72`) (`#32`, repo-side bus/pinctrl wired; placeholder disabled):**
+   - Added SoC-wide `spi2: spi@11012000` (GIC SPI `461`, `CLK_PERAO_SPI2_BCLK`) to `mt6855.dtsi` and wired `spi2_pins` (`GPIO69..72` remuxed from `SCP_SPI2_*` mode 1 to `SPI2_{CLK,CSB,MO,MI}` mode 2) + `&spi2` (`status = "okay"`) with placeholder child `sh5001@0` (`status = "disabled"`).
+   - Post-soak: verify SPI WHO_AM_I (`reg 0x1F == 0xA1`) on silicon via `spidev` (`CONFIG_SPI_SPIDEV=m`) before filing a follow-up issue for an in-tree `sh5001` IIO SPI driver to enable screen auto-rotation (`iio-sensor-proxy`) in `deck`.
+
+---
+
+## Mainline DT & Kernel Wiring (`#32`, Repo-Side AP-Remux Prep)
+
+| Controller / Device | DT Location | Compatible / `reg` / Bus Config | Pinctrl Remux & Electrical Config (`&pio`) | Conflict Audit | Status & Kernel Config |
+|---|---|---|---|---|---|
+| **AP `i2c1`** | `mt6855.dtsi` (`i2c@11ed1000`) + `mt6855-cubot-kingkong-11.dts` (`&i2c1`) | `mediatek,mt6855-i2c`, `mediatek,mt6983-i2c`; AP_DMA `0x11300100`; GIC SPI `401`; `400 kHz` | `i2c1_pins`: `GPIO139` (`FUNC_SCL1`), `GPIO140` (`FUNC_SDA1`), `input-schmitt-enable`, `bias-pull-up` (remuxed from `SCP_I2C0` mode 2) | **None** (zero existing `mt6855.dtsi`/board users; SCP not booted) | `status = "okay"`; `CONFIG_I2C_MT65XX=y`, `CONFIG_I2C_CHARDEV=y` |
+| **`MMC5603` Mag** | `&i2c1/mmc5633@30` | `memsic,mmc5603`, `reg = <0x30>` | Shares `i2c1_pins` (polled, no IRQ GPIO) | **None** | `status = "okay"`; `CONFIG_IIO=y`, `CONFIG_MMC5633=m` |
+| **`STK3A5X` ALS/PS** | `&i2c1/stk3a5x@46` | `sensortek,stk3a5x`, `reg = <0x46>`, `interrupts = <17 IRQ_TYPE_LEVEL_LOW>` | `stk3a5x_pins`: `GPIO17` (`FUNC_GPIO17`), `input-enable`, `input-schmitt-enable`, `bias-pull-up` | **None** (GPIO17 unused in DTS) | `status = "okay"` (no driver bound; `i2c-dev` probes reg `0x3E` post-soak) |
+| **AP `spi2`** | `mt6855.dtsi` (`spi@11012000`) + `mt6855-cubot-kingkong-11.dts` (`&spi2`) | `mediatek,mt6983-spi`, `mediatek,mt6855-spi`; GIC SPI `461`; `CLK_PERAO_SPI2_BCLK`; `pad-select = <0>` | `spi2_pins`: `GPIO69..71` (`FUNC_SPI2_{CLK,CSB,MO}`, schmitt, `bias-disable`), `GPIO72` (`FUNC_SPI2_MI`, schmitt, `bias-pull-down`) (remuxed from `SCP_SPI2` mode 1) | **None** (zero existing `mt6855.dtsi`/board users; SCP not booted) | `status = "okay"`; `CONFIG_SPI_MT65XX=y`, `CONFIG_SPI_SPIDEV=m` |
+| **`SH5001` 6-axis IMU** | `&spi2/sh5001@0` | `senodia,sh5001`, `reg = <0>`, `spi-max-frequency = <10000000>` | Shares `spi2_pins` (**no IRQ wired**: stock `eint_num = 4` conflicts with `GPIO4` NV IR LED `#33`) | `GPIO4` kept exclusively on NV IR LED (`#33`) | `status = "disabled"` placeholder until post-soak WHO_AM_I `0x1F=0xA1` probe & driver |
+
+> **Verification gate:** Repo-side DTS + defconfig build cleanly with 0 warnings. On-device `i2c1` (`0x30`/`0x46`) and `spi2` (`0x1F == 0xA1`) probes wait until the active 12 h soak (`#22`/`#23`) finishes and the next authorized flash occurs.

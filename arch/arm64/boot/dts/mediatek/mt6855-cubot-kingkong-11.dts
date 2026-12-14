@@ -237,6 +237,15 @@
 		};
 	};
 
+	i2c1_pins: i2c1-pins {
+		pins-i2c1 {
+			pinmux = <PINMUX_GPIO139__FUNC_SCL1>,
+				 <PINMUX_GPIO140__FUNC_SDA1>;
+			input-schmitt-enable;
+			bias-pull-up;
+		};
+	};
+
 	i2c3_pins: i2c3-pins {
 		pins-i2c3 {
 			pinmux = <PINMUX_GPIO143__FUNC_SCL3>,
@@ -262,10 +271,70 @@
 			bias-pull-down;
 		};
 	};
+
+	spi2_pins: spi2-pins {
+		pins-spi2-clk-cs-mo {
+			pinmux = <PINMUX_GPIO69__FUNC_SPI2_CLK>,
+				 <PINMUX_GPIO70__FUNC_SPI2_CSB>,
+				 <PINMUX_GPIO71__FUNC_SPI2_MO>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+
+		pins-spi2-mi {
+			pinmux = <PINMUX_GPIO72__FUNC_SPI2_MI>;
+			input-schmitt-enable;
+			bias-pull-down;
+		};
+	};
+
+	stk3a5x_pins: stk3a5x-pins {
+		pins-stk3a5x-int {
+			pinmux = <PINMUX_GPIO17__FUNC_GPIO17>;
+			input-enable;
+			input-schmitt-enable;
+			bias-pull-up;
+		};
+	};
 };
 
 &disp_pwm0 {
 	status = "okay";
+};
+
+&i2c1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c1_pins>;
+	clock-frequency = <400000>;
+	status = "okay";
+
+	/*
+	 * MEMSIC MMC5603 3-axis magnetometer remuxed from SCP_I2C0
+	 * (GPIO139/140 mode 2 -> AP I2C1 mode 1) @ 7-bit 0x30.
+	 * Driven by in-tree drivers/iio/magnetometer/mmc5633.c
+	 * (CONFIG_MMC5633, compatible "memsic,mmc5603", WHO_AM_I reg 0x39).
+	 */
+	mmc5633: mmc5633@30 {
+		compatible = "memsic,mmc5603";
+		reg = <0x30>;
+	};
+
+	/*
+	 * Sensortek STK3A5X ambient light + proximity sensor on I2C1 @ 0x46
+	 * (remuxed from SCP_I2C0; stock sensor_dts EINT GPIO17 input pull-up).
+	 * No direct in-tree driver matches "sensortek,stk3a5x" yet; status
+	 * stays "okay" for post-soak I2C reg 0x3E chip-ID probe via i2c-dev
+	 * to evaluate extending stk3310.c vs adding a dedicated driver.
+	 */
+	stk3a5x: stk3a5x@46 {
+		compatible = "sensortek,stk3a5x";
+		reg = <0x46>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&stk3a5x_pins>;
+		interrupt-parent = <&pio>;
+		interrupts = <17 IRQ_TYPE_LEVEL_LOW>;
+		status = "okay";
+	};
 };
 
 &i2c3 {
@@ -423,6 +492,27 @@
 				remote-endpoint = <&panel_in>;
 			};
 		};
+	};
+};
+
+&spi2 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&spi2_pins>;
+	status = "okay";
+
+	/*
+	 * Senodia SH5001 6-axis IMU (accel + gyro, WHO_AM_I reg 0x1F = 0xA1)
+	 * remuxed from SCP_SPI2 (GPIO69..72 mode 1 -> AP SPI2 mode 2).
+	 * Stock sensor_dts listed eint_num = 4, which conflicts with the rear
+	 * night-vision IR LED on GPIO4 (dtbo_a frag 16/30), so no IRQ is
+	 * wired here. Kept disabled until an in-tree sh5001 IIO SPI driver
+	 * exists (post-soak WHO_AM_I probe can use spidev on spi2).
+	 */
+	sh5001: sh5001@0 {
+		compatible = "senodia,sh5001";
+		reg = <0>;
+		spi-max-frequency = <10000000>;
+		status = "disabled";
 	};
 };
 
