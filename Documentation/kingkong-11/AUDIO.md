@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Audio Pipeline (`#27`)
 
-> **Status:** Stock-DTB audit, board/SoC DTS wiring, and `CONFIG_SND_*` Kconfig prepared and built clean (repo-side). Device probe & playback verification wait until after the active 12 h unattended soak (`#22`/`#23`) finishes.
+> **Status:** Stock-DTB audit, board/SoC DTS wiring, `CONFIG_SND_*` modules, and live I2C3/I2C6 silicon probes complete on `7.3.8-gf63f3fcd3fd8` (`f63f3fcd3`, 2026-12-14): `HL1280` (`i2c-3 @ 0x42`, `DEV_ID=0x49`) and mono **`AW88395`** (`i2c-6 @ 0x35`, `CHIP_ID=0x2049` after `GPIO35` chardev release) confirmed on silicon. `/proc/asound/cards` remains empty and playback proof remains open pending `mt6855-afe` (`#27`).
 
 ## Stock Hardware Verification (`vendor_boot_a` DTB + `dtbo_a` + `lk_a.bin`)
 
@@ -82,3 +82,18 @@ Only **`aw883xx@35`** (`phandle 0x29`) is referenced by `dtbo_a` fragment 25 (`s
 2. Verify `snd-soc-aw88395` probes I2C6 `0x35` and read the silicon chip ID from `dmesg` (`chip id = XXXX`, confirming whether the part is `0x2049` AW88395 or `0x2066` AW88399/AW88166).
 3. Extract `aw883xx_acf.bin` read-only from the device's own `/vendor/firmware` into `/lib/firmware/aw88395_acf.bin` (never commit vendor blobs to Git) to confirm full Smart PA component registration.
 4. For `/proc/asound/cards` + `aplay`/`speaker-test` on the built-in speaker: implement the missing MT6855 AFE platform/I2S3 driver (`snd-soc-mt6855-afe`), `MT6855_POWER_DOMAIN_AUDIO` (`scpsys` domain 3), and APLL1/APLL2 + `clk-mt6855-aud` clock gates (and optionally `snd-soc-mt6369` for earpiece/mics). In parallel, USB-C digital audio DACs can be tested directly over `snd-usb-audio` once `#25` OTG host mode is verified.
+
+## Live Silicon Probe (`2026-12-14`, `7.3.8-gf63f3fcd3fd8`)
+
+Measured on Cubot KingKong 11 (`KINGKONG_11`), kernel `7.3.8-gf63f3fcd3fd8` (`f63f3fcd3`):
+
+- **ALSA state:** `/proc/asound/cards` = `--- no soundcards ---`; `/dev/snd/` contains only `timer`. Playback proof: **not yet available** (no `mt6855-afe` or machine driver in tree).
+- **`HL1280` USB-C analog audio switch (`i2c-3 @ 0x42`):** `3-0042` unbound (`of:Nhl1280T(null)Cmediatek,hl1280-i2c`). Direct I2C3 read confirmed `regs 0x00..0x07 = 49 00 00 00 98 18 05 00` (`DEV_ID = 0x49`).
+- **`AW88395` Smart PA (`i2c-6 @ 0x35`) + `GPIO35` reset release without DT change:**
+  - Before release: `pin 35 (GPIO35)` = `0100001110` (GPIO output LOW), `6-0035` NACKed (`-ENXIO`).
+  - Released `GPIO35` via `/dev/gpiochip0` (`GPIO_V2_GET_LINE_IOCTL`, `OUTPUT HIGH` → `pinctrl_paris 0111001110`), waited `50 ms`, and read `i2c-6 @ 0x35`:
+    - `reg 0x00` (`AW88395_CHIP_ID_REG`) = **`0x2049`** (`AW88395_CHIP_ID` in `sound/soc/codecs/aw88395/aw88395_reg.h`, confirming silicon is **Awinic AW88395**, not `AW88399` `0x2066`).
+    - `regs 0x00..0x07` = `0x2049`, `0x0800`, `0x0900`, `0xffff`, `0x5307`, `0x0009`, `0x04e8`, `0x0102`.
+    - `i2c-6 @ 0x34` NACKed (`-ENXIO`), confirming **mono** PA at `0x35` only.
+    - Restored `GPIO35` to output LOW (`0100001110`) and closed line fd.
+- **Stock-DT binding gap:** `snd-soc-aw88395.ko` and `snd-soc-aw88395-lib.ko` are built and installed in `/lib/modules/7.3.8-gf63f3fcd3fd8/kernel/sound/soc/codecs/`, but `6-0035` stays unbound on stock `vendor_boot_a` DT because stock DT uses `compatible = "awinic,aw883xx_smartpa"` and `reset-gpio` (singular) whereas mainline `aw88395.c` matches `"awinic,aw88395"` and requests `reset-gpios` (plural), and an ALSA card still requires `mt6855-afe` + `MT6855_POWER_DOMAIN_AUDIO` + APLL clocks + machine driver. `#27` remains **OPEN**.
