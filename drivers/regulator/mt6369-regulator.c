@@ -496,30 +496,44 @@ static struct device_node *mt6369_find_stock_reg_node(struct device_node *reg_np
 }
 
 /*
- * Conservative safe-rail allowlist (#45):
+ * Conservative safe-rail allowlist (#45, Stage A):
  *
- * Only enable rails proven OFF at boot on KingKong 11 (verified via live SPMI
- * regmap 0-05) with zero CONNSYS/RF, GPU/GPUEB, modem, TEE, or active core
- * coupling, so regulator_late_cleanup() (t + 30 s) is a guaranteed no-op:
- *   - VIBR (0x1bc1=0x00): exclusive consumer /soc/regulator_vibrator (#36)
- *   - VMCH (0x1c95=0x00): exclusive consumer /soc/mmc@11240000 vmmc (#35)
- *   - VMC  (0x1ca4=0x00): exclusive consumer /soc/mmc@11240000 vqmmc (#35)
+ * Enable only rails proven safe and non-dual-owned on KingKong 11 against live
+ * SPMI regmap 0-05 and stock vendor_boot_a DTB, with zero CONNSYS/RF,
+ * GPU/GPUEB, modem, or TEE coupling and zero HW writes on probe or
+ * regulator_late_cleanup() (t + 30 s):
+ *   - OFF at boot (exclusive single consumers):
+ *       VIBR (0x1bc1=0x00, 1800 mV): /soc/regulator_vibrator (#36)
+ *       VMCH (0x1c95=0x00, 3000 mV): /soc/mmc@11240000 vmmc (#35)
+ *       VMC  (0x1ca4=0x00, 1800 mV): /soc/mmc@11240000 vqmmc (#35)
+ *   - Always-on at boot (stock regulator-always-on, live VSEL within stock
+ *     [min, max], defense-in-depth always_on=1 below):
+ *       VBUCK1 (0x0240=0x02, 0x024d=0xaa -> 1062.5 mV, [0.3..1.19375 V])
+ *       VAUX18 (0x1cc0=0x01, 0x1d89=0x00 -> 1800 mV,   [1.8..3.3 V])
+ *       VUSB   (0x1c23=0x01, 0x1d95=0x0b -> 3000 mV,   [1.2..3.5 V])
+ *       VIO28  (0x1bcf=0x01, 0x1d9d=0x09 -> 2800 mV,   [1.2..3.5 V])
+ *       VAUD28 (0x1c31=0x01, 0x1db9=0x0a -> 2800 mV,   [1.8..3.3 V], audio)
  *
- * Explicitly kept unbound (hard exclusions & deferred rails):
+ * Explicitly kept unbound (93fd2c380 deferral & hard exclusions):
  *   - CONNSYS/RF: VCN33_1 (0x1c3f), VCN33_2 (0x1c4d), VDIGRF (0x1d21),
  *     VANT18 (0x1cb2, boot-on without stock always-on), VPA (0x0243, absent
- *     from stock KingKong 11 DT).
- *   - Active boot-on / dual-owned / TEE / OTP / alias rails: VBUCK1,
- *     VSRAM_CORE (mt6855_mfg_pwr + GPUEB DVFS), VAUX18, VUSB, VIO28, VFP
- *     (TEE fingerprint), VTP (unused on KK11), VAUD28, VEFUSE (OTP),
- *     VMCH_EINT_HIGH/LOW (alias VMCH).
+ *     from stock KingKong 11 DT). Out-of-tree wmt_drv lacks a mt6369-consys
+ *     driver, so Stage B/C CONNSYS handoff remains blocked there.
+ *   - Dual-owned / TEE / OTP / unused / alias rails: VSRAM_CORE
+ *     (mt6855_mfg_pwr + GPUEB DVFS), VFP (TEE fingerprint), VTP (unused on
+ *     KK11), VEFUSE (OTP), VMCH_EINT_HIGH/LOW (alias VMCH).
  */
 static bool mt6369_rail_is_safe(unsigned int id)
 {
 	switch (id) {
+	case MT6369_ID_VBUCK1:
+	case MT6369_ID_VAUX18:
+	case MT6369_ID_VUSB:
 	case MT6369_ID_VIBR:
+	case MT6369_ID_VIO28:
 	case MT6369_ID_VMCH:
 	case MT6369_ID_VMC:
+	case MT6369_ID_VAUD28:
 		return true;
 	default:
 		return false;
