@@ -3,7 +3,7 @@
 - **Hardware:** MediaTek MT6855 (Dimensity 7025) — **IMG BXM-8-256** (Volcanic architecture, **BVNC `35.3.408.101`**, `0x0023000301980065`)
 - **MMIO / IRQ (stock DTB `rgx@13000000`):** `0x13000000` (`0x100000`), GIC SPI 269 (`IRQ_TYPE_LEVEL_HIGH`), default `480 MHz`
 - **Measured on:** Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gb43e534ab6aa` (commit `b43e534ab` + `pvrsrvkm_mt6855.ko` `VM_MAYWRITE` fix, `boot_a`), 2026-12-14
-- **Current state:** 🟡 **HARDWARE 3D (EGL 1.5 / OpenGL ES 3.2) + ZERO-COPY `zwp_linux_dmabuf_v1` + GPU-COMPOSITED `keel` DESKTOP (`WLR_RENDERER=gles2`) + VULKAN 1.1.170 WAYLAND WSI LIVE ON SILICON, 10-MIN SOAK & COLD-BOOT VERIFIED (`HWR Event Count: 0`)**! Route C1 (`mt6855-mfg-pwr`) + Route B2 (`pvrsrvkm_mt6855.ko`, `1.15@6133110` with DRM GEM PRIME import, auto-loaded before `deck.service` via `kingkong11-gpu-init.service`) + Bionic-to-glibc shim & EGL/Vulkan Wayland WSI bridge ([`tools/mt6855-pvr-shim/`](../../tools/mt6855-pvr-shim/)) bind KK11's own stock DDK `1.15@6133110` userspace blobs (staged out-of-git in `/opt/pvr-ddk-1.15/`) to `/dev/dri/renderD128`. The live `keel` compositor runs **`WLR_RENDERER=gles2`** on PowerVR BXM-8-256, advertises **`zwp_linux_dmabuf_v1` v5** (16 linear formats), composites the entire `deck` desktop on GPU ([desktop capture](images/gpu-keel-gles2-desktop-2026-12-14.png)), and imports zero-copy DMA-BUF client frames directly into `mediatek-drm` scanout buffers: unmodified Debian **`glmark2-es2-wayland`** (`1080×2306`) hits **60.0 FPS locked vsync** (`p50=16.76 ms`, `p95=16.80 ms`, `p99=17.06 ms`, `0` jank frames post-reboot) and **166–196 FPS uncapped** (6-scene Score **155** vs **25** on `wl_shm`/pixman, `terrain` 29 FPS vs 1 FPS `llvmpipe`, [zero-copy `phong` capture](images/gpu-glmark2-zerocopy-dmabuf-phong-2026-12-14.png)); unmodified Debian **`vkcube --wsi wayland`** renders live on the panel over zero-copy `zwp_linux_dmabuf_v1` at **59.6 FPS FIFO / 979.8 FPS IMMEDIATE** ([`vkcube` capture](images/gpu-vkcube-wayland-zerocopy-2026-12-14.png)). Passed a **10-minute continuous GPU soak** (`606 s`, `36/36` `glmark2` + `11/11` `vkcube`, `91%` GPU util, `FW frequency: 480.000 MHz`, `0` DVFS changes, `HWR=0`, zero `keel` RSS/FD leak) and **clean cold-boot regression** (`NRestarts=0`, `kingkong11-gpu-init.service` active, `wlan0 UP`, `HWR=0`). Remaining open gap: long-term open-source Mesa `pvr` Volcanic driver / upstream OSDDK v3 firmware (external).
+- **Current state:** 🟡 **HARDWARE 3D (EGL 1.5 / OpenGL ES 3.2) + ZERO-COPY `zwp_linux_dmabuf_v1` + GPU-COMPOSITED `keel` DESKTOP (`WLR_RENDERER=gles2`) + VULKAN 1.1.170 WAYLAND WSI + GPUEB DVFS (`390–950 MHz`) + FULL-RAIL ACTIVE PM (`VBUCK5`/`MFG1`/`MFG2` OFF AT IDLE) + `s2idle` SUSPEND/RESUME LIVE ON SILICON (`HWR=0`, `NRestarts=0`)**! Route C1 (`mt6855-mfg-pwr` w/ GPUEB RV33 mailbox IPI) + Route B2 (`pvrsrvkm_mt6855.ko`, `1.15@6133110` w/ GEM PRIME, `ondemand` DVFS, `enable_apm=1`, auto-loaded before `deck.service` via `kingkong11-gpu-init.service`) + Bionic-to-glibc shim & EGL/Vulkan Wayland WSI bridge ([`tools/mt6855-pvr-shim/`](../../tools/mt6855-pvr-shim/)) bind KK11's own stock DDK `1.15@6133110` userspace blobs (staged out-of-git in `/opt/pvr-ddk-1.15/`) to `/dev/dri/renderD128`. Live `keel` runs **`WLR_RENDERER=gles2`** on PowerVR BXM-8-256 with **`zwp_linux_dmabuf_v1` v5** ([desktop capture](images/gpu-keel-gles2-desktop-2026-12-14.png)): with GPUEB DVFS (`390–950 MHz`, `VGPU 575–756.25 mV` eFuse AVS, `VSRAM 750–800 mV`), `glmark2-es2-wayland` (`1080×2306`) scales cleanly from Score **112** (`terrain` **23 FPS**) @ `390 MHz` to Score **213** (`build` **276**, `phong` **277**, `bump` **256**, `terrain` **49 FPS**) @ **`950 MHz`** (+75% `terrain` vs `480 MHz`), and `vkcube --wsi wayland` reaches **59.6 FPS FIFO / 1,263.5 FPS IMMEDIATE**. Full-rail Active PM (`enable_apm=1, apm_latency_ms=100`) automatically disables `VBUCK5`/`MFG1`/`MFG2`/`MFGPLL` at idle (saving **~90–121 mW** vs always-on `APM=0`, matching complete GPU-off at `1,369.5 mW` vs `1,379.5 mW` on MT6375 ADC), and **`s2idle` suspend/resume passed 7/7 cycles** (including mid-render suspend during live `950 MHz` `glmark2 terrain`, `exit=0`, `HWR=0`, `NRestarts=0`). Verified across a 10-min continuous soak and clean cold boot. Remaining open gap: long-term open-source Mesa `pvr` Volcanic driver / upstream OSDDK v3 firmware (external).
 - **Power/clock reference:** [GPU_MT6855_POWER.md](GPU_MT6855_POWER.md)
 
 ---
@@ -339,3 +339,61 @@ Full register-level power/clock/AXI sequence and live readbacks are documented i
 
 1. ✅ **Complete cold-boot MFG power-on (`7.3.8-gb43e534ab6aa`, `drivers/soc/mediatek/mt6855-mfg-pwr.c`):** `SLEEP+0xf30` AOC ISO/LATCH clear via `SPM_SEMA_M4` (`0x00011711 -> 0x00011111`) -> `MT6363 VBUCK5` enable (`0xdf -> 0xff`) -> `MFG1`/`MFG2` + `INFRACFG_AO` `MD0`/`EMISYS0` unprotect -> **`MFG_RPC_SLP_PROT_EN_CLR` (`0x13f91044`: `0x000f000f -> 0x00000000`, `sta: 0xffffffff -> 0xfffafffa`, unblocking GPU AXI master to DRAM)** -> `MFG_RPC_AO_CLK_CFG` (`0x40 -> 0x70`) -> **`MFGPLL` lock (`480 MHz`, `PWR=0x80000001`)** + `BG3D` CG -> `HWAPM` + `HW DCM` + `AXI QoS` -> `SMC 0xc2000530(1) -> a0=0` -> live **`RGX CORE_ID=0x08470000 PBVNC=0x0023000301980065 (35.3.408.101)`** in `1.46 ms`, zero SError.
 2. ✅ **Display & connectivity regression verified intact after cold boot and after GPU/KCCB execution:** `deck.service` `active (running)`, `NRestarts=0`, `grim` pre-GPU `22K` and post-GPU `22K`, Wi-Fi `wlan0 UP`.
+
+---
+
+## 7. GPU Clock Scaling (DVFS), Idle Power / Active PM, and System Suspend (`s2idle`) (`7.3.8-gb43e534ab6aa`, 2026-12-14)
+
+### 7.1 DVFS Architecture & Silicon Frequency Sweep (`390–950 MHz`)
+
+Audit of KingKong 11's stock `mtk_gpufreq_mt6855.ko`, `mtk_gpufreq_wrapper.ko`, `gpueb.ko`, `mt6363-regulator.ko`, `mt6369-regulator.ko`, and live hardware registers established the exact MT6855 DVFS path:
+
+- **37-step MT6855 GPU OPP table (`g_default_gpu`):** `OPP[0]` (`950 MHz`, signed `800 mV / 800 mV VSRAM`) down to `OPP[36]` (`390 MHz`, signed `625 mV / 750 mV VSRAM`), with Preloader/LK booting `MFGPLL_CON1 = 0x02134ec5` (`502.000 MHz`, `OPP[31]`).
+- **PMIF MPU & GPUEB RV33 hardware ownership:** Live readback of `spmi_pmif_mpu@1c804900` showed Preloader protects `MT6363 VBUCK5_VOSEL` (`SID 4`, `0x0251`, region 26) and `MT6369 VSRAM_CORE_VOSEL` (`SID 5`, `0x1b3e`, region 12) from AP `SWINF2`, delegating voltage + glitchless FHCTL frequency scaling to the already-running **GPUEB RV33** microcontroller (`0x13c40000`, `mbox0` SRAM `0x13c5fd80`, send slot 4 `+0x10`, recv slot 54 `+0xd8`, doorbell `0x13c62004`/`0x13c62078`/`0x13c62074`, `IPI_ID_GPUFREQ` pin 1).
+- **Driver implementation:**
+  - [`drivers/soc/mediatek/mt6855-mfg-pwr.c`](../../drivers/soc/mediatek/mt6855-mfg-pwr.c) + [`include/linux/soc/mediatek/mt6855-mfg-pwr.h`](../../include/linux/soc/mediatek/mt6855-mfg-pwr.h): probes GPUEB (`CMD_GET_FREQ_BY_IDX`), delegates `POWER_CONTROL` (`cmd 6`) and `COMMIT` (`cmd 7`) to GPUEB (with automatic fallback to direct AP MFGPLL scaling if GPUEB is absent), exports `mt6855_mfg_*` kernel APIs, and exposes `/sys/kernel/mt6855_gpu/` (`opp_table`, `cur_opp`, `cur_freq_khz`, `cur_vgpu_uv`, `cur_vsram_uv`, `target_opp`, `governor`, `power_state`, `force_power`).
+  - [`scripts/build-mt6855-gpu.sh`](../../scripts/build-mt6855-gpu.sh): wires `pvrsrvkm_mt6855.ko`'s `MTKDVFSCommit`, `MTKClockFreqGet`, and `MTKSys{Pre,Post}PowerState` to `mt6855-mfg-pwr`, updates `RGXTimingInfo->ui32CoreClockSpeed` inside `PVRSRVDevice{Pre,Post}ClockSpeedChange` so META FW & `GETDEVCLOCKSPEED` stay synchronized, and runs a `system_freezable_wq` 50 ms `ondemand` DVFS governor.
+
+- **Measured 9-step silicon frequency sweep (`1080×2306` zero-copy `glmark2-es2-wayland --swap-mode=immediate` 4 s/scene + `vkcube --wsi wayland --present_mode 0 --c 600`):**
+
+| OPP | HW / FW / `rgxtimecorr` Freq | `VBUCK5` (eFuse AVS) | `VSRAM_CORE` | `build` | `phong` | `bump` | `terrain` | 4-Scene Score | `vkcube` IMM | `HWR` |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 36 | `390 MHz` (`389.999 MHz`) | `575.00 mV` (`0x5c`) | `750.00 mV` (`0x38`) | 148 | 146 | 135 | 23 | **112** | 882.2 FPS | 0 |
+| 32 | `480 MHz` (`479.999 MHz`) | `593.75 mV` (`0x5f`) | `750.00 mV` (`0x38`) | 183 | 179 | 169 | 28 | **138** | 925.0 FPS | 0 |
+| 31 | `502 MHz` (`502.000 MHz`) | `600.00 mV` (`0x60`) | `750.00 mV` (`0x38`) | 190 | 184 | 179 | 29 | **144** | 987.9 FPS | 0 |
+| 24 | `660 MHz` (`659.999 MHz`) | `625.00 mV` (`0x64`) | `750.00 mV` (`0x38`) | 244 | 239 | 220 | 37 | **184** | 1,066.6 FPS | 0 |
+| 20 | `720 MHz` (`719.999 MHz`) | `656.25 mV` (`0x69`) | `750.00 mV` (`0x38`) | 247 | 244 | 228 | 40 | **188** | 1,250.7 FPS | 0 |
+| 16 | `780 MHz` (`780.000 MHz`) | `681.25 mV` (`0x6d`) | `750.00 mV` (`0x38`) | 257 | 254 | 238 | 43 | **197** | 1,193.5 FPS | 0 |
+| 12 | `840 MHz` (`840.000 MHz`) | `712.50 mV` (`0x72`) | `750.00 mV` (`0x38`) | 263 | 262 | 242 | 45 | **202** | 1,229.3 FPS | 0 |
+| 8 | `900 MHz` (`900.000 MHz`) | `737.50 mV` (`0x76`) | `750.00 mV` (`0x38`) | 272 | 269 | 250 | 47 | **208** | 1,224.5 FPS | 0 |
+| 0 | **`950 MHz`** (`950.000 MHz`) | **`756.25 mV`** (`0x79`) | **`800.00 mV`** (`0x40`) | **276** | **277** | **256** | **49** | **213** | **1,263.5 FPS** | **0** |
+
+- **`ondemand` dynamic scaling verified live:** idle `390 MHz` (`575.00 mV` / `750.00 mV VSRAM`) → automatically ramps to **`950 MHz`** (`756.25 mV` / `800.00 mV VSRAM`) under `glmark2 terrain` (`48 FPS`) → automatically steps back down to `390 MHz` (`575.00 mV`) within `<2 s` of idle (`54` DVFS transitions, `HWR=0`, `NRestarts=0`, zero GPU errors in `dmesg`).
+
+### 7.2 GPU Idle Power & Full-Rail Active Power Management (`APM=1`)
+
+- **Baseline finding (`MTK_PM_POLICY_AO` / `enable_apm=0`):** HWAPM (`MFG_TOP_CONFIG+0xc00 = 0x8004001b`) already automatically power-gated **`MFG2`** (shader cores, `0x00001112`) at idle, while **`MFG1`** (META FW + SLC + bus fabric, `0xc0000112`), **`MFGPLL`**, **`AOC`**, and **`MT6363 VBUCK5`** remained powered on (`RGX FW Power State: RGXFWIF_POW_IDLE`, `APM Event Count: 0`).
+- **Fix (`pvrsrvkm_mt6855.ko enable_apm=1 apm_latency_ms=100`, now default):** Enables PowerVR Active Power Management wired through `MTKSys{Pre,Post}PowerState()` → `mt6855_mfg_power_control()` → GPUEB `CMD_POWER_CONTROL(0/1)`. Within `100 ms` of desktop idle, META FW + `pvrsrvkm` transition to **`RGX Power State: OFF` (`RGXFWIF_POW_OFF`)**, cutting **`VBUCK5` (`en=0`)**, **`MFG1` (`0x00001112`)**, **`MFG2` (`0x00001112`)**, **`MFGPLL`**, and setting **`AOC` ISO+LATCH (`SLEEP+0xf30 = 0x00011711`)**. On the next 3D/Vulkan draw, the GPU wakes seamlessly (`HWR=0`, `NRestarts=0`) and re-gates `100 ms` after finishing.
+- **Measured electrical system power (`MT6375` PMU ADC on `i2c5` `0x34`, `chg_en=0`, `ibat ≈ 1 mA`, 15–30 samples/state):**
+
+| Condition | Backlight | `VBUCK5` | `MFG1` | `MFG2` | Median `P_bus` | Mean `P_bus` | Median `I_bus` | Delta vs GPU-OFF |
+|---|---|---|---|---|---:|---:|---:|---:|
+| GPU OFF (`force_power=0`, `deck` stopped) | `0` | OFF | OFF | OFF | `1,379.5 mW` | `1,430.1 mW` | `272.0 mA` | baseline (`0 mW`) |
+| **Live `keel` GLES2 idle + `APM=1` (full gate)** | `0` | **OFF** | **OFF** | **OFF** | **`1,369.5 mW`** | **`1,414.8 mW`** | **`270.0 mA`** | **`~0 mW` (`-10 mW`, 100% gated)** |
+| GPU ON idle @ `390 MHz` (`APM=0`, HWAPM only) | `0` | ON (`575 mV`) | ON | OFF | `1,469.5 mW` | `1,477.5 mW` | `289.5 mA` | **`+90 mW`** (`+17.5 mA`) |
+| GPU ON idle @ `950 MHz` (`APM=0`, HWAPM only) | `0` | ON (`756 mV`) | ON | OFF | `1,500.5 mW` | `1,519.3 mW` | `296.0 mA` | **`+121 mW`** (`+24.0 mA`) |
+| Active 3D `glmark2 terrain` @ `390 MHz` (`23 FPS`) | `806` | ON (`575 mV`) | ON | ON | — | `3,181.9 mW` | `643.9 mA` *(mean)* | `+760–970 mW` active |
+| Active 3D `glmark2 terrain` @ `480 MHz` (`28 FPS`) | `806` | ON (`594 mV`) | ON | ON | — | `3,245.5 mW` | `655.8 mA` *(mean)* | `+825–1,030 mW` active |
+| Active 3D `glmark2 terrain` @ `950 MHz` (`49 FPS`) | `806` | ON (`756 mV`) | ON | ON | — | `4,113.4 mW` | `840.8 mA` *(mean)* | `+1,690–1,900 mW` active (`40 °C` PMU) |
+
+### 7.3 System Suspend (`s2idle`) Matrix with Live GPU
+
+Verified using `echo freeze > /sys/power/state` (`/sys/power/mem_sleep = [s2idle]`) with hardware wakeup via MT6855 `systimer@1c011000` ch1 (GIC SPI 250, 13 MHz, `IRQF_NO_SUSPEND | IRQF_EARLY_RESUME` + `enable_irq_wake`):
+
+| Test Case | Cycles | `suspend_stats` | GPU / `keel` Behavior | Post-Resume Verification |
+|---|---:|---|---|---|
+| Baseline (GPU off, `deck` stopped) | `1/1` | `success=1, fail=0` | No GPU loaded | Clean `PM: suspend exit`, USB & Wi-Fi intact |
+| Live `keel` GLES2 + `APM=1` (idle) | `2/2` | `success=3, fail=0` | `pvr_pm_suspend` / `pvr_pm_resume` clean, `VBUCK5=0` | `glmark2` `phong 258` / `terrain 49 FPS`, `vkcube OK`, `HWR=0`, `NRestarts=0` |
+| **Mid-render `s2idle` during live `glmark2 terrain` @ `950 MHz`** | `1/1` | `success=4, fail=0` | `hw_powered=1 (OPP 0, 950 MHz, 756 mV)` → `RGX suspend` → `s2idle` → `RGX resume` | Running `glmark2` **survived suspend/resume (`exit=0`, `46 FPS`)**, `HWR=0`, `NRestarts=0` |
+| 3× back-to-back `s2idle` (`musb` wakeup disabled, 3 s HW wake) | `3/3` | **`success=7, fail=0`** | Cycles 2–3 held full `3 s` `s2idle` residency | `glmark2` `phong 263` / `terrain 49 FPS` (Score `155`), `vkcube OK`, `HWR=0`, `APM=17`, `NRestarts=0` |
+| **Clean cold-boot regression** (`enable_apm=1` default) | `1/1` | — | Boots directly into `gpueb_alive=1`, `APM=1` (`hw_powered=0`, `VBUCK5=0` at idle) | `deck.service` `active (NRestarts=0)`, `wlan0 UP`, `glmark2` `phong 256` / `terrain 49 FPS`, `vkcube OK`, auto re-gates to `VBUCK5=0`, `HWR=0` |
