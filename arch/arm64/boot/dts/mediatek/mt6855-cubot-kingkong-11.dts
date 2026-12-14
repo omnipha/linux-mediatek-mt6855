@@ -106,6 +106,21 @@
 	};
 
 	/*
+	 * Vibration motor fed by MT6369 VIBR LDO (1.2-3.5 V, operating range
+	 * 2.8-3.5 V per stock vendor_boot_a regulator_vibrator). Uses mainline
+	 * drivers/input/misc/regulator-haptic.c (compatible "regulator-haptic",
+	 * haptic-supply, min/max-microvolt) rather than stock Android's
+	 * "regulator-vibrator" / vib-supply / min-volt / max-volt.
+	 * Defers cleanly until an MT6369 regulator driver provides mt6369_vibr.
+	 */
+	vibrator {
+		compatible = "regulator-haptic";
+		haptic-supply = <&mt6369_vibr>;
+		min-microvolt = <2800000>;
+		max-microvolt = <3500000>;
+	};
+
+	/*
 	 * Cubot KingKong 11 single-cell 4.45 V / 9998 mAh Li-Po profile
 	 * extracted from archived stock vendor_boot_a DTB (battery0_profile_t1,
 	 * 25 C, battery_cv = 4.45 V, g_Q_MAX = 9998 mAh).
@@ -836,6 +851,17 @@
 	mt6369: pmic@5 {
 		compatible = "mediatek,mt6369";
 		reg = <0x5 SPMI_USID>;
+
+		mt6369_regulators: regulators {
+			compatible = "mediatek,mt6369-regulator";
+
+			mt6369_vibr: vibr {
+				regulator-name = "mt6369_vibr";
+				regulator-min-microvolt = <1200000>;
+				regulator-max-microvolt = <3500000>;
+				regulator-enable-ramp-delay = <680>;
+			};
+		};
 
 		mt6369_codec: audio-codec {
 			compatible = "mediatek,mt6369-sound";
