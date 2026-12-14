@@ -179,10 +179,70 @@
 			bias-disable;
 		};
 	};
+
+	i2c3_pins: i2c3-pins {
+		pins-i2c3 {
+			pinmux = <PINMUX_GPIO143__FUNC_SCL3>,
+				 <PINMUX_GPIO144__FUNC_SDA3>;
+			input-schmitt-enable;
+			bias-pull-up;
+		};
+	};
+
+	slmnfc_pins: slmnfc-pins {
+		pins-nfc-ven {
+			pinmux = <PINMUX_GPIO0__FUNC_GPIO0>;
+			input-schmitt-enable;
+			bias-pull-down;
+			output-low;
+		};
+
+		pins-nfc-ctrl {
+			pinmux = <PINMUX_GPIO1__FUNC_GPIO1>,
+				 <PINMUX_GPIO2__FUNC_GPIO2>;
+			input-enable;
+			input-schmitt-enable;
+			bias-pull-down;
+		};
+	};
 };
 
 &disp_pwm0 {
 	status = "okay";
+};
+
+&i2c3 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c3_pins>;
+	clock-frequency = <400000>;
+	status = "okay";
+
+	/*
+	 * Discrete NCI-over-I2C NFC controller verified from stock dtbo_a
+	 * fragments 23/30 and vendor_boot_a:
+	 *   - Bus: I2C3 (0x11db0000, SPI 403, GPIO143 SCL3 / GPIO144 SDA3)
+	 *          at 400 kHz, 7-bit address 0x28
+	 *   - GPIOs: GPIO0 VEN (active-low), GPIO1 FW_DWNLD (active-high),
+	 *     GPIO2 IRQ / EINT2 (active-high)
+	 *   - 26 MHz reference clock: MT6685 XO_BBCK4 (SPMI USID 9
+	 *     mt6685_clock_buffer, srclken-rc nfc-ctl = "XO_BBCK4",
+	 *     clock_buffer_ctrl mediatek,xo-bbck4 = <1>)
+	 * Node/pins only (no NFC driver bound); CONFIG_I2C_CHARDEV allows
+	 * on-device I2C3 bus scan and NCI CORE_RESET_CMD probe post-soak.
+	 */
+	slmnfc: slmnfc@28 {
+		compatible = "slm,slmnfc";
+		reg = <0x28>;
+		clock-frequency = <400000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&slmnfc_pins>;
+		interrupt-parent = <&pio>;
+		interrupts = <2 IRQ_TYPE_LEVEL_HIGH>;
+		slm,slmnfc-irq = <&pio 2 GPIO_ACTIVE_HIGH>;
+		slm,slmnfc-ven = <&pio 0 GPIO_ACTIVE_LOW>;
+		slm,slmnfc-fw-dwnld = <&pio 1 GPIO_ACTIVE_HIGH>;
+		status = "okay";
+	};
 };
 
 &i2c5 {
