@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Hardware RNG (`#39`)
 
-> **Status:** Repo-side prep only (no device access during active 12 h soak). The firmware SMCCC probe on silicon is the real gate.
+> **Status:** Measured live on `7.3.8-gff47de154272` (`#39` **CLOSED** as firmware-blocked, 2026-12-14): MT6855 TF-A does **not** expose Arm DEN 0098 SMCCC TRNG (`smccc_trng` unbound, `rng_available=none`, `/dev/hwrng` read `-ENODEV`), and legacy MTK `arm,sec-rng` stays out-of-tree.
 
 ## Stock Configuration (`vendor_boot_a` FDT)
 
@@ -32,14 +32,13 @@ Mainline `drivers/char/hw_random/arm_smccc_trng.c` implements the **Arm DEN 0098
 - Enabled `CONFIG_HW_RANDOM=y` and `CONFIG_HW_RANDOM_ARM_SMCCC_TRNG=y` in `arch/arm64/configs/omnipha_mt6855_defconfig` (previously unset in defconfig, falling back to `=m` modules that never auto-bound at boot).
 - Intentionally did **not** add an `/hwrng` DT node: `arm_smccc_trng` probes via SMCCC directly without DT, and stock `arm,sec-rng` has no mainline consumer.
 
-## Post-Soak Device Probe Gate (`#39`)
+## Live SMCCC Probe (`2026-12-14`, `7.3.8-gff47de154272`, `#39` CLOSED — Blocked on Firmware)
 
-1. Cold-boot the new kernel and check whether MT6855 TF-A already answers DEN 0098:
-   ```bash
-   cat /sys/devices/virtual/misc/hw_random/rng_available
-   cat /sys/devices/virtual/misc/hw_random/rng_current
-   ls -la /dev/hwrng
-   dmesg | grep -iE 'smccc|trng|hwrng|rng'
-   ```
-2. If `smccc_trng` is present: measure readback and randomness quality (`dd if=/dev/hwrng bs=1024 count=64 | rngtest -c 25` or equivalent) and update `STATUS.md` to ✅.
-3. If `smccc_trng` is absent: run a read-only SMC feature probe (`ARM_SMCCC_VERSION`, `ARM_SMCCC_TRNG_VERSION`, `ARM_SMCCC_TRNG_FEATURES`) to record the exact firmware return codes. If MT6855 ATF only implements MediaTek's legacy `arm,sec-rng` SMC call (`0x026a`/`0x6a02`) and not DEN 0098, keep the vendor-specific SMC out of tree and mark the `STATUS.md` row 🔴 blocked on firmware.
+Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gff47de154272` (uptime `>1000 s`):
+
+- `/proc/config.gz`: `CONFIG_HW_RANDOM=y`, `CONFIG_HW_RANDOM_ARM_SMCCC_TRNG=y`, `CONFIG_HW_RANDOM_MTK=y`.
+- `smccc_trng_driver_init` and `smccc_devices_init` ran (`rc=0`, `/sys/bus/platform/drivers/smccc_trng` registered), but **no `smccc_trng` platform device was created** → MT6855 TF-A firmware does not implement Arm DEN 0098 `SMCCC_TRNG_VERSION` (similarly `SMCCC: SOC_ID: ARCH_SOC_ID not implemented`).
+- Stock DT nodes `/hwrng` (`compatible = "arm,sec-rng"`, `methods = "smc"`, `method-fid = [02 6a]`, `quality = 900`) and `/soc/trng@1020f000` (`compatible = "mediatek,trng"`, TZ-protected) are both UNBOUND.
+- `/dev/hwrng` (`10, 183`) exists with `/sys/devices/virtual/misc/hw_random/rng_available = none` and `rng_current = none`.
+- Read & entropy probe: `/proc/sys/kernel/random/entropy_avail = 256` before, `dd if=/dev/hwrng bs=32 count=1` returned `No such device` (`-ENODEV`, `rc=1`), `entropy_avail = 256` after.
+- **Verdict:** Marked `🔴 blocked` on TF-A firmware in `STATUS.md`; legacy MTK `arm,sec-rng` SMC stays out-of-tree; `#39` closed.

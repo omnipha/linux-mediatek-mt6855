@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · PMIC Base (`#26`, `#45`)
 
-> **Status:** `#26` PMIC base (`MT6363`, `MT6369`, `MT6685` MFDs + 33 `mt6363-regulator` rails + `mt6363-auxadc` + `mt6363-keys` + `mt6685-rtc`) verified live and **CLOSED** (`7.3.8-g93fd2c380f7a-dirty`). `#45` Stage A `mt6369-regulator` 8-rail safe subset (`mt6369_vbuck1`, `mt6369_vaux18`, `mt6369_vusb`, `mt6369_vibr`, `mt6369_vio28`, `mt6369_vmch`, `mt6369_vmc`, `mt6369_vaud28`) verified live on `7.3.8-gff47de154272` (`ff47de154`, 2026-12-14); `#45` remains **OPEN** because Stage B/C CONNSYS handoff is blocked on out-of-tree `wmt_drv` lacking a `mt6369-consys` driver.
+> **Status:** `#26` PMIC base (`MT6363`, `MT6369`, `MT6685` MFDs + 33 `mt6363-regulator` rails + `mt6363-auxadc` + `mt6363-keys` + `mt6685-rtc`) verified live and **CLOSED**. `#45` Stage A `mt6369-regulator` 8-rail safe subset (`mt6369_vbuck1`, `mt6369_vaux18`, `mt6369_vusb`, `mt6369_vibr`, `mt6369_vio28`, `mt6369_vmch`, `mt6369_vmc`, `mt6369_vaud28`) verified live on `7.3.8-gff47de154272` & `7.3.8-ge50e1a9d50a8` (2026-12-14); `#45` Stage B/C CONNSYS handoff is **HARD-BLOCKED** because out-of-tree `wmt_drv` (`mt6835.c`) lacks a `mediatek,mt6369-consys` driver (`93fd2c380` deferral kept intact).
 
 ## Stock Hardware Verification (`vendor_boot_a` DTB + `dtbo_a` + `lk_a.bin`)
 
@@ -9,7 +9,7 @@ Verified directly from the archived stock Cubot KingKong 11 (`KINGKONG_11`) `ven
 | Bus | Address / USID | IC | Stock role on KingKong 11 | Mainline tree status |
 |---|---|---|---|---|
 | SPMI (`spmi@1c804000`, SWINF2 `0x0880`, RCS EINT `222`) | USID `0x4` (`pmic@4`) | **MT6363** | Main PMIC: 10 BUCKs, 25 LDOs, AUXADC, `mt6363keys` | Live: `spmi-mtk-pmif`, `mtk-spmi-pmic`, `mt6363-regulator`, `mt6359-auxadc` (`mediatek,mt6363-auxadc`), `mt6363-keys` |
-| SPMI (`spmi@1c804000`) | USID `0x5` (`second_pmic@5`) | **MT6369** | Sub-PMIC: `VBUCK1`, `VSRAM_CORE`, `VUSB`, `VIBR`, `VIO28`, `VFP`, `VTP`, `VMCH`, `VMC`, `VCN33_1/2`, `VAUD28`, `VANT18`, `VEFUSE`, codec/accdet | Live: `mtk-spmi-pmic` (`CID=0x6921`) + `mt6369-regulator` conservative 3-rail subset (`mt6369_vibr`, `mt6369_vmch`, `mt6369_vmc`); all CONNSYS/RF and active/dual-owned rails kept unbound (#45) |
+| SPMI (`spmi@1c804000`) | USID `0x5` (`second_pmic@5`) | **MT6369** | Sub-PMIC: `VBUCK1`, `VSRAM_CORE`, `VUSB`, `VIBR`, `VIO28`, `VFP`, `VTP`, `VMCH`, `VMC`, `VCN33_1/2`, `VAUD28`, `VANT18`, `VEFUSE`, codec/accdet | Live: `mtk-spmi-pmic` (`CID=0x6921`) + `mt6369-regulator` Stage A 8-rail safe subset (`vbuck1`, `vaux18`, `vusb`, `vibr`, `vio28`, `vmch`, `vmc`, `vaud28`); CONNSYS/RF/dual-owned/TEE/OTP rails kept unbound (#45) |
 | SPMI (`spmi@1c804000`) | USID `0x9` (`mt6685_mfd`) | **MT6685** | Clock buffer + RTC (`base = 0x580`, `fg_init`/`fg_soc`/`ext_32k`) | Live: `mtk-spmi-pmic` + `rtc-mt6685` (`/dev/rtc0`) |
 | I2C5 (`i2c@11b20000`, SPI `405`) | `0x34` / `0x1a` / `0x4e` | **MT6375** | Sub-PMIC: buck charger + ADC (`0x34`), fuel gauge BM (`0x1a`), USB Type-C TCPC (`0x4e`, GPIO `7` active-low IRQ) | Handled in `#24` (`mt6375-battery`) and `#25` (`tcpci_mt6375`) |
 | I2C3 (`i2c@11db0000`, SPI `403`) | `0x61` | **Southchip SC853x** | 2:1 direct-charge pump (`primary_dvchg`, IRQ GPIO `6`) | Placeholder (high-voltage fast-charge only; 5 V charging runs on MT6375) |
@@ -25,10 +25,10 @@ Verified from stock `vendor_boot_a` FDT, `dtbo_a` fragments 27/28/32/38, and `yf
 
 | Physical button | Hardware path | Stock DT / driver | Linux keycode | Debounce | Mainline status |
 |---|---|---|---|---|---|
-| Power | MT6363 PMIC `PWRKEY` (SPMI USID 4) | `mt6363keys/power` | `KEY_POWER` (`116` / `0x74`, wakeup) | PMIC HW | Wired (`mt6363-keys`, `CONFIG_INPUT_MT6363_KEYS=y`) |
-| Volume Down | MT6363 PMIC `HOMEKEY` (SPMI USID 4) | `mt6363keys/home` (KK11 maps `HOMEKEY` to `KEY_VOLUMEDOWN`; `beryl` uses `KEY_VOLUMEUP`) | `KEY_VOLUMEDOWN` (`114` / `0x72`) | PMIC HW | Wired (`mt6363-keys`) |
-| Volume Up | AP keypad `kp@1c00e000` (`mtk-kpd`) | `dtbo_a` fragment 38 `hw-init-map[0] = 0x73` | `KEY_VOLUMEUP` (`115` / `0x73`) | `0x400` = `1024` ticks @ `32 kHz` = **`32 ms`** (KPD HW register, not `1024 ms`) | AP `mtk-kpd` node/driver not wired yet |
-| Rugged custom key | AP `GPIO60` (`0x3c`, active-low) | `dtbo_a` fragments 27/28 (`yft_customkey_f1`) + `yft_customkey_f1.ko` (`cmp raw, #0; cset eq` → active-low; emits `0x3b`) | `KEY_F1` (`59` / `0x3b`, wakeup) | `debounce = <0x3c 0x0a>` → index 1 = **`10 ms`** (`10000 µs` HW / 10 ms SW fallback) | Repo-wired (`gpio-keys`, `CONFIG_KEYBOARD_GPIO=y`, `debounce-interval = <10>`) |
+| Power | MT6363 PMIC `PWRKEY` (SPMI USID 4) | `mt6363keys/power` | `KEY_POWER` (`116` / `0x74`, wakeup) | PMIC HW | Live (`/dev/input/event0`, `mt6363-keys`, `evtest`-verified) |
+| Volume Down | MT6363 PMIC `HOMEKEY` (SPMI USID 4) | `mt6363keys/home` (KK11 maps `HOMEKEY` to `KEY_VOLUMEDOWN`; `beryl` uses `KEY_VOLUMEUP`) | `KEY_VOLUMEDOWN` (`114` / `0x72`) | PMIC HW | Live (`/dev/input/event0`, `mt6363-keys`, `evtest`-verified) |
+| Volume Up | AP keypad `kp@1c00e000` (`mtk-kpd`) | `dtbo_a` fragment 38 `hw-init-map[0] = 0x73` | `KEY_VOLUMEUP` (`115` / `0x73`) | `0x400` = `1024` ticks @ `32 kHz` = **`32 ms`** (KPD HW register, not `1024 ms`) | Stock `/soc/kp@1c00e000` (`mediatek,kp`) UNBOUND (#40) |
+| Rugged custom key | AP `GPIO60` (`0x3c`, active-low) | `dtbo_a` fragments 27/28 (`yft_customkey_f1`) + `yft_customkey_f1.ko` (`cmp raw, #0; cset eq` → active-low; emits `0x3b`) | `KEY_F1` (`59` / `0x3b`, wakeup) | `debounce = <0x3c 0x0a>` → index 1 = **`10 ms`** (`10000 µs` HW / 10 ms SW fallback) | Mainline DTS `gpio-keys` wired; stock `/yft_customkey_f1` (`mediatek,yft_customkey`) UNBOUND on stock FDT (`GPIO60` input HIGH, #40, #48) |
 | AEE MRDUMP ext reset | AP `GPIO13` (`0x0d`) | `dtbo_a` fragment 32 (`target = mrdump_ext_rst`) | N/A (MediaTek AEE crash-dump trigger, **not** custom key) | `0x7d000` = `512000 µs` (`512 ms`) | Not needed on mainline |
 
 ## Live vs Placeholder Rails (MT6363)
@@ -38,7 +38,7 @@ All 35 MT6363 BUCK/LDO regulators are registered by mainline `drivers/regulator/
 - **Live & protected (`regulator-always-on` in board DT):** `vbuck1`–`vbuck7`, `vs1`–`vs3`, `vsram-cpub`, `vsram-cpul`, `vsram-digrf`, `vsram-modem`, `va12-1`, `va12-2`, `va15`, `vaux18`, `vcn13`, `vcn15`, `vemc`, `vio0p75`, `vio18`, `vm18`, `vrf12`, `vtref18`, `vufs12`, `vufs18` (protects CPU/DRAM/UFS/Wi-Fi/GPU rails from `regulator_late_cleanup()`).
 - **Placeholder (no active consumer in mainline DT):** `vsram-apu`, `vsram-cpum`, `vsram-mdfe`, `vrf0p9`, `vrf13`, `vrf18`, `vrf-io18` (and all MT6369 rails).
 
-## Pending On-Device Verification (after 12 h soak finishes)
+## Verification Commands (Completed for `#26` & `#45` Stage A)
 
 1. Cold-boot the newly built kernel on `boot_a`.
 2. Verify SPMI controller and MFD bindings in `dmesg`:
@@ -110,6 +110,8 @@ Re-audited all 18 stock MT6369 rails against live SPMI regmap `0-05`, live FDT c
     - `mt6369_vmc`: `disabled`, `1800000 µV` (`use=0`, exclusive `mmc1 vqmmc`)
     - `mt6369_vaud28`: `enabled`, `2800000 µV` (`use=1`, stock `[1800..3300 mV]`, `always-on`, audio PMIC supply)
   - `93fd2c380` CONNSYS/RF deferral intact (`mt6685_consys`, `mt6363-consys`, `mt6369-consys` skipped cleanly); CONNSYS RF calibration passed (`Calibration start` → `Calibration end`, `gWiFiCalResult=0x0000000063067eac`, `Backup success`) with zero `[STP] <ASSERT>`, zero SError, zero `panic=10` resets past `regulator_late_cleanup()`, UFS `rw`, `systemd running` (`0` failed units).
-- **Stage B/C blocker (`93fd2c380` deferral kept intact):**
-  - Out-of-tree `wmt_drv` has **no `mediatek,mt6369-consys` driver** (only `mt6363`, `mt6368`, and `mt6377`). Enabling `mt6363-consys` / `VRFIO18` bypasses `wmt_drv`'s raw-SPMI fallback that brings up `MT6685 CONCK`, `MT6369 VCN33_1/2`, and `RC6..9`, deterministically reproducing the `0ce64c879` RF-cal `[STP] <ASSERT>` → `dump_peri_bus_log` SError → `panic=10` reset.
-  - Therefore `mt6363-consys`, `mt6369-consys`, `mt6685_consys`, `VRFIO18`, `VCN13`, `VCN33_1`, `VCN33_2`, `VDIGRF`, `VANT18`, and `VPA` remain **intentionally unbound**, along with `VSRAM_CORE` (GPU/GPUEB dual-owned), `VFP` (TEE), `VEFUSE` (OTP), `VTP` (unused on KK11), and `VMCH_EINT_{HIGH,LOW}` (aliases).
+- **Stage B/C hard-block verdict (`93fd2c380` deferral kept intact, `#45` OPEN):**
+  - Out-of-tree `wmt_drv` (`beryl-mainline-linux/drivers/wmt_drv/common_main/platform/mt6835.c`, read-only reference) registers platform drivers only for `mediatek,mt6363-consys`, `mediatek,mt6368-consys`, and `mediatek,mt6377-consys` (L360–402, L775–800) — **no `mediatek,mt6369-consys` driver exists**.
+  - In `consys_hw_vcn18_ctrl()` (L1774–1796), enabling `mt6363-consys` / `VRFIO18` (`reg_VCN18 != NULL`) bypasses the entire `else` raw-SPMI fallback that brings up `MT6685 CONCK`, `MT6369 VCN33_1/2`, and MT6369 RC6..9, deterministically reproducing the `0ce64c879` RF-cal `[STP] <ASSERT>` → `dump_peri_bus_log` SError → `panic=10` reset.
+  - Exposing `VCN33_1` or `VCN33_2` alone in `mt6369-regulator` while keeping `mt6363-consys` deferred leaves `use_count == 0` (stock DT has no `regulator-always-on`) while `wmt_drv` toggles them over raw SPMI, causing `regulator_late_cleanup()` (`t + 30 s`) to disable live RF rails mid-operation.
+  - Therefore Stage B ("one CONNSYS/RF rail at a time") and Stage C are **hard-blocked** until `wmt_drv` gains native `mediatek,mt6369-consys` support or a mainline CONNSYS driver replaces it. `mt6363-consys`, `mt6369-consys`, `mt6685_consys`, `VRFIO18`, `VCN13`, `VCN33_1`, `VCN33_2`, `VDIGRF`, `VANT18`, `VPA`, `VSRAM_CORE`, `VFP`, `VEFUSE`, `VTP`, and `VMCH_EINT_{HIGH,LOW}` remain intentionally unbound.

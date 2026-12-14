@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · USB-C Host Mode / OTG Role Switch (`#25`, `#42`)
 
-> **Status:** Partial on-device verification complete on `7.3.8-g287cb1379eb1` (`630f127d4` + `287cb1379`, 2026-12-14): stock-DT `port0 -> 11210000.usb0-role-switch` swnode linkage, `tcpci_mt6375` vendor-alert IRQ fix, live TCPM `SNK_READY` (`port0-partner`, `orientation=normal`, `1.5A`) with automatic `usb-role` switching, manual `device -> host -> device` switching, and `usb0` gadget SSH recovery are verified on silicon; untethered physical OTG peripheral enumeration and 5 V VBUS boost remain open (`#25`, `#42`).
+> **Status:** Partial on-device verification complete on `7.3.8-gb76e7b369464` / `7.3.8-ge50e1a9d50a8` (`630f127d4` + `287cb1379`, 2026-12-14): stock-DT `port0 -> 11210000.usb0-role-switch` swnode linkage, `tcpci_mt6375` vendor-alert IRQ fix, live TCPM `SNK_READY` (`port0-partner`, `orientation=normal`, `1.5A`) with automatic `usb-role` switching, manual `device -> host -> device` switching, and `usb0` gadget SSH recovery are verified on silicon; untethered physical OTG peripheral enumeration and 5 V VBUS boost remain open (`#25`, `#42`).
 
 ## Stock Hardware Verification (`vendor_boot_a` DTB + `dtbo_a`)
 
@@ -70,9 +70,9 @@ Two distinct sysfs interfaces exist post-probe; they do **not** have identical e
    - `orientation` (read-only): `normal` / `reverse` / `unknown`.
    - `supplier:platform:11210000.usb0` (`fw_devlink`) links `port0` to `/sys/devices/platform/soc/11210000.usb0`.
 
-## Unmeasured / Pending On-Device Verification (after 12 h soak finishes)
+## Remaining Untethered Physical OTG Verification (`#25`, `#42`)
 
-Everything below is **unmeasured** on hardware and gated on the post-soak boot:
+Steps 1–2 and manual role-switch recovery are already verified below; steps 3–4 remain **unmeasured** pending an untethered physical USB-C OTG adapter + downstream peripheral on bench:
 
 1. Cold-boot the newly built kernel on `boot_a` with the USB-C cable attached to the host PC.
 2. **Verify zero gadget regression:** confirm `usb0` (`172.16.42.1/24`) and key-only SSH over USB gadget still come up cleanly on cold boot, and inspect the Type-C / role-switch state:

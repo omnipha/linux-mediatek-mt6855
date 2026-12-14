@@ -106,7 +106,7 @@ echo battery-full     > /sys/class/leds/green:indicator/trigger
 
 Capacity is OCV-derived from the calibrated KingKong 11 25 °C curve rather than coulomb-counted via the MT6375 BM die (GM30). While charging near CV (`4.45 V`), voltage-derived SoC reads slightly higher than resting OCV.
 
-## Pending On-Device Verification (after 12 h soak finishes)
+## Verification Procedure (Completed for `#24` & `#43` — Both Closed)
 
 1. Cold-boot the newly built kernel on `boot_a`.
 2. Verify `i2c-mt65xx` (`11b20000.i2c`, `11db0000.i2c`), `mt6375-battery`, and `mt6375-tcpc` probe in `dmesg`:
@@ -162,5 +162,5 @@ Measured on Cubot KingKong 11 (`KINGKONG_11`) on full Debian cold boot (5 V teth
   - `chg_en=1` (initial): `status=Charging`, `charge_type=Fast`, `VBAT=4361000` µV, `IBAT=32000` µA, `cap=93%`, `temp=330`, `VBUS=5006000` µV, `IBUS=395000` µA, `led_red=1`, `SC853x` `0x03=0x03 0x0b=0x87 0x0c=0x00 0x0d=0x82 0x0e=0x01 0x0f=0x00`.
   - `chg_en=0`: `status=Not charging`, `charge_type=N/A`, `VBAT=4361000` µV, `IBAT=2000` µA, `VBUS=5037000` µV, `IBUS=465000` µA, `led_red=0`, `SC853x` unchanged (`0x03=0x03 0x0b=0x87`).
   - `chg_en=1` (restored): `status=Charging`, `charge_type=Fast`, `VBAT=4362000` µV, `IBAT=35000` µA, `VBUS=5031000` µV, `IBUS=472000` µA, `led_red=1`, `SC853x` unchanged (`0x03=0x03 0x0b=0x87`).
-  - `/sys/class/leds/red` cleanly restored to `trigger=none`, `brightness=0`; `AW2013` (`i2c-3 @ 0x45`) NACKed (`-ENXIO`), indicating either an unpowered rail or unfitted SKU option.
+  - `/sys/class/leds/red` cleanly restored to `trigger=none`, `brightness=0`; `AW2013` (`3-0045`) NACKed (`-ENXIO`, confirmed unfitted on this SKU in `#38` post-soak verification; discrete `GPIO115` `/sys/class/leds/red` is the fitted indicator LED).
 - **Closure (`#43` closed):** Both repo-side (DT + defconfig 0 warnings, `BATTERY.md` SC853x path & gap) and device-side (`/sys/class/power_supply/{battery,mt6375-usb,tcpm-source-psy-5-004e}`, `charge_enable` ADC transition, SC853x monitoring, LED trigger) acceptance met. Optional future enhancement: mainline SC853x driver + 9 V USB-PD PPS negotiation (`sink-pdos`) and unplugged discharging readout.

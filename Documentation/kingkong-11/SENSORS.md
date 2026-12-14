@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Motion & Environment Sensors Audit (`#31`)
 
-> **Status:** Read-only repo-side hardware audit complete from this unit's archived stock `vendor_boot_a.bin` FDT, `dtbo_a.bin`, `scp_a.bin` (tinysys SCP sensorhub firmware), `nvcfg.bin` directory listing, stock Android runtime dumps (`full-properties.txt`, `kernel-modules-list.txt`), and stock ROM `vendor_dlkm.img` / vendor manifests. Zero flash writes, zero reboots, zero device state change (12 h soak gate active). LVTS thermal zones (`#19`) and NFC (`#29`) are excluded.
+> **Status:** Stock hardware audit (`#31` closed) and mainline DTS AP-remux wiring (`#32`) complete; post-soak live read-only probe on `7.3.8-gff47de154272` (2026-12-14) confirmed stock `vendor_boot_a` FDT keeps `GPIO139/140` on `SCP_I2C0` (mode 2) and `GPIO69..72` on `SCP_SPI2` (mode 1) with no AP sensor children, leaving AP `i2c-1` `0x30`/`0x46` at `-ETIMEDOUT` and `mmc5633` unbound (`#32` reopened, blocked on `#48`). LVTS thermal zones (`#19`) and NFC (`#29`) are excluded.
 
 ## Audited Stock Artifacts (Reused from `#30` in `/tmp`, Not Committed)
 
@@ -92,4 +92,12 @@ Bringing up the MT6855 SCP remoteproc (`drivers/remoteproc/mtk_scp.c` has no `mt
 | **AP `spi2`** | `mt6855.dtsi` (`spi@11012000`) + `mt6855-cubot-kingkong-11.dts` (`&spi2`) | `mediatek,mt6983-spi`, `mediatek,mt6855-spi`; GIC SPI `461`; `CLK_PERAO_SPI2_BCLK`; `pad-select = <0>` | `spi2_pins`: `GPIO69..71` (`FUNC_SPI2_{CLK,CSB,MO}`, schmitt, `bias-disable`), `GPIO72` (`FUNC_SPI2_MI`, schmitt, `bias-pull-down`) (remuxed from `SCP_SPI2` mode 1) | **None** (zero existing `mt6855.dtsi`/board users; SCP not booted) | `status = "okay"`; `CONFIG_SPI_MT65XX=y`, `CONFIG_SPI_SPIDEV=m` |
 | **`SH5001` 6-axis IMU** | `&spi2/sh5001@0` | `senodia,sh5001`, `reg = <0>`, `spi-max-frequency = <10000000>` | Shares `spi2_pins` (**no IRQ wired**: stock `eint_num = 4` conflicts with `GPIO4` NV IR LED `#33`) | `GPIO4` kept exclusively on NV IR LED (`#33`) | `status = "disabled"` placeholder until post-soak WHO_AM_I `0x1F=0xA1` probe & driver |
 
-> **Verification gate:** Repo-side DTS + defconfig build cleanly with 0 warnings. On-device `i2c1` (`0x30`/`0x46`) and `spi2` (`0x1F == 0xA1`) probes wait until the active 12 h soak (`#22`/`#23`) finishes and the next authorized flash occurs.
+## Live Read-Only Probe (`2026-12-14`, `7.3.8-gff47de154272`, `#32` Reopened)
+
+Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gff47de154272` (running stock `vendor_boot_a` + `dtbo_a` FDT):
+
+- Live DT: `/i2c@11ed1000` (`i2c-1`, `mediatek,mt6983-i2c`) and `/soc/spi2@11012000` (`spi2`, bound to `mtk-spi`) contain zero sensor child nodes.
+- Live `pinctrl_paris`: `GPIO139`/`GPIO140` = mode `2` (`SCP_SCL0`/`SCP_SDA0`, not AP `SCL1`/`SDA1` mode `1`); `GPIO69..72` = mode `1` (`SCP_SPI2_CK/CS/MO/MI`, not AP `SPI2` mode `2`); `GPIO17` = mode `0` input HIGH (unclaimed).
+- AP `/dev/i2c-1` probe: `0x30` reg `0x39` (`mmc5633`) → `-ETIMEDOUT` (`errno=110`); `0x46` reg `0x3e` (`stk3a5x`) → `-ETIMEDOUT` (`errno=110`).
+- `/sys/bus/spi/devices/`: `spi0.0`, `spi1.0`, `spi3.0` only (no `spi2.0`); `/sys/bus/iio/devices/`: `iio:device0` (`mt6363-auxadc`) only; `CONFIG_MMC5633=m` unbound.
+- **Remaining gap:** remux `GPIO139/140` → `i2c1` and `GPIO69..72` → `spi2` on the live device (via mainline DTB / stock-FDT binding path `#48`), measure `0x30`/`0x46`/`sh5001` (`0xA1`) chip IDs, and bind `mmc5633` (`#32`).
