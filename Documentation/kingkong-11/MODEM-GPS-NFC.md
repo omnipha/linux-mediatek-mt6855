@@ -9,6 +9,7 @@
 | **Cellular Modem (`md1`)** | **Yes (present, not fused off)** | MT6855 integrated Gen97 5G NR / LTE / WCDMA / GSM modem (`MOLY.NR15.R3.MP.V207` in 200 MiB `md1img_a` partition), DSDS Dual-SIM | **None.** Upstream `drivers/net/wwan/t7xx` is PCIe T700/MT6890 only — no upstream SoC CCCI/DPMAIF/CCMNI driver | **Not realistic without full MediaTek CCCI + RIL stack** (proprietary `ccci_md_all`, `ccci_dpmaif`, `ccmni`, `c6m_1rild`, `gsm0710muxd`, NVRAM daemon, IMS/VoLTE). Deferred. |
 | **GNSS / GPS** | **Yes (present, not fused off)** | CONNSYS MT6855 N-die (`0x6855`) + MT6631 A-die (`0x6631`), `gps@18c00000`, external L1 LNA on GPIO 133 (`GPS_L1_ELNA_EN`) | **None.** No upstream `drivers/gnss/` or WMT/STP transport for MediaTek CONNAC 1.x (`MT6631`) | **Not realistic without MediaTek WMT/STP + `mnld`/`agpsd` stack.** Note `connsys_gnss_a` partition is all-zero (8 MiB placeholder); CONNAC 1.x firmware lives in `/vendor/firmware`. Deferred. |
 | **NFC** | **Yes (present, not fused off)** | Discrete I2C NCI controller **`slmnfc@28`** (`compatible = "slm,slmnfc"`) on **I2C3 (`0x11db0000`, SPI 403) @ `0x28`**, 3 GPIOs (0/1/2) + `XO_BBCK4` 26 MHz clock | **Partial / small gap.** Standard NCI-over-I2C architecture (similar to `drivers/nfc/nxp-nci`), but `slm,slmnfc` has no upstream match and uses a vendor chip-check init sequence (`slmnfc_i2c.ko`) | **Most mainline-feasible of the three:** enabling `i2c3` + confirming `XO_BBCK4` clock + probing `0x28` + a small NCI I2C transport / `neard` stack could make raw NFC tag read/write viable without Android HAL. |
+| **FM Radio** | **Die block only (no antenna path on SKU)** | MT6631/MT6635 CONNSYS combo FM block (`ro.vendor.fm.platform = mt6631_6635`); `MTK_FM_50KHZ_SUPPORT = no`, `MTK_FM_SHORT_ANTENNA_SUPPORT = no`; board has USB-C analog switch `hl1280@42` only (no 3.5 mm jack) | **None.** No upstream MT6631 FM driver and no `radio_md_cfg` consumer; relies on vendor WMT/STP + out-of-tree FM char driver | **Out of scope — deferred upstream (`#44`).** Do not wire DT or Kconfig; headset-antenna FM is physically unreachable on this SKU without a 3.5 mm jack. |
 
 ## Detailed Stock Audit Findings
 
@@ -58,3 +59,14 @@
   1. Enable `i2c3` (`0x11db0000`, already added disabled in `mt6855.dtsi`) and verify `0x28` ACKs on-device (checking `XO_BBCK4` state via MT6685 SPMI).
   2. Test standard NCI `CORE_RESET_CMD` (`20 00 01 01`) over `i2c3` or adapt `drivers/nfc/nxp-nci` / a minimal NCI I2C driver (`CONFIG_NFC_NCI`).
   3. This does not require Android's modem or CONNSYS stack and can be tracked in a dedicated low-priority follow-up issue if NFC is desired later.
+
+### 4. FM Radio (`mt6631_6635`, `#44`)
+
+- **Measured stock state:**
+  - Stock Android property `ro.vendor.fm.platform = mt6631_6635` identifies the MT6631/MT6635 CONNSYS combo FM receiver block.
+  - Stock build flags set `MTK_FM_50KHZ_SUPPORT = no` and `MTK_FM_SHORT_ANTENNA_SUPPORT = no` (long headset-antenna configuration only; no internal short-antenna mode).
+  - No `radio_md_cfg` consumer exists in mainline; the stock stack requires the MediaTek CONNSYS WMT/STP firmware path plus an out-of-tree vendor FM character driver.
+  - **No antenna path on this SKU:** the Cubot KingKong 11 has **no 3.5 mm audio jack** (USB-C analog switch `hl1280@42` on `i2c3` only), so headset-antenna FM has no wired 3.5 mm antenna path on this unit.
+- **Mainline verdict (`#44`):**
+  - Upstream `v7.3.8` has **no** MT6631 FM driver; porting MediaTek's vendor WMT/STP FM character driver and co-firmware path is out of scope.
+  - **Deferred upstream** — intentionally **do not** add FM DT nodes or `CONFIG_FM*` / radio Kconfig options to this tree.
