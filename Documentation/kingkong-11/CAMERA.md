@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Camera Subsystem Audit (`#30`)
 
-> **Status:** Stock camera hardware audit complete (`#30` closed), **all four physical sensors verified live on I2C (`2026-12-14`, `7.3.8-g2ef2115ca73d`)** (`s5khm2sp` `0x1ad2` `#50`, `s5kgd1sp` `0x0841` `#51`, `imx350` `0x0350` `#52`, `imx355` `0x0355` `#53`), and **Stage A `imx355` V4L2 sensor bind PROVEN LIVE & CLOSED (`#53`)** on `7.3.8-g0d3d0f62c843` (`2026-12-14`: `imx355 7-001a` chip ID `0x0355`, `CLK_TOP_CAMTG2_SEL` 24 MHz, `/dev/media0` + `/dev/v4l-subdev1`, `SRGGB10_1X10` 14 Bayer modes, hardware register R/W round-trip + clean autosuspend). Raw Bayer capture pipeline tracked in **`#55`** (blocked upstream on MT6855 SENINF/CAMSV/ISP6s). **Flash/torch (`sgm3140` → `white:flash`) and NV IR LED (`GPIO4` → `ir:torch`) PROVEN LIVE & CLOSED (`#33`)** on `7.3.8-g2ef2115ca73d` (2026-12-14, `#48` overlay): default OFF at boot and safe 100 ms GPIO toggles verified on hardware.
+> **Status:** Stock camera hardware audit complete (`#30` closed), **all four physical sensors verified live on I2C (`2026-12-14`, `7.3.8-g2ef2115ca73d`)** (`s5khm2sp` `0x1ad2` `#50`, `s5kgd1sp` `0x0841` `#51`, `imx350` `0x0350` `#52`, `imx355` `0x0355` `#53`), **Stage A `imx355` V4L2 sensor bind PROVEN LIVE & CLOSED (`#53`)** on `7.3.8-g0d3d0f62c843`, and **Stage B1 SCPSYS camera PDs + CAMSYS/SENINF clocks + live `SENINF_TOP` MMIO PROVEN LIVE (`#55` Stage B1)** on `7.3.8-ge3e58dfc4d8d` (`2026-12-15`, commit `f3925cd18`: `CAM_MAIN`/`CAM_SUBA`/`CAM_SUBB`/`CSI_RX` PDs ON/OFF cleanly, `CAMSYS_SENINF_CGPDN` 624 MHz, `TOP_MUX_SENINF[0..3]` 499.2 MHz, stable `SENINF_TOP` HW registers `MUX0=0x03020100`/`MUX1=0x00000004`/`CAM_MUX1=0x07060504`/`CAM_MUX2=0x0b0a0908` readable via `/sys/kernel/debug/mt6855-seninf/regs`, `imx355 7-001a` `0x0355` intact). **Stage B2 (CAMSV DMA + raw Bayer frame capture)** remains OPEN in **`#55`**. **Flash/torch (`sgm3140` → `white:flash`) and NV IR LED (`GPIO4` → `ir:torch`) PROVEN LIVE & CLOSED (`#33`)** on `7.3.8-g2ef2115ca73d`.
 
 ## Audited Stock Artifacts (Extracted to `/tmp`, Not Committed)
 
@@ -146,11 +146,11 @@ Measured directly on Cubot KingKong 11 (`KINGKONG_11`) via `/dev/gpiochip0` + `/
 | Sensor driver (`imx355`) | **Bound live (`#53` CLOSED, `7.3.8-g0d3d0f62c843`)** (`CONFIG_VIDEO_IMX355=y`) | Wired on `i2c-7 @ 0x1a` with `CLK_TOP_CAMTG2_SEL` (`CMMCLK1` 24 MHz, `GPIO98`), GPIO-backed `avdd`/`dvdd`/`dovdd` (`GPIO117`/`9`/`182`), active-low `reset-gpios` (`GPIO30`), and Stage A `mt6855-seninf` media graph (`/dev/media0`, `/dev/v4l-subdev1`) |
 | Sensor drivers (`s5khm2sp`, `s5kgd1sp`, `imx350`) | **Missing upstream** | No in-tree drivers in `drivers/media/i2c/` |
 | Sensor MCLK clocks (`TOP_MUX_CAMTG[0..3]`) | **Wired in `clk-mt6855-peri.c` (`#53`)** | `CLK_TOP_CAMTG_SEL` (`8`), `CLK_TOP_CAMTG2_SEL` (`9`, `CMMCLK1` live-verified @ 24 MHz), `CLK_TOP_CAMTG3_SEL` (`10`), `CLK_TOP_CAMTG4_SEL` (`11`) + `univpll_192m_d4/8/10/16/32` |
-| Power domains (`CAM_MAIN`, `CAM_SUBA`, `CAM_SUBB`, `CSI_RX`) | **Missing in `mt6855-scpsys`** | SCPSYS PDs `9`, `10`, `11`, `15` (only `UFS0`/`DISP` wired today) |
-| CAMSYS & SENINF clocks | **Missing in `clk-mt6855`** | `CAMSYS_SENINF_CGPDN`, `TOP_MUX_SENINF[1..3]`, CAMSYS/CAMSV CG gates |
-| SMI LARB13/14/16/17 + M4U IOMMU | **Missing for MT6855 CAMSYS** | `LARB13` (`0x1a001000`), `LARB14` (`0x1a002000`), `LARB16` (`0x1a00f000`), `LARB17` (`0x1a010000`) DMA translation |
-| MIPI CSI-2 PHY + SENINF (`seninf1..8`) | **Missing upstream** | New V4L2 Media Controller subdev driver for `0x1a004000..0x1a00bfff` + `csi_efuse0..3` |
-| CAMSYS / CAMSV DMA (`camsv2..7`) | **Missing upstream** | New V4L2 raw video-device DMA driver (`0x1a092000..0x1a097fff`, SPIs `143..146,150,151`) |
+| Power domains (`CAM_MAIN`, `CAM_SUBA`, `CAM_SUBB`, `CSI_RX`) | **Live (`#55` Stage B1, `7.3.8-ge3e58dfc4d8d`)** | SCPSYS PDs `9`, `10`, `11`, `15` + `MM_INFRA` (`13`) wired in `mt6855-scpsys-ufs.c` (`CAM_MAIN`→`CAM_SUBA`/`CAM_SUBB`, SPM MTCMOS + SRAM + INFRA_AO bus-prot) |
+| CAMSYS & SENINF clocks | **Live (`#55` Stage B1, `7.3.8-ge3e58dfc4d8d`)** | `CAMSYS_SENINF_CGPDN` (624 MHz), `TOP_MUX_SENINF[0..3]` (499.2 MHz), `TOP_MUX_CAM_SEL` (624 MHz), `TOP_MUX_CAMTM_SEL`, `TOP_MUX_CAMTG5/6`, `camsys_main/rawa/rawb` (24 CG gates) |
+| SMI LARB13/14/16/17 + M4U IOMMU | **Missing for MT6855 CAMSYS (Stage B2)** | `LARB13` (`0x1a001000`), `LARB14` (`0x1a002000`), `LARB16` (`0x1a00f000`), `LARB17` (`0x1a010000`) DMA translation |
+| MIPI CSI-2 PHY + SENINF (`seninf1..8`) | **Stage B1 MMIO live (`#55`); CSI-2 streaming Stage B2** | `mt6855-seninf` maps `0x1a004000` (16 KiB), attaches `CAM_MAIN`+`CSI_RX`, reads live `SENINF_TOP` registers, parses `seninf1` child; CSI-2 D-PHY RX + `csi_efuse0..3` streaming config deferred to Stage B2 |
+| CAMSYS / CAMSV DMA (`camsv2..7`) | **Missing upstream (Stage B2)** | New V4L2 raw video-device DMA driver (`0x1a092000..0x1a097fff`, SPIs `143..146,150,151`) |
 | ISP6s 3A / demosaic / tuning | **Closed vendor userspace** | Lives in `libcam.hal3a.v3.so`, `libcam.halisp.so`, `*_tuning.so`; mainline path uses raw Bayer + `libcamera` software ISP |
 
 ### Two-Stage Milestone Plan (`#53` + `#55`)
@@ -165,5 +165,41 @@ Measured directly on Cubot KingKong 11 (`KINGKONG_11`) via `/dev/gpiochip0` + `/
      - V4L2 subdev formats & controls (`v4l2-ctl -d /dev/v4l-subdev1`): `MEDIA_BUS_FMT_SRGGB10_1X10` (`0x300f`), 14 Bayer frame sizes (`3280x2464` down to `820x616`), 11 controls (`exposure`, `horizontal_flip`, `vertical_flip`, `camera_orientation=1 (Back)`, `vertical_blanking`, `horizontal_blanking=392`, `analogue_gain`, `link_frequency=360000000`, `pixel_rate=288000000`, `test_pattern`, `digital_gain`).
      - Hardware register R/W round-trip (runtime-PM resumed `7-001a`, `camtg2_sel` 24 MHz `hw enable N -> Y`, all 3 regulators `use 0 -> 1`): direct `/dev/i2c-7 @ 0x1a` readback verified `0x0016 = 0x0355`; `v4l2-ctl --set-ctrl=test_pattern=2` drove reg `0x0600` `0x0000 -> 0x0002 -> 0x0000` on restore; `v4l2-ctl --set-ctrl=analogue_gain=256` drove reg `0x0204` `0x0000 -> 0x0100 -> 0x0000` on restore.
      - Clean idle power-down (autosuspend): `runtime_status=suspended`, `camtg2_sel` `enable=0` (`hw enable N`), `cam_vcamio`/`cam3_vcama`/`cam3_vcamd` `use=0`, `GPIO9`/`30`/`117`/`182` all `out lo`.
-2. **Stage B — Smallest useful frame-capture milestone (raw Bayer, no ISP — OPEN in `#55`):**
-   - Capture raw Bayer frames from **`imx355`** via a new minimal MT6855 **SENINF + CAMSV** V4L2 Media Controller raw driver (`imx355 -> mt6855-seninf -> mt6855-camsv`, no ISP6s Pass-1/Pass-2), verified by `v4l2-ctl --stream-mmap --stream-count=5 --stream-to=/tmp/imx355.raw` producing non-zero Bayer frames with zero kernel faults/SErrors. Post-processing (demosaic/AWB/AE) is deferred to userspace (`libcamera` SoftISP).
+2. **Stage B1 — Camera power domains, CAMSYS/SENINF clocks, and live `SENINF_TOP` MMIO (`#55` Stage B1 — VERIFIED LIVE on `7.3.8-ge3e58dfc4d8d`, `2026-12-15`, commit `f3925cd18`):**
+   - **SCPSYS power domains (`drivers/pmdomain/mediatek/mt6855-scpsys-ufs.c`, `include/dt-bindings/power/mediatek,mt6855-power.h`):**
+     - Verified register offsets, status masks, SRAM PDN/ACK bits, and INFRA_AO bus protection directly from stock `mtk-scpsys-mt6855.ko`, `mtk-scpsys.ko`, and live `/dev/mem` reads on SPM (`0x1c001000`) and INFRA_AO (`0x10001000`).
+     - Added always-on `MM_INFRA` (`id=13`, parent of `CAM_MAIN`) plus HW-controlled MTCMOS domains:
+       - `CAM_MAIN` (`id=9`): `ctl=0xe44`, `SPM_PWR_STATUS` (`0xf34`/`0xf38`) `BIT(17)`, SRAM `BIT(8)`/`BIT(12)`, lazy-prepared basic clock `cam` (`CLK_TOP_CAM_SEL` 624 MHz), subsys CG_CLR `0x000c0005` @ `0x1a000008`, INFRA_AO bus-prot `MMSYS0` (`0xc14`/`0xc18`/`0xc1c`, `BIT(16)|BIT(26)`) + `MMSYS1` (`0xc24`/`0xc28`/`0xc2c`, `BIT(9)|BIT(10)`).
+       - `CAM_SUBA` (`id=10`, child of `CAM_MAIN`): `ctl=0xe4c`, `BIT(19)`, SRAM `BIT(8)`/`BIT(12)`.
+       - `CAM_SUBB` (`id=11`, child of `CAM_MAIN`): `ctl=0xe50`, `BIT(20)`, SRAM `BIT(8)`/`BIT(12)`.
+       - `CSI_RX` (`id=15`): `ctl=0xf48`, `IS_PWR_CON_ON` (`BIT(30)|BIT(31)`), no SRAM/bus-prot.
+   - **CAMSYS & SENINF clocks (`drivers/clk/mediatek/clk-mt6855-peri.c`, `include/dt-bindings/clock/mediatek,mt6855-clk.h`):**
+     - Added TOPCKGEN muxes & parents: `CLK_TOP_CAMTG5_SEL` (12), `CLK_TOP_CAMTG6_SEL` (13), `CLK_TOP_SENINF_SEL` (48), `CLK_TOP_SENINF1_SEL` (49), `CLK_TOP_SENINF2_SEL` (50), `CLK_TOP_SENINF3_SEL` (51), `CLK_TOP_CAM_SEL` (77), `CLK_TOP_CAMTM_SEL` (78), `CLK_TOP_CAM_CK` (183), and `TOP_UNIVPLL_D6_D8` / `MAINPLL`/`MMPLL` parent factors.
+     - Added `clk_mt6855_cam_drv` (`mediatek,mt6855-camsys_main` @ `0x1a000000` 18 gates including `CLK_CAM_M_SENINF` = `CAMSYS_SENINF_CGPDN`, `camsys_rawa` @ `0x1a04f000` 3 gates, `camsys_rawb` @ `0x1a06f000` 3 gates) with `.shared_io = true` and `.need_runtime_pm = true`.
+   - **SENINF Stage B1 MMIO & debugfs (`drivers/media/platform/mediatek/seninf/mt6855-seninf.c`):**
+     - Maps `seninf_top` (`0x1a004000`, size `0x4000`), attaches `cam_main` + `csi_rx` via `devm_pm_domain_attach_list()`, binds `CAMSYS_SENINF_CGPDN` + `TOP_MUX_SENINF[0..3]`, parses per-instance `seninf@0` (`seninf1`) child nodes, logs live `SENINF_TOP` registers on probe, and exposes read-only `/sys/kernel/debug/mt6855-seninf/regs` (powered on demand via runtime PM + clock enable, then cleanly powered off).
+   - **Live measured results (`7.3.8-ge3e58dfc4d8d`, Cubot KingKong 11 `KINGKONG_11`, `2026-12-15`):**
+     - SCPSYS MTCMOS transitions (`dmesg` + `/sys/kernel/debug/pm_genpd/pm_genpd_summary`): `CAM_MAIN` (`0xc000000d` ON / `0x00001112` OFF), `CAM_SUBA` (`0xc000000d` / `0x00001112`), `CAM_SUBB` (`0xc000000d` / `0x00001112`), `CSI_RX` (`0xc000010d` / `0x00000112`); all 4 camera PDs rest cleanly in `off-0` (`suspended`) when idle under `mt6855-mm_infra (on)`.
+     - Live `SENINF_TOP` hardware register readout (identical across probe and two consecutive `/sys/kernel/debug/mt6855-seninf/regs` reads; zero SError/bus fault):
+
+| Register | Offset | Live Measured Value (`7.3.8-ge3e58dfc4d8d`) | Meaning |
+|---|---|---|---|
+| `SENINF_TOP_CTRL` | `0x0000` | `0x00000000` | Idle reset state |
+| `SENINF_TOP_CMODEL_PAR` | `0x0004` | `0x00000000` | Idle reset state |
+| `SENINF_TOP_MUX_CTRL_0` | `0x0010` | **`0x03020100`** | Identity byte map for SENINF0..3 |
+| `SENINF_TOP_MUX_CTRL_1` | `0x0014` | **`0x00000004`** | Identity map for SENINF4 |
+| `SENINF_TOP_CAM_MUX` | `0x0400` | **`0x03020100`** | CAM_MUX0..3 reset routing |
+| `SENINF_CAM_MUX_CTRL1` | `0x0404` | **`0x07060504`** | CAM_MUX4..7 reset routing |
+| `SENINF_CAM_MUX_CTRL2` | `0x0408` | **`0x0b0a0908`** | CAM_MUX8..11 reset routing |
+| `SENINF_CAM_MUX_IRQ_EN` / `STA` | `0x04a0` / `0x04a8` | `0x00000000` / `0x00000000` | No pending IRQs |
+| `seninf1` (`SENINF_CTRL`..`MUX_IRQ_STA`) | `0x0200..0x0d18` | `0x00000000` | Unconfigured receiver idle |
+
+     - Clocks verified in `/sys/kernel/debug/clk/clk_summary`: `CAMSYS_SENINF_CGPDN` = `624,000,000 Hz`, `TOP_MUX_SENINF[0..3]` = `499,200,000 Hz`, `cam_sel` = `624,000,000 Hz`, all 24 `cam_m_*` / `cam_ra_*` / `cam_rb_*` gates registered with zero deadlocks.
+     - Media graph & sensor non-regression: `imx355 7-001a: detected imx355 sensor (chip id 0x0355)`; `media-ctl -p -d /dev/media0` shows `imx355 7-001a` (`/dev/v4l-subdev1`, `SRGGB10_1X10/3280x2464`) → `mt6855-seninf` (`/dev/v4l-subdev0`) `[ENABLED,IMMUTABLE]`; zero deferred camera devices.
+     - Camera power/reset GPIOs verified via `imx355` runtime-PM `auto → on → auto` (`1000 ms` autosuspend): `GPIO9` (`VCAMD`), `GPIO30` (`RST`, `ACTIVE LOW`), `GPIO117` (`VCAMA`), `GPIO182` (`VCAMIO`) transitioned cleanly `out lo` → `out hi` → `out lo` with no stuck rail.
+3. **Stage B2 — Raw Bayer frame capture via CAMSV DMA (REMAINING, OPEN in `#55`):**
+   - What is still missing to capture live raw Bayer frames (`v4l2-ctl --stream-mmap --stream-count=5 --stream-to=/tmp/imx355.raw`):
+     1. **MIPI CSI-2 RX D-PHY & `seninf1` streaming programming:** configure CSI-2 lane count (4-lane `360 MHz`), lane swap, deskew, `csi_efuse0..3` (`0x11c101b4..0x1c0`), `SENINF_CSI2_EN` (`0x0a00`), `SENINF_MUX_CTRL_0` (`0x0d00`), and `SENINF_TOP_CAM_MUX` routing to a CAMSV channel.
+     2. **SMI LARB13/14 + MT6855 M4U IOMMU wiring:** bind `LARB13` (`0x1a001000`) / `LARB14` (`0x1a002000`) and camera IOMMU ports so CAMSV DMA writes land in `vb2_dma_contig` buffers without IOMMU translation faults.
+     3. **CAMSV DMA V4L2 video-device driver (`camsv2..7` @ `0x1a092000..0x1a097fff`, SPIs `143..146,150,151`):** program `CAMSV_TG_*` / `CAMSV_IMGO_*` base address, stride, format (`SRGGB10`), frame-done IRQ handling, and expose `/dev/video0` linked to `mt6855-seninf` in `/dev/media0`.
+     4. Userspace post-processing (demosaic/AWB/AE) remains out-of-kernel (`libcamera` SoftISP).

@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Audio Pipeline (`#27`)
 
-> **Status:** Speaker playback **PROVEN & `#27` CLOSED** on `7.3.8-ge50e1a9d50a8` (`665fe5fbe` + `e50e1a9d5`, 2026-12-14): `clk-mt6855-apmixed`/`afe`/`topckgen`, `aw88395` (`6-0035`, `CHIP_ID=0x2049`, `aw88395_acf.bin` `35,398 B`, SRAM check passed, `rc=0`), `11050000.mt6855-afe-pcm` (`7 DAIs`, `IRQ 197`, `rc=0`), `soc:sound` (`mt6855-mt6369`, `7 links`, `rc=0`), and `fsa4480` (`3-0042`, `rc=0`) all probed cleanly. `aplay -D hw:0,0` (48 kHz, 2 ch, `S16_LE`, 96,000 frames / 2.0 s) exited **`0`** with `aw88395 6-0035: start success`, `hw_ptr 0 -> 95964 / 96000`, `asys-isr` `0 -> 16`, zero `-EIO`, and zero regressions. Remaining MT6369 PMIC codec/ACCDET + ADDA/MTKAIF (earpiece, analog mics, USB-C analog headset) is tracked in `#46`.
+> **Status:** Speaker playback **PROVEN & `#27` CLOSED** on `7.3.8-ge50e1a9d50a8`. **MT6369 PMIC codec + MT6685 audclk + ACCDET/FSA4480 + ADDA/MTKAIF DAI bring-up (`#46` OPEN, partial)** measured on `7.3.8-ge3e58dfc4d8d` (`e3e58dfc4`, `2026-12-15`): `mt6685-audclk` (`0x079e`), `mt6369-accdet` + `fsa4480` notifier (sysfs `state=0`, `usb_c_audio=0`, `CON4=0x07 SWCTRL=0x01`), `mt6855-afe` (`8 DAIs` incl. `ADDA`, `IRQ 199`), and `aw88395` (`6-0035`, `CHIP_ID=0x2049`) all probe cleanly at boot. Two exact gaps remain for `#46` before closing: (1) `mtk-spmi-pmic.c` creates a platform device for unbound `mt6369-auxadc` (`mediatek,mt6368-auxadc`), causing `fw_devlink` to defer `mt6369-sound` at boot (binding `simple-pm-bus` via `driver_override` immediately brings up `mt6369-sound` `CID=0x6921`, card `0 [mt6855mt6369]`, `Headset Jack` `input4`, `aplay -D hw:0,0` speaker/earpiece `rc=0`, and `arecord -D hw:0,3` DMA `rc=0`); (2) `mt6855-afe` does not yet select the MTKAIF pinctrl states (`GPIO172/174/175/179/180` stay in GPIO mode `0` instead of `func1`), so `arecord` captures only the AFE UL HPF settling transient rather than live acoustic mic audio.
 
 ## Stock Hardware Verification (`vendor_boot_a` DTB + `dtbo_a` + `lk_a.bin`)
 
@@ -100,11 +100,14 @@ Ported directly from verified stock KingKong 11 `vendor_boot_a` FDT + `dtbo_a` +
    - Live silicon testing on `i2c-6 @ 0x35` proved that `dsp[0x8c01] == 0xb109` and `dsp[0x9c81] == 0x6a99` and that back-to-back `regmap_write(AW88395_DSPMADD_REG, addr)` + `regmap_read(AW88395_DSPMDAT_REG)` under internal `OSC` memclk returns the stale `addr + 1` word from the DSP read prefetch FIFO (`19/500` mismatches even from Python userspace and `13/500` with a `1 ms` sleep; ~100% in C).
    - Performing a single `AW88395_DSPMADD_REG` (`0x40`) readback between writing `DSPMADD` and reading `DSPMDAT` in `aw_dev_dsp_read_16bit()` / `aw_dev_dsp_read_32bit()` reduced mismatches to **0/2500 (0.00%)** and passed 128-word bulk firmware write + readback verification (**0/128** mismatches).
 
-## Remaining Upstream Driver Gap
+## Remaining Driver Gaps (`#46`, OPEN)
 
-1. **`snd-soc-mt6369` & `mt6369-accdet`** — MT6369 SPMI PMIC codec (earpiece receiver, analog microphones, analog headset DAC/ADC) and jack detection (upstream stops at `mt6359`).
-2. **ADDA / MTKAIF CPU DAI** in `mt6855-afe` — deferred until `snd-soc-mt6369` exists to consume it.
-3. **USB-C analog headset routing** — `HL1280` (`3-0042`) is bound to `fsa4480`, waiting on `mt6369-accdet` + `mt6369` codec for analog headset audio (USB-C digital DACs use `snd-usb-audio` via `#25` OTG).
+In-tree drivers added in commit `e3e58dfc4` (`snd-soc-mt6685-audclk`, `snd-soc-mt6369`, `snd-soc-mt6369-accdet`, `mt6855-dai-adda`, `fsa4480` audio-accessory notifier, `mt6855-mt6369` 8th `"Primary Codec"` link). Exact gaps measured on `7.3.8-ge3e58dfc4d8d` (`2026-12-15`):
+
+1. **`mt6369-auxadc` `fw_devlink` boot deferral:** `drivers/mfd/mtk-spmi-pmic.c` called `of_platform_device_create()` on `mt6369-auxadc` (`compatible = "mediatek,mt6368-auxadc"`) before calling `fwnode_dev_initialized()`. Because a real `struct device` exists with no bound driver, `fw_devlink` leaves `1c804000.spmi:second_pmic@5:mt6369codec` deferred at boot (holding `mt6855-mt6369` card 0 uninstantiated until `mt6369-auxadc` is bound). Fix: skip creating a platform device for `mediatek,mt6368-auxadc` in `mtk-spmi-pmic.c` (and mark its fwnode initialized before child population) or add a dedicated MT6368/MT6369 AUXADC driver.
+2. **MTKAIF pinctrl states not selected in `mt6855-afe-pcm.c` / `mt6855-dai-adda.c`:** Stock `/soc/mt6855-afe-pcm` defines `aud_clk_mosi_on` (`GPIO172:func1`), `aud_dat_mosi_on` (`GPIO174:func1`, `GPIO175:func1`), `aud_dat_miso0_on` (`GPIO179:func1`), and `aud_dat_miso1_on` (`GPIO180:func1`). All 5 pins remained in GPIO mode `0`, causing `MTKAIF calibration fallback: phase[0/1]=0/0 cycle[0/1]=0/0 valid=0/0` and causing `arecord` to record only the AFE UL HPF settling transient (`-15874 -> 0` over 3,613 samples) instead of live acoustic PCM.
+3. **Minor codec/AFE fixes:** Remove duplicate `AIF_RX` widget name warning (`ASoC: source widget AIF_RX overwritten` in `mt6369.c`) and investigate simultaneous playback+capture `-EIO` teardown in `mt6855-afe`.
+4. **Physical USB-C analog headset plug-in test:** Bench has USB-C connected to the host (`usb_c_audio=0`, `state=0`); physical analog headset plug/unplug transition remains to be measured once untethered.
 
 ## Live Silicon Probe (`2026-12-14`, `7.3.8-gf63f3fcd3fd8`)
 
@@ -173,3 +176,26 @@ Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-ge50e1a9d50a8` (`
   - Live `/proc/asound/card0/pcm0p/sub0/status`: `state: RUNNING -> DRAINING`, `trigger_time: 176.119352315`, `hw_ptr: 0 -> 2764 -> 7952 -> 13256 -> 18420 -> 23568 -> 28732 -> 33912 -> 39092 -> 44256 -> 49428 -> 54624 -> 59788 -> 64964 -> 70140 -> 75304 -> 80472 -> 85620 -> 90792 -> 95964 / 96000` (`tstamp: 178.117550469`, exact 48 kHz pacing).
   - AFE hardware IRQ (`IRQ 197`, `GICv3 424 Level asys-isr`): **`0 -> 16`** (`16 * 6000 = 96,000` frames).
 - **Non-regression:** `deck.service` `active/running` (`NRestarts=0`), PVR `OK` / `HWR Event Count: 0`, `wlan0` + `usb0` SSH live, `watchdog0` `active` `60 s`, backlight `805/1023`, touch `event1` live. `#27` closed; remaining `mt6369` PMIC codec/ACCDET + ADDA/MTKAIF tracked in `#46`.
+
+## Live MT6369 Codec / MT6685 AudClk / ACCDET / ADDA Bring-Up (`2026-12-15`, `7.3.8-ge3e58dfc4d8d`, `#46` OPEN)
+
+Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-ge3e58dfc4d8d` (`HEAD=e3e58dfc4`, `boot.img` SHA-256 `979ad4b6d1c7d1a4669b8cd9466675bd2a3dea097b43325ed3babe7dff931d8d`, rollback dump `2f80706b1de03c1d3013af906df1992499d03bd8eb8c3e14ccf4ed99f852e186`, continuous uptime `>= 302.5 s`, `systemd running`, `0` failed units):
+
+- **Boot-time probes (`rc=0`):**
+  - `mt6685-audclk` (`1c804000.spmi:mt6685_mfd:mt6685_audclk`): `MT6685 audio DCXO clock driver ready (reg 0x079e)` (`7,304 µs`).
+  - `mt6369-accdet` (`1c804000.spmi:second_pmic@5:accdet`): `MT6369 ACCDET ready (mic_vol=7 mic_mode=1 CON4=0x07 SWCTRL=0x01 state=0)` (`18,308 µs`), subscribed to `fsa4480` (`3-0042`) USB-C audio accessory notifier.
+  - `mt6855-audio` (`11050000.mt6855-afe-pcm`): `MT6855 AFE registered (8 DAIs, IRQ 199)` (`33,870 µs`, adds `ADDA` DAI).
+  - `aw88395` (`6-0035`): `chip id = 2049`, `loaded aw88395_acf.bin - size: 35398` (`220,094 µs`).
+- **ACCDET sysfs verified live (`/sys/bus/platform/drivers/mt6369-accdet/1c804000.spmi:second_pmic@5:accdet/`):**
+  - `state` = `0`, `usb_c_audio` = `0`, `accdet_regs` = `CON0=0x00 CON1=0x00 CON2=0x00 CON3=0x00 CON4=0x07 IRQ=0x00 SWCTRL=0x01`.
+- **`mt6369-sound` boot deferral & live runtime verification:**
+  - At boot, `1c804000.spmi:second_pmic@5:mt6369codec` deferred (`-517`) on `supplier 1c804000.spmi:second_pmic@5:mt6369-auxadc not ready` (because `mtk-spmi-pmic.c` created a platform device for `mt6369-auxadc` before calling `fwnode_dev_initialized()`).
+  - Binding `simple-pm-bus` to `1c804000.spmi:second_pmic@5:mt6369-auxadc` via `driver_override` immediately resolved the `fw_devlink` (`devices_deferred` empty):
+    - `mt6369-sound 1c804000.spmi:second_pmic@5:mt6369codec: MT6369 audio codec initialized (CID=0x6921)` (`17,915 µs`).
+    - `card 0 [mt6855mt6369]` instantiated (`Playback_1..3`, `Capture_1..2`, 39 mixer controls including `ADDA_DL_CH1/2`, `UL1_CH1/2 ADDA_UL`, `PGA_L/R_Mux`, `ADC_L/R_Mux`, `RCV Mux`, `HPL/HPR Mux`, `Handset`, `Headset`, `PGA1/2`).
+    - `input: mt6855-mt6369 Headset Jack as /devices/platform/soc/soc:sound/sound/card0/input4` (`event4`, ALSA control `Headset Jack = off`).
+- **Playback & capture measurements on `card 0`:**
+  - **AW88395 speaker (`aplay -D hw:0,0`, 48 kHz 2-ch `S16_LE` 1 s 440 Hz sine, `I2S3_CH1/2 DL1_CH1/2=on`):** `rc=0`, `aw88395 6-0035: start success`, `asys-isr` `0 -> 9`, zero `-EIO`.
+  - **Earpiece (`aplay -D hw:0,0`, `ADDA_DL_CH1/2 DL1_CH1/2=on`, `DAC In Mux=Normal Path`, `RCV Mux=Voice Playback`, `Handset=10`):** `rc=0`, zero `-EIO`.
+  - **Internal analog mic (`arecord -D hw:0,3 -f S16_LE -r 48000 -c 2 -d 2`, `UL1_CH1/2 ADDA_UL_CH1/2=on`, `PGA_L=AIN0`, `PGA_R=AIN2`, `ADC_L/R=Preamplifier`, `PGA1/2=3`):** `rc=0`, `asys-isr` `9 -> 25`, all 45+ DAPM widgets (`Main Mic`/`Sub Mic` → `AIN0`/`AIN2` → `PGA_L/R` → `ADC_L/R` → `UL_SRC` → `MTKAIF_TX` → `AIF1TX` → `ADDA Capture` → `UL1`) powered ON. However, captured samples showed only the AFE UL HPF settling transient (`-15874 -> 0` over 3,613 samples, identical on both channels, then `0`) because `MTKAIF calibration` fell back (`valid=0/0`): `pinctrl_paris` confirmed `GPIO172` (`aud_clk_mosi_on`), `GPIO174`/`175` (`aud_dat_mosi_on`), `GPIO179` (`aud_dat_miso0_on`), and `GPIO180` (`aud_dat_miso1_on`) were still in GPIO mode `0` instead of `func1`.
+  - `#46` remains **OPEN** for the two verified fixes above (`mt6369-auxadc` `fw_devlink` skip + MTKAIF `func1` pinctrl selection).
