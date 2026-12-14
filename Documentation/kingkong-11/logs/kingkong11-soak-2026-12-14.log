@@ -1,0 +1,15 @@
+# Cubot KingKong 11 (MT6855) unattended Wi-Fi (#23) + armed watchdog (#22) soak log
+# kernel=7.3.8-g4906f547ef70 boot_id=a30444eb-88b7-44bf-b88f-ea9e247adb81 hours=12 interval_s=3600
+# fields: idx utc boot8 up_s wdt_state wdt_to wdt_left deck_state deck_nrestarts wlan_state freq_mhz rssi_dbm lease_s gw_loss gw_avg_ms inet_loss inet_avg_ms dl_mbps ssh_wlan cpu0_mhz cpu6_mhz big_mC gpu_mC
+h=00 2026-12-14T03:18:45Z boot=a30444eb up=203s wdt=active(60/57s) deck=active(nr=0) wlan=up(2432MHz,-66dBm,lft=863962s) gw=0%/1.605ms inet=0%/11.401ms dl=20.21Mbps ssh=ok cpu=1300/650MHz temp=33760/33913mC
+h=01 2026-12-14T04:18:49Z boot=a30444eb up=3807s wdt=active(60/53s) deck=active(nr=0) wlan=up(2432MHz,-66dBm,lft=860358s) gw=0%/1.662ms inet=1%/10.189ms dl=19.28Mbps ssh=ok cpu=1450/650MHz temp=32400/32736mC
+h=02 2026-12-14T05:18:53Z boot=a30444eb up=7411s wdt=active(60/49s) deck=active(nr=0) wlan=up(2432MHz,-67dBm,lft=856754s) gw=0%/4.308ms inet=0%/11.692ms dl=21.63Mbps ssh=ok cpu=1300/650MHz temp=32155/32400mC
+h=03 2026-12-14T06:18:57Z boot=a30444eb up=11015s wdt=active(60/45s) deck=active(nr=0) wlan=up(2432MHz,-69dBm,lft=853150s) gw=0%/1.690ms inet=1%/12.869ms dl=13.37Mbps ssh=ok cpu=1300/650MHz temp=32155/32568mC
+h=04 2026-12-14T07:19:02Z boot=a30444eb up=14620s wdt=active(60/55s) deck=active(nr=0) wlan=up(5580MHz,-74dBm,lft=863339s) gw=0%/2.852ms inet=0%/12.115ms dl=51.42Mbps ssh=ok cpu=1400/650MHz temp=32919/33210mC
+h=05 2026-12-14T08:19:05Z boot=a30444eb up=18223s wdt=active(60/52s) deck=active(nr=0) wlan=up(2452MHz,-60dBm,lft=860542s) gw=0%/1.951ms inet=0%/13.845ms dl=18.37Mbps ssh=ok cpu=1400/650MHz temp=32491/32568mC
+h=06 2026-12-14T09:19:09Z boot=a30444eb up=21827s wdt=active(60/48s) deck=active(nr=0) wlan=up(2452MHz,-60dBm,lft=856938s) gw=0%/2.590ms inet=0%/14.100ms dl=21.61Mbps ssh=ok cpu=1300/650MHz temp=33042/33210mC
+h=07 2026-12-14T10:19:13Z boot=a30444eb up=25431s wdt=active(60/59s) deck=active(nr=0) wlan=up(2452MHz,-62dBm,lft=853334s) gw=0%/1.711ms inet=0%/10.429ms dl=28.26Mbps ssh=ok cpu=1300/650MHz temp=34005/34494mC
+h=08 2026-12-14T11:19:16Z boot=a30444eb up=29034s wdt=active(60/56s) deck=active(nr=0) wlan=up(2452MHz,-65dBm,lft=849730s) gw=0%/9.783ms inet=0%/15.201ms dl=16.49Mbps ssh=ok cpu=1300/650MHz temp=34051/34494mC
+h=09 2026-12-14T12:19:21Z boot=a30444eb up=32638s wdt=active(60/51s) deck=active(nr=0) wlan=up(2452MHz,-64dBm,lft=846126s) gw=0%/8.302ms inet=0%/14.492ms dl=24.40Mbps ssh=ok cpu=1350/650MHz temp=33592/33745mC
+h=10 2026-12-14T13:19:24Z boot=a30444eb up=36242s wdt=active(60/48s) deck=active(nr=0) wlan=up(5580MHz,-74dBm,lft=863322s) gw=1%/2.039ms inet=0%/11.642ms dl=28.91Mbps ssh=ok cpu=1400/650MHz temp=33928/34173mC
+h=11 2026-12-14T14:19:28Z boot=a30444eb up=39846s wdt=active(60/59s) deck=active(nr=0) wlan=up(2432MHz,-61dBm,lft=862915s) gw=0%/3.979ms inet=0%/15.012ms dl=23.50Mbps ssh=ok cpu=1450/650MHz temp=33622/33959mC

@@ -8,6 +8,25 @@ Rule: only measured results land here, with model, kernel version, commit and da
 
 ## Measured
 
+- **2026-12-14 `03:18:45Z`–`15:19:18Z`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g4906f547ef70` (`4906f547e`) — 12 h unattended Wi-Fi (#23) + armed `mtk_wdt` (#22) soak COMPLETE:**
+  - **Boot continuity & post-soak live check (`15:19:18Z`, `up 12:03`):** same `boot_id=a30444eb-88b7-44bf-b88f-ea9e247adb81` across all 12 hourly samples (`h=00..h=11`) and the post-soak live check; **0 watchdog bites / 0 unexpected resets**; **0 unexpected AP drops** (`wpa_supplicant` journal shows 0 `CTRL-EVENT-DISCONNECTED` events after the pre-soak deliberate drop test; 4 seamless AP band/BSSID roams at `07:08Z`/`07:21Z`/`13:08Z`/`14:01Z` with `completed -> associated` and immediate DHCP renewal of the exact same IPv4 lease); `kingkong-11-watchdog.service` `active` (`NRestarts=0`, `timeout=60s`, `timeleft=55s`); `deck.service` `active` (`NRestarts=0`); post-soak WLAN SSH verified live (`wlan0 UP`, `2432 MHz`, `-60 dBm`, rx `57.8` / tx `78.0 MBit/s`).
+  - **Full raw log:** [`Documentation/kingkong-11/logs/kingkong11-soak-2026-12-14.log`](logs/kingkong11-soak-2026-12-14.log).
+
+  | Sample | UTC | Uptime | AP freq / RSSI / lease | GW ping | Inet ping (`1.1.1.1`) | DL | WLAN SSH | Watchdog (`to/left`) | `deck` NR | CPU (`A55/A78`) | Temp (`big/gpu`) |
+  |---|---|---|---|---|---|---|---|---|---|---|---|
+  | `h=00` | `03:18:45Z` | `203 s` | `2432 MHz`, `-66 dBm`, `863962 s` | `0%` / `1.605 ms` | `0%` / `11.401 ms` | `20.21 Mbps` | `ok` | `active(60/57s)` | `0` | `1300/650 MHz` | `33.8/33.9 °C` |
+  | `h=01` | `04:18:49Z` | `3807 s` | `2432 MHz`, `-66 dBm`, `860358 s` | `0%` / `1.662 ms` | `1%` / `10.189 ms` | `19.28 Mbps` | `ok` | `active(60/53s)` | `0` | `1450/650 MHz` | `32.4/32.7 °C` |
+  | `h=02` | `05:18:53Z` | `7411 s` | `2432 MHz`, `-67 dBm`, `856754 s` | `0%` / `4.308 ms` | `0%` / `11.692 ms` | `21.63 Mbps` | `ok` | `active(60/49s)` | `0` | `1300/650 MHz` | `32.2/32.4 °C` |
+  | `h=03` | `06:18:57Z` | `11015 s` | `2432 MHz`, `-69 dBm`, `853150 s` | `0%` / `1.690 ms` | `1%` / `12.869 ms` | `13.37 Mbps` | `ok` | `active(60/45s)` | `0` | `1300/650 MHz` | `32.2/32.6 °C` |
+  | `h=04` | `07:19:02Z` | `14620 s` | `5580 MHz`, `-74 dBm`, `863339 s` | `0%` / `2.852 ms` | `0%` / `12.115 ms` | `51.42 Mbps` | `ok` | `active(60/55s)` | `0` | `1400/650 MHz` | `32.9/33.2 °C` |
+  | `h=05` | `08:19:05Z` | `18223 s` | `2452 MHz`, `-60 dBm`, `860542 s` | `0%` / `1.951 ms` | `0%` / `13.845 ms` | `18.37 Mbps` | `ok` | `active(60/52s)` | `0` | `1400/650 MHz` | `32.5/32.6 °C` |
+  | `h=06` | `09:19:09Z` | `21827 s` | `2452 MHz`, `-60 dBm`, `856938 s` | `0%` / `2.590 ms` | `0%` / `14.100 ms` | `21.61 Mbps` | `ok` | `active(60/48s)` | `0` | `1300/650 MHz` | `33.0/33.2 °C` |
+  | `h=07` | `10:19:13Z` | `25431 s` | `2452 MHz`, `-62 dBm`, `853334 s` | `0%` / `1.711 ms` | `0%` / `10.429 ms` | `28.26 Mbps` | `ok` | `active(60/59s)` | `0` | `1300/650 MHz` | `34.0/34.5 °C` |
+  | `h=08` | `11:19:16Z` | `29034 s` | `2452 MHz`, `-65 dBm`, `849730 s` | `0%` / `9.783 ms` | `0%` / `15.201 ms` | `16.49 Mbps` | `ok` | `active(60/56s)` | `0` | `1300/650 MHz` | `34.1/34.5 °C` |
+  | `h=09` | `12:19:21Z` | `32638 s` | `2452 MHz`, `-64 dBm`, `846126 s` | `0%` / `8.302 ms` | `0%` / `14.492 ms` | `24.40 Mbps` | `ok` | `active(60/51s)` | `0` | `1350/650 MHz` | `33.6/33.7 °C` |
+  | `h=10` | `13:19:24Z` | `36242 s` | `5580 MHz`, `-74 dBm`, `863322 s` | `1%` / `2.039 ms` | `0%` / `11.642 ms` | `28.91 Mbps` | `ok` | `active(60/48s)` | `0` | `1400/650 MHz` | `33.9/34.2 °C` |
+  | `h=11` | `14:19:28Z` | `39846 s` | `2432 MHz`, `-61 dBm`, `862915 s` | `0%` / `3.979 ms` | `0%` / `15.012 ms` | `23.50 Mbps` | `ok` | `active(60/59s)` | `0` | `1450/650 MHz` | `33.6/34.0 °C` |
+
 - **2026-12-14 `04:17`–`04:19`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g4906f547ef70` (`4906f547e`) — Wi-Fi AP drop/reconnect + DHCP lease proof & unattended 12 h soak started (`#23` / `#22` soak running):**
   - **Pre-drop baseline (`wlan0`, `2432 MHz`, `-66 dBm`, `valid_lft=863864s`):**
     - SSH over WLAN IP verified for both `root` (`uname -r = 7.3.8-g4906f547ef70`) and `user` (`systemctl --user is-system-running = running`).
