@@ -722,6 +722,143 @@ static const struct thermal_zone_device_ops lvts_mt6855_gpu_ops = {
 	.should_bind = lvts_mt6855_gpu_should_bind,
 };
 
+/*
+ * Default CPU thermal trips used on MT6855 stock vendor_boot_a DTBs where
+ * /thermal-zones/cpu_big1..4 and /thermal-zones/cpu_little1..8 omit trips
+ * and cooling-maps.
+ *   Trip 0 (70 C, passive RW): step_wise ramp over full cluster OPP range.
+ *   Trip 1 (85 C, passive RW): step_wise floor at >= half max_state up to max.
+ *   Trip 2 (105 C, critical):  software shutdown below LK 113.5 C HW trip.
+ */
+static const struct thermal_trip mt6855_cpu_default_trips[] = {
+	{
+		.temperature = 70000,
+		.hysteresis = 3000,
+		.type = THERMAL_TRIP_PASSIVE,
+		.flags = THERMAL_TRIP_FLAG_RW,
+		.priv = THERMAL_INT_TO_TRIP_PRIV(1),
+	},
+	{
+		.temperature = 85000,
+		.hysteresis = 3000,
+		.type = THERMAL_TRIP_PASSIVE,
+		.flags = THERMAL_TRIP_FLAG_RW,
+		.priv = THERMAL_INT_TO_TRIP_PRIV(2),
+	},
+	{
+		.temperature = 105000,
+		.hysteresis = 2000,
+		.type = THERMAL_TRIP_CRITICAL,
+		.flags = 0,
+		.priv = THERMAL_INT_TO_TRIP_PRIV(0),
+	},
+};
+
+static bool lvts_mt6855_cpu_should_bind(const struct thermal_trip *trip,
+					struct thermal_cooling_device *cdev,
+					struct cooling_spec *c,
+					const char *expected_cdev)
+{
+	unsigned long stage = THERMAL_TRIP_PRIV_TO_INT(trip->priv);
+
+	if (trip->type != THERMAL_TRIP_PASSIVE || !stage)
+		return false;
+
+	if (strcmp(cdev->type, expected_cdev) != 0)
+		return false;
+
+	if (stage == 1) {
+		c->lower = THERMAL_NO_LIMIT;
+		c->upper = THERMAL_NO_LIMIT;
+	} else {
+		c->lower = max_t(unsigned long, 1, cdev->max_state / 2);
+		c->upper = THERMAL_NO_LIMIT;
+	}
+	c->weight = THERMAL_WEIGHT_DEFAULT;
+	return true;
+}
+
+static bool lvts_mt6855_cpu_big_should_bind(struct thermal_zone_device *tz,
+					    const struct thermal_trip *trip,
+					    struct thermal_cooling_device *cdev,
+					    struct cooling_spec *c)
+{
+	return lvts_mt6855_cpu_should_bind(trip, cdev, c, "cpufreq-cpu6");
+}
+
+static bool lvts_mt6855_cpu_little_should_bind(struct thermal_zone_device *tz,
+					       const struct thermal_trip *trip,
+					       struct thermal_cooling_device *cdev,
+					       struct cooling_spec *c)
+{
+	return lvts_mt6855_cpu_should_bind(trip, cdev, c, "cpufreq-cpu0");
+}
+
+static const struct thermal_zone_device_ops lvts_mt6855_cpu_big_ops = {
+	.get_temp = lvts_get_temp,
+	.set_trips = lvts_set_trips,
+	.should_bind = lvts_mt6855_cpu_big_should_bind,
+};
+
+static const struct thermal_zone_device_ops lvts_mt6855_cpu_little_ops = {
+	.get_temp = lvts_get_temp,
+	.set_trips = lvts_set_trips,
+	.should_bind = lvts_mt6855_cpu_little_should_bind,
+};
+
+struct lvts_mt6855_default_zone {
+	int dt_id;
+	const char *name;
+	const struct thermal_trip *trips;
+	int num_trips;
+	const struct thermal_zone_device_ops *ops;
+	int passive_delay;
+	int polling_delay;
+};
+
+static const struct lvts_mt6855_default_zone *
+lvts_mt6855_find_default_zone(int dt_id)
+{
+	static const struct lvts_mt6855_default_zone zones[] = {
+		{ MT6855_TS4_0, "gpu1", mt6855_gpu_default_trips,
+		  ARRAY_SIZE(mt6855_gpu_default_trips), &lvts_mt6855_gpu_ops, 500, 1000 },
+		{ MT6855_TS4_1, "gpu2", mt6855_gpu_default_trips,
+		  ARRAY_SIZE(mt6855_gpu_default_trips), &lvts_mt6855_gpu_ops, 500, 1000 },
+		{ MT6855_TS1_0, "cpu_big1", mt6855_cpu_default_trips,
+		  ARRAY_SIZE(mt6855_cpu_default_trips), &lvts_mt6855_cpu_big_ops, 250, 1000 },
+		{ MT6855_TS1_1, "cpu_big2", mt6855_cpu_default_trips,
+		  ARRAY_SIZE(mt6855_cpu_default_trips), &lvts_mt6855_cpu_big_ops, 250, 1000 },
+		{ MT6855_TS1_2, "cpu_big3", mt6855_cpu_default_trips,
+		  ARRAY_SIZE(mt6855_cpu_default_trips), &lvts_mt6855_cpu_big_ops, 250, 1000 },
+		{ MT6855_TS1_3, "cpu_big4", mt6855_cpu_default_trips,
+		  ARRAY_SIZE(mt6855_cpu_default_trips), &lvts_mt6855_cpu_big_ops, 250, 1000 },
+		{ MT6855_TS2_0, "cpu_little1", mt6855_cpu_default_trips,
+		  ARRAY_SIZE(mt6855_cpu_default_trips), &lvts_mt6855_cpu_little_ops, 250, 1000 },
+		{ MT6855_TS2_1, "cpu_little2", mt6855_cpu_default_trips,
+		  ARRAY_SIZE(mt6855_cpu_default_trips), &lvts_mt6855_cpu_little_ops, 250, 1000 },
+		{ MT6855_TS2_2, "cpu_little3", mt6855_cpu_default_trips,
+		  ARRAY_SIZE(mt6855_cpu_default_trips), &lvts_mt6855_cpu_little_ops, 250, 1000 },
+		{ MT6855_TS2_3, "cpu_little4", mt6855_cpu_default_trips,
+		  ARRAY_SIZE(mt6855_cpu_default_trips), &lvts_mt6855_cpu_little_ops, 250, 1000 },
+		{ MT6855_TS3_0, "cpu_little5", mt6855_cpu_default_trips,
+		  ARRAY_SIZE(mt6855_cpu_default_trips), &lvts_mt6855_cpu_little_ops, 250, 1000 },
+		{ MT6855_TS3_1, "cpu_little6", mt6855_cpu_default_trips,
+		  ARRAY_SIZE(mt6855_cpu_default_trips), &lvts_mt6855_cpu_little_ops, 250, 1000 },
+		{ MT6855_TS3_2, "cpu_little7", mt6855_cpu_default_trips,
+		  ARRAY_SIZE(mt6855_cpu_default_trips), &lvts_mt6855_cpu_little_ops, 250, 1000 },
+		{ MT6855_TS3_3, "cpu_little8", mt6855_cpu_default_trips,
+		  ARRAY_SIZE(mt6855_cpu_default_trips), &lvts_mt6855_cpu_little_ops, 250, 1000 },
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(zones); i++) {
+		if (zones[i].dt_id == dt_id)
+			return &zones[i];
+	}
+
+	return NULL;
+}
+
 static void lvts_manual_zone_release(void *data)
 {
 	struct thermal_zone_device *tz = data;
@@ -1494,21 +1631,22 @@ static int lvts_ctrl_start(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 	lvts_for_each_valid_sensor(i, lvts_ctrl) {
 
 		int dt_id = lvts_sensors[i].dt_id;
+		const struct lvts_mt6855_default_zone *dz = NULL;
 
 		if (lvts_ctrl->lvts_data->lk_init_check &&
-		    (dt_id == MT6855_TS4_0 || dt_id == MT6855_TS4_1) &&
-		    !lvts_of_zone_has_trips(dev->of_node, dt_id)) {
+		    !lvts_of_zone_has_trips(dev->of_node, dt_id))
+			dz = lvts_mt6855_find_default_zone(dt_id);
+
+		if (dz) {
 			struct thermal_zone_params tzp = {
 				.no_hwmon = true,
 			};
-			const char *zname = (dt_id == MT6855_TS4_0) ? "gpu1" : "gpu2";
 			int ret;
 
 			tz = thermal_zone_device_register_with_trips(
-				zname, mt6855_gpu_default_trips,
-				ARRAY_SIZE(mt6855_gpu_default_trips),
-				&lvts_sensors[i], &lvts_mt6855_gpu_ops,
-				&tzp, 500, 1000);
+				dz->name, dz->trips, dz->num_trips,
+				&lvts_sensors[i], dz->ops,
+				&tzp, dz->passive_delay, dz->polling_delay);
 			if (IS_ERR(tz))
 				return PTR_ERR(tz);
 
@@ -1522,8 +1660,8 @@ static int lvts_ctrl_start(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 			if (ret)
 				return ret;
 
-			dev_info(dev, "registered %s with default GPU thermal trips (65/75/85/105 C)\n",
-				 zname);
+			dev_info(dev, "registered %s with default MT6855 thermal trips (%d trips)\n",
+				 dz->name, dz->num_trips);
 		} else {
 			tz = devm_thermal_of_zone_register(dev, dt_id, &lvts_sensors[i],
 							   &lvts_ops);

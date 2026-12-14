@@ -55,7 +55,11 @@ struct mtk_cpufreq_domain {
 struct mtk_cpufreq_variant {
 	int (*init)(struct mtk_cpufreq_priv *priv);
 	const u16 reg_offsets[REG_ARRAY_SIZE];
+	const u32 *max_freq_khz;
+	const u8 nr_domains;
 	const bool is_hybrid_dvfs;
+	const bool needs_cpu_regulator;
+	const bool validate_lut;
 };
 
 static const struct mtk_cpufreq_variant cpufreq_mtk_base_variant = {
@@ -67,6 +71,7 @@ static const struct mtk_cpufreq_variant cpufreq_mtk_base_variant = {
 		[REG_EM_POWER_TBL]	= 0x90,
 		[REG_FREQ_LATENCY]	= 0x110,
 	},
+	.needs_cpu_regulator = true,
 };
 
 static int mtk_cpufreq_hw_mt8196_init(struct mtk_cpufreq_priv *priv)
@@ -90,6 +95,33 @@ static const struct mtk_cpufreq_variant cpufreq_mtk_mt8196_variant = {
 		[REG_FREQ_LATENCY]	= 0x114,
 	},
 	.is_hybrid_dvfs = true,
+	.needs_cpu_regulator = true,
+};
+
+/*
+ * MT6855 (Dimensity 7025): Preloader/LK/MCUPM pre-populates the CSRAM LUT
+ * (0x11bc10 little A55 up to 2000 MHz, 0x11bd30 big A78 up to 2500 MHz)
+ * with SVS-calibrated voltage entries and hardware DVFS/PMIC rail control.
+ * REG_FREQ_LATENCY sits at +0x114 (rather than +0x110 on MT8183/MT8195).
+ */
+static const u32 mt6855_max_freq_khz[] = {
+	2000000,	/* performance-domain0: 6x Cortex-A55 */
+	2500000,	/* performance-domain1: 2x Cortex-A78 */
+};
+
+static const struct mtk_cpufreq_variant cpufreq_mtk_mt6855_variant = {
+	.reg_offsets = {
+		[REG_FREQ_LUT_TABLE]	= 0x0,
+		[REG_FREQ_ENABLE]	= 0x84,
+		[REG_FREQ_PERF_STATE]	= 0x88,
+		[REG_FREQ_HW_STATE]	= 0x8c,
+		[REG_EM_POWER_TBL]	= 0x90,
+		[REG_FREQ_LATENCY]	= 0x114,
+	},
+	.max_freq_khz = mt6855_max_freq_khz,
+	.nr_domains = ARRAY_SIZE(mt6855_max_freq_khz),
+	.needs_cpu_regulator = false,
+	.validate_lut = true,
 };
 
 static int __maybe_unused
@@ -139,6 +171,9 @@ static int mtk_cpufreq_hw_target_index(struct cpufreq_policy *policy,
 	struct mtk_cpufreq_domain *data = policy->driver_data;
 	unsigned int target_freq;
 
+	if (data->parent->variant->validate_lut && index >= data->nr_opp)
+		return -EINVAL;
+
 	if (data->parent->fdvfs) {
 		target_freq = policy->freq_table[index].frequency;
 		mtk_cpufreq_hw_fdvfs_switch(target_freq, policy);
@@ -162,7 +197,16 @@ static unsigned int mtk_cpufreq_hw_get(unsigned int cpu)
 	data = policy->driver_data;
 
 	index = readl_relaxed(data->reg_bases[REG_FREQ_PERF_STATE]);
-	index = min(index, LUT_MAX_ENTRIES - 1);
+	if (data->parent->variant->validate_lut) {
+		if (index >= data->nr_opp) {
+			dev_warn_once(data->parent->dev,
+				      "invalid perf state %u (nr_opp=%d), clamping\n",
+				      index, data->nr_opp);
+			index = data->nr_opp - 1;
+		}
+	} else {
+		index = min(index, LUT_MAX_ENTRIES - 1);
+	}
 
 	return data->table[index].frequency;
 }
@@ -171,9 +215,11 @@ static unsigned int mtk_cpufreq_hw_fast_switch(struct cpufreq_policy *policy,
 					       unsigned int target_freq)
 {
 	struct mtk_cpufreq_domain *data = policy->driver_data;
-	unsigned int index;
+	int index;
 
 	index = cpufreq_table_find_index_dl(policy, target_freq, false);
+	if (index < 0 || (data->parent->variant->validate_lut && index >= data->nr_opp))
+		index = 0;
 
 	if (data->parent->fdvfs)
 		mtk_cpufreq_hw_fdvfs_switch(target_freq, policy);
@@ -213,6 +259,66 @@ static int mtk_cpu_create_freq_table(struct platform_device *pdev,
 
 	data->table[i].frequency = CPUFREQ_TABLE_END;
 	data->nr_opp = i;
+
+	return 0;
+}
+
+static void mtk_cpufreq_hw_release_domain(struct mtk_cpufreq_domain *data)
+{
+	iounmap(data->base);
+	release_mem_region(data->res->start, resource_size(data->res));
+}
+
+static int mtk_cpu_validate_lut(struct mtk_cpufreq_domain *data, int index)
+{
+	const struct mtk_cpufreq_variant *variant = data->parent->variant;
+	struct device *dev = data->parent->dev;
+	u32 max_khz = 0;
+	int i;
+
+	if (!variant->validate_lut)
+		return 0;
+
+	if (data->nr_opp < 2) {
+		dev_err(dev, "Domain-%d: LUT has only %d valid entries, refusing\n",
+			index, data->nr_opp);
+		return -EINVAL;
+	}
+
+	if (variant->max_freq_khz) {
+		if (index >= variant->nr_domains) {
+			dev_err(dev, "Domain-%d: no board maximum known, refusing\n",
+				index);
+			return -EINVAL;
+		}
+		max_khz = variant->max_freq_khz[index];
+	}
+
+	for (i = 0; i < data->nr_opp; i++) {
+		u32 freq = data->table[i].frequency;
+
+		if (freq < 300000 || freq > 3000000) {
+			dev_err(dev, "Domain-%d: LUT[%d] = %u kHz out of range, refusing\n",
+				index, i, freq);
+			return -EINVAL;
+		}
+
+		if (i && freq >= data->table[i - 1].frequency) {
+			dev_err(dev, "Domain-%d: LUT not strictly descending at %d, refusing\n",
+				index, i);
+			return -EINVAL;
+		}
+	}
+
+	if (max_khz && data->table[0].frequency > max_khz + 5000) {
+		dev_err(dev, "Domain-%d: LUT top %u kHz exceeds SoC max %u kHz, refusing\n",
+			index, data->table[0].frequency, max_khz);
+		return -EINVAL;
+	}
+
+	dev_info(dev, "Domain-%d: %d OPPs from CSRAM LUT, %u..%u kHz (validated)\n",
+		 index, data->nr_opp, data->table[data->nr_opp - 1].frequency,
+		 data->table[0].frequency);
 
 	return 0;
 }
@@ -278,6 +384,13 @@ static int mtk_cpu_resources_init(struct platform_device *pdev,
 	ret = mtk_cpu_create_freq_table(pdev, data);
 	if (ret) {
 		dev_info(dev, "Domain-%d failed to create freq table\n", index);
+		mtk_cpufreq_hw_release_domain(data);
+		return ret;
+	}
+
+	ret = mtk_cpu_validate_lut(data, index);
+	if (ret) {
+		mtk_cpufreq_hw_release_domain(data);
 		return ret;
 	}
 
@@ -314,6 +427,18 @@ static int mtk_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 	policy->cpuinfo.transition_latency = latency;
 	policy->fast_switch_possible = true;
 
+	if (data->parent->variant->validate_lut) {
+		unsigned int cur = readl_relaxed(data->reg_bases[REG_FREQ_PERF_STATE]);
+
+		if (cur >= data->nr_opp) {
+			dev_err(&pdev->dev,
+				"CPU%d: perf state %u outside LUT (%d OPPs), refusing\n",
+				policy->cpu, cur, data->nr_opp);
+			mtk_cpufreq_hw_release_domain(data);
+			return -EINVAL;
+		}
+	}
+
 	/* HW should be in enabled state to proceed now */
 	writel_relaxed(0x1, data->reg_bases[REG_FREQ_ENABLE]);
 	if (readl_poll_timeout(data->reg_bases[REG_FREQ_HW_STATE], sig,
@@ -322,6 +447,8 @@ static int mtk_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 		if (!(sig & CPUFREQ_HW_STATUS)) {
 			pr_info("cpufreq hardware of CPU%d is not enabled\n",
 				policy->cpu);
+			writel_relaxed(0x0, data->reg_bases[REG_FREQ_ENABLE]);
+			mtk_cpufreq_hw_release_domain(data);
 			return -ENODEV;
 		}
 
@@ -334,13 +461,10 @@ static int mtk_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 static void mtk_cpufreq_hw_cpu_exit(struct cpufreq_policy *policy)
 {
 	struct mtk_cpufreq_domain *data = policy->driver_data;
-	struct resource *res = data->res;
-	void __iomem *base = data->base;
 
 	/* HW should be in paused state now */
 	writel_relaxed(0x0, data->reg_bases[REG_FREQ_ENABLE]);
-	iounmap(base);
-	release_mem_region(res->start, resource_size(res));
+	mtk_cpufreq_hw_release_domain(data);
 }
 
 static void mtk_cpufreq_register_em(struct cpufreq_policy *policy)
@@ -369,34 +493,46 @@ static struct cpufreq_driver cpufreq_mtk_hw_driver = {
 static int mtk_cpufreq_hw_driver_probe(struct platform_device *pdev)
 {
 	struct mtk_cpufreq_priv *priv;
-	const void *data;
+	const struct mtk_cpufreq_variant *variant;
 	int ret, cpu;
 	struct device *cpu_dev;
 	struct regulator *cpu_reg;
 
-	/* Make sure that all CPU supplies are available before proceeding. */
-	for_each_present_cpu(cpu) {
-		cpu_dev = get_cpu_device(cpu);
-		if (!cpu_dev)
-			return dev_err_probe(&pdev->dev, -EPROBE_DEFER,
-					     "Failed to get cpu%d device\n", cpu);
-
-		cpu_reg = devm_regulator_get(cpu_dev, "cpu");
-		if (IS_ERR(cpu_reg))
-			return dev_err_probe(&pdev->dev, PTR_ERR(cpu_reg),
-					     "CPU%d regulator get failed\n", cpu);
-	}
-
-
-	data = of_device_get_match_data(&pdev->dev);
-	if (!data)
+	variant = of_device_get_match_data(&pdev->dev);
+	if (!variant)
 		return -EINVAL;
+
+	/*
+	 * Stock MT6855 vendor_boot DTBs advertise only generic
+	 * "mediatek,cpufreq-hw" on performance-controller@0011bc00;
+	 * promote to the MT6855 variant on MT6855 machines so +0x114
+	 * latency and CSRAM LUT validation apply cleanly.
+	 */
+	if (variant == &cpufreq_mtk_base_variant &&
+	    (of_machine_is_compatible("mediatek,MT6855") ||
+	     of_machine_is_compatible("mediatek,mt6855")))
+		variant = &cpufreq_mtk_mt6855_variant;
+
+	/* Make sure that all CPU supplies are available before proceeding. */
+	if (variant->needs_cpu_regulator) {
+		for_each_present_cpu(cpu) {
+			cpu_dev = get_cpu_device(cpu);
+			if (!cpu_dev)
+				return dev_err_probe(&pdev->dev, -EPROBE_DEFER,
+						     "Failed to get cpu%d device\n", cpu);
+
+			cpu_reg = devm_regulator_get(cpu_dev, "cpu");
+			if (IS_ERR(cpu_reg))
+				return dev_err_probe(&pdev->dev, PTR_ERR(cpu_reg),
+						     "CPU%d regulator get failed\n", cpu);
+		}
+	}
 
 	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
 		return -ENOMEM;
 
-	priv->variant = data;
+	priv->variant = variant;
 	priv->dev = &pdev->dev;
 
 	if (priv->variant->init) {
@@ -421,6 +557,7 @@ static void mtk_cpufreq_hw_driver_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id mtk_cpufreq_hw_match[] = {
+	{ .compatible = "mediatek,mt6855-cpufreq-hw", .data = &cpufreq_mtk_mt6855_variant },
 	{ .compatible = "mediatek,cpufreq-hw", .data = &cpufreq_mtk_base_variant },
 	{ .compatible = "mediatek,mt8196-cpufreq-hw", .data = &cpufreq_mtk_mt8196_variant },
 	{}

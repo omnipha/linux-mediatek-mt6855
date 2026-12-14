@@ -153,6 +153,10 @@
 	status = "okay";
 };
 
+&performance {
+	status = "okay";
+};
+
 &watchdog {
 	status = "okay";
 };
