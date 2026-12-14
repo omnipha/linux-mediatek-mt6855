@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Motion & Environment Sensors Audit (`#31`)
 
-> **Status:** Stock hardware audit (`#31` closed) and AP-remux live bring-up (`7.3.8-g2ef2115ca73d`, 2026-12-14, `#48` overlay) verified on silicon: `GPIO139/140` remuxed to `SCL1/SDA1` (mode 1), `GPIO69..72` remuxed to `SPI2_*` (mode 2), `MMC5603` (`i2c-1 @ 0x30`, ID `0x12`) bound live as `/sys/bus/iio/devices/iio:device1`, and `SH5001` (`spi2.0`) WHO_AM_I `0x1F = 0xA1` confirmed via `spidev`; `STK3A5X` (`i2c-1 @ 0x46`) returned `-ENXIO` (`#32` stays OPEN). LVTS thermal zones (`#19`) and NFC (`#29`) are excluded.
+> **Status:** Stock hardware audit (`#31` closed), AP-remux bring-up (`#32` closed), and Senodia `SH5001` IIO SPI driver (`#49` closed) verified on silicon (`7.3.8-g232ad5d7e0c1`, 2026-12-14): `SH5001` (`spi2.0`, `WHO_AM_I=0xA1`, `CONFIG_SENSORS_SH5001=y`) bound live as `/sys/bus/iio/devices/iio:device0` with verified gravity vector (`~1.04 g`), 50 Hz `iio-trig-hrtimer` buffer capture, and `iio-sensor-proxy` orientation detection; `MMC5603` (`i2c-1 @ 0x30`, ID `0x12`) bound live as `/sys/bus/iio/devices/iio:device2`; `STK3A5X` (`i2c-1 @ 0x46`) proven unfitted on this SKU after remuxing and scanning `i2c-9` (`GPIO155/156`) + all 12 AP I2C buses with all sensor rails ON. LVTS thermal zones (`#19`) and NFC (`#29`) are excluded.
 
 ## Audited Stock Artifacts (Reused from `#30` in `/tmp`, Not Committed)
 
@@ -101,3 +101,30 @@ Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g2ef2115ca73d` (`
 - **`SH5001` (`spi2.0` — WHO_AM_I `0xA1` PROVEN):** temporarily bound `spidev` to `spi2.0` via `driver_override` (`/dev/spidev2.0`); reg `0x1F` (`0x9F`) returned **`0xA1`** in both SPI mode 0 (`[0x7f, 0xa1]`) and mode 3 (`[0xff, 0xa1]`); reg `0x00` returned `0xF3`.
 - **`STK3A5X` (`i2c-1 @ 0x46` — `-ENXIO` NACK):** `I2C_RDWR` reg `0x3E` returned `-ENXIO` (`errno=6`, NACK — bus live, no longer `-ETIMEDOUT`). Full `i2c-1` scan (`0x08..0x77`) found only `0x30`, and `0x46..0x49` probes across all other AP `/dev/i2c-*` buses returned no ACK.
 - **Remaining gap (`#32` OPEN):** determine why `stk3a5x` did not ACK at `0x46` (check `SCP_I2C4` `GPIO155/156` → `i2c-9` or gated supply rail) and add an in-tree `senodia,sh5001` IIO SPI driver (tracked in `#49`).
+
+## Live `SH5001` IIO SPI Driver & `STK3A5X` SKU Verdict (`2026-12-14`, `7.3.8-g232ad5d7e0c1`, `#49` & `#32` CLOSED)
+
+Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g232ad5d7e0c1` (`6947577f0` + `9f39d340f` + `232ad5d7e`):
+
+### 1. Senodia `SH5001` 6-Axis IMU (`drivers/iio/imu/sh5001.c`, `CONFIG_SENSORS_SH5001=y`, `#49` CLOSED)
+
+- **Driver & hardware protocol:** Banked SPI access (reg `0x7F`: bank 0 for `0x00..0x7F`, bank 1 for `0x80..0xFF`; SPI mode 0 up to 10 MHz, verified clean at 1/4/10 MHz); `WHO_AM_I` reg `0x1F = 0xA1`; hardware reset and accel/gyro init (`0x20..0x25`, `0x28`) matched to stock `scp_a.bin` `sh5001.c`. Polled-mode IIO triggered buffer (`iio-trig-hrtimer` compatible; no IRQ wired because stock `eint_num = 4` conflicts with rear IR LED `GPIO4`).
+- **Auto-bind (`dmesg`):**
+  - `[    1.558081] sh5001 spi2.0: Senodia SH5001 6-axis IMU probed (WHO_AM_I=0xa1)`
+  - `[    1.559553] probe of spi2.0 with driver sh5001 returned 0 after 224367 usecs`
+- **IIO sysfs (`/sys/bus/iio/devices/iio:device0`, `name = sh5001`):**
+  - `in_accel_scale = 0.002394202` m/s²/LSB (±8g default; `scale_available`: `0.000598550 0.001197101 0.002394202 0.004788403` for ±2/4/8/16g)
+  - `in_anglvel_scale = 0.001065264` rad/s/LSB (±2000 dps default; `scale_available`: `0.000066579 0.000133158 0.000266316 0.000532632 0.001065264` for ±125/250/500/1000/2000 dps)
+  - Static bench readback (5 samples): `acc_raw = (-534, 3848, 1756)` → `(-1.279, +9.213, +4.204) m/s²`, `|a| = 10.207 m/s²` (**`1.041 g`**); `gyro_raw = (3, -103, -20)` → `(+0.0032, -0.1097, -0.0213) rad/s`.
+- **Polled `iio-trig-hrtimer` buffer + dynamic motion check:** 30 frames at 50 Hz (`dt = 20.00 ms`, 24 B/frame: 6× `s16` + 4 B pad + `s64` timestamp) with a mid-capture haptic pulse: `acc_x` peak-to-peak jumped from `15 LSB` at rest to **`966 LSB` (`2.31 m/s²`)** mid-pulse (`gyro_x` p2p `5 → 31 LSB`) and settled cleanly back to rest.
+- **Userspace (`iio-sensor-proxy` `3.9-1`):** `udev` tags `iio:device0` with `IIO_SENSOR_PROXY_TYPE=iio-poll-accel iio-buffer-accel`; `iio-sensor-proxy.service` active/running and `monitor-sensor` reports `=== Has accelerometer (orientation: bottom-up, tilt: tilted-up)`.
+
+### 2. `STK3A5X` ALS/PS Investigation & Unfitted SKU Verdict (`#32` CLOSED)
+
+- **Stock DT & SCP firmware proof:** Stock `vendor_boot_a` + `dtbo_a` declare zero ALS/PS nodes on any AP I2C bus. Stock `scp_a.bin` `sensor_dts` (`dram+0x0d080..0x0d10f`) lists `stk3a5x` on `bus_id = 0` (`SCP_I2C0` = `GPIO139/140` = AP `i2c-1`, the same bus where `MMC5603 @ 0x30` ACKs), `slave_addr = 0x46`, `eint_num = 17` (`GPIO17`, `in hi`). Disassembly of `stk3a5x_parse_dts` / `stk3a5x_detect` (`0xc0880..0xc0a7a` in `scp_a.bin`) confirms it reads reg `0x3E` directly at `bus_id=0 @ 0x46` (`400 kHz`) with zero regulator or GPIO enable calls.
+- **Full AP I2C bus scans (all 12 controllers, including remuxed `i2c-9`):**
+  - Remuxed `GPIO155/156` from `SCP_SCL4/SCP_SDA4` (mode 3) to AP `SCL9/SDA9` (mode 1, `MTK_PULL_SET_RSEL_111`, commit `232ad5d7e`): `/dev/i2c-9` transitioned from `-ETIMEDOUT` to live `-ENXIO` across `0x08..0x77` with **0 ACKs** (both bare read and `wr(0x3e)+rd`).
+  - `/dev/i2c-1` (`0x08..0x77`, bare read + `wr(0x3e)+rd`): only `0x30` (`MMC5603` ID `0x12`) ACKs; `0x46` and all common ALS/PS addresses (`0x38, 0x39, 0x44..0x49, 0x53, 0x57, 0x60`) NACK (`-ENXIO`).
+  - `/dev/i2c-2..8` (`0x08..0x77`): only known board devices ACK (`i2c-3`: `0x42`, `0x61`; `i2c-5`: MT6375 `0x1a/34/4a/4e/55/64`; `i2c-6`: `0x35`, `0x52`; camera buses `i2c-2/4/7/8` empty when powered off). `i2c-0/10/11` unused in stock `dtbo_a`.
+- **Supply rails & factory calibration:** Both sensor supply rails (`mt6363_vio18` `1.82 V` and `mt6369_vio28` `2.80 V`, HW reg `0x1bcf=0x01`, `0x1d9d=0x09`) plus `vaux18`/`vaud28`/`vusb` are ON in hardware; unused `mt6369_vtp` (`0x1c15=0x00`, `0x1da5=0x04` 1.8 V reset default) is never configured by stock DT/Preloader/LK. Stock `nvcfg.bin` (`/mnt/vendor/nvcfg/sensor/`) contains only `acc_cali.json`, `mag_bias.json`, and `mag_cali.json` (zero ALS/PS calibration files), while `ProjectConfig.mk` enables `MTK_ULTRASND_PROXIMITY = yes` and stock `vendor_boot_a` wires `snd_scp_ultra` (ultrasonic proximity).
+- **Verdict:** No optical `stk3a5x` IC is populated on this KingKong 11 unit (`#32` closed; no driver follow-up needed).
