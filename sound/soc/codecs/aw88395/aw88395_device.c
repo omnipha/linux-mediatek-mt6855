@@ -111,6 +111,17 @@ static int aw_dev_dsp_read_16bit(struct aw_device *aw_dev,
 		return ret;
 	}
 
+	/*
+	 * Flush the DSP SRAM read prefetch pipeline after updating DSPMADD
+	 * while running on internal OSC memclk; without this readback,
+	 * DSPMDAT can return the previous DSPMADD+1 word.
+	 */
+	ret = regmap_read(aw_dev->regmap, AW88395_DSPMADD_REG, &temp_data);
+	if (ret) {
+		dev_err(aw_dev->dev, "%s addr readback error, ret=%d", __func__, ret);
+		return ret;
+	}
+
 	ret = regmap_read(aw_dev->regmap, AW88395_DSPMDAT_REG, &temp_data);
 	if (ret) {
 		dev_err(aw_dev->dev, "%s read error, ret=%d", __func__, ret);
@@ -130,6 +141,12 @@ static int aw_dev_dsp_read_32bit(struct aw_device *aw_dev,
 	ret = regmap_write(aw_dev->regmap, AW88395_DSPMADD_REG, dsp_addr);
 	if (ret) {
 		dev_err(aw_dev->dev, "%s write error, ret=%d", __func__, ret);
+		return ret;
+	}
+
+	ret = regmap_read(aw_dev->regmap, AW88395_DSPMADD_REG, &temp_data);
+	if (ret) {
+		dev_err(aw_dev->dev, "%s addr readback error, ret=%d", __func__, ret);
 		return ret;
 	}
 

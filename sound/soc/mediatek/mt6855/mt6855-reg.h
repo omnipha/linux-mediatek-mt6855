@@ -1,0 +1,156 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * mt6855-reg.h  --  MediaTek MT6855 audio register definitions
+ *
+ * Register offsets and bitfields verified against stock MT6855
+ * snd-soc-mt6855-afe.ko and live silicon on Cubot KingKong 11.
+ */
+
+#ifndef _MT6855_REG_H_
+#define _MT6855_REG_H_
+
+/* Audio top clock gates (shared with clk-mt6855-afe, marked volatile in regmap) */
+#define AUDIO_TOP_CON0			0x0000
+#define AUDIO_TOP_CON1			0x0004
+#define AUDIO_TOP_CON2			0x0008
+#define AUDIO_TOP_CON0_DCM_EN		BIT(29)
+
+/* AFE master enable and I2S control */
+#define AFE_DAC_CON0			0x0010
+#define AFE_DAC_CON0_AFE_ON		BIT(0)
+
+#define AFE_I2S_CON			0x0018
+#define AFE_I2S_CON_EN			BIT(0)
+#define AFE_I2S_CON_WLEN_SFT		1
+#define AFE_I2S_CON_FMT_SFT		3
+#define AFE_I2S_CON_MODE_SFT		8
+#define AFE_I2S_CON_HD_EN_SFT		12
+#define AFE_I2S_CON_IN_PAD_SEL_SFT	28
+
+/* Interconnection switches for I2S3 (O00/O01 -> I2S3_CH1 / I2S3_CH2) */
+#define AFE_CONN0			0x0020
+#define AFE_CONN1			0x0024
+#define AFE_CONN0_I05_O00_SFT		5	/* DL1_CH1 -> I2S3_CH1 */
+#define AFE_CONN0_I07_O00_SFT		7	/* DL2_CH1 -> I2S3_CH1 */
+#define AFE_CONN0_I23_O00_SFT		23	/* DL3_CH1 -> I2S3_CH1 */
+#define AFE_CONN1_I06_O01_SFT		6	/* DL1_CH2 -> I2S3_CH2 */
+#define AFE_CONN1_I08_O01_SFT		8	/* DL2_CH2 -> I2S3_CH2 */
+#define AFE_CONN1_I24_O01_SFT		24	/* DL3_CH2 -> I2S3_CH2 */
+
+/* I2S3 output control */
+#define AFE_I2S_CON3			0x0040
+#define AFE_I2S_CON3_EN			BIT(0)
+#define AFE_I2S_CON3_WLEN_SFT		1
+#define AFE_I2S_CON3_FMT_SFT		3
+#define AFE_I2S_CON3_MODE_SFT		8
+#define AFE_I2S_CON3_HD_EN_SFT		12
+
+/* 24-bit interconnection output mode */
+#define AFE_CONN_24BIT			0x0048
+#define AFE_CONN_24BIT_1		0x0994
+
+/* DL1 memif */
+#define AFE_DL1_CON0			0x004c
+#define AFE_DL1_CUR			0x0050
+#define AFE_DL1_BASE			0x0054
+#define AFE_DL1_CUR_MSB			0x0058
+#define AFE_DL1_BASE_MSB		0x005c
+#define AFE_DL1_END_MSB			0x0060
+#define AFE_DL1_END			0x0064
+
+/* DL2 memif */
+#define AFE_DL2_CON0			0x0068
+#define AFE_DL2_CUR			0x006c
+#define AFE_DL2_BASE			0x0070
+#define AFE_DL2_CUR_MSB			0x0074
+#define AFE_DL2_BASE_MSB		0x0078
+#define AFE_DL2_END_MSB			0x007c
+#define AFE_DL2_END			0x0080
+
+/* DL3 memif */
+#define AFE_DL3_CON0			0x0084
+#define AFE_DL3_CUR			0x0088
+#define AFE_DL3_BASE			0x008c
+#define AFE_DL3_CUR_MSB			0x0090
+#define AFE_DL3_BASE_MSB		0x0094
+#define AFE_DL3_END_MSB			0x0098
+#define AFE_DL3_END			0x009c
+
+/* Sinegen (reset during suspend) */
+#define AFE_SINEGEN_CON2		0x01dc
+#define AFE_SINEGEN_CON0		0x01f0
+
+/* VUL2 memif */
+#define AFE_VUL2_CON0			0x020c
+#define AFE_VUL2_CUR			0x0210
+#define AFE_VUL2_BASE			0x0214
+#define AFE_VUL2_CUR_MSB		0x0218
+#define AFE_VUL2_BASE_MSB		0x021c
+#define AFE_VUL2_END_MSB		0x0220
+#define AFE_VUL2_END			0x0224
+
+/* IRQ configuration and status */
+#define AFE_IRQ_MCU_CON1		0x02e4
+#define AFE_IRQ_MCU_CON2		0x02e8
+#define AFE_DAC_MON			0x02ec
+#define AFE_DAC_MON_AFE_ON_RETM		BIT(0)
+#define AFE_IRQ_MCU_CNT0		0x0300
+
+/* VUL12 memif */
+#define AFE_VUL12_CON0			0x0374
+#define AFE_VUL12_CUR			0x0378
+#define AFE_VUL12_BASE			0x037c
+#define AFE_VUL12_CUR_MSB		0x0380
+#define AFE_VUL12_BASE_MSB		0x0384
+#define AFE_VUL12_END_MSB		0x0388
+#define AFE_VUL12_END			0x038c
+
+/* IRQ enable / clear / status */
+#define AFE_IRQ_MCU_EN			0x03a0
+#define AFE_IRQ_MCU_EN1			0x03a4
+#define AFE_IRQ_MCU_CLR			0x03a8
+#define AFE_IRQ_MCU_CNT1		0x03ac
+#define AFE_IRQ_MCU_CNT2		0x03b0
+#define AFE_IRQ_MCU_STATUS		0x03b4
+#define AFE_IRQ_MCU_MISS_CLR		0x03d4
+#define AFE_IRQ_STATUS_BITS		0x7fffffff
+
+/* APLL tuner config */
+#define AFE_APLL1_TUNER_CFG		0x03f0
+#define AFE_APLL2_TUNER_CFG		0x03f4
+
+/* VUL12 / VUL2 IRQ counters */
+#define AFE_IRQ_MCU_CNT13		0x0608
+#define AFE_IRQ_MCU_CNT14		0x060c
+
+/* Memif global control */
+#define AFE_MEMIF_CON0			0x08cc
+#define AFE_MEMIF_CON0_CPU_HD_ALIGN	BIT(1)
+
+/* HD engen enable (APLL1 22M / APLL2 24M) */
+#define AFE_HD_ENGEN_ENABLE		0x0dd0
+#define AFE_HD_ENGEN_22M_ON		BIT(0)
+#define AFE_HD_ENGEN_24M_ON		BIT(1)
+
+/* Memif enable register (MT6855 new layout) */
+#define AFE_DAC_CON0_NEW		0x1b00
+#define AFE_DL1_ON_SFT			4
+#define AFE_DL2_ON_SFT			5
+#define AFE_DL3_ON_SFT			6
+#define AFE_VUL2_ON_SFT			19
+#define AFE_VUL12_ON_SFT		31
+
+/* Common memif CON0 bitfields (identical for DL1/DL2/DL3/VUL12/VUL2) */
+#define MT6855_MEMIF_HD_SFT		0
+#define MT6855_MEMIF_HD_ALIGN_SFT	4
+#define MT6855_MEMIF_MONO_SFT		8
+#define MT6855_MEMIF_PBUF_SFT		12
+#define MT6855_MEMIF_PBUF_MASK		0x3
+#define MT6855_MEMIF_MINLEN_SFT		20
+#define MT6855_MEMIF_MINLEN_MASK	0xf
+#define MT6855_MEMIF_MODE_SFT		24
+#define MT6855_MEMIF_MODE_MASK		0xf
+
+#define MT6855_AFE_MAX_REGISTER		0x1fff
+
+#endif /* _MT6855_REG_H_ */

@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Audio Pipeline (`#27`)
 
-> **Status:** Live on silicon on `7.3.8-gb76e7b369464` (`01c920141`, 2026-12-14): `MT6855_POWER_DOMAIN_AUDIO` (`id=3`) registered, `HL1280` USB-C analog audio switch (`i2c-3 @ 0x42`) **bound live** to `fsa4480` (`rc=0`, `15.58 ms`), and mono `AW88395` (`i2c-6 @ 0x35`) matched natively (`chip id = 2049`, `aw88395_acf.bin` `35,398 B` loaded/parsed, stopped at `check dsp fw addr failed, read[0xb109] != write[0xaaaa]` matching ACF project `"0630AW88394"`). `/proc/asound/cards` remains empty pending upstream/in-tree `mt6855-afe` + APLL/topckgen audio clocks + `mt6369` codec/machine driver (`#27`).
+> **Status:** Live on silicon on `7.3.8-gb76e7b369464` (`01c920141`, 2026-12-14): `MT6855_POWER_DOMAIN_AUDIO` (`id=3`) registered, `HL1280` USB-C analog audio switch (`i2c-3 @ 0x42`) **bound live** to `fsa4480` (`rc=0`, `15.58 ms`), and mono `AW88395` (`i2c-6 @ 0x35`) matched natively (`chip id = 2049`, `aw88395_acf.bin` `35,398 B` loaded). In-tree `mt6855-afe` (`snd-soc-mt6855-afe`), `mt6855-mt6369` machine driver, `apmixedsys` APLL1/APLL2 + `topckgen` audio mux/div + `afe` clock providers, and the `AW88395` `DSPMADD` SRAM readback flush fix are ported and pending on-device boot verification (`#27`).
 
 ## Stock Hardware Verification (`vendor_boot_a` DTB + `dtbo_a` + `lk_a.bin`)
 
@@ -81,15 +81,30 @@ Only **`aw883xx@35`** (`phandle 0x29`) is referenced by `dtbo_a` fragment 25 (`s
 - **Defconfig (`arch/arm64/configs/omnipha_mt6855_defconfig`):**
   - Enabled `CONFIG_SOUND=y`, `CONFIG_SND=y`, `CONFIG_SND_DYNAMIC_MINORS=y`, `CONFIG_SND_USB=y`, `CONFIG_SND_USB_AUDIO=m`, `CONFIG_SND_SOC=y`, `CONFIG_SND_SOC_AW88395=m`, `CONFIG_SND_SOC_DMIC=m`, `CONFIG_SND_SOC_SIMPLE_AMPLIFIER=m`, `CONFIG_SND_SIMPLE_CARD=m`, `CONFIG_SND_AUDIO_GRAPH_CARD=m`, and `CONFIG_TYPEC_MUX_FSA4480=m` (`CONFIG_SND_SOC_AW88399` removed after `0x2049` silicon ID confirmed `AW88395`).
 
-## Exact Remaining Upstream Driver Gap (Why `/proc/asound/cards` Is Still Empty)
+## In-Tree `mt6855-afe`, Audio Clock Providers, Machine Driver & `AW88395` Fix (`#27`)
 
-Upstream Linux `v7.3.8` (`sound/soc/mediatek/` and `sound/soc/codecs/`) does **not** yet contain:
-1. **`snd-soc-mt6855-afe`** — MT6855 AFE PCM DMA, I2S0–I2S5, and ADDA/MTKAIF CPU DAI driver (`mediatek,mt6855-sound` at `0x11050000`, SRAM `0x11052000`, GIC SPI 392).
-2. **MT6855 APLL1/APLL2 + `topckgen` audio mux/divider + AFE `0x11050000` audio clock drivers** (53 clocks referenced by `mt6855-afe-pcm@11050000`).
-3. **`snd-soc-mt6369` & `mt6369-accdet`** — MT6369 SPMI PMIC codec/jack-detect drivers (upstream stops at `mt6359`).
-4. **MT6855 ASoC machine driver** (`mediatek,mt6855-mt6369-sound`) or `simple-audio-card` CPU DAI binding once `mt6855-afe` exports I2S3/ADDA DAIs.
+Ported directly from verified stock KingKong 11 `vendor_boot_a` FDT + `dtbo_a` + stock `snd-soc-mt6855-afe.ko` / `mt6855-mt6369.ko` / `clk-mt6855*.ko` register maps and verified against live silicon registers (`0x11050000`, `0x1000c000`, `0x10000000`, `0x1c001000`, `i2c-6 @ 0x35`):
 
-Without `mt6855-afe`, no internal ASoC card can register in `/proc/asound/cards`, even after `aw88395` (`6-0035`) and `hl1280` (`3-0042`) bind cleanly. USB-C **digital** audio DACs remain supported directly via `snd-usb-audio` once `#25` OTG host mode is used.
+1. **Audio Clock Providers (`drivers/clk/mediatek/clk-mt6855-peri.c`, `include/dt-bindings/clock/mediatek,mt6855-clk.h`):**
+   - `mediatek,mt6855-apmixedsys` (`0x1000c000`): exposes `APLL1` (id `8`, `0x328`/`0x32c`/`0x330`/`0x338`, `180.6336 MHz`) and `APLL2` (id `9`, `0x33c`/`0x340`/`0x344`/`0x34c`, `196.608 MHz`) only, leaving CPU/MAIN/UNIV/GPU PLLs untouched.
+   - `mediatek,mt6855-topckgen` (`0x10000000`): extended with audio fixed factors (`apll1/2` + `/2`/`/4`/`/8`, `tck_26m_mx9_ck`, `mainpll_d4_d4`), 7 `MUX_GATE_CLR_SET_UPD` audio muxes (`CLK_CFG_5/8/9/10/11`), and 13 `mtk_composite` I2S MCLK muxes/dividers (`CLK_AUDDIV_0/2/3`, `0x320`/`0x328`/`0x334`).
+   - `mediatek,mt6855-afe` (`0x11050000`, `AUDIO_TOP_CON0/1/2` with `.shared_io = true`): 35 internal AFE clock gates (`CLK_AFE_AFE`..`CLK_AFE_ETDM_OUT1_BCLK`).
+   - `MT6855_POWER_DOMAIN_AUDIO` (`scpsys 3`, `SPM_PWR_STATUS` `0x1c001f34` bit 5, `AUDIO_PWR_CON` `0x1c001e14 = 0xc000000d`, zero bus-prot entries) verified already powered on by LK at boot and kept alive via `mt6855-scpsys-ufs.c`.
+2. **MT6855 AFE Platform Driver (`sound/soc/mediatek/mt6855/`, `CONFIG_SND_SOC_MT6855_AFE=m`):**
+   - `mt6855-afe-pcm.c` (`mediatek,mt6855-sound`): 34-bit DMA, `REGCACHE_FLAT` with `AUDIO_TOP_CON0/1/2`, `AFE_DAC_MON (0x2ec)`, `*_CUR*`, and `AFE_IRQ_MCU_*` marked volatile so `regcache_sync()` never clobbers `clk-mt6855-afe` gates; TF-A SMC calls `MTK_SIP_AUDIO_CONTROL` (`0xc2000517`, `OP_INIT = 0` on probe, `OP_DOMAIN_SIDEBANDS = 7` on clock enable); memifs `DL1`, `DL2`, `DL3`, `VUL12`, `VUL2` (`AFE_DAC_CON0_NEW = 0x1b00`, 36-bit `*_MSB` regs); IRQs `0, 1, 2, 13, 14` (GIC SPI `392`); `aud_gpio_i2s0_{off,on}` and `aud_gpio_i2s3_{off,on}` pinctrl states.
+   - `mt6855-afe-clk.c`: binds the 27 required clocks verbatim by stock DT `clock-names` (`aud_afe_clk`, `aud_apll22m/24m_clk`, `aud_apll1/2_tuner_clk`, `aud_i2s3_bclk`, `top_mux_audio*`, `top_i2s{0,3}_m_sel`, `top_apll12_div{0,3}`, `aud_{slv,mst,intbus}_ck_peri`), APLL1/2 tuner configs (`0x3f0 = 0x0372`, `0x3f4 = 0x0374`) and `AFE_HD_ENGEN_ENABLE (0xdd0)`.
+   - `mt6855-dai-i2s.c`: `I2S3` TX (`AFE_I2S_CON3 = 0x40`, `I2S3_CH1`/`I2S3_CH2` mixers on `AFE_CONN0 = 0x20` / `AFE_CONN1 = 0x24` for `DL1`/`DL2`/`DL3`) and `I2S0` RX (`AFE_I2S_CON = 0x18`), default low-jitter APLL clocking.
+3. **MT6855 Machine Driver (`sound/soc/mediatek/mt6855/mt6855-mt6369.c`, `CONFIG_SND_SOC_MT6855_MT6369=m`):**
+   - Binds stock `/soc/sound` (`mediatek,mt6855-mt6369-sound`) with exact stock DAI link names: FE `"Playback_1"` (`DL1`), `"Playback_2"` (`DL2`), `"Playback_3"` (`DL3`), `"Capture_1"` (`VUL12`), `"Capture_2"` (`VUL2`); BE `"I2S3"` linked via `mediatek,speaker-codec/sound-dai` to `aw88395-aif` (with `S32_LE` slot fixup matching `I2SCTRL=0x0ce8` and `128 * rate` MCLK) and `"I2S0"` (dummy/IV-sense).
+4. **`AW88395` (`6-0035`) SRAM Check Root Cause & Fix (`sound/soc/codecs/aw88395/aw88395_device.c`):**
+   - Live silicon testing on `i2c-6 @ 0x35` proved that `dsp[0x8c01] == 0xb109` and `dsp[0x9c81] == 0x6a99` and that back-to-back `regmap_write(AW88395_DSPMADD_REG, addr)` + `regmap_read(AW88395_DSPMDAT_REG)` under internal `OSC` memclk returns the stale `addr + 1` word from the DSP read prefetch FIFO (`19/500` mismatches even from Python userspace and `13/500` with a `1 ms` sleep; ~100% in C).
+   - Performing a single `AW88395_DSPMADD_REG` (`0x40`) readback between writing `DSPMADD` and reading `DSPMDAT` in `aw_dev_dsp_read_16bit()` / `aw_dev_dsp_read_32bit()` reduced mismatches to **0/2500 (0.00%)** and passed 128-word bulk firmware write + readback verification (**0/128** mismatches).
+
+## Remaining Upstream Driver Gap
+
+1. **`snd-soc-mt6369` & `mt6369-accdet`** — MT6369 SPMI PMIC codec (earpiece receiver, analog microphones, analog headset DAC/ADC) and jack detection (upstream stops at `mt6359`).
+2. **ADDA / MTKAIF CPU DAI** in `mt6855-afe` — deferred until `snd-soc-mt6369` exists to consume it.
+3. **USB-C analog headset routing** — `HL1280` (`3-0042`) is bound to `fsa4480`, waiting on `mt6369-accdet` + `mt6369` codec for analog headset audio (USB-C digital DACs use `snd-usb-audio` via `#25` OTG).
 
 ## Live Silicon Probe (`2026-12-14`, `7.3.8-gf63f3fcd3fd8`)
 
