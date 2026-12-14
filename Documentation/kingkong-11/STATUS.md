@@ -45,7 +45,7 @@ state: 2026-12-14 Debian `deck` session live on clean 1080×2400 panel (`NRestar
 | ✅ | Wi-Fi | MT6631, 5 GHz auto-reconnect, DHCP, internet | |
 | ✅ | USB | CDC-ECM and CDC-ACM gadget, key-only SSH | |
 | ⚪ | Bluetooth | Deferred | |
-| ⚪ | Modem, GPS, NFC | Not measured | |
+| ⚪ | Modem, GPS, NFC | Stock-audited (all 3 present, not fused off): Gen97 5G modem (`md1` / `MOLY.NR15.R3.MP.V207`, DSDS SIM1/2 GPIOs `51/52/88..93`), CONNSYS `MT6631` GNSS (`gps@18c00000`, L1 eLNA `GPIO133`), discrete NCI NFC (`slmnfc@28` on `i2c3 @ 0x28`, GPIOs `0/1/2`, `XO_BBCK4`) ([details](MODEM-GPS-NFC.md)) | Modem/GPS deferred (no mainline CCCI/RIL or WMT-GPS/`mnld`); NFC `i2c3` probe feasible (#28) |
 
 ## 🔊 Media and sensors
 
@@ -58,6 +58,6 @@ state: 2026-12-14 Debian `deck` session live on clean 1080×2400 panel (`NRestar
 
 ## 🔗 Evidence
 
-[Full measurements](status-details.md) · [Debian rootfs](ROOTFS.md) · [Display bring-up](DISPLAY.md) · [GPU bring-up](GPU-STATUS.md) · [Agent runtime](AGENT-RUNTIME.md) · [Audio](AUDIO.md) · [Open issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
+[Full measurements](status-details.md) · [Debian rootfs](ROOTFS.md) · [Display bring-up](DISPLAY.md) · [GPU bring-up](GPU-STATUS.md) · [Agent runtime](AGENT-RUNTIME.md) · [Audio](AUDIO.md) · [Modem / GPS / NFC](MODEM-GPS-NFC.md) · [Open issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
 
 Firmware and calibration come from the device's own partitions and stay out of this repository. Not an installer: flashing can brick the phone or erase data.
