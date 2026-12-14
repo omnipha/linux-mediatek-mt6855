@@ -14,6 +14,7 @@
 
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/linux-event-codes.h>
+#include <dt-bindings/pinctrl/mt6855-pinfunc.h>
 #include <dt-bindings/spmi/spmi.h>
 #include "mt6855.dtsi"
 
@@ -91,6 +92,93 @@
 				       <3669000 5>,   <3558000 2>,
 				       <3367000 0>;
 	};
+
+	/*
+	 * Cubot KingKong 11 audio topology verified from stock vendor_boot_a
+	 * DTB + dtbo_a fragments 24/25:
+	 *   - Speaker: AFE I2S3 TX (GPIO47..49) + I2S0 IV-sense RX (GPIO50)
+	 *              -> mono Awinic AW883xx Smart PA on I2C6 @ 0x35
+	 *                 (reset GPIO35, IRQ GPIO10).
+	 *   - Earpiece/mics/USB-C analog headset: AFE MTKAIF (GPIO172..181)
+	 *              -> MT6369 PMIC codec + ACCDET (SPMI USID 5) + HL1280/HL5280
+	 *                 USB-C analog audio switch (I2C3 @ 0x42).
+	 */
+	sound: sound {
+		compatible = "mediatek,mt6855-mt6369-sound";
+		model = "mt6855-kingkong-11";
+		mediatek,platform = <&afe>;
+		mediatek,headset-codec = <&mt6369_accdet>;
+		mediatek,spk-i2s = <3 0>;
+
+		dai-link-speaker {
+			link-name = "I2S3-AW88395";
+
+			cpu {
+				sound-dai = <&afe 3>;
+			};
+
+			codec {
+				sound-dai = <&aw88395>;
+			};
+		};
+
+		dai-link-primary {
+			link-name = "ADDA-MT6369";
+
+			cpu {
+				sound-dai = <&afe 0>;
+			};
+
+			codec {
+				sound-dai = <&mt6369_codec>;
+			};
+		};
+	};
+};
+
+&afe {
+	pinctrl-names = "default";
+	pinctrl-0 = <&aud_i2s3_pins>, <&aud_i2s0_pins>, <&aud_mtkaif_pins>;
+	status = "okay";
+};
+
+&audio_sram {
+	status = "okay";
+};
+
+&pio {
+	aud_i2s0_pins: aud-i2s0-pins {
+		pins-i2s0 {
+			pinmux = <PINMUX_GPIO50__FUNC_I2S0_DI>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
+
+	aud_i2s3_pins: aud-i2s3-pins {
+		pins-i2s3 {
+			pinmux = <PINMUX_GPIO47__FUNC_I2S3_BCK>,
+				 <PINMUX_GPIO48__FUNC_I2S3_LRCK>,
+				 <PINMUX_GPIO49__FUNC_I2S3_DO>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
+
+	aud_mtkaif_pins: aud-mtkaif-pins {
+		pins-mtkaif {
+			pinmux = <PINMUX_GPIO172__FUNC_AUD_CLK_MOSI>,
+				 <PINMUX_GPIO174__FUNC_AUD_DAT_MOSI0>,
+				 <PINMUX_GPIO175__FUNC_AUD_DAT_MOSI1>,
+				 <PINMUX_GPIO177__FUNC_AUD_NLE_MOSI0>,
+				 <PINMUX_GPIO178__FUNC_AUD_NLE_MOSI1>,
+				 <PINMUX_GPIO179__FUNC_AUD_DAT_MISO0>,
+				 <PINMUX_GPIO180__FUNC_AUD_DAT_MISO1>,
+				 <PINMUX_GPIO181__FUNC_AUD_DAT_MISO2>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
 };
 
 &disp_pwm0 {
@@ -147,6 +235,22 @@
 
 &i2c6 {
 	status = "okay";
+
+	/*
+	 * Mono speaker Smart PA wired in stock dtbo_a fragment 24/25
+	 * (aw883xx@35, phandle referenced by sound/mediatek,speaker-codec).
+	 * Reset GPIO35 is active-high-to-release (aw88395_hw_reset drives 0->1);
+	 * IRQ is GPIO10 (EINT 10).
+	 */
+	aw88395: audio-codec@35 {
+		compatible = "awinic,aw88395";
+		reg = <0x35>;
+		#sound-dai-cells = <0>;
+		reset-gpios = <&pio 35 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&pio>;
+		interrupts = <10 IRQ_TYPE_EDGE_FALLING>;
+		awinic,audio-channel = <0>;
+	};
 
 	lcd_bias: i2c_lcd_bias@3e {
 		compatible = "mediatek,i2c_lcd_bias";
@@ -486,6 +590,17 @@
 	mt6369: pmic@5 {
 		compatible = "mediatek,mt6369";
 		reg = <0x5 SPMI_USID>;
+
+		mt6369_codec: audio-codec {
+			compatible = "mediatek,mt6369-sound";
+			#sound-dai-cells = <0>;
+			mediatek,dmic-mode = <0>;
+			mediatek,mic-type = <1 1 1>;
+		};
+
+		mt6369_accdet: accdet {
+			compatible = "mediatek,mt6369-accdet";
+		};
 	};
 
 	mt6685: pmic@9 {
@@ -497,6 +612,10 @@
 		mt6685_rtc: rtc@580 {
 			compatible = "mediatek,mt6685-rtc";
 			reg = <0x580>;
+		};
+
+		mt6685_audclk: audclk {
+			compatible = "mediatek,mt6685-audclk";
 		};
 	};
 };
