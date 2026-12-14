@@ -68,6 +68,15 @@
 		};
 	};
 
+	kk11_i2c9_pins: kk11-i2c9-pins {
+		pins-i2c9 {
+			pinmux = <PINMUX_GPIO155__FUNC_SCL9>,
+				 <PINMUX_GPIO156__FUNC_SDA9>;
+			input-enable;
+			bias-pull-up = <MTK_PULL_SET_RSEL_111>;
+		};
+	};
+
 	kk11_spi2_pins: kk11-spi2-pins {
 		pins-spi2-clk-cs-mo {
 			pinmux = <PINMUX_GPIO69__FUNC_SPI2_CLK>,
@@ -146,6 +155,15 @@
 		interrupts = <17 IRQ_TYPE_LEVEL_LOW>;
 		status = "okay";
 	};
+};
+
+&i2c9 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&kk11_i2c9_pins>;
+	status = "okay";
 };
 
 &spi2 {

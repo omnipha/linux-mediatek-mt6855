@@ -387,6 +387,15 @@
 		};
 	};
 
+	i2c9_pins: i2c9-pins {
+		pins-i2c9 {
+			pinmux = <PINMUX_GPIO155__FUNC_SCL9>,
+				 <PINMUX_GPIO156__FUNC_SDA9>;
+			input-enable;
+			bias-pull-up = <MTK_PULL_SET_RSEL_111>;
+		};
+	};
+
 	msdc1_pins_default: msdc1-default-pins {
 		pins-cmd-dat {
 			pinmux = <PINMUX_GPIO83__FUNC_MSDC1_CMD>,
@@ -774,6 +783,13 @@
 			};
 		};
 	};
+};
+
+&i2c9 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c9_pins>;
+	clock-frequency = <400000>;
+	status = "okay";
 };
 
 &seninf {
