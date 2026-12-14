@@ -376,6 +376,35 @@
 		};
 	};
 
+	spi0_pins: spi0-pins {
+		/*
+		 * GPIO64 (SPI0_MI in func 1) is wired as the rear tiny LCD
+		 * D/C control GPIO (func 0), so SPI0 is TX-only on GPIO61..63.
+		 */
+		pins-spi0-clk-cs-mo {
+			pinmux = <PINMUX_GPIO61__FUNC_SPI0_CLK>,
+				 <PINMUX_GPIO62__FUNC_SPI0_CSB>,
+				 <PINMUX_GPIO63__FUNC_SPI0_MO>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
+
+	tiny_lcd_pins: tiny-lcd-pins {
+		pins-tiny-lcd-out {
+			pinmux = <PINMUX_GPIO37__FUNC_GPIO37>,
+				 <PINMUX_GPIO64__FUNC_GPIO64>,
+				 <PINMUX_GPIO109__FUNC_GPIO109>;
+			output-low;
+		};
+
+		pins-tiny-lcd-id {
+			pinmux = <PINMUX_GPIO102__FUNC_GPIO102>;
+			input-enable;
+			bias-disable;
+		};
+	};
+
 	spi1_pins: spi1-pins {
 		pins-spi1-clk-cs-mo {
 			pinmux = <PINMUX_GPIO65__FUNC_SPI1_CLK>,
@@ -687,6 +716,25 @@
 				remote-endpoint = <&panel_in>;
 			};
 		};
+	};
+};
+
+&spi0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&spi0_pins>;
+	status = "okay";
+
+	tiny_lcd@0 {
+		compatible = "hxytech,spi_tiny_lcd";
+		reg = <0>;
+		spi-max-frequency = <24000000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&tiny_lcd_pins>;
+		tiny_lcd,reset-gpio = <&pio 109 GPIO_ACTIVE_HIGH>;
+		tiny_lcd,dc_ctrl-gpio = <&pio 64 GPIO_ACTIVE_HIGH>;
+		tiny_lcd,en_12v-gpio = <&pio 37 GPIO_ACTIVE_HIGH>;
+		tiny_lcd,lcd_id-gpio = <&pio 102 GPIO_ACTIVE_HIGH>;
+		status = "okay";
 	};
 };
 
