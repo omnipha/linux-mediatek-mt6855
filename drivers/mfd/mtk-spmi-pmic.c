@@ -44,9 +44,57 @@ static const struct mtk_spmi_pmic_info mt6685_info = {
 	.max_register = 0x2000,
 };
 
+static const struct of_device_id mtk_spmi_pmic_skip_children[] = {
+	/*
+	 * Defer CONNSYS PMIC/clock child binding until MT6369 regulator and
+	 * mt6369-consys support exist. Populating mt6363-consys alone causes
+	 * wmt_drv to enter its regulator-backed VRFIO18 path and skip its
+	 * MT6855 SPMI fallback (MT6369 VCN33_1/VCN33_2 + MT6685 CONCK/VOSEL),
+	 * leaving MT6631 RF rails off and triggering an RF-cal firmware assert
+	 * followed by a dump_peri_bus_log SError panic.
+	 */
+	{ .compatible = "mediatek,mt6363-consys" },
+	{ .compatible = "mediatek,mt6369-consys" },
+	{ .compatible = "mediatek,mt6685-consys" },
+	{ /* sentinel */ }
+};
+
 static void mtk_spmi_pmic_unregister_pdev(void *data)
 {
 	platform_device_unregister(data);
+}
+
+static void mtk_spmi_pmic_destroy_of_pdev(void *data)
+{
+	of_platform_device_destroy(data, NULL);
+}
+
+static int mtk_spmi_pmic_populate_children(struct device *dev)
+{
+	for_each_available_child_of_node_scoped(dev->of_node, child) {
+		struct platform_device *pdev;
+		int ret;
+
+		if (!of_property_present(child, "compatible"))
+			continue;
+
+		if (of_match_node(mtk_spmi_pmic_skip_children, child)) {
+			dev_info(dev, "skipping %pOF (managed via CONNSYS SPMI path)\n",
+				 child);
+			continue;
+		}
+
+		pdev = of_platform_device_create(child, NULL, dev);
+		if (!pdev)
+			continue;
+
+		ret = devm_add_action_or_reset(dev, mtk_spmi_pmic_destroy_of_pdev,
+					       &pdev->dev);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
 }
 
 static int mtk_spmi_pmic_probe(struct spmi_device *sdev)
@@ -89,7 +137,7 @@ static int mtk_spmi_pmic_probe(struct spmi_device *sdev)
 		dev_info(dev, "%s (USID 0x%x): SPMI bound, CID=0x%02x%02x\n",
 			 info->name, sdev->usid, hi, lo);
 
-	ret = devm_of_platform_populate(dev);
+	ret = mtk_spmi_pmic_populate_children(dev);
 	if (ret)
 		return ret;
 
