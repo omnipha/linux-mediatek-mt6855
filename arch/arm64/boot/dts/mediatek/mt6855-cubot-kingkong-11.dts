@@ -356,6 +356,15 @@
 		};
 	};
 
+	sc853x_pins: sc853x-pins {
+		pins-sc853x-int {
+			pinmux = <PINMUX_GPIO6__FUNC_GPIO6>;
+			input-enable;
+			input-schmitt-enable;
+			bias-pull-up;
+		};
+	};
+
 	slmnfc_pins: slmnfc-pins {
 		pins-nfc-ven {
 			pinmux = <PINMUX_GPIO0__FUNC_GPIO0>;
@@ -535,6 +544,23 @@
 			color = <LED_COLOR_ID_BLUE>;
 			led-max-microamp = <5000>;
 		};
+	};
+
+	/*
+	 * Southchip SC853x standalone 2:1 direct-charge pump (verified on
+	 * silicon: DEV_ID reg 0x03 = 0x03, idle reg 0x0b = 0x87 during 5 V
+	 * MT6375 buck charging; stock dtbo_a / vendor_boot_a IRQ GPIO6).
+	 * Kept disabled because no upstream SC853x / MEGACHARGER driver exists
+	 * in Linux v7.3.8; 5 V USB charging runs through mt6375_battery@34.
+	 */
+	sc853x_charger: charger@61 {
+		compatible = "southchip,sc853x-standalone";
+		reg = <0x61>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&sc853x_pins>;
+		interrupt-parent = <&pio>;
+		interrupts = <6 IRQ_TYPE_EDGE_FALLING>;
+		status = "disabled";
 	};
 };
 

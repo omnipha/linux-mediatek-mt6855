@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Battery, Charger & Direct-Charge Pump (`#24`, `#43`)
 
-> **Status:** Repo-side driver, DT, defconfig, and build prepared (`pending device verification` — blocked on active 12 h unattended soak `#22`/`#23` reaching `h=12`). Nothing below has been measured on hardware yet; `/sys/class/power_supply` has not been read on the unit.
+> **Status:** Live on silicon (`#24` closed; `#43` open on unplugged discharge transition & 9 V PPS / SC853x driver gap): `mt6375-battery` (`5-0034`, `DEV_INFO=0x72`) and `mt6375-tcpc` (`5-004e`, irq 22) expose `/sys/class/power_supply/{battery,mt6375-usb,tcpm-source-psy-5-004e}`, `/sys/class/typec/port0/*`, and `/sys/bus/i2c/devices/5-0034/charge_enable`; read-only `i2c-3 @ 0x61` confirmed Southchip `SC853x` (`DEV_ID=0x03`, full `0x00..0x2f` dump recorded). No upstream `CONFIG_CHARGER_MT6375`, `CONFIG_BATTERY_MEGACHARGER`, or `SC853x` driver exists in `v7.3.8`.
 
 ## Stock Hardware Verification (`vendor_boot_a` DTB + `dtbo_a`)
 
@@ -74,7 +74,11 @@ Checked against `drivers/power/supply/Kconfig`, `drivers/mfd/Kconfig`, `drivers/
 - **Role on this board:** Southchip `SC853x` (`i2c3 @ 0x61`, IRQ `GPIO6`, stock compatible `"southchip,sc853x-standalone"`, `primary_dvchg`) is a **2:1 switched-capacitor direct-charge pump** sitting in parallel with the MT6375 primary buck charger.
   - Standard **5 V charging** (USB SDP/CDP/DCP and 5 V Type-C CC `1.5 A`/`3.0 A`) runs entirely through the **MT6375 buck charger** (`i2c5 @ 0x34`); SC853x remains idle/disabled (`reg 0x0b` bit 7 = `0`).
   - **High-voltage fast charging** (~9 V PPS → ~4.5 V / 2× current into the 9998 mAh cell) requires USB-PD PPS negotiation on `mt6375_tcpc` (stock PDO `3.3–11 V / 3 A` PPS, capped at `9.0 V` by `dtbo_a` fragment 26 `pd_vbus_upper_bound`) coordinated with a dedicated SC853x control loop (disabling/throttling MT6375 buck, configuring SC853x OVP/OCP thresholds, enabling pump `reg 0x0b[7]`, and monitoring VBAT/IBAT/IBUS/TDIE + GPIO6 fault IRQ).
-- **Repo-side status:** No upstream `sc853x` driver exists in `v7.3.8`. Rather than adding an untested high-current charge-pump write path blindly without hardware measurement, `i2c3` is enabled with `CONFIG_I2C_CHARDEV=y` so post-soak verification can first confirm the chip responds at `0x61` (`reg 0x03` `[3:0]` = `0x03` per stock `sc853x_detect_device()`), read its default protection registers, and observe its idle state while toggling `mt6375` `charge_enable`. Writing a mainline SC853x driver + enabling USB-PD PPS (`sink-pdos` on `mt6375_tcpc`) is the follow-up step once basic MT6375 5 V charging and `0x61` I2C presence are verified on-device.
+- **Board DTS modeling (`arch/arm64/boot/dts/mediatek/mt6855-cubot-kingkong-11.dts`):**
+  - Primary 5 V buck charger & battery monitor: `mt6375_battery: battery@34` (`mediatek,mt6375-battery`) on `&i2c5` referencing `battery_cell` (`simple-battery`, `4.45 V / 9998 mAh` KK11 25 °C OCV curve), exposing `/sys/class/power_supply/{battery,mt6375-usb}` and `5-0034/charge_enable` (`CHG_TOP1` bit 0).
+  - Type-C CC / current-limit reporting: `mt6375_tcpc: tcpc@4e` (`mediatek,mt6375-tcpc`, IRQ GPIO `7`) on `&i2c5` exposing `/sys/class/typec/port0/{power_role,power_operation_mode,data_role,orientation}` and `/sys/class/power_supply/tcpm-source-psy-5-004e`.
+  - Direct-charge pump placeholder: `sc853x_charger: charger@61` (`southchip,sc853x-standalone`, `sc853x_pins` IRQ GPIO `6`, `status = "disabled"`) under `&i2c3`.
+- **Exact upstream gap:** No `CONFIG_CHARGER_MT6375`, `CONFIG_BATTERY_MEGACHARGER`, or Southchip `SC853x` driver exists in Linux `v7.3.8` (`drivers/power/supply/Kconfig` only has `CONFIG_CHARGER_MT6370` for MT6370 and our `CONFIG_BATTERY_MT6375`). Enabling 9 V USB-PD PPS direct charging requires (1) a mainline `sc853x` charger driver with OVP/OCP/TDIE protection and GPIO6 fault IRQ handling, (2) removing `pd-disable;` and wiring `sink-pdos` (`5 V / 3 A` fixed + `3.3–9.0 V / 3 A` PPS per `dtbo_a` frag 26) on `mt6375_tcpc`, and (3) a coordinated MT6375 buck-throttle + SC853x pump regulation loop. Until then, 5 V charging runs safely and reliably through `mt6375-battery` (`i2c5 @ 0x34`) while SC853x stays idle.
 
 ## Charge-State & LED Indicator Plan (`#38`, `#43`)
 
@@ -132,15 +136,27 @@ Capacity is OCV-derived from the calibrated KingKong 11 25 °C curve rather than
 6. Optional charge indicator check (after `#38` AW2013 probe): verify `battery-charging-blink-full-solid` appears in `/sys/class/leds/green:indicator/trigger` and follows `charge_enable` `0`/`1`.
 7. Update `Documentation/kingkong-11/STATUS.md` `"Battery, charger"` row with measured values and close `#24` / update `#43`.
 
-## Initial Hardware Probe (`2026-12-14`, `7.3.8-g25ba6febbc43`, rescue initramfs — pre-rollback)
+## Live Silicon Measurements (`2026-12-14`, `7.3.8-g287cb1379eb1` & `7.3.8-g93fd2c380f7a-dirty`)
 
-Captured live on Cubot KingKong 11 (`KINGKONG_11`) on USB-C host power (`5 V`) before rolling back `boot_a` over the `#26` UFS regulator deferral:
+Measured on Cubot KingKong 11 (`KINGKONG_11`) on full Debian cold boot (5 V tethered USB-C host input):
 
-- **Driver bind:** `mt6375-battery 5-0034: MT6375 PMU (DEV_INFO=0x72): VBAT=4360 mV (93%) IBAT=25 mA VBUS=4987 mV TEMP=35 C chg_en=1`; `mt6375-tcpc 5-004e: MT6375 TCPC registered (irq 22)`.
-- **`/sys/class/power_supply/battery`:** `status=Charging`, `charge_type=Fast`, `capacity=93`, `voltage_now=4360000` µV, `current_now=25000` µA, `temp=350` (`35.0 °C`), `online=1`, `present=1`, `constant_charge_current=2000000` µA, `constant_charge_current_max=3150000` µA, `constant_charge_voltage=4350000` µV, `constant_charge_voltage_max=4450000` µV, `voltage_max_design=4450000` µV, `voltage_min_design=3367000` µV, `charge_full_design=9998000` µAh.
-- **`/sys/class/power_supply/mt6375-usb`:** `online=1`, `voltage_now=5018000` µV, `current_now=527000` µA, `input_current_limit=2000000` µA.
-- **`/sys/bus/i2c/devices/5-0034/charge_enable` toggle verified live:**
-  - `charge_enable=0`: `status=Not charging`, `charge_type=N/A`, `current_now=2000` µA, `usb/voltage_now=4993000` µV, `usb/current_now=475000` µA.
-  - `charge_enable=1`: `status=Charging`, `charge_type=Fast`, `current_now=22000` µA, `usb/voltage_now=4993000` µV, `usb/current_now=427000` µA.
-- **`/sys/class/typec/port0` & `tcpm-source-psy-5-004e`:** `power_role=source [sink]`, `data_role=host [device]`, `port_type=[dual] source sink`, `preferred_role=sink`, `power_operation_mode=default`, `orientation=unknown`; `tcpm-source-psy-5-004e` `usb_type=[C] PD PD_PPS PD_SPR_AVS PD_PPS_SPR_AVS`, `online=0` (expected while `pd-disable` / sink role with no PD source contract).
-- **Still pending full Debian cold boot (after `#26` UFS fix):** unplugged discharging check over WLAN SSH, read-only `i2c3 @ 0x61` SC853x `DEV_ID` (`reg 0x03`) + `reg 0x0b` check (busybox rescue lacked `i2cget`), and AW2013 LED trigger check (`#38`).
+- **`/sys/class/power_supply/battery` (`5-0034`, `DEV_INFO=0x72`):**
+  - `STATUS=Charging`, `CHARGE_TYPE=Fast`, `HEALTH=Good`, `PRESENT=1`, `ONLINE=1`, `TECHNOLOGY=Li-ion`
+  - `VOLTAGE_NOW=4362000` µV (`4.362 V`), `CURRENT_NOW=42000` µA (`+42 mA`), `CAPACITY=93%`, `TEMP=310` (`31.0 °C` `TEMPJC`)
+  - `CONSTANT_CHARGE_CURRENT=2000000` µA (`max=3150000`), `CONSTANT_CHARGE_VOLTAGE=4350000` µV (`max=4450000`)
+  - `VOLTAGE_MAX_DESIGN=4450000` µV, `VOLTAGE_MIN_DESIGN=3367000` µV, `CHARGE_FULL_DESIGN=9998000` µAh
+- **`/sys/class/power_supply/mt6375-usb` (`5-0034`):**
+  - `ONLINE=1`, `VOLTAGE_NOW=5075000` µV (`5.075 V`), `CURRENT_NOW=200000` µA (`200 mA`), `INPUT_CURRENT_LIMIT=2000000` µA (`2.0 A`)
+- **`/sys/class/power_supply/tcpm-source-psy-5-004e` & `/sys/class/typec/port0/` (`5-004e`, after `630f127d4` IRQ fix):**
+  - `tcpm-source-psy-5-004e`: `ONLINE=1`, `USB_TYPE=[C]`, `VOLTAGE_NOW=5000000` µV, `CURRENT_NOW=1500000` µA (`CURRENT_MAX=1500000` µA)
+  - `port0`: `power_role=source [sink]`, `data_role=host [device]`, `port_type=[dual] source sink`, `preferred_role=sink`, `power_operation_mode=1.5A`, `orientation=normal`
+- **`/sys/bus/i2c/devices/5-0034/charge_enable`:** `1` (live `1→0→1` transitions verified: `Charging/Fast` ↔ `Not charging/N/A` with `IBAT` drop to `~2 mA`).
+- **`SC853x` (`i2c-3 @ 0x61`, `3-0061` unbound `southchip,sc853x-standalone`) read-only register dump `0x00..0x2f`:**
+  - `0x00..0x07`: `5a d1 13 03 e4 00 01 01` (`reg 0x03 DEV_ID = 0x03`)
+  - `0x08..0x0f`: `98 00 e0 87 00 82 01 00` (`reg 0x0b = 0x87`, idle during 5 V buck charging)
+  - `0x10..0x17`: `40 0f 00 00 20 0e 00 00`
+  - `0x18..0x1f`: `20 18 27 00 00 00 00 00`
+  - `0x20..0x27`: `00 00 00 00 00 00 00 00`
+  - `0x28..0x2f`: `00 00 00 00 00 00 00 1a`
+- **Charging indicator LEDs:** `/sys/class/leds/red` (GPIO115 discrete red LED) is live with kernel `battery-charging*` and `mt6375-usb-online` triggers available; `AW2013` (`i2c-3 @ 0x45`) NACKed (`-ENXIO`), indicating either an unpowered rail or unfitted SKU option.
+- **Remaining to close `#43`:** Unplugged battery discharging transition reading (requires physically detaching USB-C cable over WLAN SSH), LED trigger toggle check on `/sys/class/leds/red`, and (optional follow-up) mainline SC853x driver + 9 V USB-PD PPS negotiation.
