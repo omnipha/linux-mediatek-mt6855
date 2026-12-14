@@ -28,6 +28,10 @@ Rule: only measured results land here, with model, kernel version, commit and da
       - `chg_en=0`: `status=Not charging`, `charge_type=N/A`, `vbat=4361000 µV`, `ibat=2000 µA`, `vbus=5037000 µV`, `ibus=465000 µA`, `led_red=0`, `sc853x` unchanged (`0x03=0x03 0x0b=0x87`).
       - `chg_en=1`: `status=Charging`, `charge_type=Fast`, `vbat=4362000 µV`, `ibat=35000 µA`, `vbus=5031000 µV`, `ibus=472000 µA`, `led_red=1`, `sc853x` unchanged (`0x03=0x03 0x0b=0x87`).
     - Restored `/sys/class/leds/red` to `trigger=none`, `brightness=0`; full `SC853x` `0x00..0x2f` dump recorded in `BATTERY.md`.
+  - **`#25` / `#42` USB-C host & OTG re-check (PARTIAL — kept OPEN solely on untethered physical OTG peripheral & 5 V boost):**
+    - `port0` devlink live (`supplier:platform:11210000.usb0`, `waiting_for_supplier=0`, `port0-partner`, `power_role=source [sink]`, `data_role=host [device]`, `power_operation_mode=1.5A`, `orientation=normal`); `tcpm-source-psy-5-004e` live (`online=1`, `5.0 V/1.5 A`); `mt6375-usb` (`online=1`, `5.031 V`, `477 mA`).
+    - Role switch via `wlan0` SSH: `device` (`b_peripheral`) -> `host` (`rc=0`, `a_wait_vrise`, `usb1 1d6b:0002 480 Mbps`) -> `device` (`rc=0`, `b_peripheral`, `usb0=up`, USB gadget SSH recovered cleanly).
+    - No physical untethered USB-C OTG adapter + downstream storage/HID peripheral available on bench; 5 V OTG boost intentionally not forced against host PC USB port.
 
 - **2026-12-14 `18:34Z`–`18:44Z`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g287cb1379eb1` (`630f127d4` + `287cb1379`, `boot_id cc12dfab-3210-4cfc-b175-ee789c9b6fb4`) — `#25` `port0 -> usb0` swnode linkage + `tcpci_mt6375` IRQ fix verified live:**
   - **Build & single `boot_a` flash (`kingkong-11-kernel-update`):**
