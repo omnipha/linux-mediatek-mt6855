@@ -10,7 +10,7 @@
 
 ✅ works · 🟡 partial · ⚪ not fitted / no driver · 🔴 blocked
 
-One unit, kernel `7.3.8-g9c19485f0dac` and earlier. Details in the linked docs.
+One unit, kernel `7.3.8-g76551e4c9508` and earlier. Details in the linked docs.
 
 [⬅ Overview](../../README.md) · [Measurements](status-details.md) · [Issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
 
@@ -27,7 +27,7 @@ One unit, kernel `7.3.8-g9c19485f0dac` and earlier. Details in the linked docs.
 | ✅ | Rootfs | Debian `forky` ext4 208 GiB, `deck` `NRestarts=0` | |
 | ✅ | Agent runtime | `node v24.22.2`, cold-boot WLAN SSH, `apt`, 12 h soak healthy | |
 | ✅ | Thermal | 21 LVTS zones, 3 cooling devices, closed-loop clamp verified | |
-| ✅ | Watchdog | `mtk_wdt` 60 s (`31 s` HW, 15 s RR kicker), `WDT_STA`/`WDT_NONRST_REG` debugfs + `bootstatus`, panic (`0x40002000`) & 31 s bite (`0x48002000`) → clean boot, 12 h soak + `190 s`/`240 s` captures `0` reboots (`#71`, `#72` closed; [WATCHDOG.md](WATCHDOG.md)) | `ramoops` not retained across warm reset (Preloader) |
+| ✅ | Watchdog | `mtk_wdt` 60 s (`31 s` HW, 15 s RR kicker), `WDT_STA`/`WDT_NONRST_REG` debugfs + `bootstatus`, `ddr_rsv=1` (`WDT_NONRST_REG2[3:0]=0x6` DDR-reserve handshake + initramfs `expdb` consumption) retains `ramoops`/`pstore` (`console-ramoops-0` `262,132 B` + `pmsg-ramoops-0` `80 B`, archived by `systemd-pstore`), panic (`0x40002000`) & 31 s bite (`0x48002000`) → clean boot, 12 h soak + `190 s`/`240 s` captures `0` reboots (`#71`, `#72`, `#75` closed; [WATCHDOG.md](WATCHDOG.md)) | |
 
 ## 🖥️ Display and input
 
