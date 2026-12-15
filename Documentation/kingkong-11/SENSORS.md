@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Motion & Environment Sensors Audit (`#31`)
 
-> **Status:** Live on `7.3.8-g61a542f714e2`: `SH5001` 6-axis IMU on `spi2.0` (`iio:device0`), `MMC5603` compass on `i2c-1 @ 0x30` (`iio:device2`), both with mount matrices (#49, #61, #63, #64). `STK3A5X` ALS/PS not fitted (all 12 AP I2C buses scanned). Full live-tree inventory in [Live Full-Tree Sensor Audit](#live-full-tree-sensor-audit-2026-12-15-73-8-g41d57ff2d1a8).
+> **Status:** Live on `7.3.8-g869b5569379d`: `SH5001` 6-axis IMU on `spi2.0` (`iio:device0`, `#73` convergent-read fix verified & closed), `MMC5603` compass on `i2c-1 @ 0x30` (`iio:device2`), both with mount matrices (#49, #61, #63, #64, #73). `STK3A5X` ALS/PS not fitted (all 12 AP I2C buses scanned). Full live-tree inventory in [Live Full-Tree Sensor Audit](#live-full-tree-sensor-audit-2026-12-15-73-8-g41d57ff2d1a8).
 
 ### What is fitted / what is not (live probe, 2026-12-15)
 
@@ -285,7 +285,7 @@ Every `status = "okay"` node in the live runtime DT was enumerated and every I2C
 - **Stock-DT nodes that stay unbound with no upstream driver:** fingerprint SPI, camera AF/EEPROM modules, `wl28661d`, `rt6160`, `cap_touch_tls`, `gate-ic`, `aw883xx@34`, `rt5512`, `vcp@1ec00000`.
 - **No sensor class in the hardware tree is missing from this inventory:** no barometer, no hall, no SAR, no ALS/PS (`stk3a5x` `0x46` NACK), no ambient-light/UV, no pressure, no gas, no eSIM.
 
-## `SH5001` Torn 16-Bit Sample Root Cause & Convergent-Read Fix (`2026-12-15`, `#73` OPEN pending next `boot_a` flash)
+## `SH5001` Torn 16-Bit Sample Root Cause & Convergent-Read Fix (`2026-12-15`, `#73` CLOSED on `7.3.8-g869b5569379d`)
 
 Audited on stock `scp_a.bin` (`middleware/sensorhub/drivers/physical/accgyro/sh5001.c`, disassembled `0xbc170..0xbe3a0`) and measured live on Cubot KingKong 11 (`KINGKONG_11`, `7.3.8-gcde57271e2cb`, `CONFIG_SENSORS_SH5001=y`, read-only over WLAN SSH):
 
@@ -305,4 +305,12 @@ Audited on stock `scp_a.bin` (`middleware/sensorhub/drivers/physical/accgyro/sh5
   - Run 2 (`n = 1200`, `max_att = 5`): **before `29/1200` (`2.42%`, `min=-32515`, `max=+32517`) → after `0/1200` (`0.00%`, `min=-3`, `max=+9`)**; attempts `{2: 276, 3: 788, 4: 131, 5: 5}`.
   - Combined (`n = 2700` at boundary): **`44/2700` (`1.63%`) → `0/2700` (`0.00%`)**.
   - `in_accel_x_raw` (`n = 1200`, off-boundary bench pose `med = -486`, `min = -510`, `max = -458`): `0/1200` before → `0/1200` after.
-  - Because `CONFIG_SENSORS_SH5001=y` is built-in and no `boot_a` flash is scheduled in this package, `#73` stays **OPEN** until the next scheduled kernel image flash verifies the compiled-in driver on both sysfs and hrtimer-triggered buffer paths.
+- **Compiled-in driver flash-verify on `7.3.8-g869b5569379d` (`2026-12-15`, commit `869b55693` incl. `fe38dcdb7`, `boot.img` SHA-256 `7415e29410f858899b089e7e80077dd503295ab8c93480aae384429797089858`, `#73` CLOSED):**
+  - **Before (`7.3.8-gcde57271e2cb`, single-read `sh5001_read_raw`):** `44/2700` (`1.63%`) torn samples at `in_anglvel_x_raw` `0x0000`/`0xFFFF` crossings (`min=-32515`, `max=+32517`; `18/18` = `100%` of sign crossings tore at `10.8 kHz`, `8/8` = `100%` at `100 Hz`).
+  - **After (`7.3.8-g869b5569379d`, compiled-in `sh5001_read_stable_locked()` in both `sh5001_read_raw()` and `sh5001_trigger_handler()`, bench stand pose with `in_anglvel_x_raw` parked on `0x0000`/`0xFFFF`):**
+    - **Sysfs `in_anglvel_x_raw` @ `200 Hz` (`n = 2000`, `10.00 s`):** `min = -5`, `max = +6`, `med = 0.0`, `neg = 524`, `pos = 1476`, **`727` `0x0000`/`0xFFFF` crossings** → **`0/2000` (`0.00%`)** (`delta > 256 = 0`, `hi_0x07..0xfc = 0`).
+    - **Sysfs `in_anglvel_x_raw` unthrottled (`n = 2000`, `0.55 s`, `3659.5 Hz`):** `min = -3`, `max = +5`, `med = +1.0`, `neg = 410`, `pos = 1590`, **`66` `0x0000`/`0xFFFF` crossings** → **`0/2000` (`0.00%`)** (`delta > 256 = 0`, `hi_0x07..0xfc = 0`).
+    - **Combined sysfs `in_anglvel_x_raw` boundary:** **`0/4000` (`0.00%`)** across `793` sign crossings (before: `44/2700` = `1.63%`).
+    - **Sysfs `in_accel_x_raw` @ `200 Hz` (`n = 1200`, `6.00 s`, bench pose off-boundary):** `min = -509`, `max = -467`, `med = -488.0` → **`0/1200` (`0.00%`)** (`delta > 256 = 0`, `hi_0x07..0xfc = 0`).
+    - **Buffer `iio-trig-hrtimer` 12-byte burst @ `200 Hz` (`n = 2000`, `10.00 s`, `199.99 Hz`, `dt = 4.984..5.013 ms`, med `5.000 ms`):** `gyro_x` `min = -5`, `max = +6`, `med = +1.0`, `neg = 377`, `pos = 1623`, **`601` `0x0000`/`0xFFFF` crossings** → **`0/2000` (`0.00%`)** (`delta > 256 = 0`, `hi_0x07..0xfc = 0`); all 6 axes (`accel_x = -509..-465`, `accel_y = 3840..3888`, `accel_z = 1721..1785`, `gyro_x = -5..+6`, `gyro_y = -108..-98`, `gyro_z = -24..-18`) had **`0/2000`** `delta > 256` tears.
+  - **Non-regression:** `in_accel_scale = 0.002394202`, `in_anglvel_scale = 0.001065264`, `in_mount_matrix = -1, 0, 0; 0, -1, 0; 0, 0, 1`; `iio-sensor-proxy` `HasAccelerometer = true`, `AccelerometerOrientation = "normal"`, `AccelerometerTilt = "tilted-up"`; `mmc5603` (`iio:device2`) `in_magn_offset = -524288`, `in_mount_matrix = 0, -1, 0; 1, 0, 0; 0, 0, 1`; `0` new `dmesg` errors (`sh5001` probe `rc=0` in `225,191 µs`).

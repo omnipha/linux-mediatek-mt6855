@@ -10,7 +10,7 @@
 
 ✅ works · 🟡 partial · ⚪ not fitted / no driver · 🔴 blocked
 
-One unit, kernel `7.3.8-gcde57271e2cb` and earlier. Details in the linked docs.
+One unit, kernel `7.3.8-g869b5569379d` and earlier. Details in the linked docs.
 
 [⬅ Overview](../../README.md) · [Measurements](status-details.md) · [Issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
 
@@ -65,7 +65,7 @@ One unit, kernel `7.3.8-gcde57271e2cb` and earlier. Details in the linked docs.
 | ✅ | Camera night vision | `imx350` 20 MP `0x0350`, `2592×1936 Y10`/`R10` raw mono (no debayer), IR LED response, `rotation=270`; `libcamera` + PipeWire exposed (`#52`, `#59`, `#67` closed) | Optional owner viewfinder check |
 | ✅ | Camera ultrawide | `imx355` 8 MP `0x0355`, `3280×2464 RG10`, `rotation=270`; `libcamera 0.7.2` SoftISP `DebayerCpu` `3276×2464` + 3A + PipeWire live; `95 s` full-res `556` fr, `0` IMU SPI timeouts (`#53`, `#55`, `#59`, `#67`, `#72` closed) | Optional owner viewfinder / colour check |
 | ✅ | Flash, torch, IR LED | `sgm3140` `white:flash`, `leds-gpio` `ir:torch`, default off (#33) | |
-| 🟡 | Sensors | `sh5001` IMU + `mmc5603` mag live with mount matrices, `AUTO_SR` polarity, `-524288` offset; `0` `spi2` timeouts during `190 s` full-res camera capture; `#73` convergent-read fix merged (`44/2700 → 0/2700` live sysfs validation at `0x0000`/`0xFFFF` boundary) (#49, #63, #64, #72, `#61` closed; [SENSORS.md](SENSORS.md)) | Flash-verify `#73` on next `boot_a`; 4-pose rotation — owner (runbook §1) |
+| ✅ | Sensors | `sh5001` IMU + `mmc5603` mag live with mount matrices, `AUTO_SR` polarity, `-524288` offset; `0` `spi2` timeouts during `190 s` full-res camera capture; `#73` compiled-in convergent-read fix verified (`44/2700 → 0/4000` sysfs + `0/2000` 200 Hz buffer across `1394` `0x0000`/`0xFFFF` crossings) (#49, #61, #63, #64, #72, #73 closed; [SENSORS.md](SENSORS.md)) | 4-pose rotation — owner (runbook §1) |
 | 🟡 | Battery, charger | `mt6375-battery` + HK2 pack NTC `28.0 °C`; `CHG_VCHG 0x37` (4.45 V), `CHG_AICR 0x32` (1.3 A TCPM-synced, 0 OCP bounces), `CHG_DONE` (`0x07`) → `Full` / `100 %` (`4.441 V`), `upower` `fully-charged` (#24, #43, #62, #65, #69, #70); `i2c-5 @ 0x1a` BM bank ACKs (no mainline GM30); `charge_enable 1→0` holds `100 %` 40.7 s | Physical cable-unplug ±1 % / 30 s — owner (runbook §5) |
 | ⚪ | PMIC ADC | `iio:device1` 16 channels (`bat_adc`, `batt_temp`, `chip_temp`, `cdt_v`, `tref_v`, …) | |
 | ⚪ | Camera AF / EEPROM | All 8 stock nodes NACK — no VCM AF, no OTP calibration | |
