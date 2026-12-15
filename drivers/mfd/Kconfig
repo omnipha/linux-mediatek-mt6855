@@ -1149,6 +1149,16 @@ config MFD_MTK_SPMI_PMIC
 	  (MT6363, MT6369, MT6685). Provides the shared SPMI regmap and
 	  populates DT child devices (regulators, AUXADC, keys, RTC).
 
+config MFD_MT6369_CONSYS
+	tristate "MediaTek MT6369/MT6685 CONNSYS PMIC helper (Stage B/C prep)"
+	depends on MFD_MTK_SPMI_PMIC || COMPILE_TEST
+	select REGMAP
+	help
+	  Passive in-tree MFD child driver matching "mediatek,mt6369-consys"
+	  and "mediatek,mt6685-consys". Exposes regmap-backed helpers for
+	  MT6369 VCN33_1/VCN33_2 PMRC RC6..9 configuration and MT6685 CONCK
+	  setup without enabling or modifying any RF rails at probe time.
+
 config MFD_MT6397
 	tristate "MediaTek MT6397 PMIC Support"
 	select MFD_CORE

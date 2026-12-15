@@ -119,3 +119,24 @@ Re-audited all 18 stock MT6369 rails against live SPMI regmap `0-05`, live FDT c
   - `mt6369_vibr`: bound to `vibrator-haptic` (`regulator-haptic` `/dev/input/event2`, `#36` closed); live `FF_RUMBLE` (`0x4000`) probe verified `use_count 0→1→0` (`2800 mV` disabled → `3000 mV` enabled → `2800 mV` disabled).
   - `mt6369_vmch` & `mt6369_vmc`: bound to `11240000.mmc-vmmc` & `11240000.mmc-vqmmc` (`mtk-msdc` `mmc0`, `open=1, use=0`, `#35`).
   - `93fd2c380` CONNSYS/RF deferral verified intact (zero CONNSYS/RF rails in `regulator_summary`).
+
+### Stage B/C Mainline Prep (`#45` — stays OPEN, no RF rails enabled)
+
+Repo-side preparation landed in `drivers/mfd/mt6369-consys.c` (`CONFIG_MFD_MT6369_CONSYS=m`) and `include/linux/mfd/mt6369-consys.h` with disabled board DT bindings (`mt6369_consys`, `mt6685_consys`, `mt6369_vcn33_1`, `mt6369_vcn33_2` all `status = "disabled"`):
+
+- **Verified CONNSYS PMIC / clock register map (MT6855 + MT6631):**
+
+| SPMI PMIC | USID | Block | Registers | Purpose |
+|---|---|---|---|---|
+| **MT6363** | `0x04` | `VRFIO18` / `VCN13` | `0x1bcd` (`VRFIO18` SW_EN/LP), `0x1d07` (`VCN13` SW_EN/LP); RC6..9 `0x1bd2`/`0x1bd3` (`OP_EN` `[7:6]`/`[1:0]`), `0x1bd5`/`0x1bd6` (`OP_CFG`), `0x1bd8`/`0x1bd9` (`OP_MODE`) | 1.8 V / 1.3 V CONNSYS rails + PMRC RC6/7/8/9 HW-mode control |
+| **MT6369** | `0x05` | `VCN33_1` | `0x1c3f` (`SW_EN`/`SW_LP`); RC6..9 `0x1c44`/`0x1c45` (`OP_EN` `[7:6]`/`[1:0]`), `0x1c47`/`0x1c48` (`OP_CFG`), `0x1c4a`/`0x1c4b` (`OP_MODE`) | 3.3 V Wi-Fi/BT RF PA rail + PMRC RC6/7/8/9 HW-mode control |
+| **MT6369** | `0x05` | `VCN33_2` | `0x1c4d` (`SW_EN`/`SW_LP`), `0x1db5` (`VOSEL[3:0] = 0x9` → 2.8 V for MT6631); RC6/9 `0x1c52` bit 6 / `0x1c53` bit 1 (`OP_EN`), `0x1c55`/`0x1c56` (`OP_CFG`), `0x1c58`/`0x1c59` (`OP_MODE`) | 2.8 V MT6631 Wi-Fi/BT RF rail + PMRC RC6/RC9 HW-mode control |
+| **MT6685** | `0x09` | `CONCK` / DCXO | `0x039e = 0x7a`, `0x039f = 0x99` (`DIG_WPK` unlock; `0x00`/`0x00` relock); `0x1c92[3:0] = 0` (`CONCK` enable); `0x079b` (`XO_BBCK2`), `0x07a0` (`XO_RFCK1B`), `0x07a5` (`XO_CONCK1`), `0x07a6` (`XO_CONCK2`) | CONNSYS clock buffer enable and status |
+
+- **Passive safety invariants preserved:**
+  - `93fd2c380` in `drivers/mfd/mtk-spmi-pmic.c` and `drivers/regulator/mt6363-regulator.c` remains **100% untouched**: `mediatek,mt6363-consys`, `mediatek,mt6369-consys`, and `mediatek,mt6685-consys` are NOT populated on stock FDT boots, and `VRFIO18`, `VCN13`, `VCN33_1`, `VCN33_2` remain unbound.
+  - `mt6369-consys.c` performs **zero** register writes or regulator calls in `probe()`/`remove()`; all helpers (`mt6369_consys_configure_rc()`, `mt6369_consys_set_vcn33_2_vosel()`, `mt6685_consys_conck_enable()`) are strictly passive until called by a Stage B/C CONNSYS consumer.
+- **Stage B/C execution plan & exact remaining blocker (`#45` stays OPEN):**
+  1. **Exact remaining blocker:** out-of-tree `wmt_drv` (`beryl-mainline-linux/drivers/wmt_drv/common_main/platform/mt6835.c`) still owns MT6631 power-on and RF calibration via its direct SPMI PMIF fallback (`mt6855_spmi_*`) whenever `reg_VCN18 == NULL`, and has no consumer integration with `mt6369-consys` / `mt6685-consys`. Modifying `wmt_drv` or dropping `93fd2c380` without coordinated consumer handoff causes `consys_hw_vcn18_ctrl()` to skip `VCN33_1`/`VCN33_2` + `CONCK` + `RC6..9` and trigger the `0ce64c879` RF-cal `[STP] <ASSERT>` → SError reset.
+  2. **Stage B (coordinated `wmt_drv` / CONNSYS consumer cutover):** teach the CONNSYS driver to acquire `mt6363_vrfio18`, `mt6363_vcn13`, `mt6369_vcn33_1`, `mt6369_vcn33_2` via `devm_regulator_get()` AND call `mt6369_consys_set_vcn33_2_vosel(0x9)` + `mt6369_consys_configure_rc()` + `mt6685_consys_conck_enable()` in lockstep before lifting `93fd2c380` from `mtk-spmi-pmic.c`.
+  3. **Stage C (full regulator handoff & soak):** remove the `93fd2c380` deferral, expose `VRFIO18`/`VCN13`/`VCN33_1`/`VCN33_2` through `mt6363-regulator` & `mt6369-regulator`, verify `regulator_late_cleanup()` (`t + 30 s`) and `>= 120 s` boot survival with passing RF calibration, zero `[STP] <ASSERT>` / SError, and live Wi-Fi + BT.

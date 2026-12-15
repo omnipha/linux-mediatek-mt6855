@@ -1733,6 +1733,11 @@
 			mediatek,mic-type = <1 1 1>;
 		};
 
+		mt6369_consys: consys {
+			compatible = "mediatek,mt6369-consys";
+			status = "disabled";
+		};
+
 		mt6369_accdet: accdet {
 			compatible = "mediatek,mt6369-accdet";
 		};
@@ -1743,6 +1748,11 @@
 		reg = <0x9 SPMI_USID>;
 		#address-cells = <1>;
 		#size-cells = <0>;
+
+		mt6685_consys: consys {
+			compatible = "mediatek,mt6685-consys";
+			status = "disabled";
+		};
 
 		mt6685_rtc: rtc@580 {
 			compatible = "mediatek,mt6685-rtc";
