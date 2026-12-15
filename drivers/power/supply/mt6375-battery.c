@@ -8,9 +8,11 @@
  * (VBUS), IBAT, IBUS, VSYS, and junction temperature (TEMPJC) via the
  * one-shot PMU ADC plus battery-pack NTC temperature (BATON/VREF) via the
  * MT6375 HK2 AUXADC I2C bank (0x64), applies JEITA-guarded CHG_VCHG
- * regulation and termination enable (TE), exposes /sys/class/power_supply/
- * battery and /sys/class/power_supply/mt6375-usb, and provides a
- * charge_enable sysfs switch (CHG_TOP1 bit 0).
+ * regulation and termination enable (TE), syncs CHG_AICR (0x22) to the
+ * USB-C source current limit advertised by tcpm-source-psy, stabilizes
+ * OCV-derived capacity across unplug/load transitions, exposes
+ * /sys/class/power_supply/battery and /sys/class/power_supply/mt6375-usb,
+ * and provides a charge_enable sysfs switch (CHG_TOP1 bit 0).
  *
  * Cell chemistry, voltage limits, design capacity, and OCV-to-capacity table
  * are parsed per-board from a standard DT simple-battery node referenced via
@@ -24,9 +26,11 @@
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
+#include <linux/string.h>
 #include <linux/workqueue.h>
 
 #define MT6375_PMU_DEV_INFO		0x00
@@ -39,8 +43,12 @@
 #define MT6375_PMU_CHG_AICR		0x22
 #define MT6375_CHG_IAICR_MASK		GENMASK(6, 0)
 #define MT6375_CHG_IAICR_MIN_MA		100
+#define MT6375_CHG_IAICR_MAX_MA		3225
 #define MT6375_CHG_IAICR_STEP_MA	25
 #define MT6375_CHG_IAICR_OFF		2
+#define MT6375_CHG_AICR_DEFAULT_MA	500	/* conservative USB SDP / boot default */
+#define MT6375_CHG_AICR_HEADROOM_MA	200	/* host-port OCP margin above 500 mA */
+#define MT6375_CHG_AICR_MAX_SAFE_MA	3000	/* upper ceiling for 3.0 A / DCP */
 
 #define MT6375_PMU_CHG_VCHG		0x25
 #define MT6375_CHG_CV_MASK		GENMASK(6, 0)
@@ -88,6 +96,11 @@
 #define MT6375_JEITA_CV_FALLBACK_MV	4350	/* 0x2d (safe bootloader default) */
 
 #define MT6375_MONITOR_PERIOD_MS	30000
+#define MT6375_EOC_CURRENT_MAX_MA	200	/* taper guard for CHG_DONE -> Full */
+#define MT6375_CAP_UNPLUG_HOLD_MS	60000	/* hold SoC across unplug/chg-off sag */
+#define MT6375_CAP_CHG_STEP_MS		30000	/* max +1%/30 s while charging */
+#define MT6375_CAP_DISCHG_STEP_MS	60000	/* max -1%/60 s while discharging */
+#define MT6375_CAP_CRIT_VBAT_MV		3450	/* bypass hold/slew below critical VBAT */
 
 enum mt6375_jeita_zone {
 	MT6375_JEITA_FALLBACK = 0,
@@ -127,8 +140,13 @@ struct mt6375_battery {
 	struct power_supply *usb_psy;
 	struct power_supply_battery_info *bat_info;
 	struct delayed_work monitor_work;
+	struct work_struct aicr_work;
+	struct notifier_block psy_nb;
 	struct mutex lock;
+	char tcpm_psy_name[32];
 	unsigned long last_update;
+	unsigned long cap_last_jiffies;
+	unsigned long cap_hold_until;
 	int vbat_mv;
 	int vsys_mv;
 	int vbus_mv;
@@ -145,11 +163,20 @@ struct mt6375_battery {
 	int cv_mv;
 	int cv_max_mv;
 	int aicr_ma;
+	int src_limit_ma;
+	int src_aicr_ma;
+	int user_aicr_ma;
 	int chg_en;
+	int prev_chg_en;
+	int cap_pct;
 	enum mt6375_jeita_zone jeita_zone;
 	bool pack_ntc_valid;
 	bool hv_cell_4450;
 	bool cv_ready;
+	bool aicr_ready;
+	bool tcpm_online;
+	bool cap_valid;
+	bool was_online;
 };
 
 struct mt6375_ocv_pt {
@@ -454,7 +481,7 @@ static int mt6375_table_ocv_to_cap(const struct mt6375_ocv_pt *tbl, int n, int m
 	return 0;
 }
 
-static int mt6375_calc_capacity(struct mt6375_battery *b)
+static int mt6375_ocv_capacity(struct mt6375_battery *b)
 {
 	if (b->bat_info) {
 		int cap = power_supply_batinfo_ocv2cap(b->bat_info,
@@ -472,6 +499,89 @@ static int mt6375_calc_capacity(struct mt6375_battery *b)
 	return mt6375_table_ocv_to_cap(mt6375_fallback_ocv,
 				       ARRAY_SIZE(mt6375_fallback_ocv),
 				       b->vbat_mv);
+}
+
+static unsigned int mt6375_aicr_ma_to_sel(int ma)
+{
+	int clamped = clamp(ma, MT6375_CHG_IAICR_MIN_MA,
+			    MT6375_CHG_IAICR_MAX_MA);
+
+	/* Round down to 25 mA step so hardware never exceeds the target limit */
+	return MT6375_CHG_IAICR_OFF +
+	       (unsigned int)(clamped - MT6375_CHG_IAICR_MIN_MA) /
+	       MT6375_CHG_IAICR_STEP_MA;
+}
+
+static int mt6375_aicr_sel_to_ma(unsigned int sel)
+{
+	if (sel <= MT6375_CHG_IAICR_OFF)
+		return MT6375_CHG_IAICR_MIN_MA;
+
+	return min(MT6375_CHG_IAICR_MIN_MA +
+		   (int)(sel - MT6375_CHG_IAICR_OFF) * MT6375_CHG_IAICR_STEP_MA,
+		   MT6375_CHG_IAICR_MAX_MA);
+}
+
+static int mt6375_source_to_aicr_ma(bool online, int src_ma)
+{
+	int limit_ma;
+
+	if (!online || src_ma <= 0)
+		return MT6375_CHG_AICR_DEFAULT_MA;
+
+	if (src_ma <= MT6375_CHG_AICR_DEFAULT_MA)
+		return clamp(src_ma, MT6375_CHG_IAICR_MIN_MA,
+			     MT6375_CHG_AICR_DEFAULT_MA);
+
+	/* Leave OCP headroom below the advertised USB-C source current limit */
+	limit_ma = max(src_ma - MT6375_CHG_AICR_HEADROOM_MA,
+		       MT6375_CHG_AICR_DEFAULT_MA);
+	limit_ma = min(limit_ma, src_ma);
+	return clamp(limit_ma, MT6375_CHG_IAICR_MIN_MA,
+		     MT6375_CHG_AICR_MAX_SAFE_MA);
+}
+
+static int mt6375_apply_aicr_locked(struct mt6375_battery *b,
+				    const char *reason)
+{
+	int eff_ma;
+	unsigned int target_sel, cur_sel;
+	u8 reg = 0, new_reg, rb = 0;
+	int ret;
+
+	eff_ma = b->src_aicr_ma > 0 ? b->src_aicr_ma : MT6375_CHG_AICR_DEFAULT_MA;
+	if (b->user_aicr_ma > 0)
+		eff_ma = min(eff_ma, b->user_aicr_ma);
+
+	target_sel = mt6375_aicr_ma_to_sel(eff_ma);
+
+	ret = mt6375_read8(b, MT6375_PMU_CHG_AICR, &reg);
+	if (ret)
+		return ret;
+
+	cur_sel = reg & MT6375_CHG_IAICR_MASK;
+	if (cur_sel == target_sel) {
+		b->aicr_ma = mt6375_aicr_sel_to_ma(cur_sel);
+		return 0;
+	}
+
+	new_reg = (reg & ~MT6375_CHG_IAICR_MASK) |
+		  (target_sel & MT6375_CHG_IAICR_MASK);
+	ret = mt6375_write8(b, MT6375_PMU_CHG_AICR, new_reg);
+	if (ret) {
+		dev_warn(b->dev, "failed to write CHG_AICR=0x%02x: %d\n",
+			 new_reg, ret);
+		return ret;
+	}
+
+	if (!mt6375_read8(b, MT6375_PMU_CHG_AICR, &rb)) {
+		b->aicr_ma = mt6375_aicr_sel_to_ma(rb & MT6375_CHG_IAICR_MASK);
+		dev_info(b->dev,
+			 "CHG_AICR (%s): 0x%02x->0x%02x (%d mA, src=%d mA, rb=0x%02x)\n",
+			 reason, reg, new_reg, b->aicr_ma, b->src_limit_ma, rb);
+	}
+
+	return 0;
 }
 
 static int mt6375_charge_enabled_locked(struct mt6375_battery *b)
@@ -637,6 +747,118 @@ static void mt6375_apply_jeita_locked(struct mt6375_battery *b)
 	}
 }
 
+static int mt6375_bat_status_from_state(int online, int chg_en, int ic_stat,
+					int ibat_ma)
+{
+	if (!online)
+		return POWER_SUPPLY_STATUS_DISCHARGING;
+	if (chg_en <= 0)
+		return POWER_SUPPLY_STATUS_NOT_CHARGING;
+	if (ic_stat == MT6375_IC_STAT_CHG_DONE) {
+		if (ibat_ma <= MT6375_EOC_CURRENT_MAX_MA)
+			return POWER_SUPPLY_STATUS_FULL;
+		return POWER_SUPPLY_STATUS_CHARGING;
+	}
+
+	switch (ic_stat) {
+	case MT6375_IC_STAT_TRICKLE:
+	case MT6375_IC_STAT_PRE:
+	case MT6375_IC_STAT_FAST:
+	case MT6375_IC_STAT_IEOC:
+	case MT6375_IC_STAT_BG_CHG:
+		return POWER_SUPPLY_STATUS_CHARGING;
+	default:
+		return POWER_SUPPLY_STATUS_NOT_CHARGING;
+	}
+}
+
+static void mt6375_update_capacity_locked(struct mt6375_battery *b)
+{
+	unsigned long now = jiffies;
+	bool online = b->vbus_mv > 4000;
+	int status = mt6375_bat_status_from_state(online, b->chg_en,
+						  b->ic_stat, b->ibat_ma);
+	int raw_cap = mt6375_ocv_capacity(b);
+	int target_cap = raw_cap;
+
+	if (!b->cap_valid) {
+		if (status == POWER_SUPPLY_STATUS_FULL)
+			b->cap_pct = 100;
+		else if (status == POWER_SUPPLY_STATUS_CHARGING)
+			b->cap_pct = min(raw_cap, 99);
+		else
+			b->cap_pct = raw_cap;
+		b->cap_valid = true;
+		b->cap_last_jiffies = now;
+		b->was_online = online;
+		b->prev_chg_en = b->chg_en;
+		return;
+	}
+
+	/*
+	 * Without a coulomb-counter fuel gauge, unplugging or disabling charge
+	 * drops VBAT immediately from the CV plateau to resting OCV. Hold the
+	 * anchored percentage across the relaxation window instead of jumping.
+	 */
+	if ((b->was_online && !online) ||
+	    (online && b->prev_chg_en > 0 && b->chg_en == 0)) {
+		b->cap_hold_until = now +
+				    msecs_to_jiffies(MT6375_CAP_UNPLUG_HOLD_MS);
+		b->cap_last_jiffies = now;
+	}
+
+	b->was_online = online;
+	b->prev_chg_en = b->chg_en;
+
+	if (status == POWER_SUPPLY_STATUS_FULL) {
+		b->cap_pct = 100;
+		b->cap_hold_until = 0;
+		b->cap_last_jiffies = now;
+		return;
+	}
+
+	if (status == POWER_SUPPLY_STATUS_CHARGING) {
+		/*
+		 * Anchor tethered charging at <= 99% until hardware reaches
+		 * CHG_DONE with tapered current; never step downward on load
+		 * ripple, and slew upward smoothly (+1% per 30 s).
+		 */
+		b->cap_hold_until = 0;
+		target_cap = min(raw_cap, 99);
+		if (target_cap > b->cap_pct &&
+		    time_after_eq(now, b->cap_last_jiffies +
+				  msecs_to_jiffies(MT6375_CAP_CHG_STEP_MS))) {
+			b->cap_pct++;
+			b->cap_last_jiffies = now;
+		}
+		return;
+	}
+
+	/* Discharging or Not charging */
+	if (b->vbat_mv > 0 && b->vbat_mv <= MT6375_CAP_CRIT_VBAT_MV) {
+		if (target_cap < b->cap_pct) {
+			b->cap_pct = target_cap;
+			b->cap_last_jiffies = now;
+		}
+		b->cap_hold_until = 0;
+		return;
+	}
+
+	if (b->cap_hold_until) {
+		if (time_before(now, b->cap_hold_until))
+			return;
+		b->cap_hold_until = 0;
+	}
+
+	/* Never jump upward off-charger; slew downward at most -1% per 60 s */
+	if (target_cap < b->cap_pct &&
+	    time_after_eq(now, b->cap_last_jiffies +
+			  msecs_to_jiffies(MT6375_CAP_DISCHG_STEP_MS))) {
+		b->cap_pct--;
+		b->cap_last_jiffies = now;
+	}
+}
+
 static void mt6375_sample_locked(struct mt6375_battery *b, bool force)
 {
 	u16 raw = 0;
@@ -704,61 +926,132 @@ static void mt6375_sample_locked(struct mt6375_battery *b, bool force)
 			       MT6375_CHG_CV_MAX_MV);
 	}
 
-	if (!mt6375_read8(b, MT6375_PMU_CHG_AICR, &reg)) {
-		unsigned int sel = reg & MT6375_CHG_IAICR_MASK;
+	if (!mt6375_read8(b, MT6375_PMU_CHG_AICR, &reg))
+		b->aicr_ma = mt6375_aicr_sel_to_ma(reg & MT6375_CHG_IAICR_MASK);
 
-		if (sel <= MT6375_CHG_IAICR_OFF)
-			b->aicr_ma = MT6375_CHG_IAICR_MIN_MA;
-		else
-			b->aicr_ma = MT6375_CHG_IAICR_MIN_MA +
-				     (int)(sel - MT6375_CHG_IAICR_OFF) *
-				     MT6375_CHG_IAICR_STEP_MA;
-	}
+	if (b->aicr_ready)
+		mt6375_apply_aicr_locked(b, "reclamp");
 
 	mt6375_apply_jeita_locked(b);
+	mt6375_update_capacity_locked(b);
 }
 
-static int mt6375_bat_status_from_state(int online, int chg_en, int ic_stat)
+static void mt6375_sync_tcpm_source(struct mt6375_battery *b, bool resample)
 {
-	if (!online)
-		return POWER_SUPPLY_STATUS_DISCHARGING;
-	if (chg_en <= 0)
-		return POWER_SUPPLY_STATUS_NOT_CHARGING;
-	if (ic_stat == MT6375_IC_STAT_CHG_DONE)
-		return POWER_SUPPLY_STATUS_FULL;
+	struct power_supply *tcpm_psy;
+	union power_supply_propval on_val = {}, cur_val = {};
+	bool online = false;
+	bool src_changed;
+	int src_ma = 0, new_aicr_ma;
+	int prev_aicr, new_aicr;
+	int prev_status, new_status, prev_cap, new_cap;
 
-	switch (ic_stat) {
-	case MT6375_IC_STAT_TRICKLE:
-	case MT6375_IC_STAT_PRE:
-	case MT6375_IC_STAT_FAST:
-	case MT6375_IC_STAT_IEOC:
-	case MT6375_IC_STAT_BG_CHG:
-		return POWER_SUPPLY_STATUS_CHARGING;
-	default:
-		return POWER_SUPPLY_STATUS_NOT_CHARGING;
+	tcpm_psy = power_supply_get_by_name(b->tcpm_psy_name);
+	if (tcpm_psy) {
+		if (!power_supply_get_property(tcpm_psy,
+					       POWER_SUPPLY_PROP_ONLINE,
+					       &on_val) &&
+		    on_val.intval > 0)
+			online = true;
+		if (!power_supply_get_property(tcpm_psy,
+					       POWER_SUPPLY_PROP_CURRENT_MAX,
+					       &cur_val) &&
+		    cur_val.intval > 0)
+			src_ma = cur_val.intval / 1000;
+		power_supply_put(tcpm_psy);
 	}
+
+	new_aicr_ma = mt6375_source_to_aicr_ma(online, src_ma);
+
+	mutex_lock(&b->lock);
+	src_changed = (b->tcpm_online != online || b->src_limit_ma != src_ma ||
+		       b->src_aicr_ma != new_aicr_ma);
+	b->tcpm_online = online;
+	b->src_limit_ma = src_ma;
+	b->src_aicr_ma = new_aicr_ma;
+
+	prev_aicr = b->aicr_ma;
+	prev_status = mt6375_bat_status_from_state(b->vbus_mv > 4000,
+						   b->chg_en, b->ic_stat,
+						   b->ibat_ma);
+	prev_cap = b->cap_pct;
+
+	mt6375_apply_aicr_locked(b, online ? "tcpm-sync" : "tcpm-offline");
+	if (resample)
+		mt6375_sample_locked(b, true);
+
+	new_aicr = b->aicr_ma;
+	new_status = mt6375_bat_status_from_state(b->vbus_mv > 4000,
+						  b->chg_en, b->ic_stat,
+						  b->ibat_ma);
+	new_cap = b->cap_pct;
+	mutex_unlock(&b->lock);
+
+	if (b->usb_psy && (new_aicr != prev_aicr || src_changed))
+		power_supply_changed(b->usb_psy);
+	if (b->bat_psy && resample &&
+	    (new_status != prev_status || new_cap != prev_cap || src_changed))
+		power_supply_changed(b->bat_psy);
+}
+
+static void mt6375_aicr_work(struct work_struct *work)
+{
+	struct mt6375_battery *b =
+		container_of(work, struct mt6375_battery, aicr_work);
+
+	mt6375_sync_tcpm_source(b, true);
+}
+
+static int mt6375_psy_notifier(struct notifier_block *nb,
+			       unsigned long evt, void *data)
+{
+	struct mt6375_battery *b =
+		container_of(nb, struct mt6375_battery, psy_nb);
+	struct power_supply *psy = data;
+
+	if (evt != PSY_EVENT_PROP_CHANGED || !psy || !psy->desc ||
+	    !psy->desc->name)
+		return NOTIFY_OK;
+
+	if (strcmp(psy->desc->name, b->tcpm_psy_name) != 0)
+		return NOTIFY_OK;
+
+	schedule_work(&b->aicr_work);
+	return NOTIFY_OK;
+}
+
+static void mt6375_external_power_changed(struct power_supply *psy)
+{
+	struct mt6375_battery *b = power_supply_get_drvdata(psy);
+
+	schedule_work(&b->aicr_work);
 }
 
 static void mt6375_monitor_work(struct work_struct *work)
 {
 	struct mt6375_battery *b =
 		container_of(work, struct mt6375_battery, monitor_work.work);
-	int prev_status, new_status, prev_cv, prev_cap, new_cap;
+	int prev_status, new_status, prev_cv, new_cv, prev_cap, new_cap;
+
+	mt6375_sync_tcpm_source(b, false);
 
 	mutex_lock(&b->lock);
 	prev_status = mt6375_bat_status_from_state(b->vbus_mv > 4000,
-						   b->chg_en, b->ic_stat);
+						   b->chg_en, b->ic_stat,
+						   b->ibat_ma);
 	prev_cv = b->cv_mv;
-	prev_cap = mt6375_calc_capacity(b);
+	prev_cap = b->cap_pct;
 
 	mt6375_sample_locked(b, true);
 
 	new_status = mt6375_bat_status_from_state(b->vbus_mv > 4000,
-						  b->chg_en, b->ic_stat);
-	new_cap = mt6375_calc_capacity(b);
+						  b->chg_en, b->ic_stat,
+						  b->ibat_ma);
+	new_cv = b->cv_mv;
+	new_cap = b->cap_pct;
 	mutex_unlock(&b->lock);
 
-	if (new_status != prev_status || b->cv_mv != prev_cv ||
+	if (new_status != prev_status || new_cv != prev_cv ||
 	    new_cap != prev_cap)
 		power_supply_changed(b->bat_psy);
 
@@ -766,10 +1059,12 @@ static void mt6375_monitor_work(struct work_struct *work)
 			      msecs_to_jiffies(MT6375_MONITOR_PERIOD_MS));
 }
 
-static void mt6375_cancel_monitor(void *data)
+static void mt6375_cleanup_work(void *data)
 {
 	struct mt6375_battery *b = data;
 
+	power_supply_unreg_notifier(&b->psy_nb);
+	cancel_work_sync(&b->aicr_work);
 	cancel_delayed_work_sync(&b->monitor_work);
 }
 
@@ -793,13 +1088,13 @@ static int mt6375_bat_get_property(struct power_supply *psy,
 	cv_mv = b->cv_mv;
 	temp_dc = b->temp_dc;
 	pack_ntc_valid = b->pack_ntc_valid;
-	cap = mt6375_calc_capacity(b);
+	cap = b->cap_pct;
 	mutex_unlock(&b->lock);
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
 		val->intval = mt6375_bat_status_from_state(online, chg_en,
-							   ic_stat);
+							   ic_stat, ibat_ma);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
 		if (!online || chg_en <= 0) {
@@ -934,6 +1229,7 @@ static const struct power_supply_desc mt6375_bat_desc = {
 	.properties = mt6375_bat_props,
 	.num_properties = ARRAY_SIZE(mt6375_bat_props),
 	.get_property = mt6375_bat_get_property,
+	.external_power_changed = mt6375_external_power_changed,
 };
 
 static int mt6375_usb_get_property(struct power_supply *psy,
@@ -970,6 +1266,41 @@ static int mt6375_usb_get_property(struct power_supply *psy,
 	return 0;
 }
 
+static int mt6375_usb_set_property(struct power_supply *psy,
+				   enum power_supply_property psp,
+				   const union power_supply_propval *val)
+{
+	struct mt6375_battery *b = power_supply_get_drvdata(psy);
+	int req_ma, ret;
+
+	if (psp != POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT)
+		return -EINVAL;
+	if (val->intval < 0)
+		return -EINVAL;
+
+	req_ma = val->intval / 1000;
+
+	mutex_lock(&b->lock);
+	if (req_ma == 0)
+		b->user_aicr_ma = 0;
+	else
+		b->user_aicr_ma = clamp(req_ma, MT6375_CHG_IAICR_MIN_MA,
+					MT6375_CHG_AICR_MAX_SAFE_MA);
+	ret = mt6375_apply_aicr_locked(b, "sysfs");
+	mutex_unlock(&b->lock);
+
+	if (!ret)
+		power_supply_changed(b->usb_psy);
+
+	return ret;
+}
+
+static int mt6375_usb_prop_is_writeable(struct power_supply *psy,
+					enum power_supply_property psp)
+{
+	return psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT;
+}
+
 static enum power_supply_property mt6375_usb_props[] = {
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
@@ -983,6 +1314,9 @@ static const struct power_supply_desc mt6375_usb_desc = {
 	.properties = mt6375_usb_props,
 	.num_properties = ARRAY_SIZE(mt6375_usb_props),
 	.get_property = mt6375_usb_get_property,
+	.set_property = mt6375_usb_set_property,
+	.property_is_writeable = mt6375_usb_prop_is_writeable,
+	.external_power_changed = mt6375_external_power_changed,
 };
 
 static ssize_t charge_enable_show(struct device *dev,
@@ -1017,7 +1351,7 @@ static ssize_t charge_enable_store(struct device *dev,
 		ret = mt6375_write8(b, MT6375_PMU_CHG_TOP1, v);
 		if (!ret) {
 			b->chg_en = !!en;
-			b->last_update = 0;
+			mt6375_sample_locked(b, true);
 		}
 	}
 	mutex_unlock(&b->lock);
@@ -1139,9 +1473,14 @@ static int mt6375_battery_probe(struct i2c_client *client)
 	b->client = client;
 	b->dev = dev;
 	b->cv_max_mv = MT6375_JEITA_CV_FALLBACK_MV;
+	b->src_aicr_ma = MT6375_CHG_AICR_DEFAULT_MA;
 	b->ic_stat = -1;
+	snprintf(b->tcpm_psy_name, sizeof(b->tcpm_psy_name),
+		 "tcpm-source-psy-%d-004e", client->adapter->nr);
 	mutex_init(&b->lock);
 	INIT_DELAYED_WORK(&b->monitor_work, mt6375_monitor_work);
+	INIT_WORK(&b->aicr_work, mt6375_aicr_work);
+	b->psy_nb.notifier_call = mt6375_psy_notifier;
 	i2c_set_clientdata(client, b);
 
 	ret = mt6375_read8(b, MT6375_PMU_DEV_INFO, &dev_info);
@@ -1152,6 +1491,16 @@ static int mt6375_battery_probe(struct i2c_client *client)
 		return dev_err_probe(dev, -ENODEV,
 				     "unexpected MT6375 DEV_INFO 0x%02x\n",
 				     dev_info);
+
+	/*
+	 * Cap CHG_AICR to a conservative 500 mA boot default BEFORE raising
+	 * CHG_VCHG or enabling charging so a 1.5 A host port's OCP is never
+	 * tripped by Preloader/LK's 2.0 A (0x4e) default before TCPM syncs.
+	 */
+	mutex_lock(&b->lock);
+	b->aicr_ready = true;
+	mt6375_apply_aicr_locked(b, "boot-default");
+	mutex_unlock(&b->lock);
 
 	bat_cfg.drv_data = b;
 	bat_cfg.fwnode = dev_fwnode(dev);
@@ -1193,13 +1542,23 @@ static int mt6375_battery_probe(struct i2c_client *client)
 		return dev_err_probe(dev, PTR_ERR(b->usb_psy),
 				     "failed to register USB power_supply\n");
 
+	ret = power_supply_reg_notifier(&b->psy_nb);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "failed to register power_supply notifier\n");
+
+	ret = devm_add_action_or_reset(dev, mt6375_cleanup_work, b);
+	if (ret)
+		return ret;
+
 	mutex_lock(&b->lock);
 	b->cv_ready = true;
+	b->cap_valid = false;
 	mt6375_sample_locked(b, true);
 	dev_info(dev,
-		 "MT6375 PMU (DEV_INFO=0x%02x): VBAT=%d mV (%d%%) IBAT=%d mA VBUS=%d mV CV=%d/%d mV T_pack=%s%d.%d C (%s, BATON=%d mV VREF=%d mV R=%d ohm) T_die=%d C JEITA=%s ic_stat=0x%x chg_en=%d\n",
-		 dev_info, b->vbat_mv, mt6375_calc_capacity(b),
-		 b->ibat_ma, b->vbus_mv, b->cv_mv, b->cv_max_mv,
+		 "MT6375 PMU (DEV_INFO=0x%02x): VBAT=%d mV (%d%%) IBAT=%d mA VBUS=%d mV AICR=%d mA CV=%d/%d mV T_pack=%s%d.%d C (%s, BATON=%d mV VREF=%d mV R=%d ohm) T_die=%d C JEITA=%s ic_stat=0x%x chg_en=%d\n",
+		 dev_info, b->vbat_mv, b->cap_pct,
+		 b->ibat_ma, b->vbus_mv, b->aicr_ma, b->cv_mv, b->cv_max_mv,
 		 b->temp_dc < 0 ? "-" : "",
 		 abs(b->temp_dc) / 10, abs(b->temp_dc) % 10,
 		 b->pack_ntc_valid ? "HK2-NTC" : "TEMPJC-fallback",
@@ -1208,14 +1567,14 @@ static int mt6375_battery_probe(struct i2c_client *client)
 		 b->ic_stat, b->chg_en);
 	mutex_unlock(&b->lock);
 
-	ret = devm_add_action_or_reset(dev, mt6375_cancel_monitor, b);
-	if (ret)
-		return ret;
 	schedule_delayed_work(&b->monitor_work,
 			      msecs_to_jiffies(MT6375_MONITOR_PERIOD_MS));
 
 	if (of_device_is_compatible(dev->of_node, "mediatek,mt6375"))
 		mt6375_maybe_spawn_stock_tcpc(client);
+
+	/* Sync immediately in case tcpm-source-psy was already registered */
+	schedule_work(&b->aicr_work);
 
 	return 0;
 }
