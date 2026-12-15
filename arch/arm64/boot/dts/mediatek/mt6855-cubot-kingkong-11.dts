@@ -315,6 +315,19 @@
 		};
 	};
 
+	rear_touch_pins: rear-touch-pins {
+		pins-rear-touch-int {
+			pinmux = <PINMUX_GPIO123__FUNC_GPIO123>;
+			input-enable;
+			bias-pull-up;
+		};
+
+		pins-rear-touch-rst {
+			pinmux = <PINMUX_GPIO134__FUNC_GPIO134>;
+			output-high;
+		};
+	};
+
 	flash_led_pins: flash-led-pins {
 		pins-flash-led {
 			pinmux = <PINMUX_GPIO20__FUNC_GPIO20>,
@@ -729,6 +742,23 @@
 
 &i2c6 {
 	status = "okay";
+
+	/*
+	 * Rear 360x360 tiny-LCD touchscreen (Hynitron CST8xx, Chip ID 0xB7,
+	 * ProjID 0x22, FwVer 0x02 at I2C 0x15; IRQ GPIO123 falling edge,
+	 * reset GPIO134 active-low).
+	 */
+	touchscreen@15 {
+		compatible = "hynitron,cst816s";
+		reg = <0x15>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&rear_touch_pins>;
+		interrupt-parent = <&pio>;
+		interrupts = <123 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&pio 134 GPIO_ACTIVE_LOW>;
+		touchscreen-size-x = <360>;
+		touchscreen-size-y = <360>;
+	};
 
 	/*
 	 * Mono speaker Smart PA wired in stock dtbo_a fragment 24/25

@@ -22,6 +22,8 @@
  *   - #53 camera ultrawide (imx355 Stage A): i2c7 imx355@1a (sony,imx355),
  *     CMMCLK1 (GPIO98, 24 MHz), RST (GPIO30), GPIO-backed VCAMIO/VCAMA/VCAMD
  *     regulators (GPIO182/117/9), and Stage A mt6855-seninf media graph host
+ *   - #57 rear touchscreen: i2c6 touchscreen@15 (hynitron,cst816s, 360x360,
+ *     IRQ GPIO123 falling edge, reset GPIO134 active-low)
  */
 
 /dts-v1/;
@@ -130,6 +132,19 @@
 		pins-cam-imx355-rst {
 			pinmux = <PINMUX_GPIO30__FUNC_GPIO30>;
 			output-low;
+		};
+	};
+
+	kk11_rear_touch_pins: kk11-rear-touch-pins {
+		pins-rear-touch-int {
+			pinmux = <PINMUX_GPIO123__FUNC_GPIO123>;
+			input-enable;
+			bias-pull-up;
+		};
+
+		pins-rear-touch-rst {
+			pinmux = <PINMUX_GPIO134__FUNC_GPIO134>;
+			output-high;
 		};
 	};
 };
@@ -318,6 +333,25 @@
 	power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_SUBB>;
 };
 
+&i2c6 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
+	touchscreen@15 {
+		compatible = "hynitron,cst816s";
+		reg = <0x15>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&kk11_rear_touch_pins>;
+		interrupt-parent = <&pio>;
+		interrupts = <123 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&pio 134 GPIO_ACTIVE_LOW>;
+		touchscreen-size-x = <360>;
+		touchscreen-size-y = <360>;
+		status = "okay";
+	};
+};
+
 &i2c7 {
 	#address-cells = <1>;
 	#size-cells = <0>;
@@ -348,6 +382,10 @@
 };
 
 &{/i2c@11db2000/camera_sub_two@1a} {
+	status = "disabled";
+};
+
+&{/i2c@11db1000/cst8xx@15} {
 	status = "disabled";
 };
 
