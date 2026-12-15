@@ -174,3 +174,22 @@ Measured on Cubot KingKong 11 (`KINGKONG_11`) on full Debian cold boot (5 V teth
   - `upower -i /org/freedesktop/UPower/devices/DisplayDevice`: `present: yes`, `percentage: 93%`, `state: charging`, `icon-name: battery-full-charging-symbolic`.
   - Live `charge_enable` (`5-0034`) `1 → 0 → 1` transition verified on UPower `DisplayDevice`: `charging` (`battery-full-charging-symbolic`) → `fully-charged` (`battery-full-charged-symbolic`) → `charging` (`battery-full-charging-symbolic`).
   - `deck` top panel renders live `93%` + charging icon ([screenshot](images/deck-battery-93pct-orientation-normal-2026-12-15.png)); `0` `on_battery_clicked` or UPower D-Bus errors in `journalctl -b`.
+
+## Tethered 93% Charge-State Plateau Measurement & Root Cause (`2026-12-15`, `#65`)
+
+Investigated owner report that `deck` stays stuck at `93%` while permanently tethered to the charger instead of reaching `100%`. Sampled `/sys/class/power_supply/battery/*`, `upower -i`, and direct MT6375 I2C registers (`5-0034`) across 5 timestamps spanning `7.3.8-gda4f8d1ad6cc` and `7.3.8-g41d57ff2d1a8` (18 min span):
+
+| Sample (UTC) | Kernel | `capacity` | `voltage_now` | `current_now` | `CV` (`0x25`) | `IC_STAT` (`0x34`) | `status` / `charge_type` | `upower` DisplayDevice |
+|---|---|---|---|---|---|---|---|---|
+| `12:05` | `7.3.8-gda4f8d1ad6cc` | `93%` | `4.362 V` | `27 mA` | `4.35 V` (`0x2d`) | — | `Charging` / `Fast` | `charging`, `93%` |
+| `12:08` | `7.3.8-gda4f8d1ad6cc` | `93%` | `4.362 V` | `30 mA` | `4.35 V` (`0x2d`) | `0x05` (`IEOC`) | `Charging` / `Fast` | `charging`, `93%` |
+| `12:20` | `7.3.8-g41d57ff2d1a8` | `93%` | `4.361 V` | `25 mA` | `4.35 V` (`0x2d`) | — | `Charging` / `Fast` | `charging`, `93%` |
+| `12:22` | `7.3.8-g41d57ff2d1a8` | `93%` | `4.361 V` | `25 mA` | `4.35 V` (`0x2d`) | `0x05` (`IEOC`) | `Charging` / `Fast` | `charging`, `93%` |
+| `12:23` | `7.3.8-g41d57ff2d1a8` | `93%` | `4.361 V` | `22 mA` | `4.35 V` (`0x2d`) | `0x05` (`IEOC`) | `Charging` / `Fast` | `fully-charged`, `93%` |
+
+- **Direct MT6375 register dump (`i2c-5 @ 0x34`, identical pre- and post-flash):** `0x20 (CHG_TOP1) = 0xb3` (`CHG_EN=1`), `0x22 (CHG_AICR) = 0x4e` (`2000 mA`), `0x25 (CHG_VCHG) = 0x2d` (`3900 + 45*10 = 4350 mV`), `0x26 (CHG_ICHG) = 0x28` (`2000 mA`), `0x34 (CHG_STAT0) = 0x05` (`MT6375_IC_STAT_IEOC`, CV taper / end-of-charge).
+- **Root cause (real driver gap, NOT a `deck`/`upower` UI bug or gauge re-learn issue):**
+  1. Preloader/LK leaves MT6375 `CHG_VCHG` (`0x25`) at the conservative `4.35 V` (`0x2d`) boot default; stock Android's charger driver raises `CHG_VCHG` to the KingKong 11 HV cell's rated `4.45 V` (`0x37`, `battery_cv = 4450000 µV`) under JEITA battery-NTC temperature supervision.
+  2. `drivers/power/supply/mt6375-battery.c` only reads `CHG_VCHG` and never programs it. Consequently, the hardware buck charger genuinely terminates/floats the 4.45 V Li-Po cell at `~4.36 V` (`IC_STAT=IEOC`, `IBAT 22–30 mA`), which maps directly to `93%` on the calibrated 4.45 V OCV curve (`4314 mV = 90%`, `4376 mV = 95%`, `4432 mV = 100%`: `90 + (4361 - 4314)*5/62 = 93%`).
+  3. Because `mt6375_bat_get_property()` checks `vbat_mv >= full_mv (4375 mV)` and `ibat_ma > 20 mA` rather than `IC_STAT == CHG_DONE`, transient dips of `IBAT` around `20 mA` flip `status` between `Charging` and `Not charging` (`upower` `charging` ↔ `fully-charged` at `93%`).
+- **Tracked in `#65`:** Wiring battery-pack NTC temperature readout + JEITA-guarded `CHG_VCHG` (`4.45 V`) programming and `IC_STAT == CHG_DONE` full-state reporting in `mt6375-battery.c`.

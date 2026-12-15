@@ -187,4 +187,26 @@ Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gda4f8d1ad6cc` (`
     - Sample 1: `raw = (548969, 550051, 531202)` → `M*raw = (-550051, 548969, 531202)`, centered `(+24681, +25763, +6914)` → `M*centered = (-25763, +24681, +6914)` (`-161.02, +154.26, +43.21 µT` at `0.00625 µT/LSB`)
     - Sample 5: `raw = (548974, 550097, 531330)` → `M*raw = (-550097, 548974, 531330)`, centered `(+24686, +25809, +7042)` → `M*centered = (-25809, +24686, +7042)` (`-161.31, +154.29, +44.01 µT`)
   - Non-regression on `iio:device0` (`sh5001`): `in_mount_matrix` unchanged (`-1, 0, 0; 0, -1, 0; 0, 0, 1`), `acc = (-523, 3860, 1761)`..`(-765, 3873, 1753)`, `gyro = (4, -104, -22)`..`(1, -104, -22)`, `iio-sensor-proxy` `HasAccelerometer = true`, `AccelerometerOrientation = "normal"`, `AccelerometerTilt = "tilted-up"`.
-- **Upstream `mmc5633.c` follow-up (`#64`):** Upstream `mmc5633_init()` ends on `MMC5633_CTRL0_RESET` (inverting all three axes `-B`, a `det = -1` reflection that must not be folded into `mount-matrix`) and omits `IIO_CHAN_INFO_OFFSET = -524288`; tracked separately in `#64` while keeping `#63` raw-channel semantics untouched.
+- **Upstream `mmc5633.c` follow-up (`#64`):** Upstream `mmc5633_init()` ends on `MMC5633_CTRL0_RESET` (inverting all three axes `-B`, a `det = -1` reflection that must not be folded into `mount-matrix`) and omits `IIO_CHAN_INFO_OFFSET = -524288`; resolved in `#64` (`40f0f47a9`, below).
+
+## Live `MMC5603` `AUTO_SR` Polarity & `-524288` Midscale Offset Fix (`2026-12-15`, `7.3.8-g41d57ff2d1a8`, `#64` CLOSED)
+
+Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g41d57ff2d1a8` (`40f0f47a9` + `41d57ff2d`, `boot.img` SHA-256 `e433f2c12c1e...`):
+
+- **Driver design (`40f0f47a9`, `drivers/iio/magnetometer/mmc5633.c`, `LLVM=1 W=1` zero warnings):**
+  - `mmc5633_init()` runs `RESET -> 1 ms -> SET -> 1 ms` so the bridge finishes in forward (`SET`, `+B`) polarity (also fixing I3C HDR-DDR mode).
+  - `mmc5633_take_measurement()` sets `MMC5633_CTRL0_MEAS_M | MMC5633_CTRL0_AUTO_SR_EN` (`0x21`) on every magnetic measurement so MMC5603/MMC5633 silicon executes internal SET/RESET bridge-offset cancellation in a single command (matching stock `scp_a.bin` and avoiding 2× I2C overhead vs `mmc5983.c` software differential).
+  - Keeps `in_magn_{x,y,z}_raw` as unmodified 20-bit unsigned hardware counts (`0..1048575`) and exposes `IIO_CHAN_INFO_OFFSET = -524288` (`in_magn_offset`, shared by type), matching `Documentation/ABI/testing/sysfs-bus-iio`, `drivers/iio/magnetometer/si7210.c`, and `mmc5633.c`'s own `IIO_TEMP` offset (`-75`). `#63` `in_mount_matrix` and temperature channels are untouched.
+- **Live cold-boot readback (`/sys/bus/iio/devices/iio:device2`, `name = mmc5603`, `probe rc=0` in `4972 µs`):**
+  - `in_mount_matrix`: `0, -1, 0; 1, 0, 0; 0, 0, 1`
+  - `in_magn_offset`: **`-524288`**, `in_magn_scale`: `0.000062500`, `in_magn_sampling_frequency`: `1.200000`
+  - `in_temp_raw`: `62`, `in_temp_scale`: `0.800000000`, `in_temp_offset`: `-75`
+  - 5 consecutive live samples: `raw = (500760, 500046, 521042)` .. `(500739, 500041, 521058)` → `raw + offset = (-23528, -24242, -3246)` .. `(-23549, -24247, -3230)` LSB.
+- **Live silicon `(SET - RESET)/2` cross-check (`1-0030` at the same static upright-stand pose):**
+  - Driver before direct I2C check: `raw = (500712, 500059, 521042)`, `raw + offset = (-23576, -24229, -3246)` LSB = `(-147.35, -151.43, -20.29) µT`
+  - Manual `SET` (`0x08`+`0x01`): `raw = (501085, 502023, 525138)`, centered `(-23203, -22265, +850)`
+  - Manual `RESET` (`0x10`+`0x01`): `raw = (548209, 550503, 531634)`, centered `(+23921, +26215, +7346)`
+  - Manual `(SET - RESET)/2`: `(-23562.0, -24240.0, -3248.0)` LSB = `(-147.26, -151.50, -20.30) µT`; bridge zero-field offset `(+359.0, +1975.0, +4098.0)` LSB = `(+2.24, +12.34, +25.61) µT`
+  - Driver immediately after manual `RESET` (proving `AUTO_SR_EN` self-recovers without re-init): `raw = (500706, 500016, 521026)`, `raw + offset = (-23582, -24272, -3262)` LSB = `(-147.39, -151.70, -20.39) µT` — **delta vs manual `(SET - RESET)/2`: `(-20.0, -32.0, -14.0)` LSB = `(-0.12, -0.20, -0.09) µT`** (sub-noise-floor, bridge offset cancelled).
+  - Matrix-transformed via `in_mount_matrix` (`M_dir3`) with live `sh5001` `acc = (-398, +3846, +1759)` (`u_down = (+0.094, -0.905, -0.414)`): `B_dev = (+151.70, -147.39, -20.39) µT` (`|B| = 212.49 µT`), **`B_dev · u_down = +156.10 µT > 0`** (downward with zero manual sign negation or `-524288` post-subtraction).
+- **`SH5001` non-regression (`iio:device0`) & `>= 120 s` boot-survival gates (`181.76 s` uptime):** `in_mount_matrix` unchanged (`-1, 0, 0; 0, -1, 0; 0, 0, 1`), `acc = (-396..405, 3844..3864, 1755..1781)`, `gyro = (3..4, -100..-103, -21)`, `iio-sensor-proxy` `HasAccelerometer = true`, `AccelerometerOrientation = "normal"`, `AccelerometerTilt = "tilted-up"`; all boot-survival gates pass (`#64` closed).
