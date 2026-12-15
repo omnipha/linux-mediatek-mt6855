@@ -2,6 +2,15 @@
 
 > **Status:** Live on `7.3.8-g61a542f714e2`: `SH5001` 6-axis IMU on `spi2.0` (`iio:device0`), `MMC5603` compass on `i2c-1 @ 0x30` (`iio:device2`), both with mount matrices (#49, #61, #63, #64). `STK3A5X` ALS/PS not fitted (all 12 AP I2C buses scanned). Full live-tree inventory in [Live Full-Tree Sensor Audit](#live-full-tree-sensor-audit-2026-12-15-73-8-g41d57ff2d1a8).
 
+### What is fitted / what is not (live probe, 2026-12-15)
+
+| | Found |
+|---|---|
+| ✅ Live in mainline | `SH5001` 6-axis IMU (`spi2.0`, `iio:device0`) · `MMC5603` compass (`i2c-1 @ 0x30`, `iio:device2`) · front touch `ICNL9922C` (`spi3.0`) · rear touch `CST816x` (`i2c-6`) · NFC `slmnfc` (`i2c-3`) · PMIC auxadc `iio:device1` (16 ch) · rear tiny LCD (`spi0.0`) · all 4 cameras · `aw88395` PA · `hl1280` switch · vibrator · LED |
+| ⚪ Declared in stock DT, not fitted (NACK) | `stk3a5x` ALS/PS (`0x46`) · 4 camera EEPROMs · 4 camera AF VCM modules · `aw883xx@34` secondary PA · `rt5512` · `gate-ic@11` · `wl28661d` · `rt6160` · `cap_touch_tls` · `aw2013` |
+| 🔴 Fitted, no mainline driver | Goodix G3S fingerprint (`spi1.0`) · `vcp@1ec00000` |
+| — Not in hardware | barometer · hall · SAR · eSIM · 3.5 mm jack |
+
 ## Audited Stock Artifacts (Reused from `#30` in `/tmp`, Not Committed)
 
 | Artifact | Size | Offset / Origin | SHA-256 |
