@@ -1,6 +1,6 @@
-# Cubot KingKong 11 · Battery, Charger & Direct-Charge Pump (`#24`, `#43`)
+# Cubot KingKong 11 · Battery, Charger & Direct-Charge Pump (`#24`, `#43`, `#65`, `#69`, `#70`)
 
-> **Status:** Live on `7.3.8-g61a542f714e2` (#24, #43, #62 closed): `mt6375-battery` on `i2c-5 @ 0x34`, `mt6375-tcpc` on `i2c-5 @ 0x4e`, `SC853x` on `i2c-3 @ 0x61` (idle). Pack NTC via MT6375 HK2 `0x64` (`BATON`/`VREF`) = `27.5 °C`. JEITA guard programs `CHG_VCHG 0x2d→0x37` (4.45 V) with `TE` on; `IC_STAT=0x07 CHG_DONE` → `status=Full`. #65 open: fix `d2649242c` built, needs one flash to verify tethered 100 %.
+> **Status:** Live on `7.3.8-gba69b76e423f` (#24, #43, #62, #65, #70 closed; #69 open for physical cable-unplug verification): `mt6375-battery` on `i2c-5 @ 0x34`, `mt6375-tcpc` on `i2c-5 @ 0x4e`, `SC853x` on `i2c-3 @ 0x61` (idle), `MT6375 BM` on `i2c-5 @ 0x1a` (ACKs, no mainline GM30 driver). Pack NTC via HK2 `0x64` = `30.8 °C`. `CHG_AICR` syncs `0x4e→0x12 (500 mA)→0x32 (1300 mA)` from TCPM `1.5 A` with `0` OCP bounces; `CHG_VCHG 0x37` (4.45 V) + `TE` reaches `CHG_DONE` (`0x07`) → `status=Full`, `capacity=100%`, `VBAT=4.440 V`, `upower=fully-charged`.
 
 ## Stock Hardware Verification (`vendor_boot_a` DTB + `dtbo_a`)
 
@@ -60,7 +60,7 @@ Checked against `drivers/power/supply/Kconfig`, `drivers/mfd/Kconfig`, `drivers/
 | `/sys/class/power_supply/mt6375-usb/online` | `VBUS > 4.0 V` (`0`/`1`) | No (tracks VBUS presence) |
 | `/sys/class/power_supply/mt6375-usb/voltage_now` | ADC ch 1 `CHGVIN` (`6.25 mV/LSB`, µV) | No |
 | `/sys/class/power_supply/mt6375-usb/current_now` | ADC ch 5 `IBUS` (`2.5 mA/LSB`, µA) | **Yes** — drops to system-only draw when `charge_enable == 0` |
-| `/sys/class/power_supply/mt6375-usb/input_current_limit` | `CHG_AICR` (`0x22` `[6:0]`, `100–3225 mA`, `25 mA` step, µA) | No — programmed AICR register limit |
+| `/sys/class/power_supply/mt6375-usb/input_current_limit` | R/W `CHG_AICR` (`0x22` `[6:0]`, `100–3225 mA`, `25 mA` step, offset `2`, µA); auto-synced to `tcpm-source-psy` (`500 mA` boot/SDP default, `src - 200 mA` above `500 mA`, `1300 mA` for `1.5 A` CC, up to `2800 mA` for `3.0 A` CC/DCP); sysfs writes clamped to `<= source limit` (`0` clears user cap) | No — programmed AICR register limit |
 | `/sys/bus/i2c/devices/*-0034/charge_enable` | R/W `0`/`1` (`CHG_TOP1` `0x20` bit 0 `CHG_EN`); invalidates sample cache and triggers `power_supply_changed()` on both `battery` and `mt6375-usb` | **Control switch itself** |
 
 ### 3. Type-C Connector Class & TCPM Source Supply (`tcpci_mt6375`, `i2c5 @ 0x4e`)
@@ -262,6 +262,31 @@ Flashed `7.3.8-g3f07eb3d50d5` (commit `3f07eb3d5`, containing `d2649242c`; `LLVM
 | `14:15:41Z` | `2795.7 s` | `0x37` (`4450 mV`) | `0x32` (`1300 mA`) | `0x04` (`FAST`) | `4.462 V` | `+590 mA` | `4.850 V` / `1102 mA` | `30.2 °C` (`8256 Ω`) | `39 °C` | `100%` / `Charging` | `charging`, `100%` |
 
   *(Follow-up gate check at `14:16:07Z`, `2821.3 s`: `VBAT = 4.461 V`, `IBAT = +585 mA`, `capacity = 100%`, `constant_charge_voltage = 4450000` µV, `temp = 302`.)*
-- **Exact remaining gap keeping `#65` OPEN:**
+- **Exact remaining gap keeping `#65` OPEN (at `3f07eb3d5`):**
   1. `d2649242c`'s HK2 `RDY` polling fix is **100% proven on silicon**: `CHG_VCHG = 0x37` (`4450 mV`) persisted across `47 min` with `0` reversions, `T_pack` tracked cleanly (`28.2 → 30.2 °C`), and the cell reached `4.453–4.462 V` and `capacity = 100%` entering true CV taper (`IBUS 1220 → 1102 mA`, `IBAT 1027 → 585 mA`).
-  2. Two items remain before closing `#65`: (a) on the 9,998 mAh cell, exponential CV taper from `+585 mA` down to `IEOC = 150 mA` (`IC_STAT = 0x07 CHG_DONE` → `status = Full` / `upower` `fully-charged`) had not yet completed within the 47 min window, and (b) cold-boot tethered charging on a 1.5 A host port currently requires fixing `#70` (`CHG_AICR` sync with `tcpm-source-psy`) so `usb0` and charging stay active automatically without manual `0x22` capping.
+  2. Two items remained at `3f07eb3d5`: exponential CV taper down to `IEOC = 150 mA` (`CHG_DONE`) and `#70` (`CHG_AICR` sync with `tcpm-source-psy`). Both are resolved below in `ba69b76e4`.
+
+### 5. Live Post-Flash Verification of `ba69b76e4` (`2026-12-15`, `7.3.8-gba69b76e423f`, `boot.img` SHA-256 `0166e6f2c78a...`, `#70` & `#65` CLOSED, `#69` OPEN for physical unplug)
+
+Implemented `CHG_AICR` TCPM source sync (`#70`) and charger-state-machine capacity stability (`#69`) in `drivers/power/supply/mt6375-battery.c` (commit `ba69b76e4`, `LLVM=1 W=1` 0 warnings on `mt6375-battery.o`), backed up `boot_a` (`7.3.8-g3f07eb3d50d5`, SHA-256 `3eb6b314b1c5...`), and flashed `boot_a` once via `kingkong-11-kernel-update --slot a`:
+
+- **`#69` Fuel-gauge I2C probe (`i2c-5 @ 0x1a`, MT6375 BM/FGADC bank):**
+  - **Result: ACK.** `0x1a` responds on `i2c-5` with structured internal PMIC registers (`0x00=0x00`, `0x01=0x5f`, `0x02=0x00`, `0x03=0x12`, `0x07=0x0b`, `0x08=0x1b`, `0x09=0x24`, `0x0a=0x02`, `0x0b=0x20`, `0x5d..0x60=8f 07 33 03`, `0xf6=8f 07`; cross-checked against `0x34=0x72`, `0x4e=0xcf`, `0x64=0x00`).
+  - Hardware is the internal MT6375 BM/FGADC register bank (`mt6375@34/mtk_gauge` in stock FDT, not a separate I2C chip `5-001a`). Because no mainline MT6375 BM driver exists in `v7.3.8` and stock Android requires proprietary MediaTek GM30 + NVRAM calibration blobs (excluded by policy), no DT node is instantiated.
+- **`#70` `CHG_AICR` TCPM source sync & OCP-bounce-free cold boot (CLOSED):**
+  - Cold-boot `dmesg` (`0` manual I2C writes, `usb0` SSH live by `uptime 20.50 s`, `wlan0` SSH live by `40.65 s`):
+    - `13.282603 s`: `CHG_AICR (boot-default): 0x4e->0x12 (500 mA, src=0 mA, rb=0x12)` (clamped Preloader's `2000 mA` before raising `CHG_VCHG`).
+    - `13.311693 s`: `JEITA normal (T_pack=30.9 C, T_die=37 C): CHG_VCHG 0x2d->0x37 (4450 mV, rb=0x37)`.
+    - `13.323618 s`: `enabled MT6375 charge termination TE (0x28: 0x20->0x22, rb=0x22)`.
+    - `14.496737 s` (`tcpm-5-004e/log`): `Setting voltage/current limit 5000 mV 1500 mA` → `SNK_DISCOVERY -> SNK_READY`.
+    - `14.497101 s`: `CHG_AICR (tcpm-sync): 0x12->0x32 (1300 mA, src=1500 mA, rb=0x32)` (`0.36 ms` after `SNK_READY`).
+  - **`tcpm-5-004e/log`:** **0** `SNK_READY -> VBUS off` OCP bounces across the entire cold boot through `178.44 s` uptime (`33` lines initial attach → `SNK_READY`, `0` subsequent lines).
+  - **Writable `input_current_limit` clamping verified live:** `initial = 1300000 (0x32)` → write `1000000` → `1000000 (0x26)` → write `2000000` → clamped to `1300000 (0x32)` (never exceeds `1500 mA` source) → write `0` → `1300000 (0x32)`.
+- **`#65` Tethered `4.45 V` → `CHG_DONE` (`Full`) / `upower fully-charged` verification (CLOSED):**
+  - Cold-boot steady-state (`uptime 20.50 s` – `69.30 s`):
+    - Direct MT6375 PMU readback (`i2c-5 @ 0x34`, `uptime 40.65 s`): `0x20=0xb3` (`CHG_EN=1`), `0x22=0x32` (`1300 mA`), `0x25=0x37` (`4450 mV`), `0x26=0x28` (`2000 mA`), `0x28=0x22` (`TE=1`), **`0x34 (CHG_STAT0) = 0x07` (`MT6375_IC_STAT_CHG_DONE`)**.
+    - `/sys/class/power_supply/battery`: **`status=Full`**, `charge_type=N/A`, **`capacity=100`**, **`voltage_now=4440000–4441000` µV (`4.440–4.441 V`)**, `current_now=0–2000` µA (`0–2 mA`), `constant_charge_voltage=4450000` µV, `temp=308` (`30.8 °C` HK2 pack NTC).
+    - `upower -i /org/freedesktop/UPower/devices/DisplayDevice`: `present: yes`, **`state: fully-charged`**, **`percentage: 100%`**, `icon-name: 'battery-full-charged-symbolic'`.
+- **`#69` Capacity stability & load-transition hold (KEPT OPEN for physical cable unplug):**
+  - `charge_enable` `1 → 0` hold verified across `40.7 s` (`uptime 69.35 s → 110.05 s`): `status` immediately switched `Full → Not charging`, **`capacity` held `100%` (`0%` drop)** across the entire `40.7 s` window (`VBAT=4.441 V`, `IBAT=2 mA`); restoring `charge_enable = 1` smoothly returned `status=Charging` at `100%` (`VBAT=4.462 V`, `IBAT=472→337 mA`).
+  - Remaining gap for `#69`: physical USB-C cable unplug confirmation (`online 1→0`, `status=Discharging`, `capacity` within `±1%` for `>= 30 s` over WLAN SSH — requires owner physical action).
