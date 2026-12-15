@@ -1778,6 +1778,23 @@
 	status = "okay";
 };
 
+/*
+ * AP keypad (mtk-kpd, #40): stock vendor_boot_a /soc/kp@1c00e000 + dtbo_a
+ * fragment 38 map hw code 0 (KPROW0/KPCOL0) to KEY_VOLUMEUP (115), hw 8 to
+ * KEY_POWER (116), and hw 17 to KEY_VOLUMEDOWN (114), with raw 14-bit
+ * debounce 0x400 (1024 ticks @ 32.768 kHz ~= 31.25 ms).
+ */
+&keypad {
+	mediatek,key-debounce-ms = <1024>;
+	mediatek,hw-map-num = <72>;
+	mediatek,hw-init-map = <KEY_VOLUMEUP>;
+	mediatek,hw-pwrkey = <8>;
+	mediatek,sw-pwrkey = <KEY_POWER>;
+	mediatek,hw-rstkey = <17>;
+	mediatek,sw-rstkey = <KEY_VOLUMEDOWN>;
+	status = "okay";
+};
+
 &ufs {
 	status = "okay";
 };

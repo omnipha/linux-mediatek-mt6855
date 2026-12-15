@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/input/mediatek,kp.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek AP KPD Keypad Controller
+
+maintainers:
+  - Gregor Sprint <gregor@sprintcx.de>
+
+description: |
+  MediaTek AP keypad controller ("mediatek,kp") as found on MT6855 and
+  compatible SoCs. Reports key state transitions from the 72-bit KP_MEM1..5
+  hardware key state bitmap using a flat hardware-code-to-Linux-keycode map
+  and optional power/reset key mapping properties.
+
+allOf:
+  - $ref: input.yaml#
+
+properties:
+  compatible:
+    oneOf:
+      - const: mediatek,kp
+      - items:
+          - const: mediatek,mt6855-keypad
+          - const: mediatek,kp
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    maxItems: 1
+
+  clock-names:
+    items:
+      - const: kpd
+
+  wakeup-source:
+    description: Allow keypad events to wake the system from suspend.
+    type: boolean
+
+  mediatek,key-debounce-ms:
+    description: |
+      Raw 14-bit debounce counter written directly to KP_DEBOUNCE (ticks at
+      32.768 kHz; 1024 ticks is approximately 31.25 ms).
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 16383
+    default: 1024
+
+  mediatek,key-debounce:
+    description: |
+      Legacy alias for raw 14-bit KP_DEBOUNCE ticks when
+      mediatek,key-debounce-ms is not provided.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 16383
+
+  mediatek,hw-map-num:
+    description: Number of hardware key slots in the keypad matrix.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 72
+    default: 72
+
+  mediatek,hw-init-map:
+    description: |
+      Flat table indexed by hardware key code (0..71) giving the Linux input
+      keycode for each slot (0 means unused).
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 1
+    maxItems: 72
+
+  mediatek,hw-pwrkey:
+    description: Hardware key code assigned to the power key.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 71
+
+  mediatek,sw-pwrkey:
+    description: Linux keycode emitted for mediatek,hw-pwrkey.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  mediatek,hw-rstkey:
+    description: Hardware key code assigned to the reset/home key.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 71
+
+  mediatek,sw-rstkey:
+    description: Linux keycode emitted for mediatek,hw-rstkey.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - clocks
+  - clock-names
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/input/linux-event-codes.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        kp@1c00e000 {
+            compatible = "mediatek,mt6855-keypad", "mediatek,kp";
+            reg = <0 0x1c00e000 0 0x1000>;
+            interrupts = <GIC_SPI 110 IRQ_TYPE_EDGE_RISING>;
+            clocks = <&clk26m>;
+            clock-names = "kpd";
+            mediatek,key-debounce-ms = <1024>;
+            mediatek,hw-map-num = <72>;
+            mediatek,hw-init-map = <KEY_VOLUMEUP>;
+            mediatek,hw-pwrkey = <8>;
+            mediatek,sw-pwrkey = <KEY_POWER>;
+            mediatek,hw-rstkey = <17>;
+            mediatek,sw-rstkey = <KEY_VOLUMEDOWN>;
+        };
+    };

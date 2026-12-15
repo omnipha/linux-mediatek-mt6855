@@ -18,7 +18,9 @@
  *   - #35 microSD: mmc1 compatible ("mediatek,mt6855-mmc", "mediatek,mt8183-mmc")
  *     and active-low cd-gpios (GPIO14)
  *   - #36 vibrator: regulator-haptic on &mt6369_vibr (2.8-3.5 V)
- *   - #40 rugged key: gpio-keys on GPIO60 (active-low, KEY_F1, 10 ms debounce)
+ *   - #40 rugged key & AP keypad: gpio-keys on GPIO60 (active-low, KEY_F1,
+ *     10 ms debounce) and AP kp@1c00e000 (mediatek,kp, KEY_VOLUMEUP on hw 0,
+ *     KEY_POWER on hw 8, KEY_VOLUMEDOWN on hw 17, raw 1024-tick debounce)
  *   - #47 Bluetooth: MT6631 CONNAC 1.x WMT/STP BT controller node
  *     (mediatek,mt6631-bt; shares on-SoC btif@1100c000 + wmt_drv STP,
  *     no external UART or extra CONNSYS PMIC rails)
@@ -48,6 +50,7 @@
 #include <dt-bindings/clock/mediatek,mt6855-clk.h>
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/linux-event-codes.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/media/video-interfaces.h>
@@ -816,6 +819,22 @@
 	enable-gpios = <&pio 0 GPIO_ACTIVE_HIGH>;
 	firmware-gpios = <&pio 1 GPIO_ACTIVE_HIGH>;
 	slm,slmnfc-ven = <&pio 0 GPIO_ACTIVE_HIGH>;
+	status = "okay";
+};
+
+&{/soc/kp@1c00e000} {
+	compatible = "mediatek,kp";
+	interrupt-parent = <&gic>;
+	interrupts = <GIC_SPI 110 IRQ_TYPE_EDGE_RISING 0>;
+	clocks = <&clk26m>;
+	clock-names = "kpd";
+	mediatek,key-debounce-ms = <1024>;
+	mediatek,hw-map-num = <72>;
+	mediatek,hw-init-map = <KEY_VOLUMEUP>;
+	mediatek,hw-pwrkey = <8>;
+	mediatek,sw-pwrkey = <KEY_POWER>;
+	mediatek,hw-rstkey = <17>;
+	mediatek,sw-rstkey = <KEY_VOLUMEDOWN>;
 	status = "okay";
 };
 

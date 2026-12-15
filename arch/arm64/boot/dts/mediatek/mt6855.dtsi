@@ -1157,6 +1157,15 @@
 			reg = <0 0x1c00c000 0 0x1000>;
 		};
 
+		keypad: kp@1c00e000 {
+			compatible = "mediatek,mt6855-keypad", "mediatek,kp";
+			reg = <0 0x1c00e000 0 0x1000>;
+			interrupts = <GIC_SPI 110 IRQ_TYPE_EDGE_RISING>;
+			clocks = <&clk26m>;
+			clock-names = "kpd";
+			status = "disabled";
+		};
+
 		systimer: timer@1c011000 {
 			compatible = "mediatek,mt6855-timer", "mediatek,mt6765-timer";
 			reg = <0 0x1c011000 0 0x1000>;
