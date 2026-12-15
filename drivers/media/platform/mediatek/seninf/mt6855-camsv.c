@@ -2,23 +2,28 @@
 /*
  * Copyright (c) 2026 Omnipha
  *
- * MediaTek MT6855 ISP6s CAMSV V4L2 raw-capture DMA engine groundwork (#55 Stage B2).
+ * MediaTek MT6855 ISP6s CAMSV V4L2 raw-capture DMA engine (#55 Stage B2).
  *
  * Exposes a videobuf2-dma-contig V4L2 capture video device per enabled CAMSV
  * channel (camsv2..7 at 0x1a092000..0x1a097000, SPIs 143..146/150/151) paired
- * with SMI LARB13 / MT6855 M4U IOMMU. Frame capture streaming remains gated on
- * Stage B2 on-device verification.
+ * with SMI LARB13 / MT6855 M4U IOMMU and linked into the mt6855-seninf
+ * Media Controller graph (/dev/media0).
  */
 
 #include <linux/clk.h>
+#include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/seq_file.h>
 #include <linux/spinlock.h>
 #include <media/media-entity.h>
 #include <media/v4l2-dev.h>
@@ -43,6 +48,8 @@ struct mt6855_camsv_fmt {
 	u8 bpp_num;
 	u8 bpp_den;
 	u8 hw_fmt;
+	u8 mipi_dt;
+	bool packed;
 };
 
 static const struct mt6855_camsv_fmt mt6855_camsv_formats[] = {
@@ -51,30 +58,40 @@ static const struct mt6855_camsv_fmt mt6855_camsv_formats[] = {
 		.bpp_num = 16,
 		.bpp_den = 8,
 		.hw_fmt = CAMSV_FMT_SEL_RAW10,
+		.mipi_dt = 0x2b,
+		.packed = false,
 	},
 	{
 		.fourcc = V4L2_PIX_FMT_SRGGB10P,
 		.bpp_num = 10,
 		.bpp_den = 8,
 		.hw_fmt = CAMSV_FMT_SEL_RAW10,
+		.mipi_dt = 0x2b,
+		.packed = true,
 	},
 	{
 		.fourcc = V4L2_PIX_FMT_SGRBG10,
 		.bpp_num = 16,
 		.bpp_den = 8,
 		.hw_fmt = CAMSV_FMT_SEL_RAW10,
+		.mipi_dt = 0x2b,
+		.packed = false,
 	},
 	{
 		.fourcc = V4L2_PIX_FMT_SGBRG10,
 		.bpp_num = 16,
 		.bpp_den = 8,
 		.hw_fmt = CAMSV_FMT_SEL_RAW10,
+		.mipi_dt = 0x2b,
+		.packed = false,
 	},
 	{
 		.fourcc = V4L2_PIX_FMT_SBGGR10,
 		.bpp_num = 16,
 		.bpp_den = 8,
 		.hw_fmt = CAMSV_FMT_SEL_RAW10,
+		.mipi_dt = 0x2b,
+		.packed = false,
 	},
 };
 
@@ -86,11 +103,15 @@ struct mt6855_camsv_buffer {
 
 struct mt6855_camsv {
 	struct device *dev;
+	struct device *seninf_dev;
 	void __iomem *base;
-	struct clk *clk;
+	struct clk_bulk_data *clks;
+	int num_clks;
 	int irq;
 
-	struct v4l2_device v4l2_dev;
+	struct v4l2_device own_v4l2_dev;
+	struct v4l2_device *v4l2_dev;
+	bool own_v4l2_registered;
 	struct video_device vdev;
 	struct media_pad pad;
 	struct vb2_queue queue;
@@ -100,7 +121,13 @@ struct mt6855_camsv {
 	struct list_head pending_bufs;
 	struct mt6855_camsv_buffer *active_buf;
 	unsigned int sequence;
+	unsigned int irq_count;
+	unsigned int vs1_count;
+	unsigned int pass1_count;
+	unsigned int err_count;
+	u32 last_irq_status;
 
+	struct dentry *debugfs_dir;
 	struct v4l2_pix_format pix_fmt;
 	const struct mt6855_camsv_fmt *fmt_info;
 };
@@ -146,7 +173,25 @@ static void mt6855_camsv_program_buf(struct mt6855_camsv *camsv,
 	writel_relaxed(0, camsv->base + CAMSV_IMGO_OFST_ADDR);
 	writel_relaxed(xsize, camsv->base + CAMSV_IMGO_XSIZE);
 	writel_relaxed(ysize, camsv->base + CAMSV_IMGO_YSIZE);
-	writel(stride, camsv->base + CAMSV_IMGO_STRIDE);
+	writel_relaxed(stride | CAMSV_IMGO_STRIDE_BUS_EN,
+		       camsv->base + CAMSV_IMGO_STRIDE);
+	writel_relaxed(0, camsv->base + CAMSV_IMGO_CROP);
+	/* Notify CAMSV FBC that a fresh buffer address has been enqueued */
+	writel(CAMSV_IMGO_FBC_RCNT_INC, camsv->base + CAMSV_IMGO_FBC);
+}
+
+static void mt6855_camsv_hw_reset(struct mt6855_camsv *camsv)
+{
+	u32 val;
+
+	writel_relaxed(0, camsv->base + CAMSV_SW_CTL);
+	writel(CAMSV_SW_CTL_IMGO_RST_TRIG, camsv->base + CAMSV_SW_CTL);
+	readl_poll_timeout_atomic(camsv->base + CAMSV_SW_CTL, val,
+				  val & CAMSV_SW_CTL_IMGO_RST_ST, 10, 1000);
+	writel(CAMSV_SW_CTL_IMGO_RST_TRIG | CAMSV_SW_CTL_SW_RST,
+	       camsv->base + CAMSV_SW_CTL);
+	udelay(5);
+	writel(0, camsv->base + CAMSV_SW_CTL);
 }
 
 static irqreturn_t mt6855_camsv_irq_handler(int irq, void *data)
@@ -160,12 +205,32 @@ static irqreturn_t mt6855_camsv_irq_handler(int irq, void *data)
 	if (!status)
 		return IRQ_NONE;
 
-	if (status & (CAMSV_INT_TG_ERR | CAMSV_INT_IMGO_ERR))
-		dev_warn_ratelimited(camsv->dev,
-				     "CAMSV DMA/TG error status=0x%08x\n",
-				     status);
+	camsv->irq_count++;
+	camsv->last_irq_status = status;
 
-	if (status & (CAMSV_INT_PASS1_DON | CAMSV_INT_SW_PASS1_DON)) {
+	if (status & CAMSV_INT_VS1)
+		camsv->vs1_count++;
+
+	if (status & (CAMSV_INT_TG_ERR | CAMSV_INT_TG_GBERR |
+		      CAMSV_INT_IMGO_ERR | CAMSV_INT_IMGO_OVERR)) {
+		u32 dma_err = readl_relaxed(camsv->base + CAMSV_IMGO_ERR_STAT);
+
+		camsv->err_count++;
+		dev_warn_ratelimited(camsv->dev,
+				     "CAMSV DMA/TG error status=0x%08x imgo_err=0x%08x fbc2=0x%08x\n",
+				     status, dma_err,
+				     readl_relaxed(camsv->base + CAMSV_FBC_IMGO_CTL2));
+		/* Mask sticky level-triggered IMGO_ERR after logging */
+		if (status & CAMSV_INT_IMGO_ERR) {
+			u32 en = readl_relaxed(camsv->base + CAMSV_INT_EN);
+
+			writel_relaxed(en & ~CAMSV_INT_IMGO_ERR,
+				       camsv->base + CAMSV_INT_EN);
+		}
+	}
+
+	if (status & CAMSV_INT_DONE_MASK) {
+		camsv->pass1_count++;
 		spin_lock_irqsave(&camsv->buf_lock, flags);
 		done = camsv->active_buf;
 		camsv->active_buf = NULL;
@@ -257,6 +322,7 @@ static int mt6855_camsv_start_streaming(struct vb2_queue *q,
 {
 	struct mt6855_camsv *camsv = vb2_get_drv_priv(q);
 	unsigned long flags;
+	u32 mod_en;
 	int ret;
 
 	ret = pm_runtime_resume_and_get(camsv->dev);
@@ -266,16 +332,47 @@ static int mt6855_camsv_start_streaming(struct vb2_queue *q,
 	}
 
 	camsv->sequence = 0;
+	camsv->irq_count = 0;
+	camsv->vs1_count = 0;
+	camsv->pass1_count = 0;
+	camsv->err_count = 0;
+	camsv->last_irq_status = 0;
 
-	/* Configure TG grab window, RAW format, and IMGO DMA for Stage B2 */
+	mt6855_camsv_hw_reset(camsv);
+
+	/* Enable CAMSV internal TG/PAK/IMGO datapath clocks (0x0030) */
+	writel_relaxed(CAMSV_CLK_EN_TG_DP | CAMSV_CLK_EN_PAK_DP |
+		       CAMSV_CLK_EN_IMGO_DP, camsv->base + CAMSV_CLK_EN);
+
+	/* Disable frame header DMA, configure RAW format + PAK */
+	writel_relaxed(0, camsv->base + CAMSV_IMGO_FH_EN);
 	writel_relaxed(camsv->fmt_info->hw_fmt, camsv->base + CAMSV_FMT_SEL);
+	writel_relaxed(camsv->fmt_info->packed ?
+		       CAMSV_PAK_MODE_RAW10 : CAMSV_PAK_MODE_UNPACK,
+		       camsv->base + CAMSV_PAK);
+
+	/* Configure TG grab window (0x0138 / 0x013c) */
 	writel_relaxed(camsv->pix_fmt.width << 16,
 		       camsv->base + CAMSV_TG_SEN_GRAB_PXL);
 	writel_relaxed(camsv->pix_fmt.height << 16,
 		       camsv->base + CAMSV_TG_SEN_GRAB_LIN);
+
+	/* Configure IMGO DMA FIFO/burst thresholds and QoS (stock DMAO_CAMSV_B) */
+	writel_relaxed(0x80000280U, camsv->base + CAMSV_IMGO_CON);
+	writel_relaxed(0x01800120U, camsv->base + CAMSV_IMGO_CON2);
+	writel_relaxed(0x00200010U, camsv->base + CAMSV_IMGO_CON3);
+	writel_relaxed(readl_relaxed(camsv->base + CAMSV_SPECIAL_FUN_EN) |
+		       0x61000000U, camsv->base + CAMSV_SPECIAL_FUN_EN);
+	writel_relaxed(readl_relaxed(camsv->base + CAMSV_DMA_ERR_CTRL) &
+		       0x7fffffffU, camsv->base + CAMSV_DMA_ERR_CTRL);
+	writel_relaxed(0xffffffffU, camsv->base + CAMSV_DMA_RSV1);
+
+	/* Configure FBC IMGO control (0x0a00): FBC_EN only (stock CAMSV_BUF_CTRL) */
+	writel_relaxed(0, camsv->base + CAMSV_FBC_IMGO_CTL1);
 	writel_relaxed(CAMSV_FBC_IMGO_CTL1_EN,
 		       camsv->base + CAMSV_FBC_IMGO_CTL1);
 
+	/* Program initial DMA buffer and increment FBC */
 	spin_lock_irqsave(&camsv->buf_lock, flags);
 	if (!list_empty(&camsv->pending_bufs)) {
 		camsv->active_buf =
@@ -286,14 +383,42 @@ static int mt6855_camsv_start_streaming(struct vb2_queue *q,
 	}
 	spin_unlock_irqrestore(&camsv->buf_lock, flags);
 
-	writel_relaxed(CAMSV_INT_PASS1_DON | CAMSV_INT_TG_ERR |
-		       CAMSV_INT_IMGO_ERR, camsv->base + CAMSV_INT_EN);
-	writel_relaxed(CAMSV_MODULE_EN_TG | CAMSV_MODULE_EN_IMGO |
-		       CAMSV_MODULE_EN_PAK | CAMSV_MODULE_EN_DB_EN,
+	/* Clear stale IRQs and enable VS1 + PASS1_DON + error IRQs (0x00031c71) */
+	readl_relaxed(camsv->base + CAMSV_INT_STATUS);
+	writel_relaxed(CAMSV_INT_VS1 | CAMSV_INT_DONE_MASK |
+		       CAMSV_INT_TG_ERR | CAMSV_INT_TG_GBERR |
+		       CAMSV_INT_TG_DROP | CAMSV_INT_IMGO_ERR |
+		       CAMSV_INT_IMGO_OVERR, camsv->base + CAMSV_INT_EN);
+
+	/* Toggle DB_EN (0 -> 1) to latch double-buffered shadow registers */
+	mod_en = CAMSV_MODULE_EN_TG | CAMSV_MODULE_EN_IMGO;
+	if (camsv->fmt_info->packed)
+		mod_en |= CAMSV_MODULE_EN_PAK;
+	else
+		mod_en |= CAMSV_MODULE_EN_PAK_SEL;
+	writel_relaxed(mod_en, camsv->base + CAMSV_MODULE_EN);
+	writel_relaxed(mod_en | CAMSV_MODULE_EN_DB_EN,
 		       camsv->base + CAMSV_MODULE_EN);
 	writel_relaxed(CAMSV_TG_SEN_MODE_CMOS_EN,
 		       camsv->base + CAMSV_TG_SEN_MODE);
 	writel(CAMSV_TG_VF_CON_VFDATA_EN, camsv->base + CAMSV_TG_VF_CON);
+
+	/* Start SENINF + MIPI CSI-2 RX + remote sensor (imx355) */
+	if (camsv->seninf_dev) {
+		ret = mt6855_seninf_stream(camsv->seninf_dev,
+					   camsv->pix_fmt.width,
+					   camsv->pix_fmt.height,
+					   camsv->fmt_info->mipi_dt, true);
+		if (ret) {
+			writel_relaxed(0, camsv->base + CAMSV_TG_VF_CON);
+			writel_relaxed(0, camsv->base + CAMSV_INT_EN);
+			writel(0, camsv->base + CAMSV_MODULE_EN);
+			mt6855_camsv_return_all_bufs(camsv,
+						     VB2_BUF_STATE_QUEUED);
+			pm_runtime_put_sync(camsv->dev);
+			return ret;
+		}
+	}
 
 	return 0;
 }
@@ -302,7 +427,11 @@ static void mt6855_camsv_stop_streaming(struct vb2_queue *q)
 {
 	struct mt6855_camsv *camsv = vb2_get_drv_priv(q);
 
+	if (camsv->seninf_dev)
+		mt6855_seninf_stream(camsv->seninf_dev, 0, 0, 0, false);
+
 	writel_relaxed(0, camsv->base + CAMSV_TG_VF_CON);
+	writel_relaxed(0, camsv->base + CAMSV_TG_SEN_MODE);
 	writel_relaxed(0, camsv->base + CAMSV_INT_EN);
 	writel(0, camsv->base + CAMSV_MODULE_EN);
 
@@ -398,18 +527,79 @@ static const struct v4l2_file_operations mt6855_camsv_fops = {
 	.mmap = vb2_fop_mmap,
 };
 
+static int mt6855_camsv_regs_show(struct seq_file *s, void *unused)
+{
+	struct mt6855_camsv *camsv = s->private;
+	int ret;
+
+	ret = pm_runtime_resume_and_get(camsv->dev);
+	if (ret)
+		return ret;
+
+	seq_printf(s, "=== MT6855 CAMSV (%s) ===\n", dev_name(camsv->dev));
+	seq_printf(s, "CAMSV_MODULE_EN    (0x%04x) = 0x%08x\n",
+		   CAMSV_MODULE_EN, readl(camsv->base + CAMSV_MODULE_EN));
+	seq_printf(s, "CAMSV_FMT_SEL      (0x%04x) = 0x%08x\n",
+		   CAMSV_FMT_SEL, readl(camsv->base + CAMSV_FMT_SEL));
+	seq_printf(s, "CAMSV_INT_EN       (0x%04x) = 0x%08x\n",
+		   CAMSV_INT_EN, readl(camsv->base + CAMSV_INT_EN));
+	seq_printf(s, "CAMSV_SW_CTL       (0x%04x) = 0x%08x\n",
+		   CAMSV_SW_CTL, readl(camsv->base + CAMSV_SW_CTL));
+	seq_printf(s, "CAMSV_CLK_EN       (0x%04x) = 0x%08x\n",
+		   CAMSV_CLK_EN, readl(camsv->base + CAMSV_CLK_EN));
+	seq_printf(s, "CAMSV_PAK          (0x%04x) = 0x%08x\n",
+		   CAMSV_PAK, readl(camsv->base + CAMSV_PAK));
+	seq_printf(s, "CAMSV_TG_SEN_MODE  (0x%04x) = 0x%08x\n",
+		   CAMSV_TG_SEN_MODE, readl(camsv->base + CAMSV_TG_SEN_MODE));
+	seq_printf(s, "CAMSV_TG_VF_CON    (0x%04x) = 0x%08x\n",
+		   CAMSV_TG_VF_CON, readl(camsv->base + CAMSV_TG_VF_CON));
+	seq_printf(s, "CAMSV_TG_GRAB_PXL  (0x%04x) = 0x%08x\n",
+		   CAMSV_TG_SEN_GRAB_PXL,
+		   readl(camsv->base + CAMSV_TG_SEN_GRAB_PXL));
+	seq_printf(s, "CAMSV_TG_GRAB_LIN  (0x%04x) = 0x%08x\n",
+		   CAMSV_TG_SEN_GRAB_LIN,
+		   readl(camsv->base + CAMSV_TG_SEN_GRAB_LIN));
+	seq_printf(s, "CAMSV_TG_FRMSIZE   (0x%04x) = 0x%08x\n",
+		   CAMSV_TG_FRMSIZE_ST,
+		   readl(camsv->base + CAMSV_TG_FRMSIZE_ST));
+	seq_printf(s, "CAMSV_TG_INTER_ST  (0x%04x) = 0x%08x\n",
+		   CAMSV_TG_INTER_ST, readl(camsv->base + CAMSV_TG_INTER_ST));
+	seq_printf(s, "CAMSV_IMGO_BASE    (0x%04x) = 0x%08x\n",
+		   CAMSV_IMGO_BASE_ADDR,
+		   readl(camsv->base + CAMSV_IMGO_BASE_ADDR));
+	seq_printf(s, "CAMSV_IMGO_XSIZE   (0x%04x) = 0x%08x\n",
+		   CAMSV_IMGO_XSIZE, readl(camsv->base + CAMSV_IMGO_XSIZE));
+	seq_printf(s, "CAMSV_IMGO_YSIZE   (0x%04x) = 0x%08x\n",
+		   CAMSV_IMGO_YSIZE, readl(camsv->base + CAMSV_IMGO_YSIZE));
+	seq_printf(s, "CAMSV_IMGO_STRIDE  (0x%04x) = 0x%08x\n",
+		   CAMSV_IMGO_STRIDE, readl(camsv->base + CAMSV_IMGO_STRIDE));
+	seq_printf(s, "CAMSV_FBC_CTL1     (0x%04x) = 0x%08x\n",
+		   CAMSV_FBC_IMGO_CTL1,
+		   readl(camsv->base + CAMSV_FBC_IMGO_CTL1));
+	seq_printf(s, "CAMSV_FBC_CTL2     (0x%04x) = 0x%08x\n",
+		   CAMSV_FBC_IMGO_CTL2,
+		   readl(camsv->base + CAMSV_FBC_IMGO_CTL2));
+	seq_printf(s, "stats: irq=%u vs1=%u pass1=%u err=%u last_sta=0x%08x seq=%u\n",
+		   camsv->irq_count, camsv->vs1_count, camsv->pass1_count,
+		   camsv->err_count, camsv->last_irq_status, camsv->sequence);
+
+	pm_runtime_put_sync(camsv->dev);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(mt6855_camsv_regs);
+
 static int mt6855_camsv_runtime_resume(struct device *dev)
 {
 	struct mt6855_camsv *camsv = dev_get_drvdata(dev);
 
-	return clk_prepare_enable(camsv->clk);
+	return clk_bulk_prepare_enable(camsv->num_clks, camsv->clks);
 }
 
 static int mt6855_camsv_runtime_suspend(struct device *dev)
 {
 	struct mt6855_camsv *camsv = dev_get_drvdata(dev);
 
-	clk_disable_unprepare(camsv->clk);
+	clk_bulk_disable_unprepare(camsv->num_clks, camsv->clks);
 	return 0;
 }
 
@@ -421,6 +611,8 @@ static const struct dev_pm_ops mt6855_camsv_pm_ops = {
 static int mt6855_camsv_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	struct device_node *seninf_np;
+	struct platform_device *seninf_pdev = NULL;
 	struct mt6855_camsv *camsv;
 	int ret;
 
@@ -434,27 +626,51 @@ static int mt6855_camsv_probe(struct platform_device *pdev)
 	INIT_LIST_HEAD(&camsv->pending_bufs);
 	platform_set_drvdata(pdev, camsv);
 
-	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(34));
+	/* Resolve parent SENINF host when linked in DT so we share /dev/media0 */
+	seninf_np = of_parse_phandle(dev->of_node, "mediatek,seninf", 0);
+	if (seninf_np) {
+		seninf_pdev = of_find_device_by_node(seninf_np);
+		of_node_put(seninf_np);
+		if (!seninf_pdev)
+			return -EPROBE_DEFER;
+
+		camsv->v4l2_dev = mt6855_seninf_get_v4l2_dev(&seninf_pdev->dev);
+		if (!camsv->v4l2_dev) {
+			put_device(&seninf_pdev->dev);
+			return -EPROBE_DEFER;
+		}
+		camsv->seninf_dev = &seninf_pdev->dev;
+	}
+
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
-		return ret;
+		goto err_put_seninf;
 
 	camsv->base = devm_platform_ioremap_resource(pdev, 0);
-	if (IS_ERR(camsv->base))
-		return PTR_ERR(camsv->base);
+	if (IS_ERR(camsv->base)) {
+		ret = PTR_ERR(camsv->base);
+		goto err_put_seninf;
+	}
 
-	camsv->clk = devm_clk_get(dev, NULL);
-	if (IS_ERR(camsv->clk))
-		return dev_err_probe(dev, PTR_ERR(camsv->clk),
-				     "failed to get CAMSV clock\n");
+	camsv->num_clks = devm_clk_bulk_get_all(dev, &camsv->clks);
+	if (camsv->num_clks < 0) {
+		ret = dev_err_probe(dev, camsv->num_clks,
+				    "failed to get CAMSV clocks\n");
+		goto err_put_seninf;
+	}
 
 	camsv->irq = platform_get_irq(pdev, 0);
-	if (camsv->irq < 0)
-		return camsv->irq;
+	if (camsv->irq < 0) {
+		ret = camsv->irq;
+		goto err_put_seninf;
+	}
 
 	ret = devm_request_irq(dev, camsv->irq, mt6855_camsv_irq_handler,
 			       0, dev_name(dev), camsv);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to request CAMSV IRQ\n");
+	if (ret) {
+		dev_err_probe(dev, ret, "failed to request CAMSV IRQ\n");
+		goto err_put_seninf;
+	}
 
 	camsv->fmt_info = &mt6855_camsv_formats[0];
 	camsv->pix_fmt.width = MT6855_CAMSV_DEF_WIDTH;
@@ -463,11 +679,15 @@ static int mt6855_camsv_probe(struct platform_device *pdev)
 
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
-		return ret;
+		goto err_put_seninf;
 
-	ret = v4l2_device_register(dev, &camsv->v4l2_dev);
-	if (ret)
-		return ret;
+	if (!camsv->v4l2_dev) {
+		ret = v4l2_device_register(dev, &camsv->own_v4l2_dev);
+		if (ret)
+			goto err_put_seninf;
+		camsv->v4l2_dev = &camsv->own_v4l2_dev;
+		camsv->own_v4l2_registered = true;
+	}
 
 	camsv->queue.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 	camsv->queue.io_modes = VB2_MMAP | VB2_DMABUF;
@@ -487,12 +707,12 @@ static int mt6855_camsv_probe(struct platform_device *pdev)
 	camsv->vdev.fops = &mt6855_camsv_fops;
 	camsv->vdev.ioctl_ops = &mt6855_camsv_ioctl_ops;
 	camsv->vdev.release = video_device_release_empty;
-	camsv->vdev.v4l2_dev = &camsv->v4l2_dev;
+	camsv->vdev.v4l2_dev = camsv->v4l2_dev;
 	camsv->vdev.queue = &camsv->queue;
 	camsv->vdev.lock = &camsv->lock;
 	camsv->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING;
-	snprintf(camsv->vdev.name, sizeof(camsv->vdev.name),
-		 "%s-%s", MT6855_CAMSV_DRV_NAME, dev_name(dev));
+	strscpy(camsv->vdev.name, MT6855_CAMSV_DRV_NAME,
+		sizeof(camsv->vdev.name));
 	video_set_drvdata(&camsv->vdev, camsv);
 
 	camsv->pad.flags = MEDIA_PAD_FL_SINK;
@@ -504,8 +724,16 @@ static int mt6855_camsv_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_entity_cleanup;
 
-	dev_info(dev, "MT6855 CAMSV raw capture DMA registered (%s, IRQ %d)\n",
-		 video_device_node_name(&camsv->vdev), camsv->irq);
+	if (camsv->seninf_dev)
+		mt6855_seninf_link_camsv(camsv->seninf_dev, &camsv->vdev);
+
+	camsv->debugfs_dir = debugfs_create_dir(MT6855_CAMSV_DRV_NAME, NULL);
+	debugfs_create_file("regs", 0444, camsv->debugfs_dir, camsv,
+			    &mt6855_camsv_regs_fops);
+
+	dev_info(dev, "MT6855 CAMSV raw capture DMA registered (%s, IRQ %d, %d clocks)\n",
+		 video_device_node_name(&camsv->vdev), camsv->irq,
+		 camsv->num_clks);
 	return 0;
 
 err_entity_cleanup:
@@ -513,7 +741,11 @@ err_entity_cleanup:
 err_vb2_release:
 	vb2_queue_release(&camsv->queue);
 err_v4l2_unreg:
-	v4l2_device_unregister(&camsv->v4l2_dev);
+	if (camsv->own_v4l2_registered)
+		v4l2_device_unregister(&camsv->own_v4l2_dev);
+err_put_seninf:
+	if (camsv->seninf_dev)
+		put_device(camsv->seninf_dev);
 	return ret;
 }
 
@@ -521,10 +753,14 @@ static void mt6855_camsv_remove(struct platform_device *pdev)
 {
 	struct mt6855_camsv *camsv = platform_get_drvdata(pdev);
 
+	debugfs_remove_recursive(camsv->debugfs_dir);
 	video_unregister_device(&camsv->vdev);
 	media_entity_cleanup(&camsv->vdev.entity);
 	vb2_queue_release(&camsv->queue);
-	v4l2_device_unregister(&camsv->v4l2_dev);
+	if (camsv->own_v4l2_registered)
+		v4l2_device_unregister(&camsv->own_v4l2_dev);
+	if (camsv->seninf_dev)
+		put_device(camsv->seninf_dev);
 }
 
 static const struct of_device_id mt6855_camsv_of_match[] = {

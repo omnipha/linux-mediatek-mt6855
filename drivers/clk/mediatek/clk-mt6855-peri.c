@@ -829,10 +829,49 @@ static const struct mtk_clk_desc cam_rb_desc = {
 	.need_runtime_pm = true,
 };
 
+/*
+ * MMINFRA_CONFIG (0x1e800000) — CG offsets and gate bits verified from stock
+ * clk-mt6855-mmsys.ko and live /dev/mem reads (0x1e800100=0xfffffff8,
+ * 0x1e800110=0xfffdffff). MM_INFRA PD (id=13) is always on.
+ */
+static const struct mtk_gate_regs mminfra0_cg_regs = {
+	.set_ofs = 0x104,
+	.clr_ofs = 0x108,
+	.sta_ofs = 0x100,
+};
+
+static const struct mtk_gate_regs mminfra1_cg_regs = {
+	.set_ofs = 0x114,
+	.clr_ofs = 0x118,
+	.sta_ofs = 0x110,
+};
+
+#define GATE_MMINFRA0(_id, _name, _parent, _shift)			\
+	GATE_MTK(_id, _name, _parent, &mminfra0_cg_regs, _shift,	\
+		 &mtk_clk_gate_ops_setclr)
+
+#define GATE_MMINFRA1(_id, _name, _parent, _shift)			\
+	GATE_MTK(_id, _name, _parent, &mminfra1_cg_regs, _shift,	\
+		 &mtk_clk_gate_ops_setclr)
+
+static const struct mtk_gate mminfra_config_clks[] = {
+	GATE_MMINFRA0(CLK_MMINFRA_GCE_D, "mminfra_gce_d", "clk26m", 0),
+	GATE_MMINFRA0(CLK_MMINFRA_GCE_M, "mminfra_gce_m", "clk26m", 1),
+	GATE_MMINFRA0(CLK_MMINFRA_SMI, "mminfra_smi", "clk26m", 2),
+	GATE_MMINFRA1(CLK_MMINFRA_GCE_26M, "mminfra_gce_26m", "clk26m", 17),
+};
+
+static const struct mtk_clk_desc mminfra_config_desc = {
+	.clks = mminfra_config_clks,
+	.num_clks = ARRAY_SIZE(mminfra_config_clks),
+	.shared_io = true,
+};
+
 static const struct of_device_id of_match_clk_mt6855_cam[] = {
 	{ .compatible = "mediatek,mt6855-camsys_main", .data = &cam_m_desc },
 	{ .compatible = "mediatek,mt6855-camsys_rawa", .data = &cam_ra_desc },
 	{ .compatible = "mediatek,mt6855-camsys_rawb", .data = &cam_rb_desc },
+	{ .compatible = "mediatek,mt6855-mminfra_config", .data = &mminfra_config_desc },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, of_match_clk_mt6855_cam);

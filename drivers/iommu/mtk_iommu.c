@@ -895,11 +895,17 @@ static struct iommu_device *mtk_iommu_probe_device(struct device *dev)
 	larbid = MTK_M4U_TO_LARB(fwspec->ids[0]);
 	if (larbid >= MTK_LARB_NR_MAX)
 		return ERR_PTR(-EINVAL);
+	if (!data->larb_imu[larbid].dev)
+		return ERR_PTR(-ENODEV);
 
 	larbid_msk |= BIT(larbid);
 
 	for (i = 1; i < fwspec->num_ids; i++) {
 		larbidx = MTK_M4U_TO_LARB(fwspec->ids[i]);
+		if (larbidx >= MTK_LARB_NR_MAX)
+			return ERR_PTR(-EINVAL);
+		if (!data->larb_imu[larbidx].dev)
+			return ERR_PTR(-ENODEV);
 		if (MTK_IOMMU_HAS_FLAG(data->plat_data, DL_WITH_MULTI_LARB)) {
 			larbid_msk |= BIT(larbidx);
 		} else if (larbid != larbidx) {
@@ -912,7 +918,7 @@ static struct iommu_device *mtk_iommu_probe_device(struct device *dev)
 	for_each_set_bit(larbid, &larbid_msk, 32) {
 		larbdev = data->larb_imu[larbid].dev;
 		if (!larbdev)
-			return ERR_PTR(-EINVAL);
+			return ERR_PTR(-ENODEV);
 
 		link = device_link_add(dev, larbdev,
 				       DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS);
@@ -1613,6 +1619,20 @@ static const unsigned int mt8192_larb_region_msk[MT8192_MULTI_REGION_NR_MAX][MTK
 	[5] = {[14] = BIT(4) | BIT(5)},		/* larb14 port4/5 */
 };
 
+static const struct mtk_iommu_plat_data mt6855_data_disp = {
+	.m4u_plat     = M4U_MT8192,
+	.flags        = HAS_BCLK | HAS_SUB_COMM_2BITS | OUT_ORDER_WR_EN |
+			WR_THROT_EN | IOVA_34_EN | PGTABLE_PA_35_EN |
+			MTK_IOMMU_TYPE_MM,
+	.inv_sel_reg  = REG_MMU_INV_SEL_GEN2,
+	.banks_num    = 1,
+	.banks_enable = {true},
+	.iova_region  = single_domain,
+	.iova_region_nr = ARRAY_SIZE(single_domain),
+	.larbid_remap = {{0}, {1}, {4}, {7}, {13, 14, 16, 17}, {9, 11, 20},
+			 {2}, {0}},
+};
+
 static const struct mtk_iommu_plat_data mt6893_data = {
 	.m4u_plat     = M4U_MT8192,
 	.flags        = HAS_BCLK | OUT_ORDER_WR_EN | HAS_SUB_COMM_2BITS |
@@ -1903,6 +1923,7 @@ static const struct of_device_id mtk_iommu_of_ids[] = {
 	{ .compatible = "mediatek,mt2712-m4u", .data = &mt2712_data},
 	{ .compatible = "mediatek,mt6779-m4u", .data = &mt6779_data},
 	{ .compatible = "mediatek,mt6795-m4u", .data = &mt6795_data},
+	{ .compatible = "mediatek,mt6855-disp-iommu", .data = &mt6855_data_disp},
 	{ .compatible = "mediatek,mt6893-iommu-mm", .data = &mt6893_data},
 	{ .compatible = "mediatek,mt8167-m4u", .data = &mt8167_data},
 	{ .compatible = "mediatek,mt8173-m4u", .data = &mt8173_data},

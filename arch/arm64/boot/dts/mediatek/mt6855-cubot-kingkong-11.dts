@@ -831,18 +831,47 @@
 	status = "okay";
 };
 
+&smi_disp_comm {
+	status = "okay";
+};
+
+&smi_cam_sub_comm0 {
+	status = "okay";
+};
+
+&smi_cam_sub_comm2 {
+	status = "okay";
+};
+
+&smi_larb13 {
+	status = "okay";
+};
+
+&smi_larb14 {
+	status = "okay";
+};
+
+&disp_iommu {
+	status = "okay";
+};
+
 &seninf {
 	status = "okay";
+};
 
-	seninf@0 {
-		reg = <0>;
+&seninf5 {
+	status = "okay";
 
-		port {
-			seninf_ep0: endpoint {
-				remote-endpoint = <&imx355_ep>;
-			};
+	port {
+		seninf_ep0: endpoint {
+			data-lanes = <1 2 3 4>;
+			remote-endpoint = <&imx355_ep>;
 		};
 	};
+};
+
+&camsv2 {
+	status = "okay";
 };
 
 &dispsys_config {

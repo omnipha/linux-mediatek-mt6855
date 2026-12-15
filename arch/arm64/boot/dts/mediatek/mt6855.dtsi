@@ -623,15 +623,38 @@
 			power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_SUBB>;
 		};
 
+		mminfra_config: syscon@1e800000 {
+			compatible = "mediatek,mt6855-mminfra_config", "syscon";
+			reg = <0 0x1e800000 0 0x1000>;
+			#clock-cells = <1>;
+		};
+
+		smi_disp_comm: smi@1e801000 {
+			compatible = "mediatek,mt6855-smi-common",
+				     "mediatek,smi-common", "syscon";
+			reg = <0 0x1e801000 0 0x1000>;
+			mediatek,common-id = <0>;
+			clocks = <&mminfra_config CLK_MMINFRA_GCE_D>,
+				 <&mminfra_config CLK_MMINFRA_GCE_M>,
+				 <&mminfra_config CLK_MMINFRA_SMI>,
+				 <&mminfra_config CLK_MMINFRA_GCE_26M>;
+			clock-names = "apb", "smi", "gals0", "gals1";
+			power-domains = <&scpsys MT6855_POWER_DOMAIN_MM_INFRA>;
+			status = "disabled";
+		};
+
 		/* Camera SMI sub-commons & LARB13/14 (verified from stock DTB) */
 		smi_cam_sub_comm2: smi@1a00c000 {
 			compatible = "mediatek,mt6855-smi-common",
 				     "mediatek,smi-sub-common", "syscon";
 			reg = <0 0x1a00c000 0 0x1000>;
 			mediatek,common-id = <8>;
+			mediatek,smi = <&smi_disp_comm>;
 			clocks = <&camsys_main CLK_CAM_M_CAM>,
+				 <&camsys_main CLK_CAM_M_CAM>,
+				 <&camsys_main CLK_CAM_M_CAM>,
 				 <&camsys_main CLK_CAM_M_CAM>;
-			clock-names = "apb", "smi";
+			clock-names = "apb", "smi", "gals0", "gals1";
 			power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_MAIN>;
 			status = "disabled";
 		};
@@ -641,9 +664,12 @@
 				     "mediatek,smi-sub-common", "syscon";
 			reg = <0 0x1a00d000 0 0x1000>;
 			mediatek,common-id = <7>;
+			mediatek,smi = <&smi_disp_comm>;
 			clocks = <&camsys_main CLK_CAM_M_CAM>,
+				 <&camsys_main CLK_CAM_M_CAM>,
+				 <&camsys_main CLK_CAM_M_CAM>,
 				 <&camsys_main CLK_CAM_M_CAM>;
-			clock-names = "apb", "smi";
+			clock-names = "apb", "smi", "gals0", "gals1";
 			power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_MAIN>;
 			status = "disabled";
 		};
@@ -676,15 +702,19 @@
 			compatible = "mediatek,mt6855-disp-iommu";
 			reg = <0 0x1e802000 0 0x1000>;
 			interrupts = <GIC_SPI 278 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&mminfra_config CLK_MMINFRA_SMI>;
+			clock-names = "bclk";
 			#iommu-cells = <1>;
 			power-domains = <&scpsys MT6855_POWER_DOMAIN_MM_INFRA>;
-			mediatek,larbs = <&smi_larb13 &smi_larb14>;
+			mediatek,larbs = <&smi_larb13>, <&smi_larb14>;
 			status = "disabled";
 		};
 
 		seninf: seninf@1a004000 {
 			compatible = "mediatek,mt6855-seninf";
-			reg = <0 0x1a004000 0 0x4000>;
+			reg = <0 0x1a004000 0 0x8000>,
+			      <0 0x11c80000 0 0x10000>;
+			reg-names = "seninf", "mipi_rx";
 			#address-cells = <1>;
 			#size-cells = <0>;
 			power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_MAIN>,
@@ -694,12 +724,14 @@
 				 <&topckgen CLK_TOP_SENINF_SEL>,
 				 <&topckgen CLK_TOP_SENINF1_SEL>,
 				 <&topckgen CLK_TOP_SENINF2_SEL>,
-				 <&topckgen CLK_TOP_SENINF3_SEL>;
+				 <&topckgen CLK_TOP_SENINF3_SEL>,
+				 <&topckgen CLK_TOP_UNIVPLL_D6_D8>;
 			clock-names = "CAMSYS_SENINF_CGPDN",
 				      "TOP_MUX_SENINF",
 				      "TOP_MUX_SENINF1",
 				      "TOP_MUX_SENINF2",
-				      "TOP_MUX_SENINF3";
+				      "TOP_MUX_SENINF3",
+				      "TOP_UNIVPLL_D6_D8";
 			nvmem-cells = <&csi_efuse0>, <&csi_efuse1>,
 				      <&csi_efuse2>, <&csi_efuse3>;
 			nvmem-cell-names = "csi_efuse0", "csi_efuse1",
@@ -720,6 +752,12 @@
 				reg = <2>;
 				status = "disabled";
 			};
+
+			seninf5: seninf@4 {
+				reg = <4>;
+				mediatek,csi-port = <2>;
+				status = "disabled";
+			};
 		};
 
 		camsv2: camsv@1a092000 {
@@ -727,9 +765,20 @@
 			reg = <0 0x1a092000 0 0x1000>;
 			interrupts = <GIC_SPI 143 IRQ_TYPE_LEVEL_HIGH>;
 			power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_MAIN>;
-			clocks = <&camsys_main CLK_CAM_M_CAMSV0>;
+			clocks = <&camsys_main CLK_CAM_M_CAM>,
+				 <&camsys_main CLK_CAM_M_CAMTG>,
+				 <&camsys_main CLK_CAM_M_CAMSV1>,
+				 <&camsys_main CLK_CAM_M_CAMSV2>,
+				 <&camsys_main CLK_CAM_M_CAMSV3>,
+				 <&camsys_main CLK_CAM_M_CAM2MM_GALS>;
 			mediatek,larb = <&smi_larb13>;
-			iommus = <&disp_iommu M4U_PORT_L13_CAM_CAMSV2>;
+			mediatek,seninf = <&seninf>;
+			iommus = <&disp_iommu M4U_PORT_L13_CAM_CAMSV1>,
+				 <&disp_iommu M4U_PORT_L13_CAM_CAMSV2>,
+				 <&disp_iommu M4U_PORT_L13_CAM_CAMSV3>,
+				 <&disp_iommu M4U_PORT_L13_CAM_CAMSV4>,
+				 <&disp_iommu M4U_PORT_L13_CAM_CAMSV5>,
+				 <&disp_iommu M4U_PORT_L13_CAM_CAMSV6>;
 			status = "disabled";
 		};
 

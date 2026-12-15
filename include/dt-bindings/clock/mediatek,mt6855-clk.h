@@ -197,4 +197,11 @@
 #define CLK_CAM_RB_CAMTG		2
 #define CLK_CAM_RB_NR_CLK		3
 
+/* MMINFRA_CONFIG (0x1e800000) — IDs verified from stock clk-mt6855-mmsys.ko */
+#define CLK_MMINFRA_GCE_D		0
+#define CLK_MMINFRA_GCE_M		1
+#define CLK_MMINFRA_SMI			2
+#define CLK_MMINFRA_GCE_26M		3
+#define CLK_MMINFRA_NR_CLK		4
+
 #endif /* _DT_BINDINGS_CLK_MT6855_H */

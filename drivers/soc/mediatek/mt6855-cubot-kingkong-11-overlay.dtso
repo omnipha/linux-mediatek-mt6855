@@ -37,6 +37,7 @@
 #include <dt-bindings/input/linux-event-codes.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/leds/common.h>
+#include <dt-bindings/memory/mt6855-larb-port.h>
 #include <dt-bindings/pinctrl/mt65xx.h>
 #include <dt-bindings/pinctrl/mt6855-pinfunc.h>
 #include <dt-bindings/power/mediatek,mt6855-power.h>
@@ -299,7 +300,9 @@
 
 	kk11_seninf: seninf@1a004000 {
 		compatible = "mediatek,mt6855-seninf";
-		reg = <0x0 0x1a004000 0x0 0x4000>;
+		reg = <0x0 0x1a004000 0x0 0x8000>,
+		      <0x0 0x11c80000 0x0 0x10000>;
+		reg-names = "seninf", "mipi_rx";
 		#address-cells = <1>;
 		#size-cells = <0>;
 		power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_MAIN>,
@@ -309,24 +312,109 @@
 			 <&topckgen_clk CLK_TOP_SENINF_SEL>,
 			 <&topckgen_clk CLK_TOP_SENINF1_SEL>,
 			 <&topckgen_clk CLK_TOP_SENINF2_SEL>,
-			 <&topckgen_clk CLK_TOP_SENINF3_SEL>;
+			 <&topckgen_clk CLK_TOP_SENINF3_SEL>,
+			 <&topckgen_clk CLK_TOP_UNIVPLL_D6_D8>;
 		clock-names = "CAMSYS_SENINF_CGPDN",
 			      "TOP_MUX_SENINF",
 			      "TOP_MUX_SENINF1",
 			      "TOP_MUX_SENINF2",
-			      "TOP_MUX_SENINF3";
+			      "TOP_MUX_SENINF3",
+			      "TOP_UNIVPLL_D6_D8";
+		nvmem-cells = <&csi_efuse0>, <&csi_efuse1>,
+			      <&csi_efuse2>, <&csi_efuse3>;
+		nvmem-cell-names = "csi_efuse0", "csi_efuse1",
+				   "csi_efuse2", "csi_efuse3";
 
-		seninf@0 {
-			reg = <0>;
+		/*
+		 * Stock KingKong 11 CUSTOM_CFG maps cam3 (imx355, CMMCLK1)
+		 * to CSI2 -> SENINF5 (offset 0x4000 in 0x1a004000, PHY
+		 * 0x11c88000..0x11c8bfff).
+		 */
+		seninf@4 {
+			reg = <4>;
+			mediatek,csi-port = <2>;
 
 			port {
 				kk11_seninf_ep0: endpoint {
+					data-lanes = <1 2 3 4>;
 					remote-endpoint = <&kk11_imx355_ep>;
 				};
 			};
 		};
 	};
 };
+
+&smi_disp_common {
+	status = "okay";
+};
+
+&smi_cam_mm_subcommon0 {
+	status = "okay";
+};
+
+&smi_cam_mm_subcommon2 {
+	status = "okay";
+};
+
+&smi_larb13 {
+	status = "okay";
+};
+
+&smi_larb14 {
+	status = "okay";
+};
+
+/*
+ * Stage B2 (#55): bind disp_iommu exclusively to camera LARB13/14 so front
+ * display (LARB0) stays in physical bypass and unused subsystem LARBs do not
+ * defer waiting on unimplemented vdec/venc/imgsys/ipesys clock providers.
+ */
+&disp_iommu {
+	mediatek,larbs = <&smi_larb13>, <&smi_larb14>;
+	status = "okay";
+};
+
+&smi_larb0 { status = "disabled"; };
+&smi_larb1 { status = "disabled"; };
+&smi_larb2 { status = "disabled"; };
+&smi_larb4 { status = "disabled"; };
+&smi_larb7 { status = "disabled"; };
+&smi_larb9 { status = "disabled"; };
+&smi_larb11 { status = "disabled"; };
+&smi_larb16 { status = "disabled"; };
+&smi_larb17 { status = "disabled"; };
+&smi_larb20 { status = "disabled"; };
+&smi_img_subcommon { status = "disabled"; };
+&smi_ipe_subcommon { status = "disabled"; };
+&smi_mdp_subcommon0 { status = "disabled"; };
+&smi_mdp_subcommon1 { status = "disabled"; };
+&smi_infra_disp_subcommon0 { status = "disabled"; };
+&smi_infra_disp_subcommon1 { status = "disabled"; };
+
+&camsv2_legacy {
+	compatible = "mediatek,mt6855-camsv";
+	power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_MAIN>;
+	clocks = <&camsys_main_clk CLK_CAM_M_CAM>,
+		 <&camsys_main_clk CLK_CAM_M_CAMTG>,
+		 <&camsys_main_clk CLK_CAM_M_CAMSV1>,
+		 <&camsys_main_clk CLK_CAM_M_CAMSV2>,
+		 <&camsys_main_clk CLK_CAM_M_CAMSV3>,
+		 <&camsys_main_clk CLK_CAM_M_CAM2MM_GALS>;
+	iommus = <&disp_iommu M4U_PORT_L13_CAM_CAMSV1>,
+		 <&disp_iommu M4U_PORT_L13_CAM_CAMSV2>,
+		 <&disp_iommu M4U_PORT_L13_CAM_CAMSV3>,
+		 <&disp_iommu M4U_PORT_L13_CAM_CAMSV4>,
+		 <&disp_iommu M4U_PORT_L13_CAM_CAMSV5>,
+		 <&disp_iommu M4U_PORT_L13_CAM_CAMSV6>;
+	mediatek,seninf = <&kk11_seninf>;
+	status = "okay";
+};
+
+&camsv3_legacy { status = "disabled"; };
+&camsv4_legacy { status = "disabled"; };
+&camsv5_legacy { status = "disabled"; };
+&camsv6_legacy { status = "disabled"; };
+&camsv7_legacy { status = "disabled"; };
 
 &camsys_main_clk {
 	power-domains = <&scpsys MT6855_POWER_DOMAIN_CAM_MAIN>;
