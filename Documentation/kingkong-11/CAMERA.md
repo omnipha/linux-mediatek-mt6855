@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Camera Subsystem Audit (`#30`)
 
-> **Status:** All 4 cameras have in-tree V4L2 drivers with proven live raw capture (#50, #51, #52, #53, #55 closed): `s5khm2sp` 108 MP, `s5kgd1sp` 32 MP, `imx350` 20 MP mono, `imx355` 8 MP → SENINF → CAMSV, 100 % non-zero frames, bit-exact SMPTE bars. Offline raw→PNG converter + V4L2 exposure/gain verified (#59). Flash/torch/IR LED verified (#33). **#67 Stage 1 (kernel/V4L2 media prep) verified live on `7.3.8-g279f568273c6`**: `libcamera 0.7.2` `cam --list` matches `mtk-seninf` and enumerates all 4 cameras with verified `Rotation`/`Location`, `VIDIOC_EXPBUF`, right-aligned `bits [9:0]` DMA, and `/dev/udmabuf`. #67 remains open for Stage 2–3 (`libcamera` SoftISP/3A live capture & PipeWire/viewfinder). Hardware ISP6s out of scope.
+> **Status:** All 4 cameras have in-tree V4L2 drivers with proven live raw capture (#50, #51, #52, #53, #55 closed): `s5khm2sp` 108 MP, `s5kgd1sp` 32 MP, `imx350` 20 MP mono, `imx355` 8 MP → SENINF → CAMSV, 100 % non-zero frames, bit-exact SMPTE bars. Offline raw→PNG converter + V4L2 exposure/gain verified (#59). Flash/torch/IR LED verified (#33). **`#67` Stages 1–3 CLOSED on `7.3.8-g279f568273c6` (`2026-12-15`):** `libcamera 0.7.2` `simple` pipeline (`mtk-seninf`) with `SoftwareIsp` (`DebayerCpu` & PowerVR BXM-8-256 `DebayerEGL`) + active 3A (AE/AG/AWB/BlackLevel) live across all 3 Bayer sensors plus raw monochrome `R10` on `imx350`; PipeWire `1.6.12` + WirePlumber `0.5.19` + `libspa-0.2-libcamera` + `xdg-desktop-portal 1.22.1` (`org.freedesktop.portal.Camera`) streaming live via `gst-launch-1.0` (`libcamerasrc` & `pipewiresrc`) with `0` IOMMU/kernel faults. Hardware ISP6s out of scope.
 
 ## Audited Stock Artifacts (Extracted to `/tmp`, Not Committed)
 
@@ -376,9 +376,9 @@ All three controls (`exposure`, `analogue_gain`, `digital_gain`) produce consist
 
 ---
 
-## Real-Time `libcamera` SoftISP / 3A Audit & Staged Plan (`2026-12-15`, `7.3.8-g3f07eb3d50d5`, `#67` OPEN)
+## Real-Time `libcamera` SoftISP / 3A & PipeWire Viewfinder (`2026-12-15`, `7.3.8-g279f568273c6`, `#67` CLOSED)
 
-> **Scope note:** Repo-side audit and Debian rootfs prep only (zero kernel driver changes and zero flash for `#67` in this package). `#67` stays **OPEN**; live debayered 3A preview acceptance is deferred to the follow-up package.
+> **Scope note:** Stages 1–3 are all verified live on Cubot KingKong 11 (`KINGKONG_11`), kernel `7.3.8-g279f568273c6` (Stage 1 commit `279f56827`; Stage 2–3 userspace/rootfs-only, zero kernel changes or flashes). Hardware ISP6s remains out of scope.
 
 ### 1. Live Media Controller & V4L2 Surface Audit (`/dev/media0`, `/dev/video0`, `/dev/v4l-subdev0..4`)
 
@@ -452,10 +452,44 @@ Implemented in commit `279f56827` (0 warnings under `LLVM=1 W=1` on all touched 
     4. `Internal back camera (/base/i2c@11ed2000/s5khm2sp@10)`
   - Camera idle state verified after tests: `mt6855-cam_main`/`cam_suba`/`cam_subb`/`csi_rx` all `off-0`; all 16 camera/flash/IR GPIOs (`4, 5, 9, 20, 21, 26, 29, 30, 31, 32, 113, 117, 119, 120, 121, 182`) rest `out lo`.
 
-### 4. Remaining Scope (`#67` Stages 2–3 — Deferred to Follow-Up Package)
+### 4. Stage 2 Live `libcamera` SoftISP / 3A Capture (`2026-12-15`, `7.3.8-g279f568273c6`, Reconciled in `kingkong-11-rootfs-sync`)
 
-1. **Stage 2 — `libcamera` `SimplePipelineHandler` + `SoftwareIsp` / `ipa_soft_simple` bring-up:**
-   - Install `/etc/libcamera/configuration.yaml` with `pipelines.simple.supported_devices: [{driver: mtk-seninf, software_isp: true}]` (reconciled in `kingkong-11-rootfs-sync`).
-   - Capture live debayered RGB frames with active AE/AG/AWB via `cam -c N --capture=10` (both `DebayerCpu` and `LIBCAMERA_SOFTISP_MODE=gpu` `DebayerEGL` on IMG BXM-8-256), and tune per-sensor black level / gain behavior (note `imx350` is monochrome `Y10` and `imx355`/`imx350` use inverse SMIA gain `1024/(1024-val)` vs linear `val/32` on `s5khm2sp`/`s5kgd1sp`).
-2. **Stage 3 — PipeWire / portal / `deck` viewfinder integration:**
-   - Install `xdg-desktop-portal` + verify `wireplumber 0.5.19` + `libspa-0.2-libcamera` expose the cameras as PipeWire video sources (`wpctl status`) and stream live viewfinder previews on `deck`/`keel` with `0` IOMMU/kernel faults.
+Measured live on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g279f568273c6`, running unprivileged as uid `1000` (`user`) with `/etc/libcamera/configuration.yaml` (`pipelines.simple.supported_devices: [{driver: mtk-seninf, software_isp: true}]`, default `software_isp.mode: cpu`, reconciled in [`kingkong-11-rootfs-sync`](kingkong-11-rootfs-sync)):
+
+- **Tuning / BlackLevel note:** Hardcoding `blackLevel: 4096` in custom per-sensor IPA YAML files clipped dark-bench frames to zero (`ColourGains = 0.000239/0.000135`, RGB `mean = 0.00`); leaving sensors on upstream `/usr/share/libcamera/ipa/simple/uncalibrated.yaml` lets `ipa_soft_simple`'s automatic `BlackLevel` calibrate cleanly (`4096 → 3072`) with balanced AWB and smooth AE/AG convergence. Truncated 0-byte YAML files are guarded against in `kingkong-11-rootfs-sync`.
+- **`cam --list` & `--info` (both `root` and `user`):** All 4 cameras enumerate cleanly with `0` YAML/IPA init errors:
+  - `cam 1` (`imx350@10`): raw monochrome `2592×1936-R10/sYCC` (not debayered; `DebayerCpu`/`DebayerEGL` log `Unsupported input format R10`).
+  - `cam 2` (`imx355@1a`): SoftISP RGB up to `3276×2464` (`ABGR8888`/`XBGR8888`/`BGR888`/`RGB888`/`ARGB8888`/`XRGB8888`).
+  - `cam 3` (`s5kgd1sp@10`): SoftISP RGB up to `3276×2464` (same formats).
+  - `cam 4` (`s5khm2sp@10`): SoftISP RGB up to `3996×3000` (same formats).
+- **Per-sensor live capture proof (`0` kernel faults / `0` IOMMU errors across every capture):**
+
+| Sensor / Role | Pipeline / Mode | Frames & FPS | 3A Progression (`SensorBlackLevels` / `ExposureTime` / `AnalogueGain` / `ColourGains`) | Final Frame Pixel Stats | Proof PNG (Repo Path, Dims, Size, SHA-256) |
+|---|---|---|---|---|---|
+| **`s5khm2sp`** (`cam 4`, rear main) | `DebayerCpu`, `1996×1500 XBGR8888` (`11,976,000 B`) | `40` frames (`11–40 fps`); 110-frame 3A soak (`11–30 fps`) | `BL 4096→3072`; 40f: `Exp 2100→3727 µs`, `CG [1.0,1.0]→[0.993,0.986]`; 110f soak: `Exp 7444→26177 µs`, `AG 64→71→83`, `CG [1.0,1.0]→[0.986,0.989]` | `R=37.08 (max 38)`, `G=37.18 (max 42)`, `B=37.11 (max 38)`, `nz=100.00%` | [`cam-softisp-s5khm2sp-2026-12-15.png`](images/cam-softisp-s5khm2sp-2026-12-15.png) (`499×375`, `75 KB`, `80b1446cb6e3…`) |
+| **`s5khm2sp`** (`cam 4`, rear main, GPU) | **`DebayerEGL`** (`LIBCAMERA_SOFTISP_MODE=gpu` under `/usr/local/bin/pvr-wayland-run`, PowerVR BXM-8-256 GLES 3.2 `1.15@6133110`), `1996×1500 XBGR8888` (`12,288,000 B`, stride `8192`) | `20` frames (`15–40 fps`) + `10`-frame PNG run | `Exp 26177 µs`, `AG 87→108→114`, `CG [1.0,1.0]→[1.004,3.144]` | `R=29.55 (max 196)`, `G=29.86 (max 196)`, `B=28.95 (max 246)`, `nz=97.11%` (PNG sample: `R=31.89/204, G=32.08/204, B=31.88/255, nz=99.55%`) | [`cam-softisp-s5khm2sp-egl-2026-12-15.png`](images/cam-softisp-s5khm2sp-egl-2026-12-15.png) (`499×375`, `311 KB`, `3da4b8737b65…`) |
+| **`s5khm2sp`** (`cam 4` + `white:flash`) | `DebayerCpu`, `1996×1500 XBGR8888`, brief `white:flash` torch ON (`1→0`) | `10` frames (`15–40 fps`) | `Exp 26177→13107 µs` (AE backed off for flash), `AG 347`, `CG [1.077,1.127]` | `R=40.88 (max 180)`, `G=41.03 (max 218)`, `B=40.92 (max 167)` | Verified live (ephemeral `/tmp`, `white:flash` restored `0`) |
+| **`s5kgd1sp`** (`cam 3`, front selfie) | `DebayerCpu`, `1600×1200 XBGR8888` (`7,680,000 B`) | `30` frames (`6–30 fps`) | `BL 4096→3072`, `Exp 10761→16058 µs`, `AG 64`, `CG [1.0,1.0]→[1.024,0.944]→[0.990,0.997]` | `R=36.92 (33..42)`, `G=37.01 (33..46)`, `B=36.80 (28..42)`, `nz=100.00%` | [`cam-softisp-s5kgd1sp-2026-12-15.png`](images/cam-softisp-s5kgd1sp-2026-12-15.png) (`800×600`, `186 KB`, `6e4a14ce1f54…`) |
+| **`imx355`** (`cam 2`, rear ultrawide) | `DebayerCpu`, `3276×2464 XBGR8888` (`32,288,256 B`) | `20` frames (`4.3–30 fps`) | `BL 4096→3072`, `Exp 8185→10914 µs`, `AG 0` (SMIA inverse gain `1.0×`, no `CameraSensorHelperImx355`), `CG [1.0,1.0]→[0.988,0.985]` | `R=36.55 (18..88)`, `G=36.75 (18..83)`, `B=36.73 (18..72)`, `nz=100.00%` | [`cam-softisp-imx355-2026-12-15.png`](images/cam-softisp-imx355-2026-12-15.png) (`546×410`, `100 KB`, `50ef5d8fb5eb…`) |
+| **`imx350`** (`cam 1`, night vision) | Raw monochrome `2592×1936 R10` (`10,036,224 B`, **not debayered**) | `25` frames ambient + `10` frames `ir:torch` ON (`10–30 fps`) | Raw pass-through (`R10` mono) | Ambient: `10-bit mean=64.33 (63..72)`, `nz=100.00%`; `ir:torch` ON: **`mean=80.49 (64..951)`**, `nz=100.00%` (`ir:torch` restored `0`) | [`cam-softisp-imx350-2026-12-15.png`](images/cam-softisp-imx350-2026-12-15.png) (`648×484` Y8, `44 KB`, `28890a486448…`) |
+
+- **GPU health after `DebayerEGL`:** `/proc/pvr/status` remained `Driver Status: OK`, `Firmware Status: OK`, `HWR Event Count: 0` (`CRR=0, SLR=0, WGP=0, TRP=0, FWF=0`).
+
+### 5. Stage 3 PipeWire / WirePlumber / Portal & GStreamer End-to-End Proof (`2026-12-15`, `7.3.8-g279f568273c6`)
+
+Installed cleanly from Debian `forky` (`--no-install-recommends`, zero `phosh`/`phoc`/`squeekboard` packages): `xdg-desktop-portal 1.22.1+ds-1`, `gstreamer1.0-tools 1.28.9-1`, `gstreamer1.0-pipewire 1.6.12-1` (alongside `pipewire 1.6.12-1`, `wireplumber 0.5.19-1`, `libspa-0.2-libcamera 1.6.12-1`, `gstreamer1.0-libcamera 0.7.2-1`).
+
+- **PipeWire & WirePlumber (`wpctl status` & `pw-dump` as `user`):**
+  - All 4 libcamera devices (`s5khm2sp`, `s5kgd1sp`, `imx355`, `imx350`) and all 4 `Video/Source` nodes (`libcamera_input._base_i2c_11ed2000_s5khm2sp_10`, `..._11ed3000_s5kgd1sp_10`, `..._11db2000_imx355_1a`, `..._11db3000_imx350_10`) registered cleanly with `0` IPA/YAML errors.
+- **Camera Portal (`xdg-desktop-portal.service` active/running, PipeWire client #58):**
+  - `org.freedesktop.portal.Camera`: `IsCameraPresent = true`, `version = 1`, `AccessCamera` returns portal request object cleanly.
+- **Live GStreamer end-to-end streaming proofs (as `user`, `0` IOMMU/kernel faults):**
+  1. **`libcamerasrc` (`s5khm2sp`):** `gst-launch-1.0 libcamerasrc camera-name=/base/i2c@11ed2000/s5khm2sp@10 ! video/x-raw,width=1996,height=1500 ! identity ! fakesink num-buffers=30` → negotiated `RGBA 1996×1500 sRGB`, **`30/30` frames** (`11,976,000 B/frame`) in `2.08 s`, clean EOS.
+  2. **`pipewiresrc` rear main (`s5khm2sp`):** `gst-launch-1.0 pipewiresrc target-object=libcamera_input._base_i2c_11ed2000_s5khm2sp_10 ! video/x-raw,width=1600,height=1200 ! identity ! fakesink num-buffers=25` → negotiated `RGBA 1600×1200 sRGB` with automatic DT rotation tag `image-orientation=rotate-90`, **`25/25` frames** (`7,680,000 B/frame`) in `1.81 s`, clean EOS. *(Note: `libspa-0.2-libcamera` advertises discrete standard sizes like `1600×1200` / `1920×1080` rather than `1996×1500`.)*
+  3. **`pipewiresrc` front selfie (`s5kgd1sp`, camera switch):** `gst-launch-1.0 pipewiresrc target-object=libcamera_input._base_i2c_11ed3000_s5kgd1sp_10 ! video/x-raw,width=1600,height=1200 ! identity ! fakesink num-buffers=15` → negotiated `RGBA 1600×1200 sRGB` with `image-orientation=rotate-270`, **`15/15` frames** in `2.54 s`, clean EOS.
+- **Idle power-down & system health after all captures:** `mt6855-cam_main`/`cam_suba`/`cam_subb`/`csi_rx` all `off-0`, `white:flash = 0`, `ir:torch = 0`, `0` failed systemd units, `deck.service` `active/running` (`NRestarts=0`), `watchdog0` `active` (`60 s`).
+- **Optional owner visual checks remaining:** Interactive live viewfinder preview on the physical `deck`/`keel` touchscreen (e.g. GTK4/WebRTC camera app via PipeWire) and real-world daylight/indoor colour/WB inspection (upstream `uncalibrated.yaml` has no per-sensor CCM or `CameraSensorHelper` gain table).
+
+### 6. Reboots During Capture (Bounded Investigation Note)
+
+Two earlier unattended capture sessions experienced sudden resets (`journalctl --list-boots`: boot `-2` cut off at `17:43:27` mid-capture after `imx355` + `white:flash` ON + `s5kgd1sp` in a single long command, leaving freshly written ext4 tuning files 0-byte; boot `-1` cut off silently at `18:04:55` after ~20 min idle with zero camera activity). Both boots left `/sys/fs/pstore` empty and `watchdog0/bootstatus=0` (userspace `kingkong-11-watchdog.service` keeps `mtk_wdt` armed at `timeout=60 s`, `interval=15 s`, `CPUSchedulingPolicy=rr`, `OOMScoreAdjust=-900`, overriding the initramfs `mtk_wdt.timeout=600` cmdline value). During heavy capture CPU load, `sh5001 spi2.0` occasionally logs transient `SPI transfer timed out` / `noqueue transfer failed` messages. Exact root cause of the two earlier sudden resets is **inconclusive**; with short, single-sensor bounded sessions (`<= 180 s`), zero reboots occurred across all Stage 2–3 captures (including `DebayerEGL` and an isolated short `white:flash` torch capture).

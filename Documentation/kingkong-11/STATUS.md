@@ -60,10 +60,10 @@ One unit, kernel `7.3.8-g279f568273c6` and earlier. Details in the linked docs.
 | | Area | State | Open |
 |---|---|---|---|
 | ✅ | Audio | Speaker + earpiece + AMIC (`rms 13.6–17.8`, 11× on haptic), `mt6369-accdet`+`fsa4480` (#27, #46) | USB-C headset plug (#46) |
-| ✅ | Camera rear main | `s5khm2sp` 108 MP `0x1ad2`, `4000×3000 BA10` right-aligned `bits [9:0]`, `rotation=270`, `cam --list` `mtk-seninf` (#50, #59, #67 Stage 1) | Stage 2–3 SoftISP/3A/PipeWire (#67) |
-| ✅ | Camera front | `s5kgd1sp` 32 MP `0x0841`, `3280×2464 BA10`, `rotation=90`, `cam --list` `mtk-seninf` (#51, #59, #67 Stage 1) | Stage 2–3 SoftISP/3A/PipeWire (#67) |
-| ✅ | Camera night vision | `imx350` 20 MP `0x0350`, `2592×1936 Y10`, IR LED response, `rotation=270`, `cam --list` `mtk-seninf` (#52, #59, #67 Stage 1) | Stage 2–3 SoftISP/3A/PipeWire (#67) |
-| ✅ | Camera ultrawide | `imx355` 8 MP `0x0355`, `3280×2464 RG10`, `rotation=270`, `cam --list` `mtk-seninf` (#53, #55, #59, #67 Stage 1) | Stage 2–3 SoftISP/3A/PipeWire (#67) |
+| ✅ | Camera rear main | `s5khm2sp` 108 MP `0x1ad2`, `4000×3000 BA10` `bits [9:0]`, `rotation=270`; `libcamera 0.7.2` SoftISP (`DebayerCpu` & PowerVR `DebayerEGL`) + 3A + PipeWire/portal `25/25` live (`#50`, `#59`, `#67` closed) | Optional owner viewfinder / colour check |
+| ✅ | Camera front | `s5kgd1sp` 32 MP `0x0841`, `3280×2464 BA10`, `rotation=90`; `libcamera 0.7.2` SoftISP `DebayerCpu` + 3A + PipeWire `15/15` live (`#51`, `#59`, `#67` closed) | Optional owner viewfinder / colour check |
+| ✅ | Camera night vision | `imx350` 20 MP `0x0350`, `2592×1936 Y10`/`R10` raw mono (no debayer), IR LED response, `rotation=270`; `libcamera` + PipeWire exposed (`#52`, `#59`, `#67` closed) | Optional owner viewfinder check |
+| ✅ | Camera ultrawide | `imx355` 8 MP `0x0355`, `3280×2464 RG10`, `rotation=270`; `libcamera 0.7.2` SoftISP `DebayerCpu` `3276×2464` + 3A + PipeWire exposed (`#53`, `#55`, `#59`, `#67` closed) | Optional owner viewfinder / colour check |
 | ✅ | Flash, torch, IR LED | `sgm3140` `white:flash`, `leds-gpio` `ir:torch`, default off (#33) | |
 | 🟡 | Sensors | `sh5001` IMU + `mmc5603` mag live with mount matrices, `AUTO_SR` polarity, `-524288` offset (#49, #63, #64) | 4-pose rotation (#61) |
 | 🟡 | Battery, charger | `mt6375-battery` + HK2 pack NTC `30.8 °C`; `CHG_VCHG 0x37` (4.45 V), `CHG_AICR 0x32` (1.3 A TCPM-synced, 0 OCP bounces), `CHG_DONE` (`0x07`) → `Full` / `100 %` (`4.440 V`), `upower` `fully-charged` (#24, #43, #62, #65, #70); `i2c-5 @ 0x1a` BM bank ACKs (no mainline GM30); `charge_enable 1→0` holds `100 %` 40.7 s | Physical cable-unplug ±1 % / 30 s verification (#69) |
