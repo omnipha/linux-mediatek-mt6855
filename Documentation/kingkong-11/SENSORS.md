@@ -210,3 +210,68 @@ Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g41d57ff2d1a8` (`
   - Driver immediately after manual `RESET` (proving `AUTO_SR_EN` self-recovers without re-init): `raw = (500706, 500016, 521026)`, `raw + offset = (-23582, -24272, -3262)` LSB = `(-147.39, -151.70, -20.39) µT` — **delta vs manual `(SET - RESET)/2`: `(-20.0, -32.0, -14.0)` LSB = `(-0.12, -0.20, -0.09) µT`** (sub-noise-floor, bridge offset cancelled).
   - Matrix-transformed via `in_mount_matrix` (`M_dir3`) with live `sh5001` `acc = (-398, +3846, +1759)` (`u_down = (+0.094, -0.905, -0.414)`): `B_dev = (+151.70, -147.39, -20.39) µT` (`|B| = 212.49 µT`), **`B_dev · u_down = +156.10 µT > 0`** (downward with zero manual sign negation or `-524288` post-subtraction).
 - **`SH5001` non-regression (`iio:device0`) & `>= 120 s` boot-survival gates (`181.76 s` uptime):** `in_mount_matrix` unchanged (`-1, 0, 0; 0, -1, 0; 0, 0, 1`), `acc = (-396..405, 3844..3864, 1755..1781)`, `gyro = (3..4, -100..-103, -21)`, `iio-sensor-proxy` `HasAccelerometer = true`, `AccelerometerOrientation = "normal"`, `AccelerometerTilt = "tilted-up"`; all boot-survival gates pass (`#64` closed).
+
+## Live Full-Tree Sensor Audit (`2026-12-15`, `7.3.8-g41d57ff2d1a8`)
+
+Every `status = "okay"` node in the live runtime DT was enumerated and every I2C address probed read-only. Complete inventory:
+
+### Live IIO devices (3)
+
+| IIO device | Driver | Channels | State |
+|---|---|---|---|
+| `iio:device0` | `sh5001` (`senodia,sh5001`, `spi2.0`, `WHO_AM_I = 0xA1`) | `in_accel_{x,y,z}`, `in_anglvel_{x,y,z}`, `in_mount_matrix` (`-1,0,0; 0,-1,0; 0,0,1`) | ✅ live, `#49` CLOSED, `#61` OPEN for 4-pose |
+| `iio:device1` | `MT6363` auxadc | 16 channels: `bat_adc`, `batt_temp`, `chip_temp`, `cdt_v`, `vcore_temp`, `vproc_temp`, `vgpu_temp`, `sys_sns_v`, `tref_v`, `in1_v`–`in7_v` | ✅ live, pack-NTC not yet wired into `mt6375-battery` (#65) |
+| `iio:device2` | `mmc5603` (`memsic,mmc5603`, `i2c-1 @ 0x30`, ID `0x12`) | `in_magn_{x,y,z}`, `in_magn_offset` (`-524288`), `in_mount_matrix` (`0,-1,0; 1,0,0; 0,0,1`), `in_temp` | ✅ live, `#63`/`#64` CLOSED |
+
+### Live SPI devices (4)
+
+| SPI device | Driver | Compatible | State |
+|---|---|---|---|
+| `spi0.0` | `hxytech-spi-lcd` | `hxytech, spi_tiny_lcd` | ✅ rear 360×360 LCD, `#54` CLOSED |
+| `spi1.0` | **unbound** | `mediatek,finger-spi` | 🔴 blocked on vendor TEE/TA (`#37` closed) |
+| `spi2.0` | `sh5001` | `senodia,sh5001` | ✅ 6-axis IMU |
+| `spi3.0` | `chipone-icnl9922c` | `touch,spi` | ✅ front touch, `event5` |
+
+### Live I2C probe matrix (all stock `status = "okay"` nodes, read-only)
+
+| Bus | Address | Compatible | Driver | Probe | Verdict |
+|---|---|---|---|---|---|
+| `i2c-1` | `0x30` | `memsic,mmc5603` | `mmc5633_i2c` | ACK | ✅ fitted |
+| `i2c-1` | `0x46` | `sensortek,stk3a5x` | — | NAK | ⚪ not fitted (`#32`) |
+| `i2c-2` | `0x10` | `samsung,s5khm2sp` | `s5khm2sp` | NAK (idle) | ✅ fitted (`#50`) |
+| `i2c-2` | `0x50` | `mediatek,camera_eeprom` | — | NAK | ⚪ no discrete EEPROM ACK |
+| `i2c-2` | `0x72` | `mediatek,camera_main_af` | — | NAK | ⚪ VCM AF module not reachable |
+| `i2c-3` | `0x28` | `slm,slmnfc` | `slmnfc` | NAK (idle) | ✅ fitted (`#58`) |
+| `i2c-3` | `0x42` | `mediatek,hl1280-i2c` | `fsa4480` | ACK | ✅ fitted |
+| `i2c-3` | `0x45` | `awinic,aw2013` | — | NAK | ⚪ not fitted (`#38`) |
+| `i2c-3` | `0x61` | `southchip,sc853x-standalone` | — | ACK | ✅ fitted, unbound in mainline (`#43`) |
+| `i2c-4` | `0x10` | `samsung,s5kgd1sp` | `s5kgd1sp` | NAK (idle) | ✅ fitted (`#51`) |
+| `i2c-4` | `0x51` | `mediatek,camera_eeprom` | — | NAK | ⚪ not fitted |
+| `i2c-5` | `0x28` | `willsemi,wl28661d` | — | NAK | ⚪ not fitted |
+| `i2c-5` | `0x34` | `mediatek,mt6375` | `mt6375-battery` | ACK | ✅ PMU (`#24`) |
+| `i2c-5` | `0x4e` | — | `mt6375-tcpc` | ACK | ✅ Type-C port (`#25`/`#42`) |
+| `i2c-5` | `0x75` | `richtek,rt6160` | — | NAK | ⚪ not fitted |
+| `i2c-6` | `0x11` | `mediatek,gate-ic-i2c` | — | NAK | ⚪ panel gate IC not fitted |
+| `i2c-6` | `0x15` | `hynitron,cst816s` | `cst816x` | ACK | ✅ rear touch (`#57`) |
+| `i2c-6` | `0x2e` | `mediatek,cap_touch_tls` | — | NAK | ⚪ not fitted |
+| `i2c-6` | `0x34` | `awinic,aw883xx_smartpa` | — | NAK | ⚪ secondary PA not fitted |
+| `i2c-6` | `0x35` | `awinic,aw883xx_smartpa` | `aw88395` | ACK | ✅ primary PA (`#27`) |
+| `i2c-6` | `0x3e` | `mediatek,i2c_lcd_bias` | `icnl9922c-lcd-bias` | NAK (idle) | ✅ front panel bias |
+| `i2c-6` | `0x5c` | `richtek,rt5512` | — | NACK | ⚪ not fitted |
+| `i2c-7` | `0x0c` | `mediatek,camera_main_three_af` | — | NACK | ⚪ not fitted |
+| `i2c-7` | `0x1a` | `sony,imx355` | `imx355` | NAK (idle) | ✅ fitted (`#53`) |
+| `i2c-7` | `0x1b` | `mediatek,camera_sub_two_af` | — | NACK | ⚪ not fitted |
+| `i2c-7` | `0x50` | `mediatek,camera_eeprom` | — | NACK | ⚪ not fitted |
+| `i2c-8` | `0x0c` | `mediatek,camera_main_two_af` | — | NACK | ⚪ not fitted |
+| `i2c-8` | `0x10` | `sony,imx350` | `imx350` | NAK (idle) | ✅ fitted (`#52`) |
+| `i2c-8` | `0x50` | `mediatek,camera_eeprom` | — | NACK | ⚪ not fitted |
+
+### Live input devices (7)
+
+`mtk-kpd` (AP keypad), `gpio-keys` (rugged `KEY_F1`), `mt6363-keys` (`PWRKEY`/`HOMEKEY`), `Hynitron CST816x Series Touchscreen` (rear), `regulator-haptic` (`FF_RUMBLE`), `mt6855-mt6369 Headset Jack`, `Chipone ICNL9922C Touchscreen` (front).
+
+### Verdict
+
+- **Fitted and live in mainline:** SH5001 6-axis IMU, MMC5603 magnetometer, front ICNL9922C touch, rear Hynitron CST816x touch, NFC, magnetometer/ALS gap, PMIC auxadc (incl. `batt_temp`), rear tiny LCD, all 4 camera sensors, AW88395 PA, HL1280 switch, vibrator, LED.
+- **Stock-DT nodes that stay unbound with no upstream driver:** fingerprint SPI, camera AF/EEPROM modules, `wl28661d`, `rt6160`, `cap_touch_tls`, `gate-ic`, `aw883xx@34`, `rt5512`, `vcp@1ec00000`.
+- **No sensor class in the hardware tree is missing from this inventory:** no barometer, no hall, no SAR, no ALS/PS (`stk3a5x` `0x46` NACK), no ambient-light/UV, no pressure, no gas, no eSIM.
