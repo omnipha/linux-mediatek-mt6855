@@ -5,24 +5,29 @@
  * MediaTek MT6375 PMU battery and charger monitoring driver.
  *
  * Binds to the MT6375 PMU/charger I2C bank (0x34), samples VBAT, CHGVIN
- * (VBUS), IBAT, IBUS, VSYS, and junction temperature via the one-shot PMU
- * ADC, exposes /sys/class/power_supply/battery and /sys/class/power_supply/
- * mt6375-usb, and provides a charge_enable sysfs switch (CHG_TOP1 bit 0).
+ * (VBUS), IBAT, IBUS, VSYS, and junction temperature (TEMPJC) via the
+ * one-shot PMU ADC plus battery-pack NTC temperature (BATON/VREF) via the
+ * MT6375 HK2 AUXADC I2C bank (0x64), applies JEITA-guarded CHG_VCHG
+ * regulation and termination enable (TE), exposes /sys/class/power_supply/
+ * battery and /sys/class/power_supply/mt6375-usb, and provides a
+ * charge_enable sysfs switch (CHG_TOP1 bit 0).
  *
  * Cell chemistry, voltage limits, design capacity, and OCV-to-capacity table
  * are parsed per-board from a standard DT simple-battery node referenced via
- * monitored-battery.
+ * monitored-battery (with stock /charger/battery_cv fallback).
  */
 
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/jiffies.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
+#include <linux/workqueue.h>
 
 #define MT6375_PMU_DEV_INFO		0x00
 #define MT6375_PMU_VID_MASK		0xf0
@@ -50,8 +55,47 @@
 #define MT6375_CHG_ICHG_STEP_MA		50
 #define MT6375_CHG_ICHG_OFF		6
 
+#define MT6375_PMU_CHG_EOC1		0x28
+#define MT6375_CHG_EOC_RST		BIT(0)
+#define MT6375_CHG_TE_EN		BIT(1)
+
 #define MT6375_PMU_CHG_STAT0		0x34
 #define MT6375_CHG_IC_STAT_MASK		GENMASK(3, 0)
+
+/* MT6375 HK2 AUXADC I2C bank (same I2C bus as PMU 0x34) for pack NTC */
+#define MT6375_HK2_I2C_ADDR		0x64
+#define MT6375_HK2_AUXADC_BATON		0x08
+#define MT6375_HK2_AUXADC_VREF		0x0a
+#define MT6375_HK2_AUXADC_RQST0		0x38
+#define MT6375_HK2_RQST_BATON		BIT(3)
+#define MT6375_HK2_RQST_VREF		BIT(4)
+#define MT6375_HK2_AUXADC_RDY		BIT(15)
+#define MT6375_HK2_AUXADC_VAL_MASK	GENMASK(11, 0)
+#define MT6375_HK2_AUXADC_FS_MV		2760
+#define MT6375_HK2_VREF_MIN_RAW		1000
+#define MT6375_NTC_PULLUP_OHM		24000
+
+/* JEITA thresholds (0.1 degC) matching KingKong 11 stock /charger FDT */
+#define MT6375_JEITA_COLD_DC		0	/*  0.0 C (temp_t0_thres) */
+#define MT6375_JEITA_COOL_DC		100	/* 10.0 C (temp_t2_thres) */
+#define MT6375_JEITA_WARM_DC		450	/* 45.0 C (temp_t3_thres) */
+#define MT6375_JEITA_HOT_DC		500	/* 50.0 C (temp_t4_thres) */
+#define MT6375_JEITA_HYST_DC		20	/*  2.0 C recovery hysteresis */
+#define MT6375_JEITA_DIE_MAX_C		85	/* PMIC die thermal ceiling */
+
+#define MT6375_JEITA_CV_COLD_MV		4040	/* 0x0e (jeita_temp_below_t0_cv) */
+#define MT6375_JEITA_CV_COOL_WARM_MV	4240	/* 0x22 (jeita_temp_t1_to_t2/t3_to_t4_cv) */
+#define MT6375_JEITA_CV_FALLBACK_MV	4350	/* 0x2d (safe bootloader default) */
+
+#define MT6375_MONITOR_PERIOD_MS	30000
+
+enum mt6375_jeita_zone {
+	MT6375_JEITA_FALLBACK = 0,
+	MT6375_JEITA_COLD,
+	MT6375_JEITA_COOL,
+	MT6375_JEITA_NORMAL,
+	MT6375_JEITA_WARM,
+};
 
 enum mt6375_ic_stat {
 	MT6375_IC_STAT_SLEEP = 0,
@@ -82,6 +126,7 @@ struct mt6375_battery {
 	struct power_supply *bat_psy;
 	struct power_supply *usb_psy;
 	struct power_supply_battery_info *bat_info;
+	struct delayed_work monitor_work;
 	struct mutex lock;
 	unsigned long last_update;
 	int vbat_mv;
@@ -89,18 +134,42 @@ struct mt6375_battery {
 	int vbus_mv;
 	int ibat_ma;
 	int ibus_ma;
-	int temp_c;
-	int full_mv;
+	int temp_die_c;
+	int temp_pack_dc;
+	int temp_dc;
+	int baton_mv;
+	int vref_mv;
+	int ntc_ohm;
 	int ic_stat;
 	int ichg_ma;
 	int cv_mv;
+	int cv_max_mv;
 	int aicr_ma;
+	int chg_en;
+	enum mt6375_jeita_zone jeita_zone;
+	bool pack_ntc_valid;
 	bool hv_cell_4450;
+	bool cv_ready;
 };
 
 struct mt6375_ocv_pt {
 	int mv;
 	int pct;
+};
+
+struct mt6375_ntc_pt {
+	int temp_dc;
+	int ohm;
+};
+
+/* Standard 10 kOhm @ 25 C (B ~ 3435 K) battery-pack NTC table (-40..+60 C) */
+static const struct mt6375_ntc_pt mt6375_ntc_10k_table[] = {
+	{ -400, 195652 }, { -350, 148171 }, { -300, 113347 }, { -250, 87559 },
+	{ -200,  68237 }, { -150,  53650 }, { -100,  42506 }, {  -50, 33892 },
+	{    0,  27219 }, {   50,  22021 }, {  100,  17926 }, {  150, 14674 },
+	{  200,  12081 }, {  250,  10000 }, {  300,   8315 }, {  350,  6948 },
+	{  400,   5834 }, {  450,   4917 }, {  500,   4161 }, {  550,  3535 },
+	{  600,   3014 },
 };
 
 static const struct mt6375_ocv_pt mt6375_fallback_ocv[] = {
@@ -162,17 +231,18 @@ static const struct software_node *mt6375_tcpc_swnodes[] = {
 	NULL
 };
 
-static int mt6375_read(struct mt6375_battery *b, u8 reg, void *buf, size_t len)
+static int mt6375_read_addr(struct mt6375_battery *b, u16 addr, u8 reg,
+			    void *buf, size_t len)
 {
 	struct i2c_msg msgs[2] = {
 		{
-			.addr = b->client->addr,
+			.addr = addr,
 			.flags = 0,
 			.len = 1,
 			.buf = &reg,
 		},
 		{
-			.addr = b->client->addr,
+			.addr = addr,
 			.flags = I2C_M_RD,
 			.len = len,
 			.buf = buf,
@@ -186,16 +256,12 @@ static int mt6375_read(struct mt6375_battery *b, u8 reg, void *buf, size_t len)
 	return ret == ARRAY_SIZE(msgs) ? 0 : -EIO;
 }
 
-static int mt6375_read8(struct mt6375_battery *b, u8 reg, u8 *val)
-{
-	return mt6375_read(b, reg, val, 1);
-}
-
-static int mt6375_write8(struct mt6375_battery *b, u8 reg, u8 val)
+static int mt6375_write_addr8(struct mt6375_battery *b, u16 addr, u8 reg,
+			      u8 val)
 {
 	u8 buf[2] = { reg, val };
 	struct i2c_msg msg = {
-		.addr = b->client->addr,
+		.addr = addr,
 		.flags = 0,
 		.len = sizeof(buf),
 		.buf = buf,
@@ -206,6 +272,125 @@ static int mt6375_write8(struct mt6375_battery *b, u8 reg, u8 val)
 	if (ret < 0)
 		return ret;
 	return ret == 1 ? 0 : -EIO;
+}
+
+static int mt6375_read(struct mt6375_battery *b, u8 reg, void *buf, size_t len)
+{
+	return mt6375_read_addr(b, b->client->addr, reg, buf, len);
+}
+
+static int mt6375_read8(struct mt6375_battery *b, u8 reg, u8 *val)
+{
+	return mt6375_read_addr(b, b->client->addr, reg, val, 1);
+}
+
+static int mt6375_write8(struct mt6375_battery *b, u8 reg, u8 val)
+{
+	return mt6375_write_addr8(b, b->client->addr, reg, val);
+}
+
+static int mt6375_hk2_read8(struct mt6375_battery *b, u8 reg, u8 *val)
+{
+	return mt6375_read_addr(b, MT6375_HK2_I2C_ADDR, reg, val, 1);
+}
+
+static int mt6375_hk2_read16_le(struct mt6375_battery *b, u8 reg, u16 *val)
+{
+	u8 lo = 0, hi = 0;
+	int ret;
+
+	/* HK2 bank wraps bulk reads on 16-byte boundaries; read byte-by-byte */
+	ret = mt6375_hk2_read8(b, reg, &lo);
+	if (ret)
+		return ret;
+	ret = mt6375_hk2_read8(b, reg + 1, &hi);
+	if (ret)
+		return ret;
+
+	*val = ((u16)hi << 8) | lo;
+	return 0;
+}
+
+static int mt6375_ntc_ohm_to_dc(int ohm)
+{
+	int i, n = ARRAY_SIZE(mt6375_ntc_10k_table);
+
+	if (ohm >= mt6375_ntc_10k_table[0].ohm)
+		return mt6375_ntc_10k_table[0].temp_dc;
+	if (ohm <= mt6375_ntc_10k_table[n - 1].ohm)
+		return mt6375_ntc_10k_table[n - 1].temp_dc;
+
+	for (i = 0; i < n - 1; i++) {
+		int r_hi = mt6375_ntc_10k_table[i].ohm;
+		int r_lo = mt6375_ntc_10k_table[i + 1].ohm;
+
+		if (ohm <= r_hi && ohm >= r_lo) {
+			int dt = mt6375_ntc_10k_table[i + 1].temp_dc -
+				 mt6375_ntc_10k_table[i].temp_dc;
+
+			return mt6375_ntc_10k_table[i].temp_dc +
+			       (r_hi - ohm) * dt / (r_hi - r_lo);
+		}
+	}
+
+	return 250;
+}
+
+static int mt6375_read_pack_ntc_locked(struct mt6375_battery *b)
+{
+	const u8 req = MT6375_HK2_RQST_BATON | MT6375_HK2_RQST_VREF;
+	u16 baton = 0, vref = 0;
+	u32 baton_raw, vref_raw;
+	u64 r_ntc;
+	u8 st = 0;
+	int i, ret;
+
+	ret = mt6375_write_addr8(b, MT6375_HK2_I2C_ADDR,
+				 MT6375_HK2_AUXADC_RQST0, req);
+	if (ret)
+		goto err;
+
+	for (i = 0; i < 25; i++) {
+		ret = mt6375_hk2_read8(b, MT6375_HK2_AUXADC_RQST0, &st);
+		if (ret)
+			goto err;
+		if (!(st & req))
+			break;
+		usleep_range(1000, 1500);
+	}
+
+	ret = mt6375_hk2_read16_le(b, MT6375_HK2_AUXADC_BATON, &baton);
+	if (ret)
+		goto err;
+	ret = mt6375_hk2_read16_le(b, MT6375_HK2_AUXADC_VREF, &vref);
+	if (ret)
+		goto err;
+
+	if (!(baton & MT6375_HK2_AUXADC_RDY) || !(vref & MT6375_HK2_AUXADC_RDY)) {
+		ret = -EAGAIN;
+		goto err;
+	}
+
+	baton_raw = baton & MT6375_HK2_AUXADC_VAL_MASK;
+	vref_raw = vref & MT6375_HK2_AUXADC_VAL_MASK;
+	if (vref_raw < MT6375_HK2_VREF_MIN_RAW || baton_raw == 0 ||
+	    baton_raw >= vref_raw - 32) {
+		ret = -ERANGE;
+		goto err;
+	}
+
+	r_ntc = div_u64((u64)MT6375_NTC_PULLUP_OHM * baton_raw,
+			vref_raw - baton_raw);
+	b->baton_mv = (int)((baton_raw * MT6375_HK2_AUXADC_FS_MV) >> 12);
+	b->vref_mv = (int)((vref_raw * MT6375_HK2_AUXADC_FS_MV) >> 12);
+	b->ntc_ohm = (int)min_t(u64, r_ntc, INT_MAX);
+	b->temp_pack_dc = mt6375_ntc_ohm_to_dc(b->ntc_ohm);
+	b->pack_ntc_valid = true;
+	return 0;
+
+err:
+	b->pack_ntc_valid = false;
+	return ret;
 }
 
 static int mt6375_adc_raw(struct mt6375_battery *b, int chan, u16 *raw)
@@ -273,7 +458,7 @@ static int mt6375_calc_capacity(struct mt6375_battery *b)
 	if (b->bat_info) {
 		int cap = power_supply_batinfo_ocv2cap(b->bat_info,
 						       b->vbat_mv * 1000,
-						       b->temp_c);
+						       b->temp_dc / 10);
 		if (cap >= 0)
 			return clamp(cap, 0, 100);
 	}
@@ -288,7 +473,7 @@ static int mt6375_calc_capacity(struct mt6375_battery *b)
 				       b->vbat_mv);
 }
 
-static int mt6375_charge_enabled(struct mt6375_battery *b)
+static int mt6375_charge_enabled_locked(struct mt6375_battery *b)
 {
 	u8 v = 0;
 	int ret;
@@ -300,15 +485,153 @@ static int mt6375_charge_enabled(struct mt6375_battery *b)
 	return !!(v & MT6375_CHG_TOP1_EN);
 }
 
-static void mt6375_sample(struct mt6375_battery *b)
+static const char *mt6375_jeita_zone_name(enum mt6375_jeita_zone zone)
+{
+	switch (zone) {
+	case MT6375_JEITA_COLD:
+		return "cold";
+	case MT6375_JEITA_COOL:
+		return "cool";
+	case MT6375_JEITA_NORMAL:
+		return "normal";
+	case MT6375_JEITA_WARM:
+		return "warm";
+	default:
+		return "fallback";
+	}
+}
+
+static enum mt6375_jeita_zone mt6375_eval_jeita_zone(struct mt6375_battery *b)
+{
+	if (!b->pack_ntc_valid)
+		return MT6375_JEITA_FALLBACK;
+
+	if (b->temp_die_c >= MT6375_JEITA_DIE_MAX_C)
+		return MT6375_JEITA_WARM;
+
+	if (b->temp_pack_dc < MT6375_JEITA_COLD_DC)
+		return MT6375_JEITA_COLD;
+
+	if (b->temp_pack_dc < MT6375_JEITA_COOL_DC)
+		return MT6375_JEITA_COOL;
+
+	if (b->temp_pack_dc > MT6375_JEITA_WARM_DC)
+		return MT6375_JEITA_WARM;
+
+	/* Apply 2.0 C hysteresis before returning from cool/warm to normal */
+	if ((b->jeita_zone == MT6375_JEITA_COLD ||
+	     b->jeita_zone == MT6375_JEITA_COOL) &&
+	    b->temp_pack_dc < MT6375_JEITA_COOL_DC + MT6375_JEITA_HYST_DC)
+		return MT6375_JEITA_COOL;
+
+	if (b->jeita_zone == MT6375_JEITA_WARM &&
+	    b->temp_pack_dc > MT6375_JEITA_WARM_DC - MT6375_JEITA_HYST_DC)
+		return MT6375_JEITA_WARM;
+
+	return MT6375_JEITA_NORMAL;
+}
+
+static void mt6375_apply_jeita_locked(struct mt6375_battery *b)
+{
+	enum mt6375_jeita_zone zone;
+	int target_cv_mv, max_allowed_mv;
+	unsigned int target_sel, cur_sel;
+	u8 reg = 0, new_reg, rb = 0, eoc = 0;
+
+	zone = mt6375_eval_jeita_zone(b);
+	b->jeita_zone = zone;
+
+	/* Wait until board CV max is parsed and never write while CHG_EN=0 */
+	if (!b->cv_ready || b->chg_en <= 0)
+		return;
+
+	max_allowed_mv = clamp(b->cv_max_mv, MT6375_CHG_CV_MIN_MV,
+			       MT6375_CHG_CV_MAX_MV);
+
+	switch (zone) {
+	case MT6375_JEITA_NORMAL:
+		target_cv_mv = max_allowed_mv;
+		break;
+	case MT6375_JEITA_COLD:
+		target_cv_mv = min(max_allowed_mv, MT6375_JEITA_CV_COLD_MV);
+		break;
+	case MT6375_JEITA_COOL:
+	case MT6375_JEITA_WARM:
+		target_cv_mv = min(max_allowed_mv, MT6375_JEITA_CV_COOL_WARM_MV);
+		break;
+	case MT6375_JEITA_FALLBACK:
+	default:
+		target_cv_mv = min(max_allowed_mv, MT6375_JEITA_CV_FALLBACK_MV);
+		break;
+	}
+
+	target_cv_mv = clamp(target_cv_mv, MT6375_CHG_CV_MIN_MV, max_allowed_mv);
+	target_sel = (unsigned int)(target_cv_mv - MT6375_CHG_CV_MIN_MV) /
+		     MT6375_CHG_CV_STEP_MV;
+
+	if (mt6375_read8(b, MT6375_PMU_CHG_VCHG, &reg))
+		return;
+
+	cur_sel = reg & MT6375_CHG_CV_MASK;
+	if (cur_sel != target_sel) {
+		new_reg = (reg & ~MT6375_CHG_CV_MASK) |
+			  (target_sel & MT6375_CHG_CV_MASK);
+		if (mt6375_write8(b, MT6375_PMU_CHG_VCHG, new_reg)) {
+			dev_warn(b->dev, "failed to write CHG_VCHG=0x%02x\n",
+				 new_reg);
+			return;
+		}
+
+		if (!mt6375_read8(b, MT6375_PMU_CHG_VCHG, &rb)) {
+			unsigned int rb_sel = rb & MT6375_CHG_CV_MASK;
+
+			b->cv_mv = min(MT6375_CHG_CV_MIN_MV +
+				       (int)rb_sel * MT6375_CHG_CV_STEP_MV,
+				       MT6375_CHG_CV_MAX_MV);
+			dev_info(b->dev,
+				 "JEITA %s (T_pack=%s%d.%d C, T_die=%d C): CHG_VCHG 0x%02x->0x%02x (%d mV, rb=0x%02x)\n",
+				 mt6375_jeita_zone_name(zone),
+				 b->temp_dc < 0 ? "-" : "",
+				 abs(b->temp_dc) / 10, abs(b->temp_dc) % 10,
+				 b->temp_die_c, reg, new_reg, b->cv_mv, rb);
+		}
+	}
+
+	/*
+	 * Enable hardware charge termination (TE, reg 0x28 bit 1) after
+	 * CHG_VCHG is programmed so the buck charger transitions cleanly from
+	 * IEOC (0x05) to CHG_DONE (0x07) at the target CV. If CV was raised
+	 * after hardware had already latched CHG_DONE, pulse EOC_RST (bit 0).
+	 */
+	if (!mt6375_read8(b, MT6375_PMU_CHG_EOC1, &eoc)) {
+		bool need_te = !(eoc & MT6375_CHG_TE_EN);
+		bool need_rst = target_sel > cur_sel &&
+				b->ic_stat == MT6375_IC_STAT_CHG_DONE;
+
+		if (need_te || need_rst) {
+			u8 eoc_new = (eoc & ~MT6375_CHG_EOC_RST) |
+				     MT6375_CHG_TE_EN |
+				     (need_rst ? MT6375_CHG_EOC_RST : 0);
+
+			if (!mt6375_write8(b, MT6375_PMU_CHG_EOC1, eoc_new) &&
+			    !mt6375_read8(b, MT6375_PMU_CHG_EOC1, &rb) &&
+			    need_te)
+				dev_info(b->dev,
+					 "enabled MT6375 charge termination TE (0x28: 0x%02x->0x%02x, rb=0x%02x)\n",
+					 eoc, eoc_new, rb);
+		}
+	}
+}
+
+static void mt6375_sample_locked(struct mt6375_battery *b, bool force)
 {
 	u16 raw = 0;
+	u8 reg = 0;
 	int v;
 
-	mutex_lock(&b->lock);
-
-	if (b->last_update && time_before(jiffies, b->last_update + HZ))
-		goto out;
+	if (!force && b->last_update &&
+	    time_before(jiffies, b->last_update + HZ))
+		return;
 
 	b->last_update = jiffies;
 
@@ -333,48 +656,107 @@ static void mt6375_sample(struct mt6375_battery *b)
 		b->ibus_ma = v;
 
 	if (!mt6375_adc_raw(b, MT6375_ADC_CH_TEMPJC, &raw))
-		b->temp_c = (int)raw - 56;
+		b->temp_die_c = (int)raw - 56;
 
-	{
-		u8 reg = 0;
+	if (!mt6375_read_pack_ntc_locked(b))
+		b->temp_dc = b->temp_pack_dc;
+	else
+		b->temp_dc = b->temp_die_c * 10;
 
-		if (!mt6375_read8(b, MT6375_PMU_CHG_STAT0, &reg))
-			b->ic_stat = reg & MT6375_CHG_IC_STAT_MASK;
+	v = mt6375_charge_enabled_locked(b);
+	if (v >= 0)
+		b->chg_en = v;
 
-		if (!mt6375_read8(b, MT6375_PMU_CHG_ICHG, &reg)) {
-			unsigned int sel = reg & MT6375_CHG_ICHG_MASK;
+	if (!mt6375_read8(b, MT6375_PMU_CHG_STAT0, &reg))
+		b->ic_stat = reg & MT6375_CHG_IC_STAT_MASK;
 
-			if (sel <= MT6375_CHG_ICHG_OFF)
-				b->ichg_ma = MT6375_CHG_ICHG_MIN_MA;
-			else
-				b->ichg_ma = min(MT6375_CHG_ICHG_MIN_MA +
-						 (int)(sel - MT6375_CHG_ICHG_OFF) *
-						 MT6375_CHG_ICHG_STEP_MA,
-						 MT6375_CHG_ICHG_MAX_MA);
-		}
+	if (!mt6375_read8(b, MT6375_PMU_CHG_ICHG, &reg)) {
+		unsigned int sel = reg & MT6375_CHG_ICHG_MASK;
 
-		if (!mt6375_read8(b, MT6375_PMU_CHG_VCHG, &reg)) {
-			unsigned int sel = reg & MT6375_CHG_CV_MASK;
-
-			b->cv_mv = min(MT6375_CHG_CV_MIN_MV +
-				       (int)sel * MT6375_CHG_CV_STEP_MV,
-				       MT6375_CHG_CV_MAX_MV);
-		}
-
-		if (!mt6375_read8(b, MT6375_PMU_CHG_AICR, &reg)) {
-			unsigned int sel = reg & MT6375_CHG_IAICR_MASK;
-
-			if (sel <= MT6375_CHG_IAICR_OFF)
-				b->aicr_ma = MT6375_CHG_IAICR_MIN_MA;
-			else
-				b->aicr_ma = MT6375_CHG_IAICR_MIN_MA +
-					     (int)(sel - MT6375_CHG_IAICR_OFF) *
-					     MT6375_CHG_IAICR_STEP_MA;
-		}
+		if (sel <= MT6375_CHG_ICHG_OFF)
+			b->ichg_ma = MT6375_CHG_ICHG_MIN_MA;
+		else
+			b->ichg_ma = min(MT6375_CHG_ICHG_MIN_MA +
+					 (int)(sel - MT6375_CHG_ICHG_OFF) *
+					 MT6375_CHG_ICHG_STEP_MA,
+					 MT6375_CHG_ICHG_MAX_MA);
 	}
 
-out:
+	if (!mt6375_read8(b, MT6375_PMU_CHG_VCHG, &reg)) {
+		unsigned int sel = reg & MT6375_CHG_CV_MASK;
+
+		b->cv_mv = min(MT6375_CHG_CV_MIN_MV +
+			       (int)sel * MT6375_CHG_CV_STEP_MV,
+			       MT6375_CHG_CV_MAX_MV);
+	}
+
+	if (!mt6375_read8(b, MT6375_PMU_CHG_AICR, &reg)) {
+		unsigned int sel = reg & MT6375_CHG_IAICR_MASK;
+
+		if (sel <= MT6375_CHG_IAICR_OFF)
+			b->aicr_ma = MT6375_CHG_IAICR_MIN_MA;
+		else
+			b->aicr_ma = MT6375_CHG_IAICR_MIN_MA +
+				     (int)(sel - MT6375_CHG_IAICR_OFF) *
+				     MT6375_CHG_IAICR_STEP_MA;
+	}
+
+	mt6375_apply_jeita_locked(b);
+}
+
+static int mt6375_bat_status_from_state(int online, int chg_en, int ic_stat)
+{
+	if (!online)
+		return POWER_SUPPLY_STATUS_DISCHARGING;
+	if (chg_en <= 0)
+		return POWER_SUPPLY_STATUS_NOT_CHARGING;
+	if (ic_stat == MT6375_IC_STAT_CHG_DONE)
+		return POWER_SUPPLY_STATUS_FULL;
+
+	switch (ic_stat) {
+	case MT6375_IC_STAT_TRICKLE:
+	case MT6375_IC_STAT_PRE:
+	case MT6375_IC_STAT_FAST:
+	case MT6375_IC_STAT_IEOC:
+	case MT6375_IC_STAT_BG_CHG:
+		return POWER_SUPPLY_STATUS_CHARGING;
+	default:
+		return POWER_SUPPLY_STATUS_NOT_CHARGING;
+	}
+}
+
+static void mt6375_monitor_work(struct work_struct *work)
+{
+	struct mt6375_battery *b =
+		container_of(work, struct mt6375_battery, monitor_work.work);
+	int prev_status, new_status, prev_cv, prev_cap, new_cap;
+
+	mutex_lock(&b->lock);
+	prev_status = mt6375_bat_status_from_state(b->vbus_mv > 4000,
+						   b->chg_en, b->ic_stat);
+	prev_cv = b->cv_mv;
+	prev_cap = mt6375_calc_capacity(b);
+
+	mt6375_sample_locked(b, true);
+
+	new_status = mt6375_bat_status_from_state(b->vbus_mv > 4000,
+						  b->chg_en, b->ic_stat);
+	new_cap = mt6375_calc_capacity(b);
 	mutex_unlock(&b->lock);
+
+	if (new_status != prev_status || b->cv_mv != prev_cv ||
+	    new_cap != prev_cap)
+		power_supply_changed(b->bat_psy);
+
+	schedule_delayed_work(&b->monitor_work,
+			      msecs_to_jiffies(MT6375_MONITOR_PERIOD_MS));
+}
+
+static void mt6375_cancel_monitor(void *data)
+{
+	struct mt6375_battery *b = data;
+
+	cancel_delayed_work_sync(&b->monitor_work);
 }
 
 static int mt6375_bat_get_property(struct power_supply *psy,
@@ -382,28 +764,34 @@ static int mt6375_bat_get_property(struct power_supply *psy,
 				   union power_supply_propval *val)
 {
 	struct mt6375_battery *b = power_supply_get_drvdata(psy);
-	int chg_en, online;
+	int chg_en, online, ic_stat, vbat_mv, ibat_ma, ichg_ma, cv_mv, temp_dc;
+	int cap, ret = 0;
+	bool pack_ntc_valid;
 
-	mt6375_sample(b);
+	mutex_lock(&b->lock);
+	mt6375_sample_locked(b, false);
 	online = b->vbus_mv > 4000;
-	chg_en = mt6375_charge_enabled(b);
+	chg_en = b->chg_en;
+	ic_stat = b->ic_stat;
+	vbat_mv = b->vbat_mv;
+	ibat_ma = b->ibat_ma;
+	ichg_ma = b->ichg_ma;
+	cv_mv = b->cv_mv;
+	temp_dc = b->temp_dc;
+	pack_ntc_valid = b->pack_ntc_valid;
+	cap = mt6375_calc_capacity(b);
+	mutex_unlock(&b->lock);
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
-		if (!online)
-			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
-		else if (chg_en > 0 && b->ibat_ma > 20)
-			val->intval = POWER_SUPPLY_STATUS_CHARGING;
-		else if (b->vbat_mv >= b->full_mv)
-			val->intval = POWER_SUPPLY_STATUS_FULL;
-		else
-			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		val->intval = mt6375_bat_status_from_state(online, chg_en,
+							   ic_stat);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
 		if (!online || chg_en <= 0) {
 			val->intval = POWER_SUPPLY_CHARGE_TYPE_NONE;
 		} else {
-			switch (b->ic_stat) {
+			switch (ic_stat) {
 			case MT6375_IC_STAT_TRICKLE:
 			case MT6375_IC_STAT_PRE:
 				val->intval = POWER_SUPPLY_CHARGE_TYPE_TRICKLE;
@@ -427,7 +815,7 @@ static int mt6375_bat_get_property(struct power_supply *psy,
 		}
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
-		val->intval = b->ichg_ma * 1000;
+		val->intval = ichg_ma * 1000;
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
 		if (b->bat_info && b->bat_info->constant_charge_current_max_ua > 0)
@@ -436,15 +824,10 @@ static int mt6375_bat_get_property(struct power_supply *psy,
 			val->intval = MT6375_CHG_ICHG_MAX_MA * 1000;
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
-		val->intval = b->cv_mv * 1000;
+		val->intval = cv_mv * 1000;
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
-		if (b->bat_info && b->bat_info->constant_charge_voltage_max_uv > 0)
-			val->intval = b->bat_info->constant_charge_voltage_max_uv;
-		else if (b->hv_cell_4450)
-			val->intval = 4450000;
-		else
-			val->intval = 4350000;
+		val->intval = b->cv_max_mv * 1000;
 		break;
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = 1;
@@ -453,7 +836,7 @@ static int mt6375_bat_get_property(struct power_supply *psy,
 		val->intval = online;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
-		val->intval = b->vbat_mv * 1000;
+		val->intval = vbat_mv * 1000;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
 		if (b->bat_info && b->bat_info->voltage_max_design_uv > 0)
@@ -477,19 +860,24 @@ static int mt6375_bat_get_property(struct power_supply *psy,
 		else if (b->hv_cell_4450)
 			val->intval = 9998000;
 		else
-			return -ENODATA;
+			ret = -ENODATA;
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
-		val->intval = b->ibat_ma * 1000;
+		val->intval = ibat_ma * 1000;
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
-		val->intval = b->temp_c * 10;
+		val->intval = temp_dc;
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
-		val->intval = mt6375_calc_capacity(b);
+		val->intval = cap;
 		break;
 	case POWER_SUPPLY_PROP_HEALTH:
-		val->intval = POWER_SUPPLY_HEALTH_GOOD;
+		if (pack_ntc_valid && temp_dc < MT6375_JEITA_COLD_DC)
+			val->intval = POWER_SUPPLY_HEALTH_COLD;
+		else if (pack_ntc_valid && temp_dc > MT6375_JEITA_HOT_DC)
+			val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
+		else
+			val->intval = POWER_SUPPLY_HEALTH_GOOD;
 		break;
 	case POWER_SUPPLY_PROP_TECHNOLOGY:
 		if (b->bat_info &&
@@ -499,10 +887,11 @@ static int mt6375_bat_get_property(struct power_supply *psy,
 			val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
 		break;
 	default:
-		return -EINVAL;
+		ret = -EINVAL;
+		break;
 	}
 
-	return 0;
+	return ret;
 }
 
 static enum power_supply_property mt6375_bat_props[] = {
@@ -538,21 +927,27 @@ static int mt6375_usb_get_property(struct power_supply *psy,
 				   union power_supply_propval *val)
 {
 	struct mt6375_battery *b = power_supply_get_drvdata(psy);
+	int vbus_mv, ibus_ma, aicr_ma;
 
-	mt6375_sample(b);
+	mutex_lock(&b->lock);
+	mt6375_sample_locked(b, false);
+	vbus_mv = b->vbus_mv;
+	ibus_ma = b->ibus_ma;
+	aicr_ma = b->aicr_ma;
+	mutex_unlock(&b->lock);
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
-		val->intval = b->vbus_mv > 4000;
+		val->intval = vbus_mv > 4000;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
-		val->intval = b->vbus_mv * 1000;
+		val->intval = vbus_mv * 1000;
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
-		val->intval = b->ibus_ma * 1000;
+		val->intval = ibus_ma * 1000;
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
-		val->intval = b->aicr_ma * 1000;
+		val->intval = aicr_ma * 1000;
 		break;
 	default:
 		return -EINVAL;
@@ -580,8 +975,11 @@ static ssize_t charge_enable_show(struct device *dev,
 				  struct device_attribute *attr, char *buf)
 {
 	struct mt6375_battery *b = dev_get_drvdata(dev);
-	int en = mt6375_charge_enabled(b);
+	int en;
 
+	mutex_lock(&b->lock);
+	en = mt6375_charge_enabled_locked(b);
+	mutex_unlock(&b->lock);
 	if (en < 0)
 		return en;
 	return sysfs_emit(buf, "%d\n", en);
@@ -603,8 +1001,10 @@ static ssize_t charge_enable_store(struct device *dev,
 	if (!ret) {
 		v = en ? (v | MT6375_CHG_TOP1_EN) : (v & ~MT6375_CHG_TOP1_EN);
 		ret = mt6375_write8(b, MT6375_PMU_CHG_TOP1, v);
-		if (!ret)
+		if (!ret) {
+			b->chg_en = !!en;
 			b->last_update = 0;
+		}
 	}
 	mutex_unlock(&b->lock);
 	if (ret)
@@ -724,9 +1124,10 @@ static int mt6375_battery_probe(struct i2c_client *client)
 
 	b->client = client;
 	b->dev = dev;
-	b->full_mv = 4250;
+	b->cv_max_mv = MT6375_JEITA_CV_FALLBACK_MV;
 	b->ic_stat = -1;
 	mutex_init(&b->lock);
+	INIT_DELAYED_WORK(&b->monitor_work, mt6375_monitor_work);
 	i2c_set_clientdata(client, b);
 
 	ret = mt6375_read8(b, MT6375_PMU_DEV_INFO, &dev_info);
@@ -750,8 +1151,12 @@ static int mt6375_battery_probe(struct i2c_client *client)
 		ret = devm_add_action_or_reset(dev, mt6375_put_bat_info, b);
 		if (ret)
 			return ret;
-		if (b->bat_info->voltage_max_design_uv > 3500000)
-			b->full_mv = (b->bat_info->voltage_max_design_uv / 1000) - 75;
+		if (b->bat_info->constant_charge_voltage_max_uv > 0)
+			b->cv_max_mv = b->bat_info->constant_charge_voltage_max_uv / 1000;
+		else if (b->bat_info->voltage_max_design_uv > 0)
+			b->cv_max_mv = b->bat_info->voltage_max_design_uv / 1000;
+		b->cv_max_mv = clamp(b->cv_max_mv, MT6375_CHG_CV_MIN_MV,
+				     MT6375_CHG_CV_MAX_MV);
 	} else {
 		struct device_node *chg_np __free(device_node) =
 			of_find_node_by_path("/charger");
@@ -760,9 +1165,11 @@ static int mt6375_battery_probe(struct i2c_client *client)
 		b->bat_info = NULL;
 		if (chg_np &&
 		    !of_property_read_u32(chg_np, "battery_cv", &cv_uv) &&
-		    cv_uv >= 4450000) {
-			b->hv_cell_4450 = true;
-			b->full_mv = 4375;
+		    cv_uv >= MT6375_CHG_CV_MIN_MV * 1000 &&
+		    cv_uv <= MT6375_CHG_CV_MAX_MV * 1000) {
+			b->cv_max_mv = cv_uv / 1000;
+			if (cv_uv >= 4450000)
+				b->hv_cell_4450 = true;
 		}
 	}
 
@@ -772,11 +1179,26 @@ static int mt6375_battery_probe(struct i2c_client *client)
 		return dev_err_probe(dev, PTR_ERR(b->usb_psy),
 				     "failed to register USB power_supply\n");
 
-	mt6375_sample(b);
+	mutex_lock(&b->lock);
+	b->cv_ready = true;
+	mt6375_sample_locked(b, true);
 	dev_info(dev,
-		 "MT6375 PMU (DEV_INFO=0x%02x): VBAT=%d mV (%d%%) IBAT=%d mA VBUS=%d mV TEMP=%d C chg_en=%d\n",
+		 "MT6375 PMU (DEV_INFO=0x%02x): VBAT=%d mV (%d%%) IBAT=%d mA VBUS=%d mV CV=%d/%d mV T_pack=%s%d.%d C (%s, BATON=%d mV VREF=%d mV R=%d ohm) T_die=%d C JEITA=%s ic_stat=0x%x chg_en=%d\n",
 		 dev_info, b->vbat_mv, mt6375_calc_capacity(b),
-		 b->ibat_ma, b->vbus_mv, b->temp_c, mt6375_charge_enabled(b));
+		 b->ibat_ma, b->vbus_mv, b->cv_mv, b->cv_max_mv,
+		 b->temp_dc < 0 ? "-" : "",
+		 abs(b->temp_dc) / 10, abs(b->temp_dc) % 10,
+		 b->pack_ntc_valid ? "HK2-NTC" : "TEMPJC-fallback",
+		 b->baton_mv, b->vref_mv, b->ntc_ohm,
+		 b->temp_die_c, mt6375_jeita_zone_name(b->jeita_zone),
+		 b->ic_stat, b->chg_en);
+	mutex_unlock(&b->lock);
+
+	ret = devm_add_action_or_reset(dev, mt6375_cancel_monitor, b);
+	if (ret)
+		return ret;
+	schedule_delayed_work(&b->monitor_work,
+			      msecs_to_jiffies(MT6375_MONITOR_PERIOD_MS));
 
 	if (of_device_is_compatible(dev->of_node, "mediatek,mt6375"))
 		mt6375_maybe_spawn_stock_tcpc(client);
