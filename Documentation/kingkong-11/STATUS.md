@@ -33,12 +33,12 @@ One unit, kernel `7.3.8-g61a542f714e2` and earlier. Details in the linked docs.
 
 | | Area | State | Open |
 |---|---|---|---|
-| ✅ | Display (front) | DRM/KMS/DSI/DSC 1080×2400 @60 Hz, PWM `0..1023`, DPMS, no `flip_done` timeouts (#60) | |
+| 🟡 | Display (front) | DRM/KMS/DSI/DSC 1080×2400 @60 Hz, PWM `0..1023`, DPMS, no `flip_done` timeouts (#60); sysfs backlight write works | On-screen slider changes nothing — two `raw` backlights, deck picks the wrong one (#68) |
 | 🟡 | Display (rear tiny LCD) | ST77916 360×360 on `spi0.0`, `/dev/fb1`, backlight `12/16`, `keel` scanout (#54) | Owner visual check |
 | 🟡 | GPU | IMG BXM-8-256, `pvrsrvkm_mt6855`, Vulkan WSI live, 60 FPS, `HWR=0` | Mesa Volcanic (#17) |
 | ✅ | Touch (front) | ICNL9922C `event5`, 1080×2400, 10 slots | Corner coords, 2-finger MT |
 | 🟡 | Touch (rear) | Hynitron CST816x `6-0015`, `ABS_X/Y` `0..359`, `WL_OUTPUT=SPI-1` (#57) | Rear-glass finger touch (#57) |
-| 🟡 | Keys | `mtk-kpd` `event0`, `gpio-keys` `event1`, `mt6363-keys` `event2`; volume-down + power verified | `KEY_F1`/`KEY_VOLUMEUP` press (#40) |
+| ✅ | Keys | `mtk-kpd` `event0` (volume up/down, power), `gpio-keys` `event1` (`KEY_F1`), `mt6363-keys` `event2`; owner confirms volume works (#40) | |
 | 🔴 | Fingerprint | Goodix G3S on `spi1.0`, unbound | Vendor TEE/TA (#37) |
 
 ## 📡 Connectivity
@@ -66,7 +66,7 @@ One unit, kernel `7.3.8-g61a542f714e2` and earlier. Details in the linked docs.
 | ✅ | Camera ultrawide | `imx355` 8 MP `0x0355`, `3280×2464 RG10`, 100 % nz (#53, #55, #59) | libcamera SoftISP/3A (#67) |
 | ✅ | Flash, torch, IR LED | `sgm3140` `white:flash`, `leds-gpio` `ir:torch`, default off (#33) | |
 | 🟡 | Sensors | `sh5001` IMU + `mmc5603` mag live with mount matrices, `AUTO_SR` polarity, `-524288` offset (#49, #63, #64) | 4-pose rotation (#61) |
-| ✅ | Battery, charger | `mt6375-battery` + HK2 pack NTC `27.5 °C`; JEITA `CHG_VCHG 0x2d→0x37`, `TE` on, `CHG_DONE` → `status=Full` (#24, #43, #62) | Flash `d2649242c` + verify 100 % (#65) |
+| 🟡 | Battery, charger | `mt6375-battery` + HK2 pack NTC `27.5 °C`; `CHG_VCHG 0x37` (4.45 V) live, `upower` 100 % (#24, #43, #62) | No fuel gauge (`i2c-5 @ 0x1a` absent) → percent is an OCV artefact: 99 % tethered, 92 % unplugged (#65, #69) |
 | ⚪ | PMIC ADC | `iio:device1` 16 channels (`bat_adc`, `batt_temp`, `chip_temp`, `cdt_v`, `tref_v`, …) | |
 | ⚪ | Camera AF / EEPROM | All 8 stock nodes NACK — no VCM AF, no OTP calibration | |
 | ⚪ | Secondary audio ICs | `aw883xx@34`, `rt5512`, `gate_ic@11`, `wl28661d`, `rt6160` NACK | |
@@ -75,7 +75,7 @@ One unit, kernel `7.3.8-g61a542f714e2` and earlier. Details in the linked docs.
 
 ## 🚫 Not fitted
 
-Barometer · hall · SAR · ALS/PS (`stk3a5x` `0x46` NACK) · camera EEPROMs + AF VCM · secondary PA · `rt5512` · `gate-ic` · `wl28661d` · `rt6160` · `cap_touch_tls` · `aw2013` · `vcp@1ec00000` driver · `irtx_pwm` consumer · 3.5 mm jack · eSIM · SPI NOR / eMMC boot for SD.
+Battery fuel gauge (stock DT `i2c-5 @ 0x1a`, not instantiated) · Barometer · hall · SAR · ALS/PS (`stk3a5x` `0x46` NACK) · camera EEPROMs + AF VCM · secondary PA · `rt5512` · `gate-ic` · `wl28661d` · `rt6160` · `cap_touch_tls` · `aw2013` · `vcp@1ec00000` driver · `irtx_pwm` consumer · 3.5 mm jack · eSIM · SPI NOR / eMMC boot for SD.
 
 ## 🔗 Docs
 
