@@ -838,6 +838,7 @@
 	mediatek,sw-pwrkey = <KEY_POWER>;
 	mediatek,hw-rstkey = <17>;
 	mediatek,sw-rstkey = <KEY_VOLUMEDOWN>;
+	wakeup-source;
 	status = "okay";
 };
 

@@ -385,6 +385,21 @@
 		};
 	};
 
+	kpd_pins: kpd-pins {
+		pins-kpd-row {
+			pinmux = <PINMUX_GPIO57__FUNC_KPROW0_VCORE>;
+			input-schmitt-enable;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_01>;
+		};
+
+		pins-kpd-col {
+			pinmux = <PINMUX_GPIO59__FUNC_KPCOL0_VLP>;
+			input-enable;
+			input-schmitt-enable;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+		};
+	};
+
 	rear_touch_pins: rear-touch-pins {
 		pins-rear-touch-int {
 			pinmux = <PINMUX_GPIO123__FUNC_GPIO123>;
@@ -1791,6 +1806,8 @@
  * debounce 0x400 (1024 ticks @ 32.768 kHz ~= 31.25 ms).
  */
 &keypad {
+	pinctrl-names = "default";
+	pinctrl-0 = <&kpd_pins>;
 	mediatek,key-debounce-ms = <1024>;
 	mediatek,hw-map-num = <72>;
 	mediatek,hw-init-map = <KEY_VOLUMEUP>;
@@ -1798,6 +1815,7 @@
 	mediatek,sw-pwrkey = <KEY_POWER>;
 	mediatek,hw-rstkey = <17>;
 	mediatek,sw-rstkey = <KEY_VOLUMEDOWN>;
+	wakeup-source;
 	status = "okay";
 };
 

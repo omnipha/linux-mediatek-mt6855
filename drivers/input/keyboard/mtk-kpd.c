@@ -219,9 +219,6 @@ static int mtk_kpd_probe(struct platform_device *pdev)
 		kpd->debounce = KPD_DEBOUNCE_MASK;
 	writew((u16)kpd->debounce, kpd->base + KP_DEBOUNCE);
 
-	val = readw(kpd->base + KP_EN);
-	writew(val | KP_EN_KPD_EN, kpd->base + KP_EN);
-
 	/* All bits high (0xffff) corresponds to all keys released. */
 	memset(kpd->state, 0xff, sizeof(kpd->state));
 
@@ -233,8 +230,19 @@ static int mtk_kpd_probe(struct platform_device *pdev)
 
 	kpd->wakeup = device_property_read_bool(dev, "wakeup-source");
 	error = device_init_wakeup(dev, kpd->wakeup);
-	if (error)
+	if (error) {
 		dev_warn(dev, "device_init_wakeup() failed: %d\n", error);
+		kpd->wakeup = false;
+	} else if (kpd->wakeup) {
+		error = enable_irq_wake(kpd->irq);
+		if (error) {
+			dev_warn(dev, "enable_irq_wake() failed: %d\n", error);
+			kpd->wakeup = false;
+		}
+	}
+
+	val = readw(kpd->base + KP_EN);
+	writew(val | KP_EN_KPD_EN, kpd->base + KP_EN);
 
 	platform_set_drvdata(pdev, kpd);
 
@@ -249,6 +257,10 @@ static int mtk_kpd_probe(struct platform_device *pdev)
 
 static void mtk_kpd_remove(struct platform_device *pdev)
 {
+	struct mtk_kpd *kpd = platform_get_drvdata(pdev);
+
+	if (kpd->wakeup)
+		disable_irq_wake(kpd->irq);
 	device_init_wakeup(&pdev->dev, false);
 }
 
