@@ -64,6 +64,7 @@
 #define MMC5633_CTRL1_BW_MASK		GENMASK(1, 0)
 
 #define MMC5633_WAIT_SET_RESET_US	(1 * USEC_PER_MSEC)
+#define MMC5633_MAGN_OFFSET		-524288
 
 #define MMC5633_HDR_CTRL0_MEAS_M	0x01
 #define MMC5633_HDR_CTRL0_MEAS_T	0x03
@@ -112,7 +113,8 @@ static int mmc5633_samp_freq[][2] = {
 	.address = MMC5633_AXIS_ ## _axis, \
 	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW), \
 	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SAMP_FREQ) | \
-				    BIT(IIO_CHAN_INFO_SCALE), \
+				    BIT(IIO_CHAN_INFO_SCALE) | \
+				    BIT(IIO_CHAN_INFO_OFFSET), \
 	.ext_info = mmc5633_ext_info, \
 }
 
@@ -152,11 +154,10 @@ static int mmc5633_init(struct mmc5633_data *data)
 				     "Error reading product id\n");
 
 	/*
-	 * Make sure we restore sensor characteristics, by doing
-	 * a SET/RESET sequence, the axis polarity being naturally
-	 * aligned after RESET.
+	 * Restore sensor characteristics with a RESET/SET sequence, leaving
+	 * the magnetoresistive bridge in forward (SET, +B) polarity.
 	 */
-	ret = regmap_write(data->regmap, MMC5633_REG_CTRL0, MMC5633_CTRL0_SET);
+	ret = regmap_write(data->regmap, MMC5633_REG_CTRL0, MMC5633_CTRL0_RESET);
 	if (ret)
 		return ret;
 
@@ -166,9 +167,11 @@ static int mmc5633_init(struct mmc5633_data *data)
 	 */
 	fsleep(MMC5633_WAIT_SET_RESET_US);
 
-	ret = regmap_write(data->regmap, MMC5633_REG_CTRL0, MMC5633_CTRL0_RESET);
+	ret = regmap_write(data->regmap, MMC5633_REG_CTRL0, MMC5633_CTRL0_SET);
 	if (ret)
 		return ret;
+
+	fsleep(MMC5633_WAIT_SET_RESET_US);
 
 	/* set default sampling frequency */
 	return regmap_update_bits(data->regmap, MMC5633_REG_CTRL1,
@@ -181,7 +184,9 @@ static int mmc5633_take_measurement(struct mmc5633_data *data, int address)
 	unsigned int reg_status, val;
 	int ret;
 
-	val = (address == MMC5633_TEMPERATURE) ? MMC5633_CTRL0_MEAS_T : MMC5633_CTRL0_MEAS_M;
+	val = (address == MMC5633_TEMPERATURE) ?
+	      MMC5633_CTRL0_MEAS_T :
+	      (MMC5633_CTRL0_MEAS_M | MMC5633_CTRL0_AUTO_SR_EN);
 	ret = regmap_write(data->regmap, MMC5633_REG_CTRL0, val);
 	if (ret < 0)
 		return ret;
@@ -332,6 +337,10 @@ static int mmc5633_read_raw(struct iio_dev *indio_dev,
 		}
 		return IIO_VAL_INT_PLUS_NANO;
 	case IIO_CHAN_INFO_OFFSET:
+		if (chan->type == IIO_MAGN) {
+			*val = MMC5633_MAGN_OFFSET;
+			return IIO_VAL_INT;
+		}
 		if (chan->type == IIO_TEMP) {
 			*val = -75;
 			return IIO_VAL_INT;
