@@ -335,8 +335,9 @@ static int mt6855_camsv_start_streaming(struct vb2_queue *q,
 					unsigned int count)
 {
 	struct mt6855_camsv *camsv = vb2_get_drv_priv(q);
+	unsigned int pix_mode = 0;
 	unsigned long flags;
-	u32 mod_en;
+	u32 mod_en, pak_val, sen_mode;
 	int ret;
 
 	ret = pm_runtime_resume_and_get(camsv->dev);
@@ -344,6 +345,9 @@ static int mt6855_camsv_start_streaming(struct vb2_queue *q,
 		mt6855_camsv_return_all_bufs(camsv, VB2_BUF_STATE_QUEUED);
 		return ret;
 	}
+
+	if (camsv->seninf_dev)
+		pix_mode = mt6855_seninf_get_pix_mode(camsv->seninf_dev) & 0x3U;
 
 	camsv->sequence = 0;
 	camsv->irq_count = 0;
@@ -358,12 +362,13 @@ static int mt6855_camsv_start_streaming(struct vb2_queue *q,
 	writel_relaxed(CAMSV_CLK_EN_TG_DP | CAMSV_CLK_EN_PAK_DP |
 		       CAMSV_CLK_EN_IMGO_DP, camsv->base + CAMSV_CLK_EN);
 
-	/* Disable frame header DMA, configure RAW format + PAK */
+	/* Disable frame header DMA, configure RAW format + PAK (incl. pixel mode) */
 	writel_relaxed(0, camsv->base + CAMSV_IMGO_FH_EN);
 	writel_relaxed(camsv->fmt_info->hw_fmt, camsv->base + CAMSV_FMT_SEL);
-	writel_relaxed(camsv->fmt_info->packed ?
-		       CAMSV_PAK_MODE_RAW10 : CAMSV_PAK_MODE_UNPACK,
-		       camsv->base + CAMSV_PAK);
+	pak_val = (camsv->fmt_info->packed ?
+		   CAMSV_PAK_MODE_RAW10 : CAMSV_PAK_MODE_UNPACK) |
+		  (pix_mode << CAMSV_PAK_DBL_MODE_SHIFT);
+	writel_relaxed(pak_val, camsv->base + CAMSV_PAK);
 
 	/* Configure TG grab window (0x0138 / 0x013c) */
 	writel_relaxed(camsv->pix_fmt.width << 16,
@@ -371,9 +376,9 @@ static int mt6855_camsv_start_streaming(struct vb2_queue *q,
 	writel_relaxed(camsv->pix_fmt.height << 16,
 		       camsv->base + CAMSV_TG_SEN_GRAB_LIN);
 
-	/* Configure IMGO DMA FIFO/burst thresholds and QoS (stock DMAO_CAMSV_B) */
-	writel_relaxed(0x80000280U, camsv->base + CAMSV_IMGO_CON);
-	writel_relaxed(0x01800120U, camsv->base + CAMSV_IMGO_CON2);
+	/* Configure IMGO DMA FIFO/burst thresholds for camsv2..7 (stock DMAO_CAMSV_B) */
+	writel_relaxed(0x80000080U, camsv->base + CAMSV_IMGO_CON);
+	writel_relaxed(0x00400030U, camsv->base + CAMSV_IMGO_CON2);
 	writel_relaxed(0x00200010U, camsv->base + CAMSV_IMGO_CON3);
 	writel_relaxed(readl_relaxed(camsv->base + CAMSV_SPECIAL_FUN_EN) |
 		       0x61000000U, camsv->base + CAMSV_SPECIAL_FUN_EN);
@@ -413,8 +418,12 @@ static int mt6855_camsv_start_streaming(struct vb2_queue *q,
 	else
 		mod_en |= CAMSV_MODULE_EN_PAK_SEL;
 	writel_relaxed(mod_en, camsv->base + CAMSV_MODULE_EN);
-	writel_relaxed(CAMSV_TG_SEN_MODE_CMOS_EN,
-		       camsv->base + CAMSV_TG_SEN_MODE);
+	sen_mode = CAMSV_TG_SEN_MODE_CMOS_EN;
+	if (pix_mode & BIT(0))
+		sen_mode |= CAMSV_TG_SEN_MODE_DBL_DATA_BUS;
+	if (pix_mode & BIT(1))
+		sen_mode |= CAMSV_TG_SEN_MODE_DBL_DATA_BUS1;
+	writel_relaxed(sen_mode, camsv->base + CAMSV_TG_SEN_MODE);
 	writel(CAMSV_TG_VF_CON_VFDATA_EN, camsv->base + CAMSV_TG_VF_CON);
 
 	/* Start SENINF + MIPI CSI-2 RX + remote sensor (imx355) */

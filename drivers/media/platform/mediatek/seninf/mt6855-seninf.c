@@ -72,6 +72,7 @@ struct mt6855_seninf_inst {
 	u32 csi_port;
 	u32 reg_offset;
 	unsigned int sink_pad;
+	enum v4l2_mbus_type bus_type;
 	unsigned int num_data_lanes;
 	unsigned char data_lanes[V4L2_MBUS_CSI2_MAX_DATA_LANES];
 	unsigned char clock_lane;
@@ -122,9 +123,11 @@ static void mt6855_seninf_update_bits(void __iomem *reg, u32 mask, u32 val)
 }
 
 static void mt6855_seninf_phy_power(struct mt6855_seninf *seninf,
-				    u32 csi_port, bool on)
+				    u32 csi_port, enum v4l2_mbus_type bus_type,
+				    unsigned int num_lanes, bool on)
 {
-	void __iomem *phya, *phyb, *dphy;
+	void __iomem *phya, *phyb, *dphy, *cphy;
+	bool is_cphy = (bus_type == V4L2_MBUS_CSI2_CPHY);
 	u32 port_off;
 
 	if (!seninf->mipi_rx_base)
@@ -137,6 +140,7 @@ static void mt6855_seninf_phy_power(struct mt6855_seninf *seninf,
 	phya = seninf->mipi_rx_base + port_off + MIPI_RX_PHYA_OFF;
 	phyb = seninf->mipi_rx_base + port_off + MIPI_RX_PHYB_OFF;
 	dphy = seninf->mipi_rx_base + port_off + MIPI_RX_DPHY_OFF;
+	cphy = seninf->mipi_rx_base + port_off + MIPI_RX_CPHY_OFF;
 
 	/* Stock hal_csirx_phyA_power_on() on both phyA and phyB */
 	for (unsigned int sub = 0; sub < 2; sub++) {
@@ -152,10 +156,13 @@ static void mt6855_seninf_phy_power(struct mt6855_seninf *seninf,
 
 	if (!on) {
 		writel_relaxed(0, dphy + MIPI_RX_DPHY_LANE_EN);
+		writel_relaxed(0, cphy + MIPI_RX_CPHY_TRIO_EN);
 		mt6855_seninf_update_bits(phya + MIPI_RX_ANA00_CSI,
+					  MIPI_RX_ANA00_CPHY_EN |
 					  MIPI_RX_ANA00_DPHY_LANE_EN_MASK |
 					  MIPI_RX_ANA00_DPHY_CKMODE_MASK, 0);
 		mt6855_seninf_update_bits(phyb + MIPI_RX_ANA00_CSI,
+					  MIPI_RX_ANA00_CPHY_EN |
 					  MIPI_RX_ANA00_DPHY_LANE_EN_MASK |
 					  MIPI_RX_ANA00_DPHY_CKMODE_MASK, 0);
 		return;
@@ -178,7 +185,7 @@ static void mt6855_seninf_phy_power(struct mt6855_seninf *seninf,
 	}
 	udelay(2);
 
-	/* Stock hal_csirx_phyA_init() + hal_csirx_phyA_setting() (4-lane D-PHY) */
+	/* Stock hal_csirx_phyA_init() + hal_csirx_phyA_setting() (D-PHY / C-PHY) */
 	for (unsigned int sub = 0; sub < 2; sub++) {
 		void __iomem *p = sub ? phyb : phya;
 
@@ -191,35 +198,70 @@ static void mt6855_seninf_phy_power(struct mt6855_seninf *seninf,
 		mt6855_seninf_update_bits(p + MIPI_RX_ANA04_CSI, 0xf00, 0x800);
 		mt6855_seninf_update_bits(p + MIPI_RX_ANA04_CSI,
 					  0x70000, 0x20000);
-		mt6855_seninf_update_bits(p + MIPI_RX_ANA14_CSI,
-					  0xffff, 0x0077);
 		mt6855_seninf_update_bits(p + MIPI_RX_ANA24_CSI,
 					  0xffff0000, 0x30030000);
-		/* Clear CPHY_EN, enable D-PHY lanes L0/L1/L2, clock on phyA L2 */
-		mt6855_seninf_update_bits(p + MIPI_RX_ANA00_CSI,
-					  MIPI_RX_ANA00_CPHY_EN |
-					  MIPI_RX_ANA00_DPHY_CKMODE_MASK |
-					  MIPI_RX_ANA00_DPHY_LANE_EN_MASK,
-					  MIPI_RX_ANA00_DPHY_LANE_EN_MASK |
-					  (sub == 0 ? MIPI_RX_ANA00_DPHY_CKMODE_L2 : 0));
+
+		if (is_cphy) {
+			/* Full stock hal_csirx_phyA_init() termination/CDR trims */
+			mt6855_seninf_update_bits(p + MIPI_RX_ANAF0_CSI,
+						  0x30000, 0x20000);
+			mt6855_seninf_update_bits(p + MIPI_RX_ANA08_CSI,
+						  0x31f1f, 0x01010);
+			mt6855_seninf_update_bits(p + MIPI_RX_ANA0C_CSI,
+						  0x1f1f, 0x1010);
+			mt6855_seninf_update_bits(p + MIPI_RX_ANA10_CSI,
+						  0x1f1f, 0x1010);
+			mt6855_seninf_update_bits(p + MIPI_RX_ANA18_CSI,
+						  0x3f3f3f3f, 0x00090909);
+			mt6855_seninf_update_bits(p + MIPI_RX_ANA1C_CSI,
+						  0x3f3f3f3f, 0x00090909);
+			mt6855_seninf_update_bits(p + MIPI_RX_ANA14_CSI,
+						  0xffff, 0x0357);
+			mt6855_seninf_update_bits(p + MIPI_RX_ANA00_CSI,
+						  BIT(22) | BIT(21) |
+						  MIPI_RX_ANA00_CPHY_EN |
+						  MIPI_RX_ANA00_DPHY_CKMODE_MASK |
+						  MIPI_RX_ANA00_DPHY_LANE_EN_MASK,
+						  MIPI_RX_ANA00_CPHY_EN);
+		} else {
+			mt6855_seninf_update_bits(p + MIPI_RX_ANA14_CSI,
+						  0xffff, 0x0077);
+			/* Clear CPHY_EN, enable D-PHY lanes L0/L1/L2, clock on phyA L2 */
+			mt6855_seninf_update_bits(p + MIPI_RX_ANA00_CSI,
+						  MIPI_RX_ANA00_CPHY_EN |
+						  MIPI_RX_ANA00_DPHY_CKMODE_MASK |
+						  MIPI_RX_ANA00_DPHY_LANE_EN_MASK,
+						  MIPI_RX_ANA00_DPHY_LANE_EN_MASK |
+						  (sub == 0 ? MIPI_RX_ANA00_DPHY_CKMODE_L2 : 0));
+		}
 	}
 
-	/* Stock hal_csirx_dphy_init() + hal_csirx_dphy_setting() (4-lane DPHY) */
-	mt6855_seninf_update_bits(dphy + MIPI_RX_DPHY_CLK0_HS_PARAM,
-				  0x00ff0000, 0);
-	mt6855_seninf_update_bits(dphy + MIPI_RX_DPHY_CLK1_HS_PARAM,
-				  0x00ff0000, 0);
-	mt6855_seninf_update_bits(dphy + MIPI_RX_DPHY_SETTLE0, 0x00ff00ff,
-				  (0x20 << 16) | 0x2);
-	mt6855_seninf_update_bits(dphy + MIPI_RX_DPHY_SETTLE1, 0x00ff00ff,
-				  (0x20 << 16) | 0x2);
-	mt6855_seninf_update_bits(dphy + MIPI_RX_DPHY_SETTLE2, 0x00ff00ff,
-				  (0x20 << 16) | 0x2);
-	mt6855_seninf_update_bits(dphy + MIPI_RX_DPHY_SETTLE3, 0x00ff00ff,
-				  (0x20 << 16) | 0x2);
-	writel_relaxed(MIPI_RX_DPHY_LANE_SEL_4LANE,
-		       dphy + MIPI_RX_DPHY_LANE_SEL);
-	writel(MIPI_RX_DPHY_LANE_EN_4LANE, dphy + MIPI_RX_DPHY_LANE_EN);
+	if (is_cphy) {
+		u32 trio_mask = GENMASK(num_lanes ? num_lanes - 1 : 2, 0) & 0xfU;
+
+		/* Stock hal_csirx_cphy_init() + hal_csirx_cphy_setting() */
+		mt6855_seninf_update_bits(cphy + MIPI_RX_CPHY_T0_CTRL,
+					  BIT(4), BIT(4));
+		mt6855_seninf_update_bits(cphy + MIPI_RX_CPHY_TRIO_EN,
+					  0xf, trio_mask);
+	} else {
+		/* Stock hal_csirx_dphy_init() + hal_csirx_dphy_setting() (4-lane DPHY) */
+		mt6855_seninf_update_bits(dphy + MIPI_RX_DPHY_CLK0_HS_PARAM,
+					  0x00ff0000, 0);
+		mt6855_seninf_update_bits(dphy + MIPI_RX_DPHY_CLK1_HS_PARAM,
+					  0x00ff0000, 0);
+		mt6855_seninf_update_bits(dphy + MIPI_RX_DPHY_SETTLE0, 0x00ff00ff,
+					  (0x20 << 16) | 0x2);
+		mt6855_seninf_update_bits(dphy + MIPI_RX_DPHY_SETTLE1, 0x00ff00ff,
+					  (0x20 << 16) | 0x2);
+		mt6855_seninf_update_bits(dphy + MIPI_RX_DPHY_SETTLE2, 0x00ff00ff,
+					  (0x20 << 16) | 0x2);
+		mt6855_seninf_update_bits(dphy + MIPI_RX_DPHY_SETTLE3, 0x00ff00ff,
+					  (0x20 << 16) | 0x2);
+		writel_relaxed(MIPI_RX_DPHY_LANE_SEL_4LANE,
+			       dphy + MIPI_RX_DPHY_LANE_SEL);
+		writel(MIPI_RX_DPHY_LANE_EN_4LANE, dphy + MIPI_RX_DPHY_LANE_EN);
+	}
 }
 
 static void mt6855_seninf_set_top_mux(struct mt6855_seninf *seninf,
@@ -237,7 +279,7 @@ static void mt6855_seninf_set_top_mux(struct mt6855_seninf *seninf,
 static void mt6855_seninf_set_cam_mux(struct mt6855_seninf *seninf,
 				      unsigned int cmux, unsigned int mux_id,
 				      u32 width, u32 height, u32 mipi_dt,
-				      bool enable)
+				      unsigned int pix_mode, bool enable)
 {
 	u32 ctrl_off;
 	unsigned int shift;
@@ -270,16 +312,32 @@ static void mt6855_seninf_set_cam_mux(struct mt6855_seninf *seninf,
 		writel_relaxed(((mipi_dt & 0x3fU) << 16) | BIT(1) | BIT(0),
 			       seninf->base + SENINF_TOP_CAM_MUX_OPT(cmux));
 
-	/* Expected frame size (lines << 16 | pixels) and enable size check */
+	/* Expected frame size (lines << 16 | pixels) and checker pixel mode */
 	writel_relaxed(((height & 0xffffU) << 16) | (width & 0xffffU),
 		       seninf->base + SENINF_CAM_MUX_EXP(cmux));
-	writel_relaxed(BIT(0), seninf->base + SENINF_CAM_MUX_CHK_CTL(cmux));
+	mt6855_seninf_update_bits(seninf->base + SENINF_CAM_MUX_CHK_CTL(cmux),
+				  0x3U, pix_mode & 0x3U);
 
 	/* Clear pending IRQ status and enable CAM_MUX */
 	writel_relaxed(0x3U << (cmux * 2),
 		       seninf->base + SENINF_CAM_MUX_IRQ_STATUS);
 	mt6855_seninf_update_bits(seninf->base + SENINF_TOP_CAM_MUX_EN,
 				  BIT(cmux), BIT(cmux));
+}
+
+static unsigned int
+mt6855_seninf_inst_pix_mode(const struct mt6855_seninf_inst *inst)
+{
+	/*
+	 * C-PHY sensors (e.g. s5khm2sp 3-trio @ 1.496 Gsps = 1009.8 MPix/s)
+	 * exceed the 1-pixel SENINF_MUX/CAMSV clock rate (~499.2 MHz) and
+	 * require 4-pixel mode (pix_mode = 2 -> 4 pixels/clock) to avoid
+	 * SENINF_MUX FIFO overflows and line drops.
+	 */
+	if (inst && inst->bus_type == V4L2_MBUS_CSI2_CPHY)
+		return 2;
+
+	return 0;
 }
 
 static struct mt6855_seninf_inst *
@@ -299,6 +357,20 @@ mt6855_seninf_find_active_inst(struct mt6855_seninf *seninf)
 
 	return NULL;
 }
+
+unsigned int mt6855_seninf_get_pix_mode(struct device *seninf_dev)
+{
+	struct mt6855_seninf *seninf = dev_get_drvdata(seninf_dev);
+	struct mt6855_seninf_inst *inst;
+
+	if (!seninf)
+		return 0;
+
+	inst = seninf->active_inst ? seninf->active_inst :
+				     mt6855_seninf_find_active_inst(seninf);
+	return mt6855_seninf_inst_pix_mode(inst);
+}
+EXPORT_SYMBOL_GPL(mt6855_seninf_get_pix_mode);
 
 int mt6855_seninf_stream(struct device *seninf_dev, u32 width, u32 height,
 			 u32 mipi_dt, bool enable)
@@ -336,19 +408,26 @@ int mt6855_seninf_stream(struct device *seninf_dev, u32 width, u32 height,
 		if (ret)
 			return ret;
 
-		lane_mask = GENMASK(inst->num_data_lanes ?
-				    inst->num_data_lanes - 1 : 3, 0);
+		bool is_cphy = (inst->bus_type == V4L2_MBUS_CSI2_CPHY);
+		unsigned int num_lanes = inst->num_data_lanes ?
+					 inst->num_data_lanes :
+					 (is_cphy ? 3 : 4);
 
-		/* 1. Power up and configure MIPI CSI-2 D-PHY RX & SENINF_TOP PHY */
+		lane_mask = GENMASK(num_lanes - 1, 0);
+
+		/* 1. Power up and configure MIPI CSI-2 D-PHY/C-PHY RX & TOP PHY */
 		if (!test_pattern) {
-			mt6855_seninf_phy_power(seninf, inst->csi_port, true);
-			/* Stock hal_csirx_seninf_top_setting(): 4-lane D-PHY */
+			mt6855_seninf_phy_power(seninf, inst->csi_port,
+						inst->bus_type, num_lanes,
+						true);
+			/* Stock hal_csirx_seninf_top_setting(): 0x001 D-PHY, 0x002 C-PHY */
 			mt6855_seninf_update_bits(seninf->base +
 						  SENINF_TOP_PHY_SENINF_CTL(inst->csi_port),
-						  0x303, 0x001);
+						  0x303,
+						  is_cphy ? 0x002 : 0x001);
 		}
 
-		/* 2. Enable SENINF instance & CSI-2 MAC (D-PHY 4-lane) or TG */
+		/* 2. Enable SENINF instance & CSI-2 MAC (D-PHY or C-PHY) or TG */
 		if (test_pattern) {
 			mt6855_seninf_update_bits(seninf->base + off +
 						  SENINF_TESTMDL_CON,
@@ -386,24 +465,42 @@ int mt6855_seninf_stream(struct device *seninf_dev, u32 width, u32 height,
 						  SENINF_CSI2_RESYNC_MERGE_CTL,
 						  SENINF_CSI2_RESYNC_BYPASS,
 						  SENINF_CSI2_RESYNC_BYPASS);
-			mt6855_seninf_update_bits(seninf->base + off +
-						  SENINF_CSI2_OPT, BIT(0), 0);
-			mt6855_seninf_update_bits(seninf->base + off +
-						  SENINF_CSI2_HDR_MODE_0,
-						  0x7ff, 0);
+			if (is_cphy) {
+				static const u32 cphy_hdr_lanes[] = {
+					0x102, 0x202, 0x402, 0x502,
+				};
+				u32 hdr = cphy_hdr_lanes[min(num_lanes - 1, 3U)];
+
+				mt6855_seninf_update_bits(seninf->base + off +
+							  SENINF_CSI2_OPT,
+							  BIT(0), BIT(0));
+				mt6855_seninf_update_bits(seninf->base + off +
+							  SENINF_CSI2_HDR_MODE_0,
+							  0x7ff, hdr);
+			} else {
+				mt6855_seninf_update_bits(seninf->base + off +
+							  SENINF_CSI2_OPT,
+							  BIT(0), 0);
+				mt6855_seninf_update_bits(seninf->base + off +
+							  SENINF_CSI2_HDR_MODE_0,
+							  0x7ff, 0);
+			}
 			writel_relaxed(lane_mask,
 				       seninf->base + off + SENINF_CSI2_EN);
 		}
 
 		/* 3. Route SENINF instance -> SENINF_MUX -> SENINF_CAM_MUX */
+		unsigned int pix_mode = mt6855_seninf_inst_pix_mode(inst);
+
 		mt6855_seninf_set_top_mux(seninf, mux_id, inst->index);
 
 		mt6855_seninf_update_bits(seninf->base + mux_off +
 					  SENINF_MUX_CTRL_1,
-					  0x30f,
-					  test_pattern ?
-					  SENINF_MUX_SRC_TEST_MODEL :
-					  SENINF_MUX_SRC_MIPI_SENSOR);
+					  SENINF_MUX_PIX_MODE_MASK | 0xfU,
+					  (pix_mode << SENINF_MUX_PIX_MODE_SHIFT) |
+					  (test_pattern ?
+					   SENINF_MUX_SRC_TEST_MODEL :
+					   SENINF_MUX_SRC_MIPI_SENSOR));
 		mt6855_seninf_update_bits(seninf->base + mux_off +
 					  SENINF_MUX_OPT,
 					  BIT(17) | BIT(16), 0);
@@ -420,7 +517,7 @@ int mt6855_seninf_stream(struct device *seninf_dev, u32 width, u32 height,
 					  SENINF_MUX_CTRL_0_EN);
 
 		mt6855_seninf_set_cam_mux(seninf, cmux, mux_id, width, height,
-					  mipi_dt, true);
+					  mipi_dt, pix_mode, true);
 
 		/* 4. Start active remote sensor streaming */
 		if (!test_pattern && inst->remote_sd) {
@@ -431,13 +528,14 @@ int mt6855_seninf_stream(struct device *seninf_dev, u32 width, u32 height,
 					"sensor %s s_stream(1) failed: %d\n",
 					inst->remote_sd->name, ret);
 				mt6855_seninf_set_cam_mux(seninf, cmux, mux_id,
-							  0, 0, 0, false);
+							  0, 0, 0, 0, false);
 				writel_relaxed(0, seninf->base + mux_off +
 					       SENINF_MUX_CTRL_0);
 				writel_relaxed(0, seninf->base + off +
 					       SENINF_CSI2_EN);
 				writel(0, seninf->base + off + SENINF_CTRL);
 				mt6855_seninf_phy_power(seninf, inst->csi_port,
+							inst->bus_type, 0,
 							false);
 				pm_runtime_put_sync(seninf->dev);
 				return ret;
@@ -447,11 +545,12 @@ int mt6855_seninf_stream(struct device *seninf_dev, u32 width, u32 height,
 		seninf->active_inst = inst;
 		seninf->streaming = true;
 		dev_info(seninf->dev,
-			 "streaming ON: %s (%s, csi%u, %u lanes) -> mux%u -> cam_mux%u (%ux%u dt=0x%02x%s)\n",
+			 "streaming ON: %s (%s, csi%u, %u %s, %u-pix) -> mux%u -> cam_mux%u (%ux%u dt=0x%02x%s)\n",
 			 inst->name,
 			 inst->remote_sd ? inst->remote_sd->name : "none",
-			 inst->csi_port,
-			 inst->num_data_lanes ? inst->num_data_lanes : 4,
+			 inst->csi_port, num_lanes,
+			 is_cphy ? "C-PHY trios" : "D-PHY lanes",
+			 1U << pix_mode,
 			 mux_id, cmux, width, height, mipi_dt,
 			 test_pattern ? " TEST_MODEL" : "");
 	} else {
@@ -465,7 +564,7 @@ int mt6855_seninf_stream(struct device *seninf_dev, u32 width, u32 height,
 		if (!test_pattern && inst->remote_sd)
 			v4l2_subdev_call(inst->remote_sd, video, s_stream, 0);
 
-		mt6855_seninf_set_cam_mux(seninf, cmux, mux_id, 0, 0, 0, false);
+		mt6855_seninf_set_cam_mux(seninf, cmux, mux_id, 0, 0, 0, 0, false);
 		writel_relaxed(0, seninf->base + mux_off + SENINF_MUX_CTRL_0);
 		if (test_pattern) {
 			writel_relaxed(0, seninf->base + off + SENINF_TG_TM_CTL);
@@ -475,7 +574,8 @@ int mt6855_seninf_stream(struct device *seninf_dev, u32 width, u32 height,
 		writel_relaxed(0, seninf->base + off + SENINF_CSI2_CTRL);
 		writel(0, seninf->base + off + SENINF_CTRL);
 		if (!test_pattern)
-			mt6855_seninf_phy_power(seninf, inst->csi_port, false);
+			mt6855_seninf_phy_power(seninf, inst->csi_port,
+						inst->bus_type, 0, false);
 
 		seninf->active_inst = NULL;
 		seninf->streaming = false;
@@ -656,8 +756,12 @@ static int mt6855_seninf_regs_show(struct seq_file *s, void *unused)
 			   readl(seninf->base + ((seninf_mux & 7) * 0x1000) +
 				 SENINF_MUX_IRQ_STATUS));
 		if (seninf->instances[i].csi2_parsed)
-			seq_printf(s, "  CSI2 D-PHY           = %u data lanes (clk=%u)\n",
+			seq_printf(s, "  CSI2 %s           = %u data %s (clk=%u)\n",
+				   seninf->instances[i].bus_type == V4L2_MBUS_CSI2_CPHY ?
+				   "C-PHY" : "D-PHY",
 				   seninf->instances[i].num_data_lanes,
+				   seninf->instances[i].bus_type == V4L2_MBUS_CSI2_CPHY ?
+				   "trios" : "lanes",
 				   seninf->instances[i].clock_lane);
 
 		if (seninf->mipi_rx_base &&
@@ -666,15 +770,18 @@ static int mt6855_seninf_regs_show(struct seq_file *s, void *unused)
 			u32 p = seninf->instances[i].csi_port * MIPI_RX_CSI_STRIDE;
 			void __iomem *phya = seninf->mipi_rx_base + p;
 			void __iomem *dphy = phya + MIPI_RX_DPHY_OFF;
+			void __iomem *cphy = phya + MIPI_RX_CPHY_OFF;
 
-			seq_printf(s, "  MIPI_RX_CSI%u ANA00   = 0x%08x ANA20=0x%08x\n",
+			seq_printf(s, "  MIPI_RX_CSI%u ANA00   = 0x%08x ANA14=0x%08x ANA20=0x%08x\n",
 				   seninf->instances[i].csi_port,
 				   readl(phya + MIPI_RX_ANA00_CSI),
+				   readl(phya + MIPI_RX_ANA14_CSI),
 				   readl(phya + MIPI_RX_ANA20_CSI));
-			seq_printf(s, "  MIPI_RX_CSI%u DPHY_EN = 0x%08x SEL=0x%08x\n",
+			seq_printf(s, "  MIPI_RX_CSI%u DPHY_EN = 0x%08x SEL=0x%08x CPHY_EN=0x%08x\n",
 				   seninf->instances[i].csi_port,
 				   readl(dphy + MIPI_RX_DPHY_LANE_EN),
-				   readl(dphy + MIPI_RX_DPHY_LANE_SEL));
+				   readl(dphy + MIPI_RX_DPHY_LANE_SEL),
+				   readl(cphy + MIPI_RX_CPHY_TRIO_EN));
 		}
 	}
 
@@ -838,6 +945,7 @@ static void mt6855_seninf_parse_instances(struct mt6855_seninf *seninf)
 		seninf->num_instances++;
 		inst->index = idx;
 		inst->csi_port = csi_port;
+		inst->bus_type = V4L2_MBUS_CSI2_DPHY;
 		inst->reg_offset = idx * 0x1000;
 		inst->of_node = of_node_get(child);
 		snprintf(inst->name, sizeof(inst->name), "seninf%u", idx + 1);
@@ -862,11 +970,14 @@ static int mt6855_seninf_parse_endpoints(struct mt6855_seninf *seninf)
 
 		fwnode_graph_for_each_endpoint(of_fwnode_handle(inst->of_node), ep) {
 			struct v4l2_fwnode_endpoint vep = {
-				.bus_type = V4L2_MBUS_CSI2_DPHY,
+				.bus_type = V4L2_MBUS_UNKNOWN,
 			};
 
 			if (!v4l2_fwnode_endpoint_parse(ep, &vep) &&
+			    (vep.bus_type == V4L2_MBUS_CSI2_DPHY ||
+			     vep.bus_type == V4L2_MBUS_CSI2_CPHY) &&
 			    vep.bus.mipi_csi2.num_data_lanes > 0) {
+				inst->bus_type = vep.bus_type;
 				inst->num_data_lanes = vep.bus.mipi_csi2.num_data_lanes;
 				inst->clock_lane = vep.bus.mipi_csi2.clock_lane;
 				memcpy(inst->data_lanes,

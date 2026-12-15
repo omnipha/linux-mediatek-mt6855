@@ -28,6 +28,7 @@ struct video_device;
 #define MIPI_RX_PHYA_OFF		0x0000
 #define MIPI_RX_PHYB_OFF		0x1000
 #define MIPI_RX_DPHY_OFF		0x2000
+#define MIPI_RX_CPHY_OFF		0x3000
 
 /* phyA / phyB analog registers */
 #define MIPI_RX_ANA00_CSI		0x0000
@@ -39,10 +40,15 @@ struct video_device;
 #define MIPI_RX_ANA00_CPHY_EN		BIT(20)
 #define MIPI_RX_ANA04_CSI		0x0004
 #define MIPI_RX_ANA08_CSI		0x0008
+#define MIPI_RX_ANA0C_CSI		0x000c
+#define MIPI_RX_ANA10_CSI		0x0010
 #define MIPI_RX_ANA14_CSI		0x0014
+#define MIPI_RX_ANA18_CSI		0x0018
+#define MIPI_RX_ANA1C_CSI		0x001c
 #define MIPI_RX_ANA20_CSI		0x0020
 #define MIPI_RX_ANA20_LDO_MASK		GENMASK(21, 16)
 #define MIPI_RX_ANA24_CSI		0x0024
+#define MIPI_RX_ANAF0_CSI		0x00f0
 
 /* D-PHY digital RX registers */
 #define MIPI_RX_DPHY_LANE_EN		0x0000
@@ -55,6 +61,10 @@ struct video_device;
 #define MIPI_RX_DPHY_SETTLE1		0x0024
 #define MIPI_RX_DPHY_SETTLE2		0x0028
 #define MIPI_RX_DPHY_SETTLE3		0x002c
+
+/* C-PHY digital RX registers (+0x3000) */
+#define MIPI_RX_CPHY_TRIO_EN		0x0000
+#define MIPI_RX_CPHY_T0_CTRL		0x0018
 
 /* SENINF_TOP (0x1a004000, size 0x8000 covering seninf1..8) */
 #define SENINF_TOP_CTRL			0x0000
@@ -111,6 +121,8 @@ struct video_device;
 #define SENINF_MUX_CTRL_1		0x0d04
 #define SENINF_MUX_SRC_TEST_MODEL	0x1
 #define SENINF_MUX_SRC_MIPI_SENSOR	0x8
+#define SENINF_MUX_PIX_MODE_SHIFT	8
+#define SENINF_MUX_PIX_MODE_MASK	GENMASK(9, 8)
 #define SENINF_MUX_OPT			0x0d08
 #define SENINF_MUX_INTEN		0x0d14
 #define SENINF_MUX_IRQ_STATUS		0x0d18
@@ -165,10 +177,14 @@ struct video_device;
 #define CAMSV_PAK			0x004c
 #define CAMSV_PAK_MODE_RAW10		0x01
 #define CAMSV_PAK_MODE_UNPACK		0x00
+#define CAMSV_PAK_DBL_MODE_SHIFT	5
+#define CAMSV_PAK_DBL_MODE_MASK		GENMASK(6, 5)
 
 /* CAMSV Timing Generator (TG) */
 #define CAMSV_TG_SEN_MODE		0x0130
 #define CAMSV_TG_SEN_MODE_CMOS_EN	BIT(0)
+#define CAMSV_TG_SEN_MODE_DBL_DATA_BUS	BIT(1)
+#define CAMSV_TG_SEN_MODE_DBL_DATA_BUS1	BIT(13)
 #define CAMSV_TG_VF_CON			0x0134
 #define CAMSV_TG_VF_CON_VFDATA_EN	BIT(0)
 #define CAMSV_TG_SEN_GRAB_PXL		0x0138
@@ -205,6 +221,7 @@ struct video_device;
 struct v4l2_device *mt6855_seninf_get_v4l2_dev(struct device *seninf_dev);
 int mt6855_seninf_link_camsv(struct device *seninf_dev,
 			     struct video_device *vdev);
+unsigned int mt6855_seninf_get_pix_mode(struct device *seninf_dev);
 int mt6855_seninf_stream(struct device *seninf_dev, u32 width, u32 height,
 			 u32 mipi_dt, bool enable);
 
