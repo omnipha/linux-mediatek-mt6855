@@ -845,3 +845,15 @@
 &{/yft_customkey_f1} {
 	status = "disabled";
 };
+
+/*
+ * Stage B CONNSYS PMIC handoff (#45): wire explicit regulator supplies onto
+ * mt6369-consys so fw_devlink orders it after mt6363-regulator (VRFIO18) and
+ * mt6369-regulator (VCN33_1, VCN33_2). Inactive when STAGE_B=n (mt6369-consys
+ * is skipped by mtk-spmi-pmic).
+ */
+&mt6369_consys {
+	mt6363_vrfio18-supply = <&mt6363_vrfio18>;
+	mt6369_vcn33_1-supply = <&mt6369_vcn33_1>;
+	mt6369_vcn33_2-supply = <&mt6369_vcn33_2>;
+};

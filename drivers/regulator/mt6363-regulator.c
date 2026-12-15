@@ -877,13 +877,16 @@ static int mt6363_regulator_probe(struct platform_device *pdev)
 		struct device_node *child_np = NULL;
 
 		/*
-		 * On stock vendor_boot DTs without an MT6369 regulator driver,
+		 * On stock vendor_boot DTs without Stage B CONNSYS PMIC handoff,
 		 * wmt_drv manages CONNSYS VRFIO18/VCN13 directly over SPMI
 		 * alongside MT6369 VCN33_1/VCN33_2. Skip registering them here
-		 * so regulator_late_cleanup() (30 s after boot) cannot power
-		 * down VRFIO18 underneath live MT6631 Wi-Fi.
+		 * unless CONFIG_MFD_MT6369_CONSYS_STAGE_B is enabled, so
+		 * regulator_late_cleanup() (30 s after boot) cannot power down
+		 * VRFIO18 underneath live MT6631 Wi-Fi.
 		 */
-		if (!dev->of_node && (i == MT6363_ID_VRFIO18 || i == MT6363_ID_VCN13))
+		if (!IS_ENABLED(CONFIG_MFD_MT6369_CONSYS_STAGE_B) &&
+		    !dev->of_node &&
+		    (i == MT6363_ID_VRFIO18 || i == MT6363_ID_VCN13))
 			continue;
 
 		info = &mt6363_regulators[i];

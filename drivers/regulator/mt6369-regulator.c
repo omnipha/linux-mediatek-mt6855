@@ -535,6 +535,9 @@ static bool mt6369_rail_is_safe(unsigned int id)
 	case MT6369_ID_VMC:
 	case MT6369_ID_VAUD28:
 		return true;
+	case MT6369_ID_VCN33_1:
+	case MT6369_ID_VCN33_2:
+		return IS_ENABLED(CONFIG_MFD_MT6369_CONSYS_STAGE_B);
 	default:
 		return false;
 	}
@@ -629,7 +632,9 @@ static int mt6369_regulator_probe(struct platform_device *pdev)
 	}
 
 	of_node_put(stock_reg_np);
-	dev_info(dev, "registered %d safe MT6369 rails\n", registered);
+	dev_info(dev, "registered %d MT6369 rails (%s)\n", registered,
+		 IS_ENABLED(CONFIG_MFD_MT6369_CONSYS_STAGE_B) ?
+		 "Stage A + Stage B CONNSYS" : "Stage A safe subset");
 	return 0;
 }
 

@@ -1513,6 +1513,14 @@
 				regulator-always-on;
 			};
 
+			mt6363_vrfio18: vrf-io18 {
+				regulator-name = "mt6363_vrfio18";
+				regulator-min-microvolt = <600000>;
+				regulator-max-microvolt = <2100000>;
+				regulator-enable-ramp-delay = <180>;
+				regulator-allowed-modes = <0 2>;
+			};
+
 			mt6363_vtref18: vtref18 {
 				regulator-name = "mt6363_vtref18";
 				regulator-min-microvolt = <1800000>;
@@ -1756,6 +1764,9 @@
 
 		mt6369_consys: consys {
 			compatible = "mediatek,mt6369-consys";
+			mt6363_vrfio18-supply = <&mt6363_vrfio18>;
+			mt6369_vcn33_1-supply = <&mt6369_vcn33_1>;
+			mt6369_vcn33_2-supply = <&mt6369_vcn33_2>;
 			status = "disabled";
 		};
 

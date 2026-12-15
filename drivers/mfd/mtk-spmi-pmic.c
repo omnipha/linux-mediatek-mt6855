@@ -45,17 +45,20 @@ static const struct mtk_spmi_pmic_info mt6685_info = {
 };
 
 static const struct of_device_id mtk_spmi_pmic_skip_children[] = {
+#if !IS_ENABLED(CONFIG_MFD_MT6369_CONSYS_STAGE_B)
 	/*
-	 * Defer CONNSYS PMIC/clock child binding until MT6369 regulator and
-	 * mt6369-consys support exist. Populating mt6363-consys alone causes
-	 * wmt_drv to enter its regulator-backed VRFIO18 path and skip its
-	 * MT6855 SPMI fallback (MT6369 VCN33_1/VCN33_2 + MT6685 CONCK/VOSEL),
-	 * leaving MT6631 RF rails off and triggering an RF-cal firmware assert
-	 * followed by a dump_peri_bus_log SError panic.
+	 * Defer CONNSYS PMIC/clock child binding until Stage B CONNSYS PMIC
+	 * handoff (CONFIG_MFD_MT6369_CONSYS_STAGE_B) is enabled. Populating
+	 * mt6363-consys without kernel-owned MT6369 VCN33_1/VCN33_2 and
+	 * MT6685 CONCK bring-up causes wmt_drv to enter its regulator-backed
+	 * VRFIO18 path and skip its MT6855 SPMI fallback, leaving MT6631 RF
+	 * rails off and triggering an RF-cal firmware assert followed by a
+	 * dump_peri_bus_log SError panic (93fd2c380).
 	 */
 	{ .compatible = "mediatek,mt6363-consys" },
 	{ .compatible = "mediatek,mt6369-consys" },
 	{ .compatible = "mediatek,mt6685-consys" },
+#endif
 	/*
 	 * Skip standalone platform device creation for mt6369-auxadc
 	 * ("mediatek,mt6368-auxadc", no mainline driver yet). Creating an

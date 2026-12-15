@@ -43,6 +43,9 @@
 #define MT6369_LDO_VCN33_1_RC_OP_CFG_HI		0x1c48
 #define MT6369_LDO_VCN33_1_RC_OP_MODE_LO	0x1c4a
 #define MT6369_LDO_VCN33_1_RC_OP_MODE_HI	0x1c4b
+#define MT6369_LDO_VCN33_1_ELR0			0x1db1 /* [3:0] VOSEL */
+#define MT6369_LDO_VCN33_1_VOSEL_MASK		GENMASK(3, 0)
+#define MT6369_LDO_VCN33_1_VOSEL_3V3		0x0d
 
 #define MT6369_LDO_VCN33_2_CON0			0x1c4d
 #define MT6369_LDO_VCN33_2_RC_OP_EN_LO		0x1c52 /* bit 6: RC6 */
@@ -82,6 +85,7 @@
 #if IS_ENABLED(CONFIG_MFD_MT6369_CONSYS)
 struct regmap *mt6369_consys_get_regmap(void);
 struct regmap *mt6685_consys_get_regmap(void);
+int mt6363_consys_configure_rc(struct regmap *mt6363_regmap);
 int mt6369_consys_configure_rc(void);
 int mt6369_consys_set_vcn33_2_vosel(u8 vosel);
 int mt6685_consys_conck_enable(void);
@@ -94,6 +98,11 @@ static inline struct regmap *mt6369_consys_get_regmap(void)
 static inline struct regmap *mt6685_consys_get_regmap(void)
 {
 	return NULL;
+}
+
+static inline int mt6363_consys_configure_rc(struct regmap *mt6363_regmap)
+{
+	return -ENODEV;
 }
 
 static inline int mt6369_consys_configure_rc(void)
