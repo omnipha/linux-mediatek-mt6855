@@ -717,10 +717,17 @@
 	 * (GPIO139/140 mode 2 -> AP I2C1 mode 1) @ 7-bit 0x30.
 	 * Driven by in-tree drivers/iio/magnetometer/mmc5633.c
 	 * (CONFIG_MMC5633, compatible "memsic,mmc5603", WHO_AM_I reg 0x39).
+	 * Stock scp_a.bin sensor_dts sets direction = 3: coordinate_map[3]
+	 * has sign = (+1, -1, +1), map = (1, 0, 2) -> x' = -y, y' = +x,
+	 * z' = +z (det = +1, +90 deg CCW around +Z) in the Android / Linux
+	 * IIO magnetometer frame (+X right, +Y top, +Z out of screen).
 	 */
 	mmc5633: mmc5633@30 {
 		compatible = "memsic,mmc5603";
 		reg = <0x30>;
+		mount-matrix = "0", "-1", "0",
+			       "1", "0", "0",
+			       "0", "0", "1";
 	};
 
 	/*

@@ -269,6 +269,9 @@
 	mmc5633@30 {
 		compatible = "memsic,mmc5603";
 		reg = <0x30>;
+		mount-matrix = "0", "-1", "0",
+			       "1", "0", "0",
+			       "0", "0", "1";
 	};
 
 	stk3a5x@46 {
