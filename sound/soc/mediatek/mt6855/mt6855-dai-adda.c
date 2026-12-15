@@ -191,6 +191,56 @@ static int mtk_adda_dl_event(struct snd_soc_dapm_widget *w,
 	return 0;
 }
 
+static void mtk_adda_ul_mictype(struct mtk_base_afe *afe, bool dmic)
+{
+	if (dmic) {
+		/* mtkaif_rxif_data_mode = 1 (DMIC), 3.25 MHz */
+		regmap_update_bits(afe->regmap, AFE_ADDA_MTKAIF_RX_CFG0,
+				   BIT(0) | GENMASK(23, 20), BIT(0));
+		regmap_update_bits(afe->regmap, AFE_ADDA_UL_SRC_CON0,
+				   BIT(5) | GENMASK(15, 14) |
+				   BIT(1) | BIT(21) | BIT(22),
+				   BIT(1) | BIT(21) | BIT(22));
+	} else {
+		/* mtkaif_rxif_data_mode = 0 (AMIC), clear DMIC-only SRC bits */
+		regmap_update_bits(afe->regmap, AFE_ADDA_MTKAIF_RX_CFG0,
+				   BIT(0), 0);
+		regmap_update_bits(afe->regmap, AFE_ADDA_UL_SRC_CON0,
+				   BIT(1) | BIT(21) | BIT(22), 0);
+	}
+}
+
+static int mt6855_adda_dmic_get(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *cmpnt = snd_kcontrol_chip(kcontrol);
+	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt);
+	struct mt6855_afe_private *afe_priv = afe->platform_priv;
+
+	ucontrol->value.integer.value[0] = afe_priv->mtkaif_dmic;
+	return 0;
+}
+
+static int mt6855_adda_dmic_set(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *cmpnt = snd_kcontrol_chip(kcontrol);
+	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt);
+	struct mt6855_afe_private *afe_priv = afe->platform_priv;
+	int dmic_on = !!ucontrol->value.integer.value[0];
+
+	if (afe_priv->mtkaif_dmic == dmic_on)
+		return 0;
+
+	afe_priv->mtkaif_dmic = dmic_on;
+	return 1;
+}
+
+static const struct snd_kcontrol_new mtk_adda_controls[] = {
+	SOC_SINGLE_BOOL_EXT("MTKAIF_DMIC Switch", 0,
+			    mt6855_adda_dmic_get, mt6855_adda_dmic_set),
+};
+
 static int mtk_adda_ul_event(struct snd_soc_dapm_widget *w,
 			     struct snd_kcontrol *kcontrol, int event)
 {
@@ -207,14 +257,7 @@ static int mtk_adda_ul_event(struct snd_soc_dapm_widget *w,
 		mt6855_afe_gpio_select(afe, MT6855_AFE_GPIO_CLK_MOSI_ON);
 		mt6855_afe_gpio_select(afe, MT6855_AFE_GPIO_DAT_MISO0_ON);
 		mt6855_afe_gpio_select(afe, MT6855_AFE_GPIO_DAT_MISO1_ON);
-		/* Configure AMIC RX path matching stock mtk_adda_ul_event */
-		regmap_update_bits(afe->regmap, AFE_ADDA_MTKAIF_RX_CFG0, BIT(0), BIT(0));
-		regmap_update_bits(afe->regmap, AFE_ADDA_MTKAIF_RX_CFG0, 0x00f00000, 0);
-		regmap_update_bits(afe->regmap, AFE_ADDA_UL_SRC_CON0, BIT(5), 0);
-		regmap_update_bits(afe->regmap, AFE_ADDA_UL_SRC_CON0, 0x0000c000, 0);
-		regmap_update_bits(afe->regmap, AFE_ADDA_UL_SRC_CON0, BIT(1), BIT(1));
-		regmap_update_bits(afe->regmap, AFE_ADDA_UL_SRC_CON0, BIT(21), BIT(21));
-		regmap_update_bits(afe->regmap, AFE_ADDA_UL_SRC_CON0, BIT(22), BIT(22));
+		mtk_adda_ul_mictype(afe, !!afe_priv->mtkaif_dmic);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
 		usleep_range(125, 140);
@@ -323,6 +366,7 @@ static int mtk_dai_adda_hw_params(struct snd_pcm_substream *substream,
 		regmap_update_bits(afe->regmap, AFE_ADDA_DL_SDM_AUTO_RESET_CON,
 				   0x1f, 0);
 	} else {
+		struct mt6855_afe_private *afe_priv = afe->platform_priv;
 		unsigned int ul_mode = adda_ul_rate_transform(afe->dev, rate);
 		unsigned int ul_con0 = 0;
 
@@ -334,12 +378,13 @@ static int mtk_dai_adda_hw_params(struct snd_pcm_substream *substream,
 		regmap_write(afe->regmap, AFE_ADDA_IIR_COEF_10_09, 0x0000c048);
 
 		ul_con0 |= (ul_mode & 0x7) << 17;
-		ul_con0 |= BIT(10); /* UL_IIR_ON */
+		ul_con0 |= BIT(10); /* UL_IIR_ON, UL_IIRMODE_CTL = 0 (SW coeff) */
 		regmap_update_bits(afe->regmap, AFE_ADDA_UL_SRC_CON0,
-				   0x000e0400, ul_con0);
+				   GENMASK(19, 17) | BIT(10) | GENMASK(9, 7),
+				   ul_con0);
 
 		regmap_update_bits(afe->regmap, AFE_ADDA_TOP_CON0, BIT(0), 0);
-		regmap_update_bits(afe->regmap, AFE_ADDA_MTKAIF_RX_CFG0, BIT(0), 0);
+		mtk_adda_ul_mictype(afe, !!afe_priv->mtkaif_dmic);
 	}
 
 	return 0;
@@ -391,6 +436,8 @@ int mt6855_dai_adda_register(struct mtk_base_afe *afe)
 
 	dai->dai_drivers = mtk_dai_adda_driver;
 	dai->num_dai_drivers = ARRAY_SIZE(mtk_dai_adda_driver);
+	dai->controls = mtk_adda_controls;
+	dai->num_controls = ARRAY_SIZE(mtk_adda_controls);
 	dai->dapm_widgets = mtk_dai_adda_widgets;
 	dai->num_dapm_widgets = ARRAY_SIZE(mtk_dai_adda_widgets);
 	dai->dapm_routes = mtk_dai_adda_routes;

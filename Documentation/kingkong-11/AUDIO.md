@@ -222,3 +222,32 @@ Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g8f9bfcc569b1` (`
   - **Internal analog mic (`arecord -D hw:0,3 -f S16_LE -r 48000 -c 2 -d 3`):** `rc=0`, `asys-isr 18 -> 42`, 144,000 frames captured. Full `0.0–3.0 s` window showed only the UL HPF settling transient (`L=R`: `rms=451.51`, `min=-16045`, `max=0`, `3,616/144,000` non-zero); steady windows **`0.5–2.5 s` (2.0 s) and `1.0–2.5 s` (1.5 s) measured `rms=0.00` (`0` non-zero samples)**, and `AIF Out Mux=Sgen` likewise measured `rms=0.00`.
   - **Exact root cause verified against stock `snd-soc-mt6855-afe.ko` & upstream `mt8192-dai-adda.c`:** `mtk_adda_ul_event()` in `sound/soc/mediatek/mt6855/mt6855-dai-adda.c` unconditionally runs the DMIC-only register sequence (`AFE_ADDA_MTKAIF_RX_CFG0 BIT(0)=1` and `AFE_ADDA_UL_SRC_CON0 BIT(1)|BIT(21)|BIT(22)`), overwriting `mtk_dai_adda_hw_params()`'s AMIC setting (`AFE_ADDA_MTKAIF_RX_CFG0 BIT(0)=0`, verified in live regmap dump `0e20: 00000731`, `0114: 00660403`).
   - **Remaining gaps (`#46` kept OPEN):** (1) Remove the unconditional DMIC-only register writes from `mtk_adda_ul_event()` (guard behind `mtkaif_dmic`, which is `0` on KingKong 11) and verify sustained non-zero AMIC RMS in the next single-flash package; (2) physical USB-C analog headset plug/unplug test (hardware-gated: no analog USB-C headset on bench). Also noted simultaneous `aplay`+`arecord` teardown observation for follow-up.
+
+## Live Built-in AMIC Capture Verified (`2026-12-15`, `7.3.8-gcf73069f69e5`, `#46` OPEN — USB-C headset only)
+
+Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gcf73069f69e5` (single `boot_a` flash `bb3a5619124f...`, rollback dump of `7.3.8-g8f9bfcc569b1` SHA-256 `03b89ac6f810...`, continuous uptime `1759 s`, `systemd running`, `0` failed units):
+
+- **Root causes fixed (both AFE and MT6369 codec UL path):**
+  1. **AFE AMIC/DMIC selection (`sound/soc/mediatek/mt6855/mt6855-dai-adda.c`, `mt6855-mt6369.c`, `mt6855-afe-common.h`):** Added `mtkaif_dmic` flag (default `0` = AMIC; optional DT `mediatek,mtkaif-dmic` + ALSA `"MTKAIF_DMIC Switch"` kcontrol) and `mtk_adda_ul_mictype()` helper called from both `mtk_dai_adda_hw_params()` and `mtk_adda_ul_event()`. AMIC mode keeps `AFE_ADDA_MTKAIF_RX_CFG0 BIT(0)=0` and clears `AFE_ADDA_UL_SRC_CON0 BIT(1)|BIT(21)|BIT(22)`; DMIC mode sets them on demand.
+  2. **MT6369 codec UL path (`sound/soc/codecs/mt6369.c`, `mt6369.h`):** Bisecting via codec digital sinegen (`AIF Out Mux = Sgen` -> `rms=138.79, peak=4279, nz=48409/96000`) proved MTKAIF TX -> AFE RX -> VUL12 DMA worked, isolating the remaining AMIC silence to `sound/soc/codecs/mt6369.c`. Disassembly of stock `snd-soc-mt6369.ko` revealed:
+     - `mt_adc_clk_gen_event()` had `MT6369_AUDDEC_ANA_CON26` (`0x25a2` `BIT(0)|BIT(2)|BIT(5)`, ADC clock generator) **inverted** (cleared on PMU, set on PMD) and unconditionally set hi-res bits `0x0c` in `MT6369_AUDENC_ANA_CON6` (`0x250e`) at 48 kHz;
+     - `mt_adc_l_event()` / `mt_adc_r_event()` did not clear DCC precharge (`BIT(2)`) on `MT6369_AUDENC_ANA_CON0/2` (`0x2508`/`0x250a`) or retry DCC trim when `CON10/11 & 0x1f == 0`;
+     - `DCC_CLK` (`0x23cd..0x23cf`), `AFE_ON` (`0x2388 BIT(0)` at `subseq=17`), `AUDIO_TOP_PDN_RESERVED` / `AUDIO_TOP_ADDA6_ADC_CTL` / `AUDIO_TOP_PDN_AFE_TESTMODEL` (`0x238f`), and stock routes `AIN2 -> MIC_BIAS_0`, `ADC_R -> ADC_L_EN` were missing.
+- **Measured AMIC capture (`arecord -D hw:0,3 -f S16_LE -r 48000 -c 2 -d 3`, `MTKAIF_DMIC Switch=0`, `PGA_L=AIN0`, `PGA_R=AIN2`, `PGA1/2=4`):**
+  - **Quiet room baseline (`rc=0`, `asys-isr 226 -> 250`, +24 IRQs, 144,000 stereo frames):**
+    - Steady `0.5..3.0 s` windows: `ch0` (Main Mic `AIN0`) `rms = 13.56–17.75` (`peak = 42–108`, `140,186/144,000` non-zero), `ch1` (Sub Mic `AIN2`) `rms = 6.36–8.66` (`peak = 42–52`, `135,567/144,000` non-zero).
+  - **Acoustic/vibrational stimulus proof (500 ms `FF_RUMBLE` haptic pulse on `event3` at `t=1.2..1.75 s`, `rc=0`, `asys-isr 250 -> 274`):**
+    - `t=0.5..1.0 s` (pre-stimulus quiet): `ch0 rms=13.32 (peak=42)`, `ch1 rms=8.47 (peak=44)`
+    - `t=1.0..1.5 s` (stimulus ON): `ch0 rms=148.51 (peak=766)` (**11x RMS jump**)
+    - `t=1.5..2.0 s` (stimulus ON): `ch0 rms=147.83 (peak=612)`
+    - `t=2.0..2.5 s` (post-stimulus quiet): `ch0 rms=13.45 (peak=45)`
+    - `t=2.5..3.0 s` (post-stimulus quiet): `ch0 rms=13.86 (peak=40)`
+- **Live register dumps matching programmed paths:**
+  - **AMIC (`MTKAIF_DMIC Switch = 0`):** AFE `0x0114=0x00060401`, `0x0120=0x00000100`, `0x0124=0x60606001`, `0x0e00=0x80010000`, `0x0e20=0x00000730` (`BIT(0)=0`), `0x0e28=0x00000030`, `0x0e40=0x000000b9`; MT6369 `0x2388=0x01`, `0x238b=0x01`, `0x238e=0x00`, `0x238f=0x42`, `0x23d3=0x13`, `0x23de=0x04`, `0x2508=0x43`, `0x2509=0x54`, `0x250a=0xc3`, `0x250b=0x54`, `0x250e=0x00`, `0x2512=0x15`, `0x2513=0x15`, `0x2519=0x25`, `0x25a0=0x20`, `0x25a2=0x35`.
+  - **DMIC (`MTKAIF_DMIC Switch = 1`):** AFE `0x0114=0x00660403` (`BIT(1)|BIT(21)|BIT(22)` set), `0x0e20=0x00000731` (`BIT(0)=1`).
+- **Non-regression gates (ALL PASSED):**
+  - Speaker `aplay -D hw:0,0` (`I2S3` -> `aw88395`): `rc=0`, `asys-isr 208 -> 217`.
+  - Earpiece `RCV` `aplay -D hw:0,0` (`ADDA_DL` -> `RCV`): `rc=0`, `asys-isr 217 -> 226`.
+  - Unaided `mt6369-sound` boot (`probe returned 0 after 67 usecs`, `CID=0x6921`), `devices_deferred` empty (`0`), `MTKAIF calibration OK: phase[0/1]=2/2 cycle[0/1]=3/3`, `0` `AIF_RX overwritten` warnings, `mt6855-mt6369 Headset Jack` present.
+- **Sole remaining hardware-gated gap (`#46` kept OPEN):** Physical USB-C analog headset plug/unplug detection (`mt6369-accdet` + `fsa4480` detached `state=0` verified; no physical USB-C analog headset on bench).
+

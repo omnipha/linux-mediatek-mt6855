@@ -92,8 +92,9 @@ struct mt6855_afe_private {
 	int mck_ref_cnt[MT6855_MCK_NUM];
 	bool pm_runtime_bypass_reg_ctl;
 
-	/* MTKAIF protocol & calibration results */
+	/* MTKAIF protocol, mic mode & calibration results */
 	int mtkaif_protocol;
+	int mtkaif_dmic;
 	int mtkaif_chosen_phase[MT6855_MTKAIF_MISO_NUM];
 	int mtkaif_phase_cycle[MT6855_MTKAIF_MISO_NUM];
 	bool mtkaif_calibration_ok;

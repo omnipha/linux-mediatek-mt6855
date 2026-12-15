@@ -189,6 +189,8 @@ static void mt6855_mt6369_mtkaif_calibration(struct snd_soc_pcm_runtime *rtd)
 	afe_priv->mtkaif_phase_cycle[MT6855_MTKAIF_MISO_0] = phase_cycle_0;
 	afe_priv->mtkaif_phase_cycle[MT6855_MTKAIF_MISO_1] = phase_cycle_1;
 	afe_priv->mtkaif_calibration_ok = calib_ok;
+	afe_priv->mtkaif_dmic = of_property_read_bool(rtd->card->dev->of_node,
+						      "mediatek,mtkaif-dmic");
 
 	dev_info(rtd->card->dev,
 		 "MTKAIF calibration %s: phase[0/1]=%d/%d cycle[0/1]=%d/%d\n",
