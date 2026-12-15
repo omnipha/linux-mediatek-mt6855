@@ -284,3 +284,25 @@ Every `status = "okay"` node in the live runtime DT was enumerated and every I2C
 - **Fitted and live in mainline:** SH5001 6-axis IMU, MMC5603 magnetometer, front ICNL9922C touch, rear Hynitron CST816x touch, NFC, magnetometer/ALS gap, PMIC auxadc (incl. `batt_temp`), rear tiny LCD, all 4 camera sensors, AW88395 PA, HL1280 switch, vibrator, LED.
 - **Stock-DT nodes that stay unbound with no upstream driver:** fingerprint SPI, camera AF/EEPROM modules, `wl28661d`, `rt6160`, `cap_touch_tls`, `gate-ic`, `aw883xx@34`, `rt5512`, `vcp@1ec00000`.
 - **No sensor class in the hardware tree is missing from this inventory:** no barometer, no hall, no SAR, no ALS/PS (`stk3a5x` `0x46` NACK), no ambient-light/UV, no pressure, no gas, no eSIM.
+
+## `SH5001` Torn 16-Bit Sample Root Cause & Convergent-Read Fix (`2026-12-15`, `#73` OPEN pending next `boot_a` flash)
+
+Audited on stock `scp_a.bin` (`middleware/sensorhub/drivers/physical/accgyro/sh5001.c`, disassembled `0xbc170..0xbe3a0`) and measured live on Cubot KingKong 11 (`KINGKONG_11`, `7.3.8-gcde57271e2cb`, `CONFIG_SENSORS_SH5001=y`, read-only over WLAN SSH):
+
+- **No hardware BDU / direct-read latch register:** Disassembly of the stock Senodia/MediaTek SCP driver confirms no block-data-update or read-status-to-freeze bit exists in the bank 0 (`0x00..0x7F`) or bank 1 (`0x80..0xFF`) register map. Stock SCP never reads the live output registers `0x00..0x0b` directly — it drains complete 6/12-byte frames exclusively from the hardware FIFO (`0x1b`/`0x1c` count/status, `0x1d` FIFO data, `0x35..0x39` FIFO config).
+- **Proven silicon mechanism on direct SPI reads (`0x00..0x0b` at 10 MHz):**
+  - Internal sample update cadence is `~2.25 ms` (`accel_x` median `2258 µs`, `gyro_x` `~2250 µs`).
+  - The SPI output shadow registers hold the previous sample until read; the first SPI read after a new sample becomes ready triggers the staging-to-output transfer **`~0..600 ns` after the first data byte (`XL`) clocks out** — right in the middle of clocking out the high byte (`XH`) MSB-first at 10 MHz.
+  - Consequently, on a single 2-byte sysfs read (`sh5001_read_raw`):
+    - Off byte boundaries, the first read returns a **1-sample-stale** value (`160/199` = `80.4%` on `accel_x`, `163/199` = `81.9%` on `gyro_x` at 100 Hz matched `prev_r2`).
+    - Across any 256-LSB byte boundary (measured on `in_anglvel_x_raw` parked across `0x0000`/`0xFFFF` in the bench stand pose), **100% of sign crossings tear** (`18/18` at 10.8 kHz; `8/8` at 100 Hz). Because the register updates mid-byte while SPI shifts `XH` MSB-first, `0x00 ↔ 0xFF` crossings produce partial-bit high bytes (`0x07`, `0x0f`, `0x1f`, `0x3f`, `0x7f`, `0x80`, `0xc0`, `0xe0`, `0xf0`, `0xf8`, `0xfc`, plus `0x00`/`0xff` — spikes up to **`±32,517 LSB`**), and `0xFD ↔ 0xFE` (`-512`) crossings produce `±256 LSB` tears.
+  - On a 12-byte burst read (`sh5001_trigger_handler` starting at `0x00`): reading `0x00` (`ACC_XL`) flushes the 12-byte block; `gyro_x` (`0x06..0x07`, clocked `4.8 µs` later) is already settled (**`0/28` tears across 1,500 hrtimer frames at 200 Hz**), whereas `accel_x` (`0x00..0x01`, clocked at `0.8 µs`) still tears when crossing a byte boundary.
+- **Driver fix (`drivers/iio/imu/sh5001.c`, `sh5001_read_stable_locked()`, `LLVM=1 W=1` 0 warnings):**
+  - Replaced single `sh5001_read_bulk_locked()` calls in both `sh5001_read_raw()` and `sh5001_trigger_handler()` (under `data->lock`) with a bounded convergent read (`SH5001_MAX_READ_ATTEMPTS = 5`, zero sleeps): re-read until two consecutive transfers match via `memcmp(prev, buf, len) == 0` (typically 2–3 transfers, `~100 µs` vs `2250 µs` internal cadence).
+  - Eliminates both partial-bit high-byte tears (`±256..±32517 LSB`), occasional low-byte bit tears, and 1-sample staleness.
+- **Live silicon before/after validation (userspace convergent read on live `7.3.8-gcde57271e2cb`, `in_anglvel_x_raw` at `0x0000`/`0xFFFF` boundary, 200 Hz):**
+  - Run 1 (`n = 1500`, `max_att = 4`): **before `15/1500` (`1.00%`, `min=-32513`, `max=+32512`) → after `0/1500` (`0.00%`, `min=-1`, `max=+8`)**; attempts `{2: 330, 3: 1030, 4: 140}`.
+  - Run 2 (`n = 1200`, `max_att = 5`): **before `29/1200` (`2.42%`, `min=-32515`, `max=+32517`) → after `0/1200` (`0.00%`, `min=-3`, `max=+9`)**; attempts `{2: 276, 3: 788, 4: 131, 5: 5}`.
+  - Combined (`n = 2700` at boundary): **`44/2700` (`1.63%`) → `0/2700` (`0.00%`)**.
+  - `in_accel_x_raw` (`n = 1200`, off-boundary bench pose `med = -486`, `min = -510`, `max = -458`): `0/1200` before → `0/1200` after.
+  - Because `CONFIG_SENSORS_SH5001=y` is built-in and no `boot_a` flash is scheduled in this package, `#73` stays **OPEN** until the next scheduled kernel image flash verifies the compiled-in driver on both sysfs and hrtimer-triggered buffer paths.

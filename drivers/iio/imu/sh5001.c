@@ -60,6 +60,7 @@
 #define SH5001_GYRO_ODR_125HZ		0x01
 
 #define SH5001_MAX_BURST_LEN		12
+#define SH5001_MAX_READ_ATTEMPTS	5
 
 enum sh5001_scan_idx {
 	SH5001_SCAN_ACCEL_X,
@@ -222,6 +223,45 @@ static int sh5001_read_bulk_locked(struct sh5001_data *data, u8 reg, u8 *buf,
 static int sh5001_read_reg_locked(struct sh5001_data *data, u8 reg, u8 *val)
 {
 	return sh5001_read_bulk_locked(data, reg, val, 1);
+}
+
+/*
+ * Direct reads of the SH5001 output registers (0x00..0x0b) lack a hardware
+ * BDU/shadow-latch freeze bit (stock SCP firmware reads the hardware FIFO at
+ * 0x1d instead). On silicon, the first SPI read after a new sample becomes
+ * ready triggers the staging-to-output update ~0..600 ns after the first data
+ * byte clocks out, tearing the high byte (partial bit transitions on MSB-first
+ * SPI, +/-256 LSB at 0xFD<->0xFE or up to +/-32515 LSB at 0x00<->0xFF) and
+ * returning a 1-sample-stale low byte.
+ *
+ * Perform a bounded convergent read: re-read until two consecutive transfers
+ * match identically (typically 2-3 SPI transfers, zero sleeps). Because the
+ * internal update cadence (~2.25 ms) is much longer than the bounded retry
+ * window (<250 us), at most one accel and one gyro update can land during the
+ * loop, guaranteeing a settled untorn sample.
+ */
+static int sh5001_read_stable_locked(struct sh5001_data *data, u8 reg, u8 *buf,
+				     size_t len)
+{
+	u8 prev[SH5001_MAX_BURST_LEN];
+	int attempt, ret;
+
+	ret = sh5001_read_bulk_locked(data, reg, prev, len);
+	if (ret)
+		return ret;
+
+	for (attempt = 1; attempt < SH5001_MAX_READ_ATTEMPTS; attempt++) {
+		ret = sh5001_read_bulk_locked(data, reg, buf, len);
+		if (ret)
+			return ret;
+
+		if (!memcmp(prev, buf, len))
+			return 0;
+
+		memcpy(prev, buf, len);
+	}
+
+	return 0;
 }
 
 static int sh5001_write_reg_locked(struct sh5001_data *data, u8 reg, u8 val)
@@ -409,8 +449,8 @@ static irqreturn_t sh5001_trigger_handler(int irq, void *p)
 	int ret;
 
 	mutex_lock(&data->lock);
-	ret = sh5001_read_bulk_locked(data, SH5001_REG_ACC_XL, raw,
-				      sizeof(raw));
+	ret = sh5001_read_stable_locked(data, SH5001_REG_ACC_XL, raw,
+					sizeof(raw));
 	mutex_unlock(&data->lock);
 	if (ret)
 		goto out;
@@ -467,8 +507,8 @@ static int sh5001_read_raw(struct iio_dev *indio_dev,
 			return -EBUSY;
 
 		mutex_lock(&data->lock);
-		ret = sh5001_read_bulk_locked(data, chan->address, raw,
-					      sizeof(raw));
+		ret = sh5001_read_stable_locked(data, chan->address, raw,
+						sizeof(raw));
 		mutex_unlock(&data->lock);
 
 		iio_device_release_direct(indio_dev);
