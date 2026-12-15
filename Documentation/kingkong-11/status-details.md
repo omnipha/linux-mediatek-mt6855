@@ -8,6 +8,32 @@ Rule: only measured results land here, with model, kernel version, commit and da
 
 ## Measured
 
+- **2026-12-15 `06:31Z`–`06:54Z`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gfee959d3d8f1` (`5096fc3da` + `fee959d3d`) — `#58` `slm,slmnfc` mainline NCI 2.0 over I2C driver PROVEN LIVE & CLOSED; `#45` Stage B/C passive `mt6369-consys`/`mt6685-consys` prep staged (`93fd2c380` intact, no RF rails enabled, `#45` kept OPEN):**
+  - **Build (`LLVM=1` & `W=1` 0 warnings), fresh rollback dump, and single `boot_a` flash (`7.3.8-gfee959d3d8f1`):**
+    - Fresh pre-flash rollback dump of running `7.3.8-g61a78019bff6` `boot_a` (`/dev/sdc30`, 64 MiB) saved on host (`/tmp/boot_a-rollback-61a78019bff6.img`): SHA-256 `a383d42ebc13035686f6ed248b329ce0a203a66c033902805e98fb7e9895ad3f`.
+    - Clean build from commits `5096fc3da` (`#58`) and `fee959d3d` (`#45`) (`LLVM=1`, 0 warnings in `build-kingkong11.sh` and `W=1` on `slmnfc.o` + `mt6369-consys.o`):
+      - `out/dist/boot.img` (`--root PARTLABEL=linux`, v4 + AVB 1.0): SHA-256 `5ba88fc6e4f44a69eb5815f6026b278fd7621b2b43601033a6edf38b7a536000`.
+      - Matching vermagic `7.3.8-gfee959d3d8f1 SMP preempt mod_unload aarch64` verified across in-tree modules (incl. `mt6369-consys.ko`), `6` Wi-Fi/BT modules (`extra/*.ko`), and `pvrsrvkm_mt6855.ko`.
+      - Single readback-verified `boot_a` (`/dev/sdc30`) flash via `kingkong-11-kernel-update --boot /tmp/boot.img --slot a --reboot` (`vendor_boot_a` + `dtbo_a` untouched; watchdog disarmed during flash).
+  - **Task 1 — `#58` `slm,slmnfc` mainline NCI 2.0 over I2C driver (VERIFIED LIVE — CLOSED):**
+    - **Driver & DT (`5096fc3da`):** Added `drivers/nfc/slmnfc.c` (`CONFIG_NFC=y`, `CONFIG_NFC_NCI=y`, `CONFIG_NFC_SLMNFC=y`) reusing `net/nfc/nci`, updated `mt6855-cubot-kingkong-11-overlay.dtso` and `mt6855-cubot-kingkong-11.dts` to fix `GPIO0` VEN polarity to `GPIO_ACTIVE_HIGH` (`enable-gpios` + `slm,slmnfc-ven`), keep `GPIO1` `FW_DWNLD` LOW (`firmware-gpios`), and wire `GPIO2` `EINT2` `IRQ_TYPE_LEVEL_HIGH`.
+    - **Probe & sysfs:** `slmnfc 3-0028: registered NCI-over-I2C device nfc0 (irq=17, trigger=0x4)` (`probe of 3-0028 with driver slmnfc returned 0 after 843 usecs`, zero `-EIO`); `/sys/bus/i2c/devices/3-0028/driver -> slmnfc`, `/sys/class/nfc/nfc0` (`protocols=0xfe`).
+    - **Kernel-driven Generic Netlink verification (`NFC_GENL_NAME="nfc"`, family ID `22`, zero manual `/dev/i2c-3` writes; 2 full repeatable cycles, `34` `mt-eint 2 Level slmnfc` interrupts, `0` I2C errors):**
+      - `NFC_CMD_DEV_UP` (`rc=0`, `powered=0 -> 1`):
+        - `TX (4 B)`: `20 00 01 01` (`CORE_RESET_CMD`) → `RX CORE_RESET_RSP: status=0x00 (40 00 01 00)`, `RX CORE_RESET_NTF: trigger=0x02 cfg=0x01 nci_ver=0x20 mfr=0x04 (60 00 09 02 01 20 04 04 41 12 50 02)`, vendor NTF `6e 02 26 ... 49 32 43 ...` (`"I2C"`).
+        - `TX (5 B)`: `20 01 02 00 00` (`CORE_INIT_CMD` NCI 2.0) → `RX CORE_INIT_RSP: status=0x00 len=33 (40 01 1e 00 1a 7e 06 00 01 5c 03 ff ff 01 ff 00 08 00 00 01 00 02 00 03 00 80 00 82 00 83 00 84 00)`.
+        - `TX (10 B)`: `21 00 07 02 04 03 02 05 03 03` (`RF_DISCOVER_MAP_CMD`) → `RX RF_DISCOVER_MAP_RSP: status=0x00 (41 00 01 00)`.
+      - `NFC_CMD_START_POLL` (`im_protocols=0xde`, `rc=0`):
+        - `TX (12 B)`: `21 03 09 04 00 01 01 01 02 01 06 01` (`RF_DISCOVER_CMD`: NFC-A/B/F/V passive poll) → `RX RF_DISCOVER_RSP: status=0x00 (41 03 01 00)`.
+        - Periodic chip telemetry NTFs (`6e 02 01 04`, 4 pulses/s) confirmed active RF polling; `NFC_CMD_GET_TARGET` dump after 3 s poll returned `0` targets (no physical NFC tag on bench).
+      - `NFC_CMD_STOP_POLL` (`rc=0`): `TX (4 B) 21 06 01 00` → `RX RF_DEACTIVATE_RSP: status=0x00 (41 06 01 00)`.
+      - `NFC_CMD_DEV_DOWN` (`rc=0`, `powered=1 -> 0`): `CORE_RESET_CMD` → `CORE_RESET_RSP`/`CORE_RESET_NTF` (`STATUS_OK`), IRQ disabled, `GPIO0`/`GPIO1` restored `out lo` (`0100001110`), `GPIO2` `in lo` (`0000001110`).
+  - **Task 2 — `#45` Stage B/C passive prep (`fee959d3d`, kept OPEN):**
+    - Added `include/linux/mfd/mt6369-consys.h` and `drivers/mfd/mt6369-consys.c` (`CONFIG_MFD_MT6369_CONSYS=m`) + disabled `mt6369_consys`/`mt6685_consys` board DT nodes + Stage B/C plan in `PMIC.md`.
+    - Verified live on `7.3.8-gfee959d3d8f1`: `mtk-spmi-pmic 0-05: skipping /soc/spmi@1c804000/second_pmic@5/mt6369-consys (deferred/unmanaged child)`; `mt6369-consys` not loaded; zero CONNSYS/RF rails (`VRFIO18`, `VCN13`, `VCN33_1`, `VCN33_2`) in `/sys/kernel/debug/regulator/regulator_summary` (`93fd2c380` intact).
+  - **Boot-survival gates (ALL PASSED both pre-test at `159.58 s` and post-measurement at `209.31 s` continuous uptime):**
+    - `0` `[STP] <ASSERT>`, `0` SError / panic / Oops / BUG, `0` IOMMU faults, `0` `flip_done` timeouts; RF calibration pass (`Calibration start` → `Calibration end`, `gWiFiCalResult=0x00000000e5a892cb`, `Backup success`); `ufshcd-mtk` `rc=0` (`95,711 µs`); `/dev/sdc66 ext4 rw`; `systemd running` (`0` failed units); dual SSH live over `usb0` and `wlan0`; `deck.service` `active/running` (`NRestarts=0`); `/proc/pvr/status` `HWR Event Count: 0`; `watchdog0` `active 60`; front display `card0-DSI-1`, rear tiny LCD `card2-SPI-1`, front touch `ICNL9922C` (`event5`), and rear touch `CST816x` (`event2`) all intact.
+
 - **2026-12-15 `05:50Z`–`06:06Z`, Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g61a78019bff6` (`363457c0d` + `61a78019b`) — `#50` Samsung S5KHM2SP (108 MP rear main, 3-trio MIPI C-PHY) & `#51` Samsung S5KGD1SP (32 MP front selfie, 4-lane MIPI D-PHY) drivers + live raw Bayer capture PROVEN LIVE & CLOSED; 4-pixel SENINF/CAMSV mode + `camsv2` 128-word IMGO FIFO threshold fix verified across all 4 physical cameras (`100.00%` non-zero optical frames & bit-exact SMPTE color bars, `0` IOMMU faults / SErrors / `[STP] <ASSERT>` / `flip_done` timeouts):**
   - **Build (`LLVM=1` 0 kernel warnings), rollback dumps, and `boot_a` flash (`7.3.8-g61a78019bff6`):**
     - Pre-flash rollback dump #1 (`7.3.8-g16696497c795`, `/root/boot_a-rollback-7.3.8-g16696497c795.img` + host): SHA-256 `443b756921c7a137331a472dbc9f85fb17dfe446e17630d5374aa917fbc0d4b1`.
