@@ -10,7 +10,7 @@
 
 ✅ works · 🟡 partial · ⚪ not fitted / no driver · 🔴 blocked
 
-One unit, kernel `7.3.8-g61a542f714e2` and earlier. Details in the linked docs.
+One unit, kernel `7.3.8-g3f07eb3d50d5` and earlier. Details in the linked docs.
 
 [⬅ Overview](../../README.md) · [Measurements](status-details.md) · [Issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
 
@@ -66,7 +66,7 @@ One unit, kernel `7.3.8-g61a542f714e2` and earlier. Details in the linked docs.
 | ✅ | Camera ultrawide | `imx355` 8 MP `0x0355`, `3280×2464 RG10`, 100 % nz (#53, #55, #59) | libcamera SoftISP/3A (#67) |
 | ✅ | Flash, torch, IR LED | `sgm3140` `white:flash`, `leds-gpio` `ir:torch`, default off (#33) | |
 | 🟡 | Sensors | `sh5001` IMU + `mmc5603` mag live with mount matrices, `AUTO_SR` polarity, `-524288` offset (#49, #63, #64) | 4-pose rotation (#61) |
-| 🟡 | Battery, charger | `mt6375-battery` + HK2 pack NTC `27.5 °C`; `CHG_VCHG 0x37` (4.45 V) live, `upower` 100 % (#24, #43, #62) | No fuel gauge (`i2c-5 @ 0x1a` absent) → percent is an OCV artefact: 99 % tethered, 92 % unplugged (#65, #69) |
+| 🟡 | Battery, charger | `mt6375-battery` + HK2 pack NTC `28.2–30.2 °C`; `CHG_VCHG 0x37` (4.45 V, 0 reversions/47 min), `4.462 V` / `100 %` CV taper (`1027→585 mA`), `upower` `100 %` (#24, #43, #62) | CV taper to `CHG_DONE`/`Full` (#65); `CHG_AICR 2.0 A` vs `1.5 A` host OCP (#70); OCV-only percent 99 % tethered / 92 % unplugged (#69) |
 | ⚪ | PMIC ADC | `iio:device1` 16 channels (`bat_adc`, `batt_temp`, `chip_temp`, `cdt_v`, `tref_v`, …) | |
 | ⚪ | Camera AF / EEPROM | All 8 stock nodes NACK — no VCM AF, no OTP calibration | |
 | ⚪ | Secondary audio ICs | `aw883xx@34`, `rt5512`, `gate_ic@11`, `wl28661d`, `rt6160` NACK | |

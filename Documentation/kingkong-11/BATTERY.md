@@ -236,4 +236,32 @@ Investigated owner report that `deck` stays stuck at `93%` while permanently tet
   - All `>= 120 s` boot-survival gates passed (`120.64 s` wlan0 / `127.28 s` usb0; `0` fatal kernel errors, `0` failed systemd units, `deck` `NRestarts=0`, PVR `OK`/`HWR=0`, `watchdog0` `active 60`, microSD SDR104 `/dev/mmcblk0p1` intact).
 - **Exact remaining gap (keeping `#65` OPEN):**
   - `61a542f71` polled `HK2 0x38` (`RQST0`) for completion; live timing probe proved `0x38` reads back `0x00` immediately at `t = 0 ms` while `BATON`/`VREF` `RDY` (`BIT(15)`) is still `0`, asserting `RDY = 1` at `t = 1 ms` (`20/20` reads succeeded when polling `BIT(15)` after `2 ms`). Because `61a542f71` read before `RDY` asserted, it reverted safely to `JEITA fallback` (`CHG_VCHG 0x37->0x2d`, `4350 mV`, `rb=0x2d`), leaving the cell at `4.361 V` / `93%` (`CHG_STAT0 = 0x07`).
-  - Follow-up fix committed in `d2649242c` (polls `BATON`/`VREF` `BIT(15)` `RDY` after `1.5–2.5 ms` per iteration and cycles `CHG_TOP1.CHG_EN` alongside `EOC_RST` when raising CV from `CHG_DONE`; build-verified `LLVM=1 W=1` 0 warnings). Not yet flashed because this package is limited to one `boot_a` flash; `#65` stays OPEN until `d2649242c` is flashed and the tethered charge cycle reaches `4.43–4.45 V`, `capacity = 100%`, `status = Full` (`IC_STAT = 0x07`), and `upower`/`deck` `100%` / `fully-charged`.
+  - Follow-up fix committed in `d2649242c` (polls `BATON`/`VREF` `BIT(15)` `RDY` after `1.5–2.5 ms` per iteration and cycles `CHG_TOP1.CHG_EN` alongside `EOC_RST` when raising CV from `CHG_DONE`).
+
+### 4. Live Post-Flash Verification of `d2649242c` (`2026-12-15`, `7.3.8-g3f07eb3d50d5`, `boot.img` SHA-256 `3eb6b314b1c5...`, `#65` OPEN + `#70` Filed)
+
+Flashed `7.3.8-g3f07eb3d50d5` (commit `3f07eb3d5`, containing `d2649242c`; `LLVM=1 W=1` 0 warnings on `mt6375-battery.o`) to `boot_a` (`/dev/sdc30`, readback-verified, rollback baseline `0b5715b0c7e4...` saved locally):
+
+- **Boot-time `dmesg` proof (`0` JEITA fallbacks across 47 min uptime):**
+  - `13.302832 s`: `JEITA normal (T_pack=28.2 C, T_die=34 C): CHG_VCHG 0x2d->0x37 (4450 mV, rb=0x37)`
+  - `13.308790 s`: `enabled MT6375 charge termination TE (0x28: 0x20->0x22, rb=0x22)`
+  - `13.314624 s`: `MT6375 PMU (DEV_INFO=0x72): VBAT=4361 mV (93%) IBAT=25 mA VBUS=4993 mV CV=4450/4450 mV T_pack=28.2 C (HK2-NTC, BATON=497 mV VREF=1838 mV R=8900 ohm) T_die=34 C JEITA=normal ic_stat=0x5 chg_en=1`
+- **New functional gap discovered on silicon (`#70` filed): `CHG_AICR` (`0x22`) 2.0 A bootloader default vs 1.5 A host USB-C OCP:**
+  - Because `d2649242c` holds `CHG_VCHG = 0x37` (`4450 mV`), the MT6375 buck immediately begins actively charging the 9,998 mAh cell above `4.361 V`. Preloader/LK leaves `CHG_AICR` (`0x22`) = `0x4e` (`2000 mA`), which exceeds the tethered host USB-C port's `1.5 A` (`Rp-1.5A`, `tcpm-source-psy-5-004e` `CURRENT_MAX = 1500000` µA) current rating.
+  - `/sys/kernel/debug/usb/tcpm-5-004e/log` recorded `VBUS on -> SNK_READY (1500 mA)` followed `~145 ms` later by `VBUS off -> SNK_UNATTACHED` repeating every `~1.3 s`, blocking `usb0` enumeration until `CHG_AICR` (`0x22`) was lowered via `i2c-5 @ 0x34` to `0x26` (`1000 mA`) and then `0x32` (`1300 mA`). Once capped within `1.5 A`, VBUS locked stably (`4.768–4.862 V`), `usb0` enumerated and held SSH cleanly for 45+ min, and charging proceeded without interruption. Tracked in `#70`.
+- **7-sample tethered charge telemetry (`13:31:50Z`–`14:15:41Z`, `43.9 min` sampling span / `47.0 min` uptime; `CHG_TOP1 0x20=0xb3`, `CHG_ICHG 0x26=0x28`, `CHG_EOC1 0x28=0x22`, `CHG_VCHG 0x25=0x37` persisting `0` reversions across all samples):**
+
+| Sample (UTC) | Uptime | `CHG_VCHG` (`0x25`) | `CHG_AICR` (`0x22`) | `CHG_STAT0` (`0x34`) | `VBAT` | `IBAT` | `VBUS` / `IBUS` | `T_pack` (`R_ntc`) | `T_die` | `capacity` / `status` | `upower` DisplayDevice |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `13:31:50Z` | `164.9 s` | `0x37` (`4450 mV`) | `0x26` (`1000 mA`) | `0x04` (`FAST`) | `4.388 V` | `+375 mA` | `4.862 V` / `947 mA` | `28.2 °C` (`8922 Ω`) | `36 °C` | `96%` / `Charging` | `charging`, `96%` |
+| `13:33:30Z` | `264.5 s` | `0x37` (`4450 mV`) | `0x32` (`1300 mA`) | `0x04` (`FAST`) | `4.412 V` | `+835 mA` | `4.768 V` / `1220 mA` | `28.3 °C` (`8872 Ω`) | `37 °C` | `98%` / `Charging` | `charging`, `98%` |
+| `13:40:23Z` | `677.3 s` | `0x37` (`4450 mV`) | `0x32` (`1300 mA`) | `0x04` (`FAST`) | `4.426 V` | `+860 mA` | `4.768 V` / `1217 mA` | `28.9 °C` (`8659 Ω`) | `38 °C` | `99%` / `Charging` | `charging`, `100%` |
+| `13:48:37Z` | `1171.3 s` | `0x37` (`4450 mV`) | `0x32` (`1300 mA`) | `0x04` (`FAST`) | `4.453 V` | `+1027 mA` | `4.768 V` / `1220 mA` | `29.1 °C` (`8610 Ω`) | `38 °C` | `100%` / `Charging` | `charging`, `100%` |
+| `13:56:49Z` | `1664.1 s` | `0x37` (`4450 mV`) | `0x32` (`1300 mA`) | `0x04` (`FAST`) | `4.453 V` | `+702 mA` | `4.768 V` / `1220 mA` | `29.2 °C` (`8577 Ω`) | `39 °C` | `100%` / `Charging` | `charging`, `100%` |
+| `14:05:10Z` | `2165.1 s` | `0x37` (`4450 mV`) | `0x32` (`1300 mA`) | `0x04` (`FAST`) | `4.461 V` | `+695 mA` | `4.768 V` / `1140 mA` | `29.7 °C` (`8400 Ω`) | `39 °C` | `100%` / `Charging` | `charging`, `100%` |
+| `14:15:41Z` | `2795.7 s` | `0x37` (`4450 mV`) | `0x32` (`1300 mA`) | `0x04` (`FAST`) | `4.462 V` | `+590 mA` | `4.850 V` / `1102 mA` | `30.2 °C` (`8256 Ω`) | `39 °C` | `100%` / `Charging` | `charging`, `100%` |
+
+  *(Follow-up gate check at `14:16:07Z`, `2821.3 s`: `VBAT = 4.461 V`, `IBAT = +585 mA`, `capacity = 100%`, `constant_charge_voltage = 4450000` µV, `temp = 302`.)*
+- **Exact remaining gap keeping `#65` OPEN:**
+  1. `d2649242c`'s HK2 `RDY` polling fix is **100% proven on silicon**: `CHG_VCHG = 0x37` (`4450 mV`) persisted across `47 min` with `0` reversions, `T_pack` tracked cleanly (`28.2 → 30.2 °C`), and the cell reached `4.453–4.462 V` and `capacity = 100%` entering true CV taper (`IBUS 1220 → 1102 mA`, `IBAT 1027 → 585 mA`).
+  2. Two items remain before closing `#65`: (a) on the 9,998 mAh cell, exponential CV taper from `+585 mA` down to `IEOC = 150 mA` (`IC_STAT = 0x07 CHG_DONE` → `status = Full` / `upower` `fully-charged`) had not yet completed within the 47 min window, and (b) cold-boot tethered charging on a 1.5 A host port currently requires fixing `#70` (`CHG_AICR` sync with `tcpm-source-psy`) so `usb0` and charging stay active automatically without manual `0x22` capping.
