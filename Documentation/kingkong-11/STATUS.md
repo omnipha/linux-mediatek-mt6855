@@ -60,10 +60,10 @@ One unit, kernel `7.3.8-g3f07eb3d50d5` and earlier. Details in the linked docs.
 | | Area | State | Open |
 |---|---|---|---|
 | ✅ | Audio | Speaker + earpiece + AMIC (`rms 13.6–17.8`, 11× on haptic), `mt6369-accdet`+`fsa4480` (#27, #46) | USB-C headset plug (#46) |
-| ✅ | Camera rear main | `s5khm2sp` 108 MP `0x1ad2`, `4000×3000 BA10`, 100 % nz, AE/gain monotonic (#50, #59) | libcamera SoftISP/3A (#67) |
-| ✅ | Camera front | `s5kgd1sp` 32 MP `0x0841`, `3280×2464 BA10`, 100 % nz (#51, #59) | libcamera SoftISP/3A (#67) |
-| ✅ | Camera night vision | `imx350` 20 MP `0x0350`, `2592×1936 Y10`, IR LED response (#52, #59) | libcamera SoftISP/3A (#67) |
-| ✅ | Camera ultrawide | `imx355` 8 MP `0x0355`, `3280×2464 RG10`, 100 % nz (#53, #55, #59) | libcamera SoftISP/3A (#67) |
+| ✅ | Camera rear main | `s5khm2sp` 108 MP `0x1ad2`, `4000×3000 BA10`, 100 % nz, AE/gain monotonic (#50, #59); `libcamera 0.7.2` rootfs prep & audit done | Stage 1–3 kernel/SoftISP/3A (#67) |
+| ✅ | Camera front | `s5kgd1sp` 32 MP `0x0841`, `3280×2464 BA10`, 100 % nz (#51, #59); `libcamera 0.7.2` rootfs prep & audit done | Stage 1–3 kernel/SoftISP/3A (#67) |
+| ✅ | Camera night vision | `imx350` 20 MP `0x0350`, `2592×1936 Y10`, IR LED response (#52, #59); `libcamera 0.7.2` rootfs prep & audit done | Stage 1–3 kernel/SoftISP/3A (#67) |
+| ✅ | Camera ultrawide | `imx355` 8 MP `0x0355`, `3280×2464 RG10`, 100 % nz (#53, #55, #59); `libcamera 0.7.2` rootfs prep & audit done | Stage 1–3 kernel/SoftISP/3A (#67) |
 | ✅ | Flash, torch, IR LED | `sgm3140` `white:flash`, `leds-gpio` `ir:torch`, default off (#33) | |
 | 🟡 | Sensors | `sh5001` IMU + `mmc5603` mag live with mount matrices, `AUTO_SR` polarity, `-524288` offset (#49, #63, #64) | 4-pose rotation (#61) |
 | 🟡 | Battery, charger | `mt6375-battery` + HK2 pack NTC `28.2–30.2 °C`; `CHG_VCHG 0x37` (4.45 V, 0 reversions/47 min), `4.462 V` / `100 %` CV taper (`1027→585 mA`), `upower` `100 %` (#24, #43, #62) | CV taper to `CHG_DONE`/`Full` (#65); `CHG_AICR 2.0 A` vs `1.5 A` host OCP (#70); OCV-only percent 99 % tethered / 92 % unplugged (#69) |

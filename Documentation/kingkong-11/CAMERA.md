@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Camera Subsystem Audit (`#30`)
 
-> **Status:** Stock camera hardware audit complete (`#30` closed), **ALL FOUR physical cameras (`4/4`) now have in-tree V4L2 drivers and PROVEN LIVE raw capture on `7.3.8-g61a78019bff6` (`2026-12-15`)**: **`#50` `s5khm2sp`** (108 MP rear main, `2-0010` `0x1ad2` → `seninf3` 3-trio MIPI C-PHY 4-pixel mode → `mt6855-camsv` `4000×3000 BA10`, CLOSED), **`#51` `s5kgd1sp`** (32 MP front selfie, `4-0010` `0x0841` → `seninf1` 4-lane MIPI D-PHY → `mt6855-camsv` `3280×2464 BA10`, CLOSED), **`#52` `imx350`** (20 MP rear night-vision monochrome, `8-0010` `0x0350` → `seninf7` 4-lane D-PHY → `mt6855-camsv` `2592×1936 Y10`, CLOSED), and **`#53`/`#55` `imx355`** (8 MP rear ultrawide, `7-001a` `0x0355` → `seninf5` 4-lane D-PHY → `mt6855-camsv` `3280×2464 RG10`, CLOSED). Live 4-sensor `media-ctl` switching on `/dev/media0` → `/dev/video0` verified with `100.00%` non-zero optical frames and bit-exact 8-bar SMPTE color bars after fixing the `camsv2` 128-word IMGO DMA FIFO threshold (`0` IOMMU faults / SErrors / `[STP] <ASSERT>` / `flip_done` timeouts). **Offline userspace raw-to-PNG converter (`tools/mt6855-softisp/mt6855-raw2png`) and `s5khm2sp` V4L2 exposure/gain verification PROVEN LIVE & CLOSED (`#59`)** on `7.3.8-gfee959d3d8f1` (userspace-only, no kernel flash): viewable bench PNGs converted on-device for all 4/4 sensors plus monotonic exposure, analog-gain, and digital-gain brightness response on `/dev/v4l-subdev4`. **Flash/torch (`sgm3140` → `white:flash`) and NV IR LED (`GPIO4` → `ir:torch`) PROVEN LIVE & CLOSED (`#33`)** on `7.3.8-g2ef2115ca73d`. Hardware ISP6s remains out of scope (real-time `libcamera` SoftISP/3A remains future out-of-kernel work).
+> **Status:** All 4 cameras have in-tree V4L2 drivers with proven live raw capture (#50, #51, #52, #53, #55 closed): `s5khm2sp` 108 MP, `s5kgd1sp` 32 MP, `imx350` 20 MP mono, `imx355` 8 MP → SENINF → CAMSV, 100 % non-zero frames, bit-exact SMPTE bars. Offline raw→PNG converter + V4L2 exposure/gain verified (#59). Flash/torch/IR LED verified (#33). #67 open: real-time `libcamera` SoftISP/3A preview. Hardware ISP6s out of scope.
 
 ## Audited Stock Artifacts (Extracted to `/tmp`, Not Committed)
 
@@ -373,3 +373,67 @@ All statistics below are computed at **full sensor resolution** before optional 
 | **Digital gain** | `16000` | `512` (16×) | `1024` (4.0×) | `69.31` (`+5.31`) | `1109.02` | `1023` / `94` | `16.55` |
 
 All three controls (`exposure`, `analogue_gain`, `digital_gain`) produce consistent, monotonic, near-linear increases in measured optical brightness above the 64-DN pedestal.
+
+---
+
+## Real-Time `libcamera` SoftISP / 3A Audit & Staged Plan (`2026-12-15`, `7.3.8-g3f07eb3d50d5`, `#67` OPEN)
+
+> **Scope note:** Repo-side audit and Debian rootfs prep only (zero kernel driver changes and zero flash for `#67` in this package). `#67` stays **OPEN**; live debayered 3A preview acceptance is deferred to the follow-up package.
+
+### 1. Live Media Controller & V4L2 Surface Audit (`/dev/media0`, `/dev/video0`, `/dev/v4l-subdev0..4`)
+
+Audited live on Cubot KingKong 11 (`KINGKONG_11`) against in-tree `mt6855-seninf.c`, `mt6855-camsv.c`, the four sensor drivers, `omnipha_mt6855_defconfig`, and Debian `forky` **`libcamera v0.7.2-1`** (`SimplePipelineHandler` + `SoftwareIsp` `DebayerCpu`/`DebayerEGL` + `ipa_soft_simple.so`):
+
+- **Live `/dev/media0` topology (`media-ctl -p -d /dev/media0`):**
+  - `driver: mt6855-seninf`, `model: MT6855 SENINF`, `bus info: platform:1a004000.seninf`
+  - `entity 1`: `mt6855-seninf` (`/dev/v4l-subdev0`, `MEDIA_ENT_F_VID_IF_BRIDGE`, 4 mutually exclusive sink pads `0..3`, 1 immutable source pad `4 -> mt6855-camsv:0`; **zero pad formats exposed** because `mt6855_seninf_subdev_ops` has `.video` only and no `.pad` ops or `v4l2_subdev_init_finalize()`).
+  - `entity 7`: `imx350 8-0010` (`/dev/v4l-subdev1`, `MEDIA_ENT_F_CAM_SENSOR`, `Y10_1X10/2592x1936`, `crop.bounds:(0,0)/5184x3880`, `crop:(0,0)/5184x3872`) → `mt6855-seninf:0 [ENABLED]`.
+  - `entity 11`: `imx355 7-001a` (`/dev/v4l-subdev2`, `MEDIA_ENT_F_CAM_SENSOR`, `SRGGB10_1X10/3280x2464`, `crop.bounds/crop:(0,0)/3280x2464`) → `mt6855-seninf:1 []`.
+  - `entity 15`: `s5kgd1sp 4-0010` (`/dev/v4l-subdev3`, `MEDIA_ENT_F_CAM_SENSOR`, `SGRBG10_1X10/3280x2464`, `crop.bounds/crop:(0,0)/6560x4928`) → `mt6855-seninf:3 []`.
+  - `entity 19`: `s5khm2sp 2-0010` (`/dev/v4l-subdev4`, `MEDIA_ENT_F_CAM_SENSOR`, `SGRBG10_1X10/4000x3000`, `crop.bounds/crop:(0,0)/12000x9000`) → `mt6855-seninf:2 []`.
+  - `entity 33`: `mt6855-camsv` (`/dev/video0`, `V4L2 I/O`, `V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING | V4L2_CAP_EXT_PIX_FORMAT`, `VIDIOC_ENUM_FMT`: `RG10`, `pRAA`, `BA10`, `GB10`, `BG10`, `Y10 `, `Y10P`).
+
+- **Per-component compliance matrix vs `libcamera v0.7.2` `simple` + `SoftwareIsp` + `ipa_soft_simple`:**
+
+| Layer / Requirement | Current State (Measured) | Exact Gap & Required Action |
+|---|---|---|
+| **Sensor entity & pad API** (`s5khm2sp`, `s5kgd1sp`, `imx350`, `imx355`) | ✅ All 4 set `MEDIA_ENT_F_CAM_SENSOR` and implement `enum_mbus_code`, `enum_frame_size`, `get_fmt`, `set_fmt`, `get_selection` (`NATIVE_SIZE`, `CROP_DEFAULT`, `CROP_BOUNDS`, `CROP`). | Ready for `libcamera::CameraSensorLegacy`. |
+| **Sensor V4L2 controls** | ✅ All 4 expose `V4L2_CID_PIXEL_RATE`, `LINK_FREQ`, `HBLANK`, `VBLANK`, `EXPOSURE`, `ANALOGUE_GAIN`, `DIGITAL_GAIN`, `HFLIP`, `VFLIP`, `TEST_PATTERN`, and `V4L2_CID_CAMERA_ORIENTATION` (`Front` on `s5kgd1sp`, `Back` on `s5khm2sp`/`imx350`/`imx355`). | ❌ **`rotation` DT property missing** on all 4 sensor nodes in `mt6855-cubot-kingkong-11.dts` & `mt6855-cubot-kingkong-11-overlay.dtso`, so `v4l2_ctrl_new_fwnode_properties()` omits `V4L2_CID_CAMERA_SENSOR_ROTATION` (add verified mounting rotation in Stage 1). |
+| **Media device driver match (`SimplePipelineHandler::supportedDevices[]`)** | ❌ `mt6855-seninf` registers `mdev.driver = "mt6855-seninf"`. Live inspection of Debian `libcamera.so.0.7.2` proves upstream `supportedDevices[]` ALREADY contains **`"mtk-seninf"`** (plus `/etc/libcamera/configuration.yaml` `pipelines.simple.supported_devices` override for `software_isp: true`). | Set `seninf->mdev.driver` to `"mtk-seninf"` in `mt6855-seninf.c` (1-line change) + ship `/etc/libcamera/configuration.yaml` enabling `software_isp: true` for `mtk-seninf`. **Zero custom `libcamera` rebuild required.** |
+| **`mt6855-seninf` bridge pad ops (`/dev/v4l-subdev0`)** | ❌ `mt6855_seninf_subdev_ops` defines `.video` only; **zero `.pad` ops** (`init_state`, `get_fmt`, `set_fmt`, `enum_mbus_code`, `enum_frame_size`) and no `v4l2_subdev_init_finalize()`. | `SimplePipelineHandler::setupFormats()` calls `VIDIOC_SUBDEV_S_FMT` on every bridge entity and fails with `-ENOTTY`. Add pass-through `.pad` ops + `v4l2_subdev_init_finalize()` propagating active sink format to source pad 4. |
+| **`mt6855-camsv` DMA-BUF export & format enumeration (`/dev/video0`)** | ❌ `mt6855_camsv_ioctl_ops` **omits `.vidioc_expbuf = vb2_ioctl_expbuf`** and `.vidioc_enum_framesizes`; `VIDIOC_ENUM_FMT` ignores `f->mbus_code`. | **Hard blocker:** `libcamera` `V4L2VideoDevice::exportDmabufFd()` requires `VIDIOC_EXPBUF` to pass raw frames to `SoftwareIsp`. Add `.vidioc_expbuf = vb2_ioctl_expbuf` and `.vidioc_enum_framesizes` (stepwise `64..8192 × 64..6144`, step `4×2`). |
+| **`mt6855-camsv` 10-bit pixel placement & packed MIPI RAW10** | ❌ Unpacked `BA10`/`RG10`/`Y10 ` writes 10-bit pixels **left-aligned `<< 4` (`bits [13:4]`, max `0x3ff0`)**, whereas `libcamera` `DebayerCpu::debayer10_*` / `DebayerEGL` expect standard V4L2 right-aligned `bits [9:0]` (`0..1023`). Hardware packed `CAMSV_PAK_MODE_RAW10` (`pRAA`/`Y10P`) hits `CAMSV_INT_TG_DROP` (`pass1=0 err=2`) and `mt6855_camsv_formats[]` lacks `SGRBG10P` (`pgAA`), `SGBRG10P`, `SBGGR10P`. | **Hard image-quality blocker:** Fix either CAMSV unpacked right-alignment (`bits [9:0]`) or CAMSV `PAK` MIPI RAW10 packed DMA (plus add `SGRBG10P`/`SGBRG10P`/`SBGGR10P`) so `DebayerCpu` (`debayer10_*` / `debayer10P_*`) and `SwStatsCpu` receive spec-compliant 10-bit values without 16× clipping. |
+| **Single-`/dev/video0` multi-sensor topology** | ✅ 4 sensors → 1 `mt6855-seninf` (mutually exclusive sink links) → 1 `/dev/video0`. | **Compatible with `SimplePipelineHandler`:** `libcamera` creates one `Camera` per sensor sharing `/dev/video0`, disables conflicting links via `setupLinks()`, and serializes capture (1 active camera at a time). No per-sensor `/dev/videoN` split is required for Stages 1–3. |
+| **Monochrome `imx350` (`Y10`) & `CameraSensorHelper` gain models** | ⚠️ `libcamera v0.7.2` `DebayerCpu`/`DebayerEGL` only debayer Bayer formats (not mono `Y10`), and none of the 4 sensors are in `CameraSensorProperties`/`CameraSensorHelper` (uses `uncalibrated.yaml` + generic linear gain). | Expose `imx350` as raw monochrome (`Y10`/`Y10P`) without debayering; add tuning/black-level YAML per Bayer sensor in Stage 2 (note `imx355`/`imx350` use inverse SMIA gain `1024 / (1024 - val)` while `s5khm2sp`/`s5kgd1sp` use linear `val / 32`). |
+| **Kernel defconfig & DMA-BUF heap (`omnipha_mt6855_defconfig`)** | ✅ Enabled: `CONFIG_MEDIA_SUPPORT=y`, `CONFIG_MEDIA_CAMERA_SUPPORT=y`, `CONFIG_MEDIA_CONTROLLER=y`, `CONFIG_VIDEO_DEV=y`, `CONFIG_VIDEO_V4L2_SUBDEV_API=y`, `CONFIG_V4L2_{FWNODE,ASYNC,CCI,CCI_I2C}=y`, `CONFIG_VIDEO_MEDIATEK_MT6855_{SENINF,CAMSV}=m`, `CONFIG_VIDEOBUF2_DMA_CONTIG=m`, all 4 sensor configs `=y`, `CONFIG_DMABUF_HEAPS{,_SYSTEM,_CMA}=y`.<br>⚠️ Unset: `CONFIG_UDMABUF`, `CONFIG_V4L2_FLASH_LED_CLASS`. | `DmaBufAllocator` already opens `/dev/dma_heap/system` (`root:render 0660`) cleanly as uid `1000` (`user`, member of `video` & `render`) and `/dev/dma_heap/reserved` as `root`. Enabling `CONFIG_UDMABUF=y` in Stage 1 adds the standard unprivileged `/dev/udmabuf` fallback; `CONFIG_V4L2_FLASH_LED_CLASS=y` is optional for future `sgm3140` flash integration. |
+
+### 2. Rootfs `libcamera` Prep & Live `cam --list` Check (`2026-12-15`)
+
+Installed directly from Debian `forky` arm64 repositories on the device (no source build needed):
+
+| Package | Installed Version | Role |
+|---|---|---|
+| `libcamera0.7` | `0.7.2-1` | Core library (`SimplePipelineHandler` w/ `mtk-seninf`, `DebayerCpu` & `DebayerEGL`) |
+| `libcamera-ipa` | `0.7.2-1` | Signed `ipa_soft_simple.so` + `/usr/share/libcamera/ipa/simple/uncalibrated.yaml` (`BlackLevel`, `Awb`, `Adjust`, `Agc`) |
+| `libcamera-tools` | `0.7.2-1` | `cam`, `qcam`, `lc-compliance` |
+| `libcamera-v4l2` | `0.7.2-1` | V4L2 compatibility preload layer |
+| `gstreamer1.0-libcamera` | `0.7.2-1` | `libcamerasrc` GStreamer element |
+| `libspa-0.2-libcamera` | `1.6.12-1` | PipeWire SPA camera plugin (`/usr/lib/aarch64-linux-gnu/spa-0.2/libcamera/libspa-libcamera.so`), pairing with `pipewire 1.6.12-1` & `wireplumber 0.5.19-1` |
+
+- **Live `LIBCAMERA_LOG_LEVELS='*:DEBUG' cam --list` result (both `root` and uid `1000` `user`):**
+  - `libcamera v0.7.2` loads signed `ipa_soft_simple.so`, discovers `/dev/media0` (`mt6855-seninf`), registers pipeline handler `simple`, and initializes `DmaBufAllocator` (`/dev/dma_heap/reserved` as `root`, `/dev/dma_heap/system` as `user`).
+  - `Available cameras:` is **empty** as expected — confirming `"mt6855-seninf"` does not match `SimplePipelineHandler`'s `"mtk-seninf"` entry and `configuration.yaml` `supported_devices` only toggles `software_isp` on already-matched drivers.
+  - Device node permissions verified ready for `user`: `/dev/media0`, `/dev/video0`, `/dev/v4l-subdev0..4` are `root:video 0660+`; `/dev/dma_heap/system` is `root:render 0660`; `user` belongs to both `video` and `render`.
+
+### 3. Staged Implementation Plan (`#67` — Deferred to Follow-Up Package)
+
+1. **Stage 1 — Kernel media/V4L2 metadata & CAMSV fixes (1 flash in next package):**
+   - `mt6855-seninf.c`: set `mdev.driver` to `"mtk-seninf"` and add pass-through `v4l2_subdev_pad_ops` (`init_state`, `get_fmt`, `set_fmt`, `enum_mbus_code`, `enum_frame_size`) + `v4l2_subdev_init_finalize()`.
+   - `mt6855-camsv.c`: add `.vidioc_expbuf = vb2_ioctl_expbuf`, `.vidioc_enum_framesizes`, and fix 10-bit pixel right-alignment (`bits [9:0]`) or `CAMSV_PAK` MIPI RAW10 packed mode (+ `SGRBG10P`/`SGBRG10P`/`SBGGR10P`).
+   - Board DTS + overlay `.dtso`: add verified `rotation = <...>` properties to all 4 sensor nodes (`V4L2_CID_CAMERA_SENSOR_ROTATION`).
+   - `omnipha_mt6855_defconfig`: enable `CONFIG_UDMABUF=y`.
+2. **Stage 2 — `libcamera` `SimplePipelineHandler` + `SoftwareIsp` / `ipa_soft_simple` bring-up:**
+   - Install `/etc/libcamera/configuration.yaml` with `pipelines.simple.supported_devices: [{driver: mtk-seninf, software_isp: true}]` (reconciled in `kingkong-11-rootfs-sync`).
+   - Verify `cam --list` enumerates all 4 sensors under `mtk-seninf`, capture live debayered RGB frames with active AE/AG/AWB via `cam -c N --capture=10` (both `DebayerCpu` and `LIBCAMERA_SOFTISP_MODE=gpu` `DebayerEGL` on IMG BXM-8-256), and tune per-sensor black level / gain behavior.
+3. **Stage 3 — PipeWire / portal / `deck` viewfinder integration:**
+   - Install `xdg-desktop-portal` + verify `wireplumber 0.5.19` + `libspa-0.2-libcamera` expose the cameras as PipeWire video sources (`wpctl status`) and stream live viewfinder previews on `deck`/`keel` with `0` IOMMU/kernel faults.
