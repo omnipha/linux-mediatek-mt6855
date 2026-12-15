@@ -1,0 +1,105 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Copyright (c) 2026 Omnipha
+ *
+ * MediaTek MT6855 ISP6s SENINF CSI-2 D-PHY RX and CAMSV DMA register definitions.
+ * Top-level SENINF_TOP registers verified live on Cubot KingKong 11 (Stage B1);
+ * CSI-2 RX and CAMSV DMA register definitions prepared for Stage B2 bring-up.
+ */
+
+#ifndef _MT6855_SENINF_REGS_H_
+#define _MT6855_SENINF_REGS_H_
+
+#include <linux/bits.h>
+
+/* SENINF_TOP (0x1a004000) */
+#define SENINF_TOP_CTRL			0x0000
+#define SENINF_TOP_CMODEL_PAR		0x0004
+#define SENINF_TOP_MUX_CTRL_0		0x0010
+#define SENINF_TOP_MUX_CTRL_1		0x0014
+#define SENINF_TOP_CAM_MUX_CTRL		0x0400
+#define SENINF_CAM_MUX_CTRL1		0x0404
+#define SENINF_CAM_MUX_CTRL2		0x0408
+#define SENINF_CAM_MUX_IRQ_EN		0x04a0
+#define SENINF_CAM_MUX_IRQ_STATUS	0x04a8
+#define SENINF_CAM_MUX0_CHK_RES		0x0508
+#define SENINF_CAM_MUX1_CHK_RES		0x0518
+#define SENINF_CAM_MUX2_CHK_RES		0x0528
+#define SENINF_CAM_MUX3_CHK_RES		0x0538
+
+/* Per-instance SENINF (0x1000 slice per seninf1..8 starting at 0x1a004000) */
+#define SENINF_CTRL			0x0200
+#define SENINF_CTRL_EN			BIT(0)
+#define SENINF_CTRL_CSI2_SW_RST		BIT(7)
+
+/* Per-instance MIPI CSI-2 D-PHY RX MAC (ISP6s layout within 0x1000 slice) */
+#define SENINF_CSI2_EN			0x0a00
+#define SENINF_CSI2_EN_DATA_LANE0	BIT(0)
+#define SENINF_CSI2_EN_DATA_LANE1	BIT(1)
+#define SENINF_CSI2_EN_DATA_LANE2	BIT(2)
+#define SENINF_CSI2_EN_DATA_LANE3	BIT(3)
+#define SENINF_CSI2_OPT			0x0a04
+#define SENINF_CSI2_HDR_MODE_0		0x0a08
+#define SENINF_CSI2_RESYNC_MERGE_CTL	0x0a10
+#define SENINF_CSI2_DPHY_SYNC		0x0a20
+#define SENINF_CSI2_IRQ_EN		0x0ac0
+#define SENINF_CSI2_IRQ_STATUS		0x0ac8
+
+/* Per-instance SENINF MUX */
+#define SENINF_MUX_CTRL_0		0x0d00
+#define SENINF_MUX_CTRL_0_EN		BIT(0)
+#define SENINF_MUX_CTRL_1		0x0d04
+#define SENINF_MUX_INTEN		0x0d14
+#define SENINF_MUX_IRQ_STATUS		0x0d18
+
+/*
+ * CAMSV (0x1a092000..0x1a097000, 4 KiB per camsv2..7 channel)
+ * ISP6s CAMSV TOP / TG / IMGO DMA / FBC registers (Stage B2 groundwork).
+ */
+#define CAMSV_MODULE_EN			0x0010
+#define CAMSV_MODULE_EN_TG		BIT(0)
+#define CAMSV_MODULE_EN_IMGO		BIT(4)
+#define CAMSV_MODULE_EN_PAK		BIT(3)
+#define CAMSV_MODULE_EN_DB_EN		BIT(30)
+#define CAMSV_MODULE_EN_DB_LOCK		BIT(31)
+
+#define CAMSV_FMT_SEL			0x0014
+#define CAMSV_FMT_SEL_RAW8		0x0
+#define CAMSV_FMT_SEL_RAW10		0x1
+#define CAMSV_FMT_SEL_RAW12		0x2
+#define CAMSV_FMT_SEL_RAW14		0x3
+
+#define CAMSV_INT_EN			0x0018
+#define CAMSV_INT_STATUS		0x001c
+#define CAMSV_INT_VS1			BIT(0)
+#define CAMSV_INT_TG_ERR		BIT(4)
+#define CAMSV_INT_PASS1_DON		BIT(10)
+#define CAMSV_INT_SW_PASS1_DON		BIT(20)
+#define CAMSV_INT_IMGO_ERR		BIT(16)
+
+#define CAMSV_SW_CTL			0x0020
+#define CAMSV_SW_CTL_IMGO_RST_TRIG	BIT(0)
+#define CAMSV_SW_CTL_IMGO_RST_ST	BIT(1)
+#define CAMSV_SW_CTL_SW_RST		BIT(2)
+
+#define CAMSV_FBC_IMGO_CTL1		0x0110
+#define CAMSV_FBC_IMGO_CTL1_EN		BIT(15)
+#define CAMSV_FBC_IMGO_CTL2		0x0114
+
+/* CAMSV Timing Generator (TG) */
+#define CAMSV_TG_SEN_MODE		0x0230
+#define CAMSV_TG_SEN_MODE_CMOS_EN	BIT(0)
+#define CAMSV_TG_VF_CON			0x0234
+#define CAMSV_TG_VF_CON_VFDATA_EN	BIT(0)
+#define CAMSV_TG_SEN_GRAB_PXL		0x0238
+#define CAMSV_TG_SEN_GRAB_LIN		0x023c
+
+/* CAMSV IMGO DMA */
+#define CAMSV_IMGO_BASE_ADDR		0x0500
+#define CAMSV_IMGO_OFST_ADDR		0x0508
+#define CAMSV_IMGO_XSIZE		0x0510
+#define CAMSV_IMGO_YSIZE		0x0514
+#define CAMSV_IMGO_STRIDE		0x0518
+#define CAMSV_IMGO_FH_BASE_ADDR		0x0528
+
+#endif /* _MT6855_SENINF_REGS_H_ */

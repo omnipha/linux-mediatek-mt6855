@@ -198,8 +198,19 @@ Measured directly on Cubot KingKong 11 (`KINGKONG_11`) via `/dev/gpiochip0` + `/
      - Media graph & sensor non-regression: `imx355 7-001a: detected imx355 sensor (chip id 0x0355)`; `media-ctl -p -d /dev/media0` shows `imx355 7-001a` (`/dev/v4l-subdev1`, `SRGGB10_1X10/3280x2464`) → `mt6855-seninf` (`/dev/v4l-subdev0`) `[ENABLED,IMMUTABLE]`; zero deferred camera devices.
      - Camera power/reset GPIOs verified via `imx355` runtime-PM `auto → on → auto` (`1000 ms` autosuspend): `GPIO9` (`VCAMD`), `GPIO30` (`RST`, `ACTIVE LOW`), `GPIO117` (`VCAMA`), `GPIO182` (`VCAMIO`) transitioned cleanly `out lo` → `out hi` → `out lo` with no stuck rail.
 3. **Stage B2 — Raw Bayer frame capture via CAMSV DMA (REMAINING, OPEN in `#55`):**
-   - What is still missing to capture live raw Bayer frames (`v4l2-ctl --stream-mmap --stream-count=5 --stream-to=/tmp/imx355.raw`):
-     1. **MIPI CSI-2 RX D-PHY & `seninf1` streaming programming:** configure CSI-2 lane count (4-lane `360 MHz`), lane swap, deskew, `csi_efuse0..3` (`0x11c101b4..0x1c0`), `SENINF_CSI2_EN` (`0x0a00`), `SENINF_MUX_CTRL_0` (`0x0d00`), and `SENINF_TOP_CAM_MUX` routing to a CAMSV channel.
-     2. **SMI LARB13/14 + MT6855 M4U IOMMU wiring:** bind `LARB13` (`0x1a001000`) / `LARB14` (`0x1a002000`) and camera IOMMU ports so CAMSV DMA writes land in `vb2_dma_contig` buffers without IOMMU translation faults.
-     3. **CAMSV DMA V4L2 video-device driver (`camsv2..7` @ `0x1a092000..0x1a097fff`, SPIs `143..146,150,151`):** program `CAMSV_TG_*` / `CAMSV_IMGO_*` base address, stride, format (`SRGGB10`), frame-done IRQ handling, and expose `/dev/video0` linked to `mt6855-seninf` in `/dev/media0`.
-     4. Userspace post-processing (demosaic/AWB/AE) remains out-of-kernel (`libcamera` SoftISP).
+   - **Repo-side Stage B2 prep landed (`2026-12-15`, build-verified `LLVM=1 W=1` 0 warnings, NO device frame-capture measurement claimed yet):**
+     1. **CSI-2 D-PHY RX & `seninf1..3` register/DT plumbing:**
+        - Added `drivers/media/platform/mediatek/seninf/mt6855-seninf-regs.h` (verified `SENINF_TOP_*`, `SENINF_CSI2_*`, `SENINF_MUX_*`, `CAMSV_*` register offsets from stock `mt6855` headers/binaries).
+        - Added `csi_efuse0..3` NVMEM cells (`0x1b4..0x1c0`) under `efuse@11c10000` and `seninf1..3` child bindings in `arch/arm64/boot/dts/mediatek/mt6855.dtsi`.
+        - Extended `drivers/media/platform/mediatek/seninf/mt6855-seninf.c` with optional CSI-2 efuse NVMEM read, `v4l2_fwnode_endpoint` CSI-2 lane parsing, `s_stream` video op groundwork, and extended debugfs output.
+     2. **SMI LARB13/LARB14 + MT6855 M4U IOMMU bindings:**
+        - Added `include/dt-bindings/memory/mt6855-larb-port.h` (`M4U_PORT_L13_*`, `M4U_PORT_L14_*` port IDs).
+        - Added `smi_cam_sub_comm0` (`0x1a005000`), `smi_cam_sub_comm2` (`0x1a006000`), `smi_larb13` (`0x1a001000`), `smi_larb14` (`0x1a002000`), and `disp_iommu@1e802000` (`status = "disabled"` until device measurement) in `arch/arm64/boot/dts/mediatek/mt6855.dtsi`.
+     3. **CAMSV DMA V4L2/vb2 scaffolding (`mt6855-camsv.c`) & DT/defconfig:**
+        - Added `camsv2..7` (`0x1a092000..0x1a097fff`, SPIs `143..146,150,151`, `LARB13` IOMMU bindings, `status = "disabled"`) in `arch/arm64/boot/dts/mediatek/mt6855.dtsi`.
+        - Added `drivers/media/platform/mediatek/seninf/mt6855-camsv.c` (V4L2 video device + `vb2_dma_contig` queue, `SRGGB10`/`SRGGB8` format handling, CAMSV TG/IMGO/FBC register programming, frame-done IRQ handler, media entity scaffolding).
+        - Enabled safe modular defconfig entries in `arch/arm64/configs/omnipha_mt6855_defconfig`: `CONFIG_VIDEO_MEDIATEK_MT6855_CAMSV=m`, `CONFIG_V4L2_MEM2MEM_DEV=m`, `CONFIG_MTK_IOMMU=m`.
+   - **What remains for device measurement in a later package (keeps `#55` OPEN):**
+     1. Enable `smi_larb13/14`, `disp_iommu` / camera M4U, `seninf1`, and `camsv*` nodes in the KingKong 11 overlay/DTS and verify live `mtk-smi` + `mtk_iommu` + `mt6855-camsv` probes with zero IOMMU faults or SErrors.
+     2. Wire the `mt6855-seninf` ↔ `mt6855-camsv` media link + `imx355` 4-lane CSI-2 RX D-PHY calibration/lane setup and verify live raw Bayer frame capture (`v4l2-ctl --stream-mmap --stream-count=5 --stream-to=/tmp/imx355.raw` with non-zero image data).
+     3. Userspace post-processing (demosaic/AWB/AE) remains out-of-kernel (`libcamera` SoftISP).

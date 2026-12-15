@@ -21,6 +21,7 @@
 #include <linux/io.h>
 #include <linux/media.h>
 #include <linux/module.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
@@ -31,31 +32,13 @@
 #include <media/media-entity.h>
 #include <media/v4l2-async.h>
 #include <media/v4l2-device.h>
+#include <media/v4l2-fwnode.h>
 #include <media/v4l2-subdev.h>
 
-/* SENINF_TOP (0x1a004000) registers verified against stock imgsensor_isp6s.ko */
-#define SENINF_TOP_CTRL			0x0000
-#define SENINF_TOP_CMODEL_PAR		0x0004
-#define SENINF_TOP_MUX_CTRL_0		0x0010
-#define SENINF_TOP_MUX_CTRL_1		0x0014
-#define SENINF_TOP_CAM_MUX_CTRL		0x0400
-#define SENINF_CAM_MUX_CTRL1		0x0404
-#define SENINF_CAM_MUX_CTRL2		0x0408
-#define SENINF_CAM_MUX_IRQ_EN		0x04a0
-#define SENINF_CAM_MUX_IRQ_STATUS	0x04a8
-#define SENINF_CAM_MUX0_CHK_RES		0x0508
-#define SENINF_CAM_MUX1_CHK_RES		0x0518
-#define SENINF_CAM_MUX2_CHK_RES		0x0528
-#define SENINF_CAM_MUX3_CHK_RES		0x0538
-
-/* Per-instance seninfN registers (offset within 0x1000 slice of 0x1a004000) */
-#define SENINF_CTRL			0x0200
-#define SENINF_CSI2_EN			0x0a00
-#define SENINF_CSI2_IRQ_STATUS		0x0ac8
-#define SENINF_MUX_CTRL_0		0x0d00
-#define SENINF_MUX_IRQ_STATUS		0x0d18
+#include "mt6855-seninf-regs.h"
 
 #define MT6855_SENINF_MAX_INSTANCES	4
+#define MT6855_SENINF_EFUSE_CELLS	4
 
 static const char *const mt6855_seninf_clk_names[] = {
 	"CAMSYS_SENINF_CGPDN",
@@ -74,6 +57,10 @@ struct mt6855_seninf_inst {
 	char name[16];
 	u32 index;
 	u32 reg_offset;
+	unsigned int num_data_lanes;
+	unsigned char data_lanes[V4L2_MBUS_CSI2_MAX_DATA_LANES];
+	unsigned char clock_lane;
+	bool csi2_parsed;
 };
 
 struct mt6855_seninf {
@@ -85,16 +72,72 @@ struct mt6855_seninf {
 	int num_clks;
 	struct mt6855_seninf_inst instances[MT6855_SENINF_MAX_INSTANCES];
 	unsigned int num_instances;
+	u32 csi_efuse[MT6855_SENINF_EFUSE_CELLS];
+	bool csi_efuse_valid[MT6855_SENINF_EFUSE_CELLS];
 	struct dentry *debugfs_dir;
 	struct media_device mdev;
 	struct v4l2_device v4l2_dev;
 	struct v4l2_subdev sd;
 	struct media_pad sink_pad;
 	struct v4l2_async_notifier notifier;
+	struct v4l2_subdev *remote_sd;
 	bool mdev_registered;
 };
 
-static const struct v4l2_subdev_ops mt6855_seninf_subdev_ops = {};
+static int mt6855_seninf_s_stream(struct v4l2_subdev *sd, int enable)
+{
+	struct mt6855_seninf *seninf = container_of(sd, struct mt6855_seninf, sd);
+	u32 off, lane_mask;
+	int ret;
+
+	if (!seninf->base || !seninf->num_instances)
+		return -ENODEV;
+
+	off = seninf->instances[0].reg_offset;
+	if (enable) {
+		ret = pm_runtime_resume_and_get(seninf->dev);
+		if (ret)
+			return ret;
+
+		lane_mask = GENMASK(seninf->instances[0].num_data_lanes ?
+				    seninf->instances[0].num_data_lanes - 1 : 3,
+				    0);
+		writel_relaxed(SENINF_CTRL_EN, seninf->base + off + SENINF_CTRL);
+		writel_relaxed(lane_mask, seninf->base + off + SENINF_CSI2_EN);
+		writel(SENINF_MUX_CTRL_0_EN,
+		       seninf->base + off + SENINF_MUX_CTRL_0);
+
+		if (seninf->remote_sd) {
+			ret = v4l2_subdev_call(seninf->remote_sd, video,
+					       s_stream, 1);
+			if (ret && ret != -ENOIOCTLCMD) {
+				writel_relaxed(0, seninf->base + off + SENINF_MUX_CTRL_0);
+				writel_relaxed(0, seninf->base + off + SENINF_CSI2_EN);
+				writel(0, seninf->base + off + SENINF_CTRL);
+				pm_runtime_put_sync(seninf->dev);
+				return ret;
+			}
+		}
+	} else {
+		if (seninf->remote_sd)
+			v4l2_subdev_call(seninf->remote_sd, video, s_stream, 0);
+
+		writel_relaxed(0, seninf->base + off + SENINF_MUX_CTRL_0);
+		writel_relaxed(0, seninf->base + off + SENINF_CSI2_EN);
+		writel(0, seninf->base + off + SENINF_CTRL);
+		pm_runtime_put_sync(seninf->dev);
+	}
+
+	return 0;
+}
+
+static const struct v4l2_subdev_video_ops mt6855_seninf_video_ops = {
+	.s_stream = mt6855_seninf_s_stream,
+};
+
+static const struct v4l2_subdev_ops mt6855_seninf_subdev_ops = {
+	.video = &mt6855_seninf_video_ops,
+};
 
 static int mt6855_seninf_runtime_resume(struct device *dev)
 {
@@ -194,6 +237,19 @@ static int mt6855_seninf_regs_show(struct seq_file *s, void *unused)
 		seq_printf(s, "  SENINF_MUX_IRQ_STA   (0x%04x) = 0x%08x\n",
 			   off + SENINF_MUX_IRQ_STATUS,
 			   readl(seninf->base + off + SENINF_MUX_IRQ_STATUS));
+		if (seninf->instances[i].csi2_parsed)
+			seq_printf(s, "  CSI2 D-PHY           = %u data lanes (clk=%u)\n",
+				   seninf->instances[i].num_data_lanes,
+				   seninf->instances[i].clock_lane);
+	}
+
+	seq_puts(s, "=== CSI-2 Efuse ===\n");
+	for (i = 0; i < MT6855_SENINF_EFUSE_CELLS; i++) {
+		if (seninf->csi_efuse_valid[i])
+			seq_printf(s, "  csi_efuse%u           = 0x%08x\n",
+				   i, seninf->csi_efuse[i]);
+		else
+			seq_printf(s, "  csi_efuse%u           = (not wired)\n", i);
 	}
 
 	seq_puts(s, "=== Clocks ===\n");
@@ -231,6 +287,7 @@ static int mt6855_seninf_notify_bound(struct v4l2_async_notifier *notifier,
 		return ret;
 	}
 
+	seninf->remote_sd = sd;
 	dev_info(seninf->dev, "bound sensor subdev %s\n", sd->name);
 	return 0;
 }
@@ -299,6 +356,20 @@ static int mt6855_seninf_parse_endpoints(struct mt6855_seninf *seninf)
 			 inst->name, inst->reg_offset);
 
 		fwnode_graph_for_each_endpoint(of_fwnode_handle(child), ep) {
+			struct v4l2_fwnode_endpoint vep = {
+				.bus_type = V4L2_MBUS_CSI2_DPHY,
+			};
+
+			if (!v4l2_fwnode_endpoint_parse(ep, &vep) &&
+			    vep.bus.mipi_csi2.num_data_lanes > 0) {
+				inst->num_data_lanes = vep.bus.mipi_csi2.num_data_lanes;
+				inst->clock_lane = vep.bus.mipi_csi2.clock_lane;
+				memcpy(inst->data_lanes,
+				       vep.bus.mipi_csi2.data_lanes,
+				       sizeof(inst->data_lanes));
+				inst->csi2_parsed = true;
+			}
+
 			asc = v4l2_async_nf_add_fwnode_remote(&seninf->notifier,
 							      ep,
 							      struct v4l2_async_connection);
@@ -387,6 +458,18 @@ static int mt6855_seninf_probe(struct platform_device *pdev)
 		if (ret)
 			return dev_err_probe(dev, ret,
 					     "failed to get SENINF clocks\n");
+	}
+
+	/* Read optional CSI-2 D-PHY RX efuse calibration cells (csi_efuse0..3). */
+	for (i = 0; i < MT6855_SENINF_EFUSE_CELLS; i++) {
+		char cell_name[16];
+		u32 val = 0;
+
+		snprintf(cell_name, sizeof(cell_name), "csi_efuse%d", i);
+		if (!nvmem_cell_read_u32(dev, cell_name, &val)) {
+			seninf->csi_efuse[i] = val;
+			seninf->csi_efuse_valid[i] = true;
+		}
 	}
 
 	ret = devm_pm_runtime_enable(dev);

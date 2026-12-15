@@ -1,14 +1,23 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
 config VIDEO_MEDIATEK_MT6855_SENINF
-	tristate "MediaTek MT6855 SENINF Stage A media-graph host"
+	tristate "MediaTek MT6855 SENINF MIPI CSI-2 receiver & media-graph host"
 	depends on V4L_PLATFORM_DRIVERS
 	depends on VIDEO_DEV && MEDIA_CONTROLLER && VIDEO_V4L2_SUBDEV_API
 	depends on ARCH_MEDIATEK || COMPILE_TEST
 	select V4L2_FWNODE
 	select V4L2_ASYNC
 	help
-	  Minimal Stage A V4L2 Media Controller host for MediaTek MT6855
-	  camera sensors. Registers /dev/media* and V4L2 async subdev nodes
-	  (/dev/v4l-subdev*) for attached MIPI CSI-2 sensors without touching
-	  unpowered SENINF/CAMSYS MMIO until Stage B raw capture lands.
+	  V4L2 Media Controller host and MIPI CSI-2 D-PHY receiver driver for
+	  MediaTek MT6855 ISP6s SENINF (0x1a004000). Manages CAM_MAIN and
+	  CSI_RX SCPSYS power domains, SENINF/CAMSYS clocks, CSI-2 efuse
+	  calibration, and async sensor subdev binding.
+
+config VIDEO_MEDIATEK_MT6855_CAMSV
+	tristate "MediaTek MT6855 ISP6s CAMSV V4L2 raw capture DMA engine"
+	depends on VIDEO_MEDIATEK_MT6855_SENINF
+	select VIDEOBUF2_DMA_CONTIG
+	help
+	  V4L2 raw Bayer capture DMA engine driver for MediaTek MT6855 ISP6s
+	  CAMSV channels (camsv2..7 at 0x1a092000..0x1a097000) paired with
+	  SMI LARB13 / M4U IOMMU. Stage B2 groundwork.
