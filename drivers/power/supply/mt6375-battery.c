@@ -342,7 +342,6 @@ static int mt6375_read_pack_ntc_locked(struct mt6375_battery *b)
 	u16 baton = 0, vref = 0;
 	u32 baton_raw, vref_raw;
 	u64 r_ntc;
-	u8 st = 0;
 	int i, ret;
 
 	ret = mt6375_write_addr8(b, MT6375_HK2_I2C_ADDR,
@@ -350,21 +349,23 @@ static int mt6375_read_pack_ntc_locked(struct mt6375_battery *b)
 	if (ret)
 		goto err;
 
-	for (i = 0; i < 25; i++) {
-		ret = mt6375_hk2_read8(b, MT6375_HK2_AUXADC_RQST0, &st);
+	/*
+	 * HK2 RQST0 (0x38) is a write-to-trigger register that reads back 0x00
+	 * immediately while clearing RDY (BIT(15)) in BATON (0x08) and VREF
+	 * (0x0a). Wait for both RDY bits to assert (~1-2 ms on silicon).
+	 */
+	for (i = 0; i < 20; i++) {
+		usleep_range(1500, 2500);
+		ret = mt6375_hk2_read16_le(b, MT6375_HK2_AUXADC_BATON, &baton);
 		if (ret)
 			goto err;
-		if (!(st & req))
+		ret = mt6375_hk2_read16_le(b, MT6375_HK2_AUXADC_VREF, &vref);
+		if (ret)
+			goto err;
+		if ((baton & MT6375_HK2_AUXADC_RDY) &&
+		    (vref & MT6375_HK2_AUXADC_RDY))
 			break;
-		usleep_range(1000, 1500);
 	}
-
-	ret = mt6375_hk2_read16_le(b, MT6375_HK2_AUXADC_BATON, &baton);
-	if (ret)
-		goto err;
-	ret = mt6375_hk2_read16_le(b, MT6375_HK2_AUXADC_VREF, &vref);
-	if (ret)
-		goto err;
 
 	if (!(baton & MT6375_HK2_AUXADC_RDY) || !(vref & MT6375_HK2_AUXADC_RDY)) {
 		ret = -EAGAIN;
@@ -601,7 +602,8 @@ static void mt6375_apply_jeita_locked(struct mt6375_battery *b)
 	 * Enable hardware charge termination (TE, reg 0x28 bit 1) after
 	 * CHG_VCHG is programmed so the buck charger transitions cleanly from
 	 * IEOC (0x05) to CHG_DONE (0x07) at the target CV. If CV was raised
-	 * after hardware had already latched CHG_DONE, pulse EOC_RST (bit 0).
+	 * after hardware had already latched CHG_DONE, pulse EOC_RST (bit 0)
+	 * and cycle CHG_EN (0x20 bit 0) off/on to exit CHG_DONE cleanly.
 	 */
 	if (!mt6375_read8(b, MT6375_PMU_CHG_EOC1, &eoc)) {
 		bool need_te = !(eoc & MT6375_CHG_TE_EN);
@@ -619,6 +621,18 @@ static void mt6375_apply_jeita_locked(struct mt6375_battery *b)
 				dev_info(b->dev,
 					 "enabled MT6375 charge termination TE (0x28: 0x%02x->0x%02x, rb=0x%02x)\n",
 					 eoc, eoc_new, rb);
+		}
+
+		if (need_rst) {
+			u8 top1 = 0;
+
+			if (!mt6375_read8(b, MT6375_PMU_CHG_TOP1, &top1) &&
+			    (top1 & MT6375_CHG_TOP1_EN)) {
+				mt6375_write8(b, MT6375_PMU_CHG_TOP1,
+					      top1 & ~MT6375_CHG_TOP1_EN);
+				usleep_range(10000, 15000);
+				mt6375_write8(b, MT6375_PMU_CHG_TOP1, top1);
+			}
 		}
 	}
 }
