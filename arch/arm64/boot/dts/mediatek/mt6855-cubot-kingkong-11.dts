@@ -1247,15 +1247,21 @@
 	/*
 	 * Senodia SH5001 6-axis IMU (accel + gyro, WHO_AM_I reg 0x1F = 0xA1)
 	 * remuxed from SCP_SPI2 (GPIO69..72 mode 1 -> AP SPI2 mode 2).
+	 * Stock scp_a.bin sensor_dts sets direction = 0 (identity in Android
+	 * frame: +X right, +Y top, +Z out of screen). Linux IIO /
+	 * iio-sensor-proxy expects -X right, -Y top, +Z out of screen, which
+	 * is a 180-degree rotation around Z (det = +1) for both accel and gyro.
 	 * Stock sensor_dts listed eint_num = 4, which conflicts with the rear
 	 * night-vision IR LED on GPIO4 (dtbo_a frag 16/30), so no IRQ is
-	 * wired here. Kept disabled until an in-tree sh5001 IIO SPI driver
-	 * exists (post-soak WHO_AM_I probe can use spidev on spi2).
+	 * wired here.
 	 */
 	sh5001: sh5001@0 {
 		compatible = "senodia,sh5001";
 		reg = <0>;
 		spi-max-frequency = <10000000>;
+		mount-matrix = "-1", "0", "0",
+			       "0", "-1", "0",
+			       "0", "0", "1";
 		status = "okay";
 	};
 };

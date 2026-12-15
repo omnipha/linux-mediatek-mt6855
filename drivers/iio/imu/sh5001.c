@@ -117,6 +117,7 @@ static const int sh5001_gyro_scale_avail[] = {
 	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),			\
 	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),		\
 	.info_mask_shared_by_type_available = BIT(IIO_CHAN_INFO_SCALE),	\
+	.ext_info = sh5001_ext_info,					\
 	.scan_index = _scan_idx,					\
 	.scan_type = {							\
 		.sign = 's',						\
@@ -126,19 +127,10 @@ static const int sh5001_gyro_scale_avail[] = {
 	},								\
 }
 
-static const struct iio_chan_spec sh5001_channels[] = {
-	SH5001_CHANNEL(IIO_ACCEL, X, SH5001_REG_ACC_XL + 0, SH5001_SCAN_ACCEL_X),
-	SH5001_CHANNEL(IIO_ACCEL, Y, SH5001_REG_ACC_XL + 2, SH5001_SCAN_ACCEL_Y),
-	SH5001_CHANNEL(IIO_ACCEL, Z, SH5001_REG_ACC_XL + 4, SH5001_SCAN_ACCEL_Z),
-	SH5001_CHANNEL(IIO_ANGL_VEL, X, SH5001_REG_GYRO_XL + 0, SH5001_SCAN_GYRO_X),
-	SH5001_CHANNEL(IIO_ANGL_VEL, Y, SH5001_REG_GYRO_XL + 2, SH5001_SCAN_GYRO_Y),
-	SH5001_CHANNEL(IIO_ANGL_VEL, Z, SH5001_REG_GYRO_XL + 4, SH5001_SCAN_GYRO_Z),
-	IIO_CHAN_SOFT_TIMESTAMP(SH5001_SCAN_TIMESTAMP),
-};
-
 struct sh5001_data {
 	struct spi_device *spi;
 	struct mutex lock;
+	struct iio_mount_matrix orientation;
 	int cur_bank;
 	unsigned int accel_scale_idx;
 	unsigned int gyro_scale_idx;
@@ -148,6 +140,30 @@ struct sh5001_data {
 	} scan;
 	u8 tx_buf[1 + SH5001_MAX_BURST_LEN] __aligned(IIO_DMA_MINALIGN);
 	u8 rx_buf[1 + SH5001_MAX_BURST_LEN] __aligned(IIO_DMA_MINALIGN);
+};
+
+static const struct iio_mount_matrix *
+sh5001_get_mount_matrix(const struct iio_dev *indio_dev,
+			const struct iio_chan_spec *chan)
+{
+	const struct sh5001_data *data = iio_priv(indio_dev);
+
+	return &data->orientation;
+}
+
+static const struct iio_chan_spec_ext_info sh5001_ext_info[] = {
+	IIO_MOUNT_MATRIX(IIO_SHARED_BY_DIR, sh5001_get_mount_matrix),
+	{ }
+};
+
+static const struct iio_chan_spec sh5001_channels[] = {
+	SH5001_CHANNEL(IIO_ACCEL, X, SH5001_REG_ACC_XL + 0, SH5001_SCAN_ACCEL_X),
+	SH5001_CHANNEL(IIO_ACCEL, Y, SH5001_REG_ACC_XL + 2, SH5001_SCAN_ACCEL_Y),
+	SH5001_CHANNEL(IIO_ACCEL, Z, SH5001_REG_ACC_XL + 4, SH5001_SCAN_ACCEL_Z),
+	SH5001_CHANNEL(IIO_ANGL_VEL, X, SH5001_REG_GYRO_XL + 0, SH5001_SCAN_GYRO_X),
+	SH5001_CHANNEL(IIO_ANGL_VEL, Y, SH5001_REG_GYRO_XL + 2, SH5001_SCAN_GYRO_Y),
+	SH5001_CHANNEL(IIO_ANGL_VEL, Z, SH5001_REG_GYRO_XL + 4, SH5001_SCAN_GYRO_Z),
+	IIO_CHAN_SOFT_TIMESTAMP(SH5001_SCAN_TIMESTAMP),
 };
 
 static int sh5001_spi_xfer_locked(struct sh5001_data *data, size_t len)
@@ -593,6 +609,11 @@ static int sh5001_probe(struct spi_device *spi)
 	data->accel_scale_idx = 2; /* +/-8g (4096 LSB/g) */
 	data->gyro_scale_idx = 4;  /* +/-2000 dps */
 	mutex_init(&data->lock);
+
+	ret = iio_read_mount_matrix(dev, &data->orientation);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "Failed to read mount matrix\n");
 
 	mutex_lock(&data->lock);
 	for (tries = 0; tries < 3; tries++) {
