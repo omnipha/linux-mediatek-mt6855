@@ -37,6 +37,9 @@
  *     regulators (GPIO182/117/9), and Stage A mt6855-seninf media graph host
  *   - #57 rear touchscreen: i2c6 touchscreen@15 (hynitron,cst816s, 360x360,
  *     IRQ GPIO123 falling edge, reset GPIO134 active-low)
+ *   - #58 NFC: i2c3 slmnfc@28 (slm,slmnfc, NCI 2.0 over I2C; corrects stock
+ *     VEN polarity to active-HIGH on GPIO0, FW_DWNLD LOW on GPIO1, IRQ EINT2
+ *     level-high on GPIO2)
  */
 
 /dts-v1/;
@@ -233,6 +236,21 @@
 		pins-rear-touch-rst {
 			pinmux = <PINMUX_GPIO134__FUNC_GPIO134>;
 			output-high;
+		};
+	};
+
+	kk11_slmnfc_pins: kk11-slmnfc-pins {
+		pins-slmnfc-out {
+			pinmux = <PINMUX_GPIO0__FUNC_GPIO0>,
+				 <PINMUX_GPIO1__FUNC_GPIO1>;
+			bias-pull-down;
+			output-low;
+		};
+
+		pins-slmnfc-irq {
+			pinmux = <PINMUX_GPIO2__FUNC_GPIO2>;
+			input-enable;
+			bias-pull-down;
 		};
 	};
 };
@@ -788,6 +806,17 @@
 
 &{/soc/regulator_vibrator} {
 	status = "disabled";
+};
+
+&{/i2c@11db0000/slmnfc@28} {
+	pinctrl-names = "default";
+	pinctrl-0 = <&kk11_slmnfc_pins>;
+	interrupt-parent = <&pio>;
+	interrupts = <2 IRQ_TYPE_LEVEL_HIGH>;
+	enable-gpios = <&pio 0 GPIO_ACTIVE_HIGH>;
+	firmware-gpios = <&pio 1 GPIO_ACTIVE_HIGH>;
+	slm,slmnfc-ven = <&pio 0 GPIO_ACTIVE_HIGH>;
+	status = "okay";
 };
 
 &{/yft_customkey_f1} {
