@@ -120,3 +120,28 @@ Added minimal, module-only Bluetooth core + HCI UART/H4 symbols to `arch/arm64/c
 2. **CONNSYS BT power-on smoke test:** issue `WMT_IOCTL_FUNC_ONOFF_CTRL` (`0xBEEF0000` on / `0xDEAD0000` off) on `/dev/stpwmt` while `wlan0` is active and verify `wmt_func_bt_on` returns `0` with zero Wi-Fi regression.
 3. **Implement `hci_mtk_stp.ko`:** add a thin out-of-tree `hci_dev` ↔ `wmt_drv` STP `BT_TASK_INDX` bridge module built alongside the CONNSYS stack in `scripts/build-mt6855-wifi.sh`.
 4. **On-device verification:** `hciconfig hci0 up`, `btmgmt info` (confirm HCI version, MT6631 LMP/firmware version, BD_ADDR), BR/EDR + BLE inquiry/scan, and Wi-Fi + BT coexistence check; record measurements in `status-details.md` and update `STATUS.md`.
+
+---
+
+## 7. Live Bring-Up Verification (`2026-12-15`, `7.3.8-gcf73069f69e5`, `#47` CLOSED)
+
+Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gcf73069f69e5` (`93fd2c380` CONNSYS PMIC deferral intact — zero CONNSYS/RF rails touched, `wmt_drv` RF calibration ordering untouched):
+
+- **Kernel-owned driver & DT binding (zero userspace hacks, no `hci_vhci`):**
+  - Added `drivers/bluetooth/hci_mtk_stp/hci_mtk_stp.c` (`hci_mtk_stp.ko`, built with `LLVM=1 W=1` 0 warnings via `scripts/build-mt6855-wifi.sh` against `wmt_drv/Module.symvers`).
+  - Added `mt6631-bt` (`compatible = "mediatek,mt6631-bt"`) to `drivers/soc/mediatek/mt6855-cubot-kingkong-11-overlay.dtso` and `arch/arm64/boot/dts/mediatek/mt6855-cubot-kingkong-11.dts`.
+  - Uses `wmt_drv` exported kernel APIs directly: `mtk_wcn_wmt_func_on(WMTDRV_TYPE_BT)` / `mtk_wcn_wmt_func_off`, `mtk_wcn_wmt_msgcb_reg(WMTDRV_TYPE_BT, ...)` (reset notification), `mtk_wcn_stp_register_event_cb(BT_TASK_INDX, ...)` + `mtk_wcn_stp_receive_data()` -> `h4_recv_skb()`, and `mtk_wcn_stp_send_data(..., BT_TASK_INDX)`.
+  - MT6631 (`PRIMARY_ADIE`) requires no extra PMIC rails (`consys_hw_bt_vcn33_ctrl` is a no-op returning 0); `wmt_drv` already loads `soc2_2_ram_bt_1b_1_hdr.bin` and completes BT RF calibration (`Calibration end` + `Backup success`) at boot.
+  - Added `HCI_QUIRK_BROKEN_LOCAL_EXT_FEATURES_PAGE_2` because MT6631 advertises `LMP_SYNC_TRAIN` in extended features page 2 while rejecting `HCI_OP_READ_SYNC_TRAIN_PARAMS` (`0x0c77`) with status `0x01` (`-EOPNOTSUPP` / `-56`).
+- **Live measurements on device (`bluez 5.88-1+b1`):**
+  - Probe: `probe of mt6631-bt with driver hci-mtk-stp returned 0 after 521 usecs`.
+  - `hciconfig -a`:
+    - `hci0: Type: Primary  Bus: SMD`, `UP RUNNING`
+    - `HCI Version: 5.4 (0xd) Revision: 0x1511`, `LMP Version: 5.4 (0xd) Subversion: 0x2407`, `Manufacturer: MediaTek, Inc. (70)`
+    - `ACL MTU: 1021:6`, `SCO MTU: 184:1`
+    - `RX bytes: 6898 events: 191 errors: 0`, `TX bytes: 3523 commands: 68 errors: 0`
+  - `btmgmt --index 0 power on`: `hci0 Set Powered complete`.
+  - `btmgmt --index 0 info`: `Index list with 1 item`, `version 13`, `manufacturer 70`, `current settings: powered ssp br/edr le secure-conn ll-privacy` (BD_ADDR redacted).
+  - `btmgmt --index 0 find -l`: discovered 9+ nearby BLE devices (`RSSI -47` to `-100 dBm`, valid AD payloads; device MACs/names redacted).
+  - Coexistence & stability: `0` `[STP] <ASSERT>`, `0` SError/Oops/panic, `wlan0` SSH uninterrupted, CONNSYS RF cal intact, `93fd2c380` PMIC deferral intact (`mt6685_consys`/`mt6363-consys`/`mt6369-consys` skipped), continuous uptime `1759 s`.
+

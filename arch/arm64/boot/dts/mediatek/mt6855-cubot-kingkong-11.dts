@@ -92,6 +92,15 @@
 	};
 
 	/*
+	 * MT6631 CONNAC 1.x integrated Bluetooth controller (#47).
+	 * Shares on-SoC btif@1100c000 and wmt_drv STP (BT_TASK_INDX = 0) with
+	 * Wi-Fi; no external UART or extra CONNSYS PMIC rails.
+	 */
+	mt6631-bt {
+		compatible = "mediatek,mt6631-bt";
+	};
+
+	/*
 	 * Rear camera flash/torch charge-pump driver (SGM3140) verified from
 	 * stock dtbo_a fragments 15/16 and sgm3140.ko: GPIO20 EN, GPIO21
 	 * FLASH/STROBE (both active-high, driven low on probe).

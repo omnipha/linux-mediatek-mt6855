@@ -19,6 +19,9 @@
  *     and active-low cd-gpios (GPIO14)
  *   - #36 vibrator: regulator-haptic on &mt6369_vibr (2.8-3.5 V)
  *   - #40 rugged key: gpio-keys on GPIO60 (active-low, KEY_F1, 10 ms debounce)
+ *   - #47 Bluetooth: MT6631 CONNAC 1.x WMT/STP BT controller node
+ *     (mediatek,mt6631-bt; shares on-SoC btif@1100c000 + wmt_drv STP,
+ *     no external UART or extra CONNSYS PMIC rails)
  *   - #53 camera ultrawide (imx355 Stage A): i2c7 imx355@1a (sony,imx355),
  *     CMMCLK1 (GPIO98, 24 MHz), RST (GPIO30), GPIO-backed VCAMIO/VCAMA/VCAMD
  *     regulators (GPIO182/117/9), and Stage A mt6855-seninf media graph host
@@ -238,6 +241,10 @@
 		haptic-supply = <&mt6369_vibr>;
 		min-microvolt = <2800000>;
 		max-microvolt = <3500000>;
+	};
+
+	mt6631-bt {
+		compatible = "mediatek,mt6631-bt";
 	};
 
 	gpio-keys {

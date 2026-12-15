@@ -14,6 +14,7 @@
 #   - wmt_drv.ko
 #   - wmt_chrdev_wifi.ko
 #   - wlan_drv_gen4m_6855.ko
+#   - hci_mtk_stp.ko
 
 set -euo pipefail
 
@@ -94,6 +95,22 @@ WLAN_GEN4M_KCFLAGS="-fno-stack-protector -DCFG_DEFAULT_DBG_LEVEL=${WLAN_DBG_LEVE
 WLAN_GEN4M_SYMVERS="${SCRATCH}/out/wmt_drv.symvers ${SCRATCH}/out/wmt_chrdev_wifi.symvers ${SCRATCH}/out/mtk_wifi_shim.symvers"
 
 build_one wlan_gen4m "${WLAN_GEN4M_CFG}" "${WLAN_GEN4M_KCFLAGS}" "${WLAN_GEN4M_SYMVERS}"
+
+# Build our in-repo GPL Bluetooth HCI-over-STP driver strictly with W=1 (0 warnings).
+HCI_STP_SRC="${REPO_ROOT}/drivers/bluetooth/hci_mtk_stp"
+if [ -f "${HCI_STP_SRC}/Kbuild" ]; then
+	echo "--- Building hci_mtk_stp (W=1) ---"
+	cp -R "${HCI_STP_SRC}" "${SCRATCH}/wifi_port/hci_mtk_stp"
+	if ! make -j"${JOBS}" -C "${OUT_DIR}" ARCH=arm64 LLVM=1 W=1 \
+		M="${SCRATCH}/wifi_port/hci_mtk_stp" \
+		KBUILD_EXTRA_SYMBOLS="${SCRATCH}/out/wmt_drv.symvers" \
+		modules >"${SCRATCH}/out/build-hci_mtk_stp.log" 2>&1; then
+		echo "BUILD FAILED: hci_mtk_stp (log: ${SCRATCH}/out/build-hci_mtk_stp.log)" >&2
+		cat "${SCRATCH}/out/build-hci_mtk_stp.log" >&2
+		exit 1
+	fi
+	cp -f "${SCRATCH}/wifi_port/hci_mtk_stp/hci_mtk_stp.ko" "${OUT_MOD_DIR}/"
+fi
 
 cp -f "${SCRATCH}/out/btif_drv.ko" \
       "${SCRATCH}/out/mtk_wifi_shim.ko" \
