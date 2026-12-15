@@ -391,6 +391,17 @@
 		};
 	};
 
+	cam_imx350_pins: cam-imx350-pins {
+		pins-cam-imx350-mclk {
+			pinmux = <PINMUX_GPIO99__FUNC_CMMCLK2>;
+		};
+
+		pins-cam-imx350-rst {
+			pinmux = <PINMUX_GPIO31__FUNC_GPIO31>;
+			output-low;
+		};
+	};
+
 	i2c1_pins: i2c1-pins {
 		pins-i2c1 {
 			pinmux = <PINMUX_GPIO139__FUNC_SCL1>,
@@ -824,6 +835,40 @@
 	};
 };
 
+&i2c8 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	/*
+	 * Rear 20 MP monochrome night-vision sensor (cam2 / camera_main_two,
+	 * Sony IMX350, chip ID 0x0350 at reg 0x0016, 4-lane MIPI CSI-2 on
+	 * CSI3 / SENINF7, CMMCLK2 GPIO99 @ 24 MHz, RST GPIO31 active-low,
+	 * shared VCAMIO/VCAMA/VCAMD GPIO182/117/9, pairs with IR LED GPIO4).
+	 */
+	imx350@10 {
+		compatible = "sony,imx350";
+		reg = <0x10>;
+		clocks = <&topckgen CLK_TOP_CAMTG3_SEL>;
+		assigned-clocks = <&topckgen CLK_TOP_CAMTG3_SEL>;
+		assigned-clock-parents = <&topckgen CLK_TOP_UNIVP_192M_D8>;
+		reset-gpios = <&pio 31 GPIO_ACTIVE_LOW>;
+		avdd-supply = <&cam3_vcama>;
+		dvdd-supply = <&cam3_vcamd>;
+		dovdd-supply = <&cam_vcamio>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_imx350_pins>;
+		orientation = <1>;
+
+		port {
+			imx350_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <399000000 842400000>;
+				remote-endpoint = <&seninf_ep1>;
+			};
+		};
+	};
+};
+
 &i2c9 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&i2c9_pins>;
@@ -866,6 +911,17 @@
 		seninf_ep0: endpoint {
 			data-lanes = <1 2 3 4>;
 			remote-endpoint = <&imx355_ep>;
+		};
+	};
+};
+
+&seninf7 {
+	status = "okay";
+
+	port {
+		seninf_ep1: endpoint {
+			data-lanes = <1 2 3 4>;
+			remote-endpoint = <&imx350_ep>;
 		};
 	};
 };

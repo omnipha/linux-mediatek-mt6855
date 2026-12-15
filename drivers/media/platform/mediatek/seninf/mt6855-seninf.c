@@ -38,10 +38,8 @@
 #include "mt6855-seninf-regs.h"
 
 #define MT6855_SENINF_MAX_INSTANCES	8
+#define MT6855_SENINF_MAX_PADS		(MT6855_SENINF_MAX_INSTANCES + 1)
 #define MT6855_SENINF_EFUSE_CELLS	4
-#define MT6855_SENINF_PAD_SINK		0
-#define MT6855_SENINF_PAD_SOURCE	1
-#define MT6855_SENINF_NUM_PADS		2
 
 static unsigned int cam_mux = 2;
 module_param(cam_mux, uint, 0644);
@@ -73,10 +71,19 @@ struct mt6855_seninf_inst {
 	u32 index;
 	u32 csi_port;
 	u32 reg_offset;
+	unsigned int sink_pad;
 	unsigned int num_data_lanes;
 	unsigned char data_lanes[V4L2_MBUS_CSI2_MAX_DATA_LANES];
 	unsigned char clock_lane;
 	bool csi2_parsed;
+	struct device_node *of_node;
+	struct v4l2_subdev *remote_sd;
+};
+
+struct mt6855_seninf_asd {
+	struct v4l2_async_connection base;
+	struct mt6855_seninf_inst *inst;
+	unsigned int sink_pad;
 };
 
 struct mt6855_seninf {
@@ -91,15 +98,16 @@ struct mt6855_seninf {
 	struct clk *clk_univpll_d6_d8;
 	struct mt6855_seninf_inst instances[MT6855_SENINF_MAX_INSTANCES];
 	unsigned int num_instances;
+	unsigned int source_pad;
 	u32 csi_efuse[MT6855_SENINF_EFUSE_CELLS];
 	bool csi_efuse_valid[MT6855_SENINF_EFUSE_CELLS];
 	struct dentry *debugfs_dir;
 	struct media_device mdev;
 	struct v4l2_device v4l2_dev;
 	struct v4l2_subdev sd;
-	struct media_pad pads[MT6855_SENINF_NUM_PADS];
+	struct media_pad pads[MT6855_SENINF_MAX_PADS];
 	struct v4l2_async_notifier notifier;
-	struct v4l2_subdev *remote_sd;
+	struct mt6855_seninf_inst *active_inst;
 	bool mdev_registered;
 	bool streaming;
 };
@@ -274,6 +282,24 @@ static void mt6855_seninf_set_cam_mux(struct mt6855_seninf *seninf,
 				  BIT(cmux), BIT(cmux));
 }
 
+static struct mt6855_seninf_inst *
+mt6855_seninf_find_active_inst(struct mt6855_seninf *seninf)
+{
+	struct media_link *link;
+
+	list_for_each_entry(link, &seninf->sd.entity.links, list) {
+		if (link->sink->entity == &seninf->sd.entity &&
+		    (link->flags & MEDIA_LNK_FL_ENABLED) &&
+		    link->sink->index < seninf->num_instances)
+			return &seninf->instances[link->sink->index];
+	}
+
+	if (test_pattern && seninf->num_instances)
+		return &seninf->instances[0];
+
+	return NULL;
+}
+
 int mt6855_seninf_stream(struct device *seninf_dev, u32 width, u32 height,
 			 u32 mipi_dt, bool enable)
 {
@@ -287,17 +313,24 @@ int mt6855_seninf_stream(struct device *seninf_dev, u32 width, u32 height,
 	if (!seninf || !seninf->base || !seninf->num_instances)
 		return -ENODEV;
 
-	inst = &seninf->instances[0];
-	off = inst->reg_offset;
 	mux_off = mux_id * 0x1000;
-
-	if (off + SENINF_MUX_IRQ_STATUS + 4 > seninf->base_size ||
-	    mux_off + SENINF_MUX_IRQ_STATUS + 4 > seninf->base_size)
+	if (mux_off + SENINF_MUX_IRQ_STATUS + 4 > seninf->base_size)
 		return -ERANGE;
 
 	if (enable) {
 		if (seninf->streaming)
 			return 0;
+
+		inst = mt6855_seninf_find_active_inst(seninf);
+		if (!inst) {
+			dev_err(seninf->dev,
+				"no active sensor link enabled on mt6855-seninf\n");
+			return -ENOLINK;
+		}
+
+		off = inst->reg_offset;
+		if (off + SENINF_MUX_IRQ_STATUS + 4 > seninf->base_size)
+			return -ERANGE;
 
 		ret = pm_runtime_resume_and_get(seninf->dev);
 		if (ret)
@@ -389,13 +422,14 @@ int mt6855_seninf_stream(struct device *seninf_dev, u32 width, u32 height,
 		mt6855_seninf_set_cam_mux(seninf, cmux, mux_id, width, height,
 					  mipi_dt, true);
 
-		/* 4. Start remote sensor (imx355) streaming */
-		if (!test_pattern && seninf->remote_sd) {
-			ret = v4l2_subdev_call(seninf->remote_sd, video,
+		/* 4. Start active remote sensor streaming */
+		if (!test_pattern && inst->remote_sd) {
+			ret = v4l2_subdev_call(inst->remote_sd, video,
 					       s_stream, 1);
 			if (ret && ret != -ENOIOCTLCMD) {
 				dev_err(seninf->dev,
-					"sensor s_stream(1) failed: %d\n", ret);
+					"sensor %s s_stream(1) failed: %d\n",
+					inst->remote_sd->name, ret);
 				mt6855_seninf_set_cam_mux(seninf, cmux, mux_id,
 							  0, 0, 0, false);
 				writel_relaxed(0, seninf->base + mux_off +
@@ -410,10 +444,13 @@ int mt6855_seninf_stream(struct device *seninf_dev, u32 width, u32 height,
 			}
 		}
 
+		seninf->active_inst = inst;
 		seninf->streaming = true;
 		dev_info(seninf->dev,
-			 "streaming ON: %s (csi%u, %u lanes) -> mux%u -> cam_mux%u (%ux%u dt=0x%02x%s)\n",
-			 inst->name, inst->csi_port,
+			 "streaming ON: %s (%s, csi%u, %u lanes) -> mux%u -> cam_mux%u (%ux%u dt=0x%02x%s)\n",
+			 inst->name,
+			 inst->remote_sd ? inst->remote_sd->name : "none",
+			 inst->csi_port,
 			 inst->num_data_lanes ? inst->num_data_lanes : 4,
 			 mux_id, cmux, width, height, mipi_dt,
 			 test_pattern ? " TEST_MODEL" : "");
@@ -421,8 +458,12 @@ int mt6855_seninf_stream(struct device *seninf_dev, u32 width, u32 height,
 		if (!seninf->streaming)
 			return 0;
 
-		if (!test_pattern && seninf->remote_sd)
-			v4l2_subdev_call(seninf->remote_sd, video, s_stream, 0);
+		inst = seninf->active_inst ? seninf->active_inst :
+					     &seninf->instances[0];
+		off = inst->reg_offset;
+
+		if (!test_pattern && inst->remote_sd)
+			v4l2_subdev_call(inst->remote_sd, video, s_stream, 0);
 
 		mt6855_seninf_set_cam_mux(seninf, cmux, mux_id, 0, 0, 0, false);
 		writel_relaxed(0, seninf->base + mux_off + SENINF_MUX_CTRL_0);
@@ -436,6 +477,7 @@ int mt6855_seninf_stream(struct device *seninf_dev, u32 width, u32 height,
 		if (!test_pattern)
 			mt6855_seninf_phy_power(seninf, inst->csi_port, false);
 
+		seninf->active_inst = NULL;
 		seninf->streaming = false;
 		pm_runtime_put_sync(seninf->dev);
 	}
@@ -462,16 +504,18 @@ int mt6855_seninf_link_camsv(struct device *seninf_dev,
 		return -EINVAL;
 
 	ret = media_create_pad_link(&seninf->sd.entity,
-				    MT6855_SENINF_PAD_SOURCE,
+				    seninf->source_pad,
 				    &vdev->entity, 0,
 				    MEDIA_LNK_FL_ENABLED |
 				    MEDIA_LNK_FL_IMMUTABLE);
 	if (ret)
-		dev_err(seninf->dev, "failed to link %s:1 -> %s:0 (%d)\n",
-			seninf->sd.entity.name, vdev->entity.name, ret);
+		dev_err(seninf->dev, "failed to link %s:%u -> %s:0 (%d)\n",
+			seninf->sd.entity.name, seninf->source_pad,
+			vdev->entity.name, ret);
 	else
-		dev_info(seninf->dev, "linked %s:1 -> %s:0\n",
-			 seninf->sd.entity.name, vdev->entity.name);
+		dev_info(seninf->dev, "linked %s:%u -> %s:0\n",
+			 seninf->sd.entity.name, seninf->source_pad,
+			 vdev->entity.name);
 
 	return ret;
 }
@@ -658,12 +702,46 @@ static int mt6855_seninf_regs_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(mt6855_seninf_regs);
 
+static int mt6855_seninf_link_setup(struct media_entity *entity,
+				    const struct media_pad *local,
+				    const struct media_pad *remote, u32 flags)
+{
+	struct v4l2_subdev *sd = media_entity_to_v4l2_subdev(entity);
+	struct mt6855_seninf *seninf = container_of(sd, struct mt6855_seninf, sd);
+	struct media_link *link;
+
+	if (!(local->flags & MEDIA_PAD_FL_SINK))
+		return 0;
+
+	if (seninf->streaming)
+		return -EBUSY;
+
+	if (flags & MEDIA_LNK_FL_ENABLED) {
+		list_for_each_entry(link, &entity->links, list) {
+			if (link->sink->entity == entity &&
+			    link->sink != local &&
+			    (link->flags & MEDIA_LNK_FL_ENABLED))
+				return -EBUSY;
+		}
+	}
+
+	return 0;
+}
+
+static const struct media_entity_operations mt6855_seninf_entity_ops = {
+	.link_setup = mt6855_seninf_link_setup,
+};
+
 static int mt6855_seninf_notify_bound(struct v4l2_async_notifier *notifier,
 				      struct v4l2_subdev *sd,
 				      struct v4l2_async_connection *asc)
 {
 	struct mt6855_seninf *seninf =
 		container_of(notifier, struct mt6855_seninf, notifier);
+	struct mt6855_seninf_asd *asd =
+		container_of(asc, struct mt6855_seninf_asd, base);
+	unsigned int sink_pad = asd->sink_pad;
+	u32 link_flags;
 	int src_pad;
 	int ret;
 
@@ -672,19 +750,31 @@ static int mt6855_seninf_notify_bound(struct v4l2_async_notifier *notifier,
 	if (src_pad < 0)
 		src_pad = 0;
 
+	if (seninf->num_instances <= 1)
+		link_flags = MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE;
+	else
+		link_flags = sink_pad == 0 ? MEDIA_LNK_FL_ENABLED : 0;
+
 	ret = media_create_pad_link(&sd->entity, src_pad,
 				    &seninf->sd.entity,
-				    MT6855_SENINF_PAD_SINK,
-				    MEDIA_LNK_FL_ENABLED |
-				    MEDIA_LNK_FL_IMMUTABLE);
+				    sink_pad, link_flags);
 	if (ret) {
-		dev_err(seninf->dev, "failed to link %s:%d -> %s:0 (%d)\n",
-			sd->entity.name, src_pad, seninf->sd.entity.name, ret);
+		dev_err(seninf->dev, "failed to link %s:%d -> %s:%u (%d)\n",
+			sd->entity.name, src_pad, seninf->sd.entity.name,
+			sink_pad, ret);
 		return ret;
 	}
 
-	seninf->remote_sd = sd;
-	dev_info(seninf->dev, "bound sensor subdev %s\n", sd->name);
+	if (asd->inst) {
+		asd->inst->remote_sd = sd;
+		dev_info(seninf->dev,
+			 "bound sensor subdev %s on pad %u (%s, csi%u)\n",
+			 sd->name, sink_pad, asd->inst->name,
+			 asd->inst->csi_port);
+	} else {
+		dev_info(seninf->dev, "bound sensor subdev %s on pad %u\n",
+			 sd->name, sink_pad);
+	}
 	return 0;
 }
 
@@ -721,13 +811,10 @@ static const struct v4l2_async_notifier_operations mt6855_seninf_notify_ops = {
 	.complete = mt6855_seninf_notify_complete,
 };
 
-static int mt6855_seninf_parse_endpoints(struct mt6855_seninf *seninf)
+static void mt6855_seninf_parse_instances(struct mt6855_seninf *seninf)
 {
 	struct device *dev = seninf->dev;
 	struct device_node *child;
-	struct fwnode_handle *ep;
-	struct v4l2_async_connection *asc;
-	unsigned int num_eps = 0;
 
 	/* Parse per-instance seninfN child nodes (e.g. seninf@0..seninf@7). */
 	for_each_available_child_of_node(dev->of_node, child) {
@@ -746,16 +833,34 @@ static int mt6855_seninf_parse_endpoints(struct mt6855_seninf *seninf)
 		csi_port = idx / 2;
 		of_property_read_u32(child, "mediatek,csi-port", &csi_port);
 
-		inst = &seninf->instances[seninf->num_instances++];
+		inst = &seninf->instances[seninf->num_instances];
+		inst->sink_pad = seninf->num_instances;
+		seninf->num_instances++;
 		inst->index = idx;
 		inst->csi_port = csi_port;
 		inst->reg_offset = idx * 0x1000;
+		inst->of_node = of_node_get(child);
 		snprintf(inst->name, sizeof(inst->name), "seninf%u", idx + 1);
 
-		dev_info(dev, "registered child %s (offset 0x%04x, csi%u)\n",
-			 inst->name, inst->reg_offset, inst->csi_port);
+		dev_info(dev, "registered child %s (offset 0x%04x, csi%u, pad %u)\n",
+			 inst->name, inst->reg_offset, inst->csi_port,
+			 inst->sink_pad);
+	}
 
-		fwnode_graph_for_each_endpoint(of_fwnode_handle(child), ep) {
+	seninf->source_pad = seninf->num_instances ? seninf->num_instances : 1;
+}
+
+static int mt6855_seninf_parse_endpoints(struct mt6855_seninf *seninf)
+{
+	struct device *dev = seninf->dev;
+	struct fwnode_handle *ep;
+	struct mt6855_seninf_asd *asd;
+	unsigned int i, num_eps = 0;
+
+	for (i = 0; i < seninf->num_instances; i++) {
+		struct mt6855_seninf_inst *inst = &seninf->instances[i];
+
+		fwnode_graph_for_each_endpoint(of_fwnode_handle(inst->of_node), ep) {
 			struct v4l2_fwnode_endpoint vep = {
 				.bus_type = V4L2_MBUS_CSI2_DPHY,
 			};
@@ -770,26 +875,31 @@ static int mt6855_seninf_parse_endpoints(struct mt6855_seninf *seninf)
 				inst->csi2_parsed = true;
 			}
 
-			asc = v4l2_async_nf_add_fwnode_remote(&seninf->notifier,
+			asd = v4l2_async_nf_add_fwnode_remote(&seninf->notifier,
 							      ep,
-							      struct v4l2_async_connection);
-			if (IS_ERR(asc)) {
+							      struct mt6855_seninf_asd);
+			if (IS_ERR(asd)) {
 				fwnode_handle_put(ep);
-				of_node_put(child);
-				return PTR_ERR(asc);
+				return PTR_ERR(asd);
 			}
+			asd->inst = inst;
+			asd->sink_pad = inst->sink_pad;
 			num_eps++;
 		}
+		of_node_put(inst->of_node);
+		inst->of_node = NULL;
 	}
 
 	/* Also support direct endpoints on the parent seninf node (Stage A compat). */
 	fwnode_graph_for_each_endpoint(dev_fwnode(dev), ep) {
-		asc = v4l2_async_nf_add_fwnode_remote(&seninf->notifier, ep,
-						      struct v4l2_async_connection);
-		if (IS_ERR(asc)) {
+		asd = v4l2_async_nf_add_fwnode_remote(&seninf->notifier, ep,
+						      struct mt6855_seninf_asd);
+		if (IS_ERR(asd)) {
 			fwnode_handle_put(ep);
-			return PTR_ERR(asc);
+			return PTR_ERR(asd);
 		}
+		asd->inst = NULL;
+		asd->sink_pad = 0;
 		num_eps++;
 	}
 
@@ -934,17 +1044,22 @@ static int mt6855_seninf_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_media_cleanup;
 
+	mt6855_seninf_parse_instances(seninf);
+
 	v4l2_subdev_init(&seninf->sd, &mt6855_seninf_subdev_ops);
 	seninf->sd.owner = THIS_MODULE;
 	seninf->sd.dev = dev;
 	seninf->sd.flags = V4L2_SUBDEV_FL_HAS_DEVNODE;
 	strscpy(seninf->sd.name, "mt6855-seninf", sizeof(seninf->sd.name));
 	seninf->sd.entity.function = MEDIA_ENT_F_VID_IF_BRIDGE;
-	seninf->pads[MT6855_SENINF_PAD_SINK].flags = MEDIA_PAD_FL_SINK;
-	seninf->pads[MT6855_SENINF_PAD_SOURCE].flags = MEDIA_PAD_FL_SOURCE;
+	seninf->sd.entity.ops = &mt6855_seninf_entity_ops;
 
-	ret = media_entity_pads_init(&seninf->sd.entity, MT6855_SENINF_NUM_PADS,
-				     seninf->pads);
+	for (i = 0; i < (int)seninf->source_pad; i++)
+		seninf->pads[i].flags = MEDIA_PAD_FL_SINK;
+	seninf->pads[seninf->source_pad].flags = MEDIA_PAD_FL_SOURCE;
+
+	ret = media_entity_pads_init(&seninf->sd.entity,
+				     seninf->source_pad + 1, seninf->pads);
 	if (ret)
 		goto err_v4l2_unreg;
 

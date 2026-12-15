@@ -94,6 +94,22 @@ static const struct mt6855_camsv_fmt mt6855_camsv_formats[] = {
 		.mipi_dt = 0x2b,
 		.packed = false,
 	},
+	{
+		.fourcc = V4L2_PIX_FMT_Y10,
+		.bpp_num = 16,
+		.bpp_den = 8,
+		.hw_fmt = CAMSV_FMT_SEL_RAW10,
+		.mipi_dt = 0x2b,
+		.packed = false,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_Y10P,
+		.bpp_num = 10,
+		.bpp_den = 8,
+		.hw_fmt = CAMSV_FMT_SEL_RAW10,
+		.mipi_dt = 0x2b,
+		.packed = true,
+	},
 };
 
 struct mt6855_camsv_buffer {

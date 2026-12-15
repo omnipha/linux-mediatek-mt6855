@@ -22,6 +22,9 @@
  *   - #47 Bluetooth: MT6631 CONNAC 1.x WMT/STP BT controller node
  *     (mediatek,mt6631-bt; shares on-SoC btif@1100c000 + wmt_drv STP,
  *     no external UART or extra CONNSYS PMIC rails)
+ *   - #52 camera night vision (imx350 Stage A): i2c8 imx350@10 (sony,imx350),
+ *     CMMCLK2 (GPIO99, 24 MHz), RST (GPIO31), shared VCAMIO/VCAMA/VCAMD
+ *     regulators (GPIO182/117/9), and CSI3/SENINF7 link on mt6855-seninf
  *   - #53 camera ultrawide (imx355 Stage A): i2c7 imx355@1a (sony,imx355),
  *     CMMCLK1 (GPIO98, 24 MHz), RST (GPIO30), GPIO-backed VCAMIO/VCAMA/VCAMD
  *     regulators (GPIO182/117/9), and Stage A mt6855-seninf media graph host
@@ -135,6 +138,17 @@
 
 		pins-cam-imx355-rst {
 			pinmux = <PINMUX_GPIO30__FUNC_GPIO30>;
+			output-low;
+		};
+	};
+
+	kk11_cam_imx350_pins: kk11-cam-imx350-pins {
+		pins-cam-imx350-mclk {
+			pinmux = <PINMUX_GPIO99__FUNC_CMMCLK2>;
+		};
+
+		pins-cam-imx350-rst {
+			pinmux = <PINMUX_GPIO31__FUNC_GPIO31>;
 			output-low;
 		};
 	};
@@ -341,6 +355,23 @@
 				};
 			};
 		};
+
+		/*
+		 * Stock KingKong 11 CUSTOM_CFG maps cam2 (imx350, CMMCLK2)
+		 * to CSI3 -> SENINF7 (offset 0x6000 in 0x1a004000, PHY
+		 * 0x11c8c000..0x11c8ffff).
+		 */
+		seninf@6 {
+			reg = <6>;
+			mediatek,csi-port = <3>;
+
+			port {
+				kk11_seninf_ep1: endpoint {
+					data-lanes = <1 2 3 4>;
+					remote-endpoint = <&kk11_imx350_ep>;
+				};
+			};
+		};
 	};
 };
 
@@ -476,7 +507,40 @@
 	};
 };
 
+&i2c8 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
+	imx350@10 {
+		compatible = "sony,imx350";
+		reg = <0x10>;
+		clocks = <&topckgen_clk CLK_TOP_CAMTG3_SEL>;
+		assigned-clocks = <&topckgen_clk CLK_TOP_CAMTG3_SEL>;
+		assigned-clock-parents = <&topckgen_clk CLK_TOP_UNIVP_192M_D8>;
+		reset-gpios = <&pio 31 GPIO_ACTIVE_LOW>;
+		avdd-supply = <&kk11_cam3_vcama>;
+		dvdd-supply = <&kk11_cam3_vcamd>;
+		dovdd-supply = <&kk11_cam_vcamio>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&kk11_cam_imx350_pins>;
+		orientation = <1>;
+
+		port {
+			kk11_imx350_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <399000000 842400000>;
+				remote-endpoint = <&kk11_seninf_ep1>;
+			};
+		};
+	};
+};
+
 &{/i2c@11db2000/camera_sub_two@1a} {
+	status = "disabled";
+};
+
+&{/i2c@11db3000/camera_main_two@10} {
 	status = "disabled";
 };
 
