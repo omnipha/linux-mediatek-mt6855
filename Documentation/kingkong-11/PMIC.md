@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · PMIC Base (`#26`, `#45`)
 
-> **Status:** `#26` PMIC base (`MT6363`, `MT6369`, `MT6685` MFDs + 33 `mt6363-regulator` rails + `mt6363-auxadc` + `mt6363-keys` + `mt6685-rtc`) verified live and **CLOSED**. `#45` Stage A `mt6369-regulator` 8-rail safe subset (`mt6369_vbuck1`, `mt6369_vaux18`, `mt6369_vusb`, `mt6369_vibr`, `mt6369_vio28`, `mt6369_vmch`, `mt6369_vmc`, `mt6369_vaud28`) verified live on `7.3.8-gff47de154272` & `7.3.8-ge50e1a9d50a8` (2026-12-14); `#45` Stage B/C CONNSYS handoff is **HARD-BLOCKED** because out-of-tree `wmt_drv` (`mt6835.c`) lacks a `mediatek,mt6369-consys` driver (`93fd2c380` deferral kept intact).
+> **Status:** `#26` PMIC base (`MT6363`, `MT6369`, `MT6685` MFDs + 35 `mt6363-regulator` rails + `mt6363-auxadc` + `mt6363-keys` + `mt6685-rtc`) and `#45` MT6369 regulator + full Stage B/C CONNSYS PMIC handoff (`CONFIG_MFD_MT6369_CONSYS=y` + `CONFIG_MFD_MT6369_CONSYS_STAGE_B=y`, 10 `mt6369-regulator` rails including `VCN33_1`/`VCN33_2`, `MT6363` `VRFIO18`/`VCN13`, `MT6685 CONCK`, and `PMRC RC6..9`; `93fd2c380` deferral lifted) verified live on `7.3.8-gcfccca970ca2` (`638 s` continuous soak, 2026-12-15) and **CLOSED**.
 
 ## Stock Hardware Verification (`vendor_boot_a` DTB + `dtbo_a` + `lk_a.bin`)
 
@@ -9,7 +9,7 @@ Verified directly from the archived stock Cubot KingKong 11 (`KINGKONG_11`) `ven
 | Bus | Address / USID | IC | Stock role on KingKong 11 | Mainline tree status |
 |---|---|---|---|---|
 | SPMI (`spmi@1c804000`, SWINF2 `0x0880`, RCS EINT `222`) | USID `0x4` (`pmic@4`) | **MT6363** | Main PMIC: 10 BUCKs, 25 LDOs, AUXADC, `mt6363keys` | Live: `spmi-mtk-pmif`, `mtk-spmi-pmic`, `mt6363-regulator`, `mt6359-auxadc` (`mediatek,mt6363-auxadc`), `mt6363-keys` |
-| SPMI (`spmi@1c804000`) | USID `0x5` (`second_pmic@5`) | **MT6369** | Sub-PMIC: `VBUCK1`, `VSRAM_CORE`, `VUSB`, `VIBR`, `VIO28`, `VFP`, `VTP`, `VMCH`, `VMC`, `VCN33_1/2`, `VAUD28`, `VANT18`, `VEFUSE`, codec/accdet | Live: `mtk-spmi-pmic` (`CID=0x6921`) + `mt6369-regulator` Stage A 8-rail safe subset (`vbuck1`, `vaux18`, `vusb`, `vibr`, `vio28`, `vmch`, `vmc`, `vaud28`); CONNSYS/RF/dual-owned/TEE/OTP rails kept unbound (#45) |
+| SPMI (`spmi@1c804000`) | USID `0x5` (`second_pmic@5`) | **MT6369** | Sub-PMIC: `VBUCK1`, `VSRAM_CORE`, `VUSB`, `VIBR`, `VIO28`, `VFP`, `VTP`, `VMCH`, `VMC`, `VCN33_1/2`, `VAUD28`, `VANT18`, `VEFUSE`, codec/accdet | Live: `mtk-spmi-pmic` (`CID=0x6921`) + `mt6369-regulator` (10 live rails: 8 Stage A safe rails + `VCN33_1`/`VCN33_2`) + built-in `mt6369-consys` Stage B/C CONNSYS handoff (#45 closed); dual-owned/TEE/OTP rails (`VSRAM_CORE`, `VDIGRF`, `VANT18`, `VFP`, `VTP`, `VEFUSE`) kept unbound |
 | SPMI (`spmi@1c804000`) | USID `0x9` (`mt6685_mfd`) | **MT6685** | Clock buffer + RTC (`base = 0x580`, `fg_init`/`fg_soc`/`ext_32k`) | Live: `mtk-spmi-pmic` + `rtc-mt6685` (`/dev/rtc0`) |
 | I2C5 (`i2c@11b20000`, SPI `405`) | `0x34` / `0x1a` / `0x4e` | **MT6375** | Sub-PMIC: buck charger + ADC (`0x34`), fuel gauge BM (`0x1a`), USB Type-C TCPC (`0x4e`, GPIO `7` active-low IRQ) | Handled in `#24` (`mt6375-battery`) and `#25` (`tcpci_mt6375`) |
 | I2C3 (`i2c@11db0000`, SPI `403`) | `0x61` | **Southchip SC853x** | 2:1 direct-charge pump (`primary_dvchg`, IRQ GPIO `6`) | Placeholder (high-voltage fast-charge only; 5 V charging runs on MT6375) |
@@ -120,23 +120,32 @@ Re-audited all 18 stock MT6369 rails against live SPMI regmap `0-05`, live FDT c
   - `mt6369_vmch` & `mt6369_vmc`: bound to `11240000.mmc-vmmc` & `11240000.mmc-vqmmc` (`mtk-msdc` `mmc0`, `open=1, use=0`, `#35`).
   - `93fd2c380` CONNSYS/RF deferral verified intact (zero CONNSYS/RF rails in `regulator_summary`).
 
-### Stage B/C Mainline Prep (`#45` — stays OPEN, no RF rails enabled)
+### Stage B/C Coordinated Cutover & Live Verification (`#45` — VERIFIED LIVE & CLOSED, 2026-12-15)
 
-Repo-side preparation landed in `drivers/mfd/mt6369-consys.c` (`CONFIG_MFD_MT6369_CONSYS=m`) and `include/linux/mfd/mt6369-consys.h` with disabled board DT bindings (`mt6369_consys`, `mt6685_consys`, `mt6369_vcn33_1`, `mt6369_vcn33_2` all `status = "disabled"`):
+Implemented in `cfccca970` (`mfd/regulator: mt6369-consys: implement opt-in Stage B CONNSYS PMIC handoff`) and enabled in `omnipha_mt6855_defconfig` (`ff3d4c2ab`, `CONFIG_MFD_MT6369_CONSYS=y`, `CONFIG_MFD_MT6369_CONSYS_STAGE_B=y`) without modifying out-of-tree `wmt_drv`:
 
 - **Verified CONNSYS PMIC / clock register map (MT6855 + MT6631):**
 
-| SPMI PMIC | USID | Block | Registers | Purpose |
+| SPMI PMIC | USID | Block | Registers | Stock / Live Verified Values (`7.3.8-gcfccca970ca2`) |
 |---|---|---|---|---|
-| **MT6363** | `0x04` | `VRFIO18` / `VCN13` | `0x1bcd` (`VRFIO18` SW_EN/LP), `0x1d07` (`VCN13` SW_EN/LP); RC6..9 `0x1bd2`/`0x1bd3` (`OP_EN` `[7:6]`/`[1:0]`), `0x1bd5`/`0x1bd6` (`OP_CFG`), `0x1bd8`/`0x1bd9` (`OP_MODE`) | 1.8 V / 1.3 V CONNSYS rails + PMRC RC6/7/8/9 HW-mode control |
-| **MT6369** | `0x05` | `VCN33_1` | `0x1c3f` (`SW_EN`/`SW_LP`); RC6..9 `0x1c44`/`0x1c45` (`OP_EN` `[7:6]`/`[1:0]`), `0x1c47`/`0x1c48` (`OP_CFG`), `0x1c4a`/`0x1c4b` (`OP_MODE`) | 3.3 V Wi-Fi/BT RF PA rail + PMRC RC6/7/8/9 HW-mode control |
-| **MT6369** | `0x05` | `VCN33_2` | `0x1c4d` (`SW_EN`/`SW_LP`), `0x1db5` (`VOSEL[3:0] = 0x9` → 2.8 V for MT6631); RC6/9 `0x1c52` bit 6 / `0x1c53` bit 1 (`OP_EN`), `0x1c55`/`0x1c56` (`OP_CFG`), `0x1c58`/`0x1c59` (`OP_MODE`) | 2.8 V MT6631 Wi-Fi/BT RF rail + PMRC RC6/RC9 HW-mode control |
-| **MT6685** | `0x09` | `CONCK` / DCXO | `0x039e = 0x7a`, `0x039f = 0x99` (`DIG_WPK` unlock; `0x00`/`0x00` relock); `0x1c92[3:0] = 0` (`CONCK` enable); `0x079b` (`XO_BBCK2`), `0x07a0` (`XO_RFCK1B`), `0x07a5` (`XO_CONCK1`), `0x07a6` (`XO_CONCK2`) | CONNSYS clock buffer enable and status |
+| **MT6363** | `0x04` | `VRFIO18` / `VCN13` | `0x1bcd` (`VRFIO18` SW_EN/LP), `0x1d07` (`VCN13` SW_EN/LP); RC6..9 `0x1bd2`/`0x1bd3` (`OP_EN`), `0x1bd5`/`0x1bd6` (`OP_CFG`), `0x1bd8`/`0x1bd9` (`OP_MODE`) | `0x1bcd=0x01` at Stage B bring-up → `0x03` after `wmt_drv` `consys_hw_vcn_ctrl_after_idle()` (`SW_EN=1, SW_LP=1`, `0x1bd1=0x03` active NORMAL); `0x1d07=0x00` (OFF for MT6631 `PRIMARY_ADIE`); `RC=0xc0/03/00/00/00/00`; `0x1f2b=0x0a`/`0x1f2c=0x0b` (`1800 mV`) |
+| **MT6369** | `0x05` | `VCN33_1` | `0x1c3f` (`SW_EN`/`SW_LP`), `0x1db1` (`VOSEL[3:0]`); RC6..9 `0x1c44`/`0x1c45`, `0x1c47`/`0x1c48`, `0x1c4a`/`0x1c4b` | `0x1c3f=0x01` (`SW_EN=1, SW_LP=0`), `0x1db1=0x0d` (`3300 mV`), `RC=0xc0/03/00/00/00/00` |
+| **MT6369** | `0x05` | `VCN33_2` | `0x1c4d` (`SW_EN`/`SW_LP`), `0x1db5` (`VOSEL[3:0] = 0x9` → 2.8 V for MT6631); RC6/9 `0x1c52` bit 6 / `0x1c53` bit 1, `0x1c55`/`0x1c56`, `0x1c58`/`0x1c59` | `0x1c4d=0x01` (`SW_EN=1, SW_LP=0`), `0x1db5=0x09` (`2800 mV`), `RC=0x40/02/00/00/00/00` |
+| **MT6685** | `0x09` | `CONCK` / DCXO | `0x039e`/`0x039f` (`DIG_WPK` `0x7a`/`0x99` unlock, `0x00`/`0x00` relock); `0x1c92[3:0]=0` (`CONCK` enable); `0x079b`, `0x07a0`, `0x07a5`, `0x07a6` | `0x039e=0x00`, `0x039f=0x00` (relocked), `0x1c92=0x00`, `XO_BBCK2=0x31`, `XO_RFCK1B=0x01`, `XO_CONCK1=0x10`, `XO_CONCK2=0x10` |
 
-- **Passive safety invariants preserved:**
-  - `93fd2c380` in `drivers/mfd/mtk-spmi-pmic.c` and `drivers/regulator/mt6363-regulator.c` remains **100% untouched**: `mediatek,mt6363-consys`, `mediatek,mt6369-consys`, and `mediatek,mt6685-consys` are NOT populated on stock FDT boots, and `VRFIO18`, `VCN13`, `VCN33_1`, `VCN33_2` remain unbound.
-  - `mt6369-consys.c` performs **zero** register writes or regulator calls in `probe()`/`remove()`; all helpers (`mt6369_consys_configure_rc()`, `mt6369_consys_set_vcn33_2_vosel()`, `mt6685_consys_conck_enable()`) are strictly passive until called by a Stage B/C CONNSYS consumer.
-- **Stage B/C execution plan & exact remaining blocker (`#45` stays OPEN):**
-  1. **Exact remaining blocker:** out-of-tree `wmt_drv` (`beryl-mainline-linux/drivers/wmt_drv/common_main/platform/mt6835.c`) still owns MT6631 power-on and RF calibration via its direct SPMI PMIF fallback (`mt6855_spmi_*`) whenever `reg_VCN18 == NULL`, and has no consumer integration with `mt6369-consys` / `mt6685-consys`. Modifying `wmt_drv` or dropping `93fd2c380` without coordinated consumer handoff causes `consys_hw_vcn18_ctrl()` to skip `VCN33_1`/`VCN33_2` + `CONCK` + `RC6..9` and trigger the `0ce64c879` RF-cal `[STP] <ASSERT>` → SError reset.
-  2. **Stage B (coordinated `wmt_drv` / CONNSYS consumer cutover):** teach the CONNSYS driver to acquire `mt6363_vrfio18`, `mt6363_vcn13`, `mt6369_vcn33_1`, `mt6369_vcn33_2` via `devm_regulator_get()` AND call `mt6369_consys_set_vcn33_2_vosel(0x9)` + `mt6369_consys_configure_rc()` + `mt6685_consys_conck_enable()` in lockstep before lifting `93fd2c380` from `mtk-spmi-pmic.c`.
-  3. **Stage C (full regulator handoff & soak):** remove the `93fd2c380` deferral, expose `VRFIO18`/`VCN13`/`VCN33_1`/`VCN33_2` through `mt6363-regulator` & `mt6369-regulator`, verify `regulator_late_cleanup()` (`t + 30 s`) and `>= 120 s` boot survival with passing RF calibration, zero `[STP] <ASSERT>` / SError, and live Wi-Fi + BT.
+- **Ordering guarantee & architecture:**
+  - `CONFIG_MFD_MT6369_CONSYS_STAGE_B` depends on `MFD_MT6369_CONSYS=y`, `REGULATOR_MT6363=y`, and `REGULATOR_MT6369=y` (default `n` in Kconfig; enabled in `omnipha_mt6855_defconfig`), structurally guaranteeing built-in early-boot execution ahead of userspace `wmt_drv.ko` load.
+  - `mt6855-cubot-kingkong-11-overlay.dtso` and `mt6855-cubot-kingkong-11.dts` wire `mt6363_vrfio18-supply`, `mt6369_vcn33_1-supply`, and `mt6369_vcn33_2-supply` on `mt6369_consys`, establishing `fw_devlink` supplier links (`supplier:regulator:regulator.36/37/50`, `supplier:spmi:0-04`, `supplier:spmi:0-05`), reinforced by `devm_regulator_get_optional()` → `-EPROBE_DEFER` and explicit MT6685/MT6363 regmap checks.
+  - `mtk-spmi-pmic` lifts the `93fd2c380` skip for `mt6363-consys`, `mt6369-consys`, and `mt6685-consys` when `STAGE_B=y`; `mt6363-regulator` registers `VRFIO18` and `VCN13` (35 rails total); `mt6369-regulator` registers `VCN33_1` and `VCN33_2` alongside all 8 Stage A rails (10 rails total).
+  - Built-in `mt6369-consys` binds `mt6685_consys` (`580 µs`) and `mt6369-consys` (`3677 µs`, after async regulator probes complete) and executes the exact stock-verified, idempotent power-on sequence (`MT6685 CONCK` → `VCN33_2 2.8 V` → `VRFIO18 1.8 V + 300 µs` → `VCN33_1 3.3 V` → `VCN33_2 enable` → `MT6363/MT6369 PMRC RC6..9`) before `switch_root`.
+  - When `wmt_drv` subsequently loads, `consys_pmic_mt6363_probe()` binds `mt6363-consys` (`201 µs`), acquires `mt6363_vrfio18` through the regulator framework, executes **zero** `mt6855_spmi_*` raw-SPMI writes, and passes RF calibration cleanly.
+- **On-device soak verification (`7.3.8-gcfccca970ca2`, `boot.img` SHA-256 `82349d9aefd5dd7656d18e75f72b64508a99ad8a9206bf70eae35123189a8ca7`, `boot_id 2b6ab64a-eaf2-4ccd-b83a-2cd5c35dcc9f`, continuous uptime `638.29 s`):**
+  - `regulator_summary` (identical at `t+75 s` past `regulator_late_cleanup()` and at `t+635 s` end of soak):
+    - `mt6363_vrfio18`: `use=2 open=2 normal 1800 mV` (`mt6363-consys` + `mt6369-consys`)
+    - `mt6363_vcn13`: `use=0 open=0 1350 mV` (OFF `0x1d07=0x00`, unused on MT6631)
+    - `mt6369_vcn33_1`: `use=1 open=1 normal 3300 mV` (`mt6369-consys`)
+    - `mt6369_vcn33_2`: `use=1 open=1 normal 2800 mV` (`mt6369-consys`)
+    - All 8 Stage A `mt6369` rails (`vbuck1`, `vaux18`, `vusb`, `vibr`, `vio28`, `vmch`, `vmc`, `vaud28`) unchanged.
+  - CONNSYS RF calibration: `Calibration start` → `Calibration end`, `gWiFiCalResult=0x00000000fa62c661`, `Backup success`, `wmt call wlan probe ok`; `0` `mt6855_spmi_*` raw-SPMI calls; `0` `[STP] <ASSERT>`, SError, panic, Oops, BUG, IOMMU fault, `flip_done` timeout, or disabled RF rails; `devices_deferred` empty (`0` lines).
+  - Full-system non-regression: `ufshcd-mtk` `rc=0` (`81,571 µs`), `/dev/sdc66 ext4 rw`, `systemd running` (`0` failed units), SSH over `wlan0` and `usb0`, `wlan0` ping `0%` loss (`1.963 ms` avg), BT `hci0 UP RUNNING`, `deck.service` `active/running` (`NRestarts=0`), PVR `Driver Status: OK` / `Firmware Status: OK` / `HWR Event Count: 0`, `watchdog0` `active 60` (`bootstatus=0`), front `card0-DSI-1` + rear `card2-SPI-1` connected, audio `card 0 [mt6855mt6369]` intact.
+  - Non-CONNSYS dual-owned / TEE / OTP / alias MT6369 rails (`VSRAM_CORE`, `VDIGRF`, `VANT18`, `VPA`, `VFP`, `VTP`, `VEFUSE`, `VMCH_EINT_{HIGH,LOW}`) remain intentionally unbound.
