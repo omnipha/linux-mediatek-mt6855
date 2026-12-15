@@ -20,43 +20,50 @@ uname -a                       # expect 7.3.8-g<sha> mainline
 cat /proc/uptime               # note it; include in evidence
 ```
 
-Optional tools (`evtest` is preinstalled; `i2c-tools`/`mmc` are NOT installed —
-checks below do not need them):
+Preinstalled tools on the device: `python3`, `evtest`, `busctl`,
+`monitor-sensor`, `busybox`, `sha256sum`, `ip`, `upower`. Tools NOT installed
+(`i2c-tools`, `mmc`, `usbutils`/`lsusb`, `gdbus`) are **not** required by the
+commands below. Optional install only if you want `lsusb`:
 
 ```sh
-apt install -y i2c-tools usbutils   # only if lsusb is missing
+apt install -y usbutils
 ```
 
 ## 1. #61 — SH5001 mount matrix, 4-pose rotation (~5 min)
 
 Raw accel and orientation per pose. Hold each pose ~3 s before reading.
+(`in_mount_matrix` is `-1, 0, 0; 0, -1, 0; 0, 0, 1`, so `iio-sensor-proxy`
+negates raw `x` and `y` before computing orientation.)
 
 ```sh
 cat /sys/bus/iio/devices/iio:device0/in_accel_{x,y,z}_raw
-gdbus call --system --dest net.hadess.SensorProxy --object-path /net/hadess/SensorProxy \
-  --method org.freedesktop.DBus.Properties.Get net.hadess.SensorProxy AccelerometerOrientation
-# continuous view while rotating:
-gdbus monitor -y --system -d net.hadess.SensorProxy
+busctl get-property net.hadess.SensorProxy /net/hadess/SensorProxy \
+  net.hadess.SensorProxy AccelerometerOrientation
+busctl get-property net.hadess.SensorProxy /net/hadess/SensorProxy \
+  net.hadess.SensorProxy AccelerometerTilt
+# continuous view while rotating (Ctrl-C to stop):
+monitor-sensor --accel
 ```
 
-| Pose (screen up) | gravity on raw axis | expected `AccelerometerOrientation` |
+| Pose (screen up) | gravity on raw axis | expected `AccelerometerOrientation` / `Tilt` |
 |---|---|---|
-| Flat on table | `z_raw` ≈ ±4096 dominant | `face-up` |
-| Portrait, top edge up | `y_raw` ≈ −4096 | `normal` |
-| Portrait, top edge down | `y_raw` ≈ +4096 | `bottom-up` |
-| Landscape, right edge down | `x_raw` sign per matrix | `left-up` or `right-up` |
+| Flat on table | `z_raw` ≈ +4096 dominant | tilt `face-up` (orientation unchanged / `undefined`) |
+| Portrait, top edge up | `y_raw` ≈ +4096 | `normal` |
+| Portrait, top edge down | `y_raw` ≈ −4096 | `bottom-up` |
+| Landscape, right edge down (left edge up) | `x_raw` ≈ −4096 | `left-up` |
+| Landscape, left edge down (right edge up) | `x_raw` ≈ +4096 | `right-up` |
 
 PASS: orientation follows every pose. FAIL: paste raw samples + orientation pairs.
 
 ## 2. #57 — rear touchscreen touch test (~3 min)
 
 ```sh
-cat /proc/bus/input/devices | grep -A3 -iE 'cst|hyn'   # find the rear touch eventN
-evtest /dev/input/eventN    # then slide a finger on the rear glass
+grep -A5 -iE 'cst|hyn|icnl' /proc/bus/input/devices   # rear CST816x = event3, front ICNL9922C = event6
+evtest /dev/input/event3                             # then slide a finger on the rear glass
 ```
 
 PASS: `BTN_TOUCH` + `ABS_X`/`ABS_Y` (0..359) events while touching the rear
-glass, and the front panel (`event5`, ICNL9922C) stays silent. FAIL: paste the
+glass, and the front panel (`event6`, ICNL9922C) stays silent. FAIL: paste the
 evtest dump and note any ghost input on the front.
 
 ## 3. #35 — microSD tray eject / re-insert hot-plug (~3 min)
@@ -66,9 +73,10 @@ mkdir -p /mnt/sd && mount /dev/mmcblk0p1 /mnt/sd
 dd if=/dev/urandom of=/mnt/sd/hotplug-test bs=1M count=16 conv=fsync
 sync && echo 3 > /proc/sys/vm/drop_caches
 sha256sum /mnt/sd/hotplug-test          # note hash A
-# now eject the tray (SIM tool), watch:
-dmesg -w | grep -i mmc &                # expect card-remove message
-# re-insert the tray with the card, expect re-enumeration, then:
+umount /mnt/sd                          # unmount BEFORE ejecting the tray
+# watch kernel messages in a second terminal (or check dmesg -T | grep -i mmc after):
+# now eject the tray (SIM tool), wait 3 s, then re-insert the tray with the card:
+dmesg | grep -i mmc | tail -20          # expect clean card-remove + re-enumeration
 mount /dev/mmcblk0p1 /mnt/sd
 sha256sum /mnt/sd/hotplug-test          # must equal hash A
 rm /mnt/sd/hotplug-test && umount /mnt/sd
@@ -83,15 +91,18 @@ Untether from the PC (control channel = WLAN SSH). Use a **passive** USB-C OTG
 adapter plus a USB stick or HID mouse.
 
 ```sh
-cat /sys/class/typec/port0/data_role          # expect "host" with adapter attached
+cat /sys/class/typec/port0/data_role                 # expect "[host] device" with adapter attached
 cat /sys/class/power_supply/mt6375-usb/voltage_now   # expect ~5000000 µV (OTG boost)
-lsusb                                          # peripheral must be listed
-dmesg | tail -30                               # enumeration + driver probe lines
+# enumerate attached USB devices (no usbutils/lsusb required):
+grep -H . /sys/bus/usb/devices/*/idVendor /sys/bus/usb/devices/*/idProduct /sys/bus/usb/devices/*/product 2>/dev/null
+dmesg | tail -30                                     # enumeration + driver probe lines
 # throughput (USB stick):
+mkdir -p /mnt/usb
 mount /dev/sda1 /mnt/usb 2>/dev/null || mount /dev/sda /mnt/usb
 dd if=/mnt/usb/<some 32MiB file> of=/dev/null bs=1M
+umount /mnt/usb
 # finish: unplug adapter, re-tether, confirm
-ip addr show usb0                              # gadget network returns
+ip addr show usb0                                    # gadget network returns
 ```
 
 PASS: peripheral enumerates in `host` role with ~5 V VBUS boost, clean return to
@@ -113,9 +124,9 @@ a larger drop within 30 s of unplug would be a real defect.
 
 ## 6. Hardening observations worth capturing in evidence
 
-- SH5001: `in_accel_x_raw` can show an occasional ±256 LSB byte-boundary
-  rollover (~6 % of reads) near the −512 crossing; note any orientation flutter
-  while rotating (known quirk, follow-up issue if it disturbs orientation).
+- SH5001: on `7.3.8-gcde57271e2cb`, direct reads across a 256-LSB byte
+  boundary can tear (`#73`; convergent-read fix merged on `main`, pending the
+  next scheduled `boot_a` image); note any orientation flutter while rotating.
 - CST816x: note ghost points or stuck coordinates near the glass edges.
 - microSD: note whether the stick/card re-enumerates as UAS or BOT after unplug.
 - If anything wedges: `systemctl --failed`, `dmesg | tail -50`. The 60 s
