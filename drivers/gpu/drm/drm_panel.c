@@ -567,34 +567,10 @@ bool drm_is_panel_follower(struct device *dev)
 }
 EXPORT_SYMBOL(drm_is_panel_follower);
 
-/**
- * drm_panel_add_follower() - Register something to follow panel state.
- * @follower_dev: The 'struct device' for the follower.
- * @follower:     The panel follower descriptor for the follower.
- *
- * A panel follower is called right after preparing/enabling the panel and right
- * before unpreparing/disabling the panel. It's primary intention is to power on
- * an associated touchscreen, though it could be used for any similar devices.
- * Multiple devices are allowed the follow the same panel.
- *
- * If a follower is added to a panel that's already been prepared/enabled, the
- * follower's prepared/enabled callback is called right away.
- *
- * The "panel" property of the follower points to the panel to be followed.
- *
- * Return: 0 or an error code. Note that -ENODEV means that we detected that
- *         follower_dev is not actually following a panel. The caller may
- *         choose to ignore this return value if following a panel is optional.
- */
-int drm_panel_add_follower(struct device *follower_dev,
-			   struct drm_panel_follower *follower)
+static int drm_panel_attach_follower(struct drm_panel *panel,
+				     struct drm_panel_follower *follower)
 {
-	struct drm_panel *panel;
 	int ret;
-
-	panel = find_panel_by_dev(follower_dev);
-	if (IS_ERR(panel))
-		return PTR_ERR(panel);
 
 	get_device(panel->dev);
 	follower->panel = panel;
@@ -619,7 +595,60 @@ int drm_panel_add_follower(struct device *follower_dev,
 
 	return 0;
 }
+
+/**
+ * drm_panel_add_follower() - Register something to follow panel state.
+ * @follower_dev: The 'struct device' for the follower.
+ * @follower:     The panel follower descriptor for the follower.
+ *
+ * A panel follower is called right after preparing/enabling the panel and right
+ * before unpreparing/disabling the panel. It's primary intention is to power on
+ * an associated touchscreen, though it could be used for any similar devices.
+ * Multiple devices are allowed the follow the same panel.
+ *
+ * If a follower is added to a panel that's already been prepared/enabled, the
+ * follower's prepared/enabled callback is called right away.
+ *
+ * The "panel" property of the follower points to the panel to be followed.
+ *
+ * Return: 0 or an error code. Note that -ENODEV means that we detected that
+ *         follower_dev is not actually following a panel. The caller may
+ *         choose to ignore this return value if following a panel is optional.
+ */
+int drm_panel_add_follower(struct device *follower_dev,
+			   struct drm_panel_follower *follower)
+{
+	struct drm_panel *panel;
+
+	panel = find_panel_by_dev(follower_dev);
+	if (IS_ERR(panel))
+		return PTR_ERR(panel);
+
+	return drm_panel_attach_follower(panel, follower);
+}
 EXPORT_SYMBOL(drm_panel_add_follower);
+
+/**
+ * drm_panel_add_follower_by_panel() - Register a follower on an existing panel.
+ * @panel:    The 'struct drm_panel' to follow.
+ * @follower: The panel follower descriptor for the follower.
+ *
+ * Variant of drm_panel_add_follower() for callers that already resolved the
+ * target panel (e.g. via of_drm_find_panel()). Takes its own reference on
+ * @panel which is released by drm_panel_remove_follower().
+ *
+ * Return: 0 on success.
+ */
+int drm_panel_add_follower_by_panel(struct drm_panel *panel,
+				    struct drm_panel_follower *follower)
+{
+	if (!panel)
+		return -EINVAL;
+
+	drm_panel_get(panel);
+	return drm_panel_attach_follower(panel, follower);
+}
+EXPORT_SYMBOL(drm_panel_add_follower_by_panel);
 
 /**
  * drm_panel_remove_follower() - Reverse drm_panel_add_follower().
@@ -686,6 +715,21 @@ int devm_drm_panel_add_follower(struct device *follower_dev,
 					drm_panel_remove_follower_void, follower);
 }
 EXPORT_SYMBOL(devm_drm_panel_add_follower);
+
+int devm_drm_panel_add_follower_by_panel(struct device *follower_dev,
+					 struct drm_panel *panel,
+					 struct drm_panel_follower *follower)
+{
+	int ret;
+
+	ret = drm_panel_add_follower_by_panel(panel, follower);
+	if (ret)
+		return ret;
+
+	return devm_add_action_or_reset(follower_dev,
+					drm_panel_remove_follower_void, follower);
+}
+EXPORT_SYMBOL(devm_drm_panel_add_follower_by_panel);
 
 #if IS_REACHABLE(CONFIG_BACKLIGHT_CLASS_DEVICE)
 /**

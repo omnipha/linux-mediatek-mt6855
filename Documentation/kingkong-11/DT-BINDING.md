@@ -62,3 +62,11 @@ Because stock `vendor_boot_a` and `dtbo_a` are never modified, rolling back requ
   - `#35` microSD: `mtk-msdc` bound `11240000.mmc` (`rc=0`), `/sys/class/mmc_host/mmc0` registered, `cd-gpios` `GPIO14` active-low (`in hi` = absent), `mt6369_vmch`/`mt6369_vmc` linked.
   - `#36` vibrator: `regulator-haptic` bound (`rc=0`), `/dev/input/event2` (`EV_FF`/`FF_RUMBLE`), `mt6369_vibr` `use_count 0 -> 1 -> 0` (`2800 -> 3000 -> 2800 mV`) proven.
   - `#40` rugged key: `gpio-keys` bound (`rc=0`), `/dev/input/event0` (`KEY_F1`); note `GPIO60` reads `in lo` under `bias-disable` (needs `bias-pull-up` in a follow-up for `#40` press proof).
+
+## Front TDDI Touchscreen `drm_panel_follower` Binding (`#76`)
+
+- **Mainline board DTS (`arch/arm64/boot/dts/mediatek/mt6855-cubot-kingkong-11.dts`):**
+  - `&dsi0 / front_panel: panel@0` (`hf,icnl9922c,dphy,vdo`, `chipone,icnl9922c`) is referenced by `&spi3 / touch@0` via the standard mainline `panel = <&front_panel>;` property, and `touch@0` uses `interrupts = <22 IRQ_TYPE_EDGE_FALLING>;` matching the ICNL9922C active-low INT output on `GPIO22` (`mt-eint 22`).
+- **Stock `vendor_boot_a` + `dtbo_a` FDT boots:**
+  - Stock `dtbo_a` defines `/soc/dsi@14017000/panel1@0` without a `phandle` property, and upstream `drivers/of/overlay.c` skips adding new `"phandle"` properties onto pre-existing live-tree nodes.
+  - When `panel` is absent on `touch@0`, `chipone_icnl9922c` resolves the partner TDDI DSI panel node (`compatible = "hf,icnl9922c,dphy,vdo"`) via `of_drm_find_panel()` and attaches its `drm_panel_follower` via `devm_drm_panel_add_follower_by_panel()`, ensuring DPMS Off→On cycles suspend IRQs before `icnl9922c_unprepare()` and reload volatile SRAM firmware asynchronously after `icnl9922c_prepare()`.

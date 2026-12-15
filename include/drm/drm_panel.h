@@ -348,9 +348,14 @@ static inline struct drm_panel *of_drm_find_panel(const struct device_node *np)
 bool drm_is_panel_follower(struct device *dev);
 int drm_panel_add_follower(struct device *follower_dev,
 			   struct drm_panel_follower *follower);
+int drm_panel_add_follower_by_panel(struct drm_panel *panel,
+				    struct drm_panel_follower *follower);
 void drm_panel_remove_follower(struct drm_panel_follower *follower);
 int devm_drm_panel_add_follower(struct device *follower_dev,
 				struct drm_panel_follower *follower);
+int devm_drm_panel_add_follower_by_panel(struct device *follower_dev,
+					 struct drm_panel *panel,
+					 struct drm_panel_follower *follower);
 #else
 static inline bool drm_is_panel_follower(struct device *dev)
 {
@@ -363,9 +368,22 @@ static inline int drm_panel_add_follower(struct device *follower_dev,
 	return -ENODEV;
 }
 
+static inline int drm_panel_add_follower_by_panel(struct drm_panel *panel,
+						  struct drm_panel_follower *follower)
+{
+	return -ENODEV;
+}
+
 static inline void drm_panel_remove_follower(struct drm_panel_follower *follower) { }
 static inline int devm_drm_panel_add_follower(struct device *follower_dev,
 					      struct drm_panel_follower *follower)
+{
+	return -ENODEV;
+}
+
+static inline int devm_drm_panel_add_follower_by_panel(struct device *follower_dev,
+						       struct drm_panel *panel,
+						       struct drm_panel_follower *follower)
 {
 	return -ENODEV;
 }
