@@ -193,3 +193,47 @@ Investigated owner report that `deck` stays stuck at `93%` while permanently tet
   2. `drivers/power/supply/mt6375-battery.c` only reads `CHG_VCHG` and never programs it. Consequently, the hardware buck charger genuinely terminates/floats the 4.45 V Li-Po cell at `~4.36 V` (`IC_STAT=IEOC`, `IBAT 22–30 mA`), which maps directly to `93%` on the calibrated 4.45 V OCV curve (`4314 mV = 90%`, `4376 mV = 95%`, `4432 mV = 100%`: `90 + (4361 - 4314)*5/62 = 93%`).
   3. Because `mt6375_bat_get_property()` checks `vbat_mv >= full_mv (4375 mV)` and `ibat_ma > 20 mA` rather than `IC_STAT == CHG_DONE`, transient dips of `IBAT` around `20 mA` flip `status` between `Charging` and `Not charging` (`upower` `charging` ↔ `fully-charged` at `93%`).
 - **Tracked in `#65`:** Wiring battery-pack NTC temperature readout + JEITA-guarded `CHG_VCHG` (`4.45 V`) programming and `IC_STAT == CHG_DONE` full-state reporting in `mt6375-battery.c`.
+
+## Pack-NTC Enumeration, JEITA-Guarded CV Programming & `CHG_DONE` Verification (`2026-12-15`, `7.3.8-g61a542f714e2`, `#65` OPEN)
+
+### 1. Battery-Pack NTC Hardware Path (Measured on Silicon)
+
+1. **PMU ADC (`i2c-5 @ 0x34`) channel enumeration (`ADC_CFG` `0xa0..0xa9` = `04 15 55 00 c0 00 00 00 00 00`, one-shot via `ADC_CFG3` `0xa6`):**
+   - `ch 1` (`0xaa`): `CHGVIN` (`raw=805`, `5031 mV`, `6.25 mV/LSB`)
+   - `ch 2` (`0xac`): `0` (unused)
+   - `ch 3` (`0xae`): `VSYS` (`raw=3489`, `4361 mV`, `1.25 mV/LSB`)
+   - `ch 4` (`0xb0`): `VBAT` (`raw=3489`, `4361 mV`, `1.25 mV/LSB`)
+   - `ch 5` (`0xb2`): `IBUS` (`raw=131`, `327 mA`, `2.5 mA/LSB`)
+   - `ch 6` (`0xb4`): `IBAT` (`raw=9`, `22 mA`, `2.5 mA/LSB`)
+   - `ch 7` (`0xb6`): `0` (`PDVBUS` / unused)
+   - `ch 8` (`0xb8`): `TEMPJC` (`raw=89`, `33 °C`, PMIC die temperature)
+   - `ch 9` (`0xba`): `VREFTS` (`raw=1443`, `1804 mV`)
+   - `ch 10` (`0xbc`): `TS` (`raw=1443`, `1804 mV == VREFTS` — PMU `TS` is pulled high to `VREFTS`, not wired to a pack NTC; `MT6363` `iio:device1` `in_temp2` `batt_temp` also reads raw `1`, unused on this board).
+2. **Real pack NTC located on MT6375 HK2 AUXADC (`i2c-5 @ 0x64`):**
+   - Stock FDT `/i2c@11b20000/mt6375@34/mtk_gauge` wires `bat_temp` and `vref` to `mt6375_auxadc` with `RBAT_PULL_UP_VOLT = 1840 mV` and default `RBAT_PULL_UP_R = 24000 Ω` (`10 kΩ @ 25 °C`, `B ≈ 3435 K` 21-point `-40..+60 °C` NTC curve).
+   - Live silicon readback on `i2c-5 @ 0x64` (single-byte reads required because HK2 wraps bulk transfers on 16-byte boundaries):
+     - Trigger `RQST0` (`0x38`) = `0x18` (`BIT(3)` `BATON` | `BIT(4)` `VREF`). `0x38` is write-to-trigger (reads `0x00` immediately while clearing `BIT(15)` `RDY` in `0x08`/`0x0a`); both `RDY` bits assert in `~1 ms`.
+     - `0x08` `BATON` (12-bit LE, `2760 mV` FS): `0x82ed..0x82ee` (`rdy=1`, `raw=749..750`, **`504.7–505.4 mV`**).
+     - `0x0a` `VREF` (12-bit LE, `2760 mV` FS): `0x8aa8` (`rdy=1`, `raw=2728`, **`1838.2 mV`**, matching FDT `1840 mV` to `0.1%`).
+     - Ratiometric resistance: `R_ntc = 24000 * 750 / (2728 - 750) = 9100 Ω` → **`T_pack = 27.5–27.6 °C`** (vs PMIC die `TEMPJC = 33–35 °C`).
+
+### 2. JEITA Policy & Register Encoding (`drivers/power/supply/mt6375-battery.c`)
+
+- **`CHG_VCHG` (`0x25` `[6:0]`):** `CV_mV = 3900 + sel * 10` (`3900..4710 mV`; `0x2d` = `4350 mV`, `0x37` = `4450 mV`, `0x22` = `4240 mV`, `0x0e` = `4040 mV`). Writes are read-modify-write (preserving bit 7), clamped to `<= constant_charge_voltage_max`, skipped when `CHG_TOP1.CHG_EN == 0` or unchanged, and read back to confirm.
+- **JEITA windows (from KingKong 11 stock `/charger` FDT `temp_t0..t4` & `jeita_temp_*_cv`, `2.0 °C` recovery hysteresis, PMIC die ceiling `85 °C`):**
+  - Normal (`10.0..45.0 °C`, valid HK2 pack NTC, die `< 85 °C`): `4450 mV` (`0x37`).
+  - Cool (`0.0..10.0 °C`) / Warm (`> 45.0 °C` or die `>= 85 °C`): `4240 mV` (`0x22`).
+  - Cold (`< 0.0 °C`): `4040 mV` (`0x0e`).
+  - Pack NTC read fault fallback: `4350 mV` (`0x2d`, never applies `4.45 V` without valid pack NTC).
+- **Hardware termination (`CHG_EOC1` `0x28`):** enables `TE` (`BIT(1)`) after programming `CHG_VCHG` (`0x20 -> 0x22`, preserving `IEOC = 0x2` = `150 mA`), and reports `POWER_SUPPLY_STATUS_FULL` directly on `IC_STAT == MT6375_IC_STAT_CHG_DONE` (`0x07`).
+
+### 3. Live Post-Flash Measurement (`7.3.8-g61a542f714e2`, `boot.img` SHA-256 `0b5715b0c7e4...`) & Remaining Gap
+
+- **Proven live on silicon (`61a542f71`):**
+  - `TE` enable: `mt6375-battery 5-0034: enabled MT6375 charge termination TE (0x28: 0x20->0x22, rb=0x22)`.
+  - `JEITA normal` CV write & readback: at `16.477 s`, `T_pack = 27.5 °C` (`T_die = 35 °C`) programmed `CHG_VCHG 0x2d->0x37 (4450 mV, rb=0x37)`.
+  - `CHG_DONE` full-status transition: `CHG_STAT0 (0x34) = 0x07` (`MT6375_IC_STAT_CHG_DONE`), `/sys/class/power_supply/battery/status = Full`, `charge_type = N/A`, `upower DisplayDevice` = `fully-charged`; `charge_enable` `1→0→1` cleanly flipped `Full → Not charging → Full`.
+  - All `>= 120 s` boot-survival gates passed (`120.64 s` wlan0 / `127.28 s` usb0; `0` fatal kernel errors, `0` failed systemd units, `deck` `NRestarts=0`, PVR `OK`/`HWR=0`, `watchdog0` `active 60`, microSD SDR104 `/dev/mmcblk0p1` intact).
+- **Exact remaining gap (keeping `#65` OPEN):**
+  - `61a542f71` polled `HK2 0x38` (`RQST0`) for completion; live timing probe proved `0x38` reads back `0x00` immediately at `t = 0 ms` while `BATON`/`VREF` `RDY` (`BIT(15)`) is still `0`, asserting `RDY = 1` at `t = 1 ms` (`20/20` reads succeeded when polling `BIT(15)` after `2 ms`). Because `61a542f71` read before `RDY` asserted, it reverted safely to `JEITA fallback` (`CHG_VCHG 0x37->0x2d`, `4350 mV`, `rb=0x2d`), leaving the cell at `4.361 V` / `93%` (`CHG_STAT0 = 0x07`).
+  - Follow-up fix committed in `d2649242c` (polls `BATON`/`VREF` `BIT(15)` `RDY` after `1.5–2.5 ms` per iteration and cycles `CHG_TOP1.CHG_EN` alongside `EOC_RST` when raising CV from `CHG_DONE`; build-verified `LLVM=1 W=1` 0 warnings). Not yet flashed because this package is limited to one `boot_a` flash; `#65` stays OPEN until `d2649242c` is flashed and the tethered charge cycle reaches `4.43–4.45 V`, `capacity = 100%`, `status = Full` (`IC_STAT = 0x07`), and `upower`/`deck` `100%` / `fully-charged`.
