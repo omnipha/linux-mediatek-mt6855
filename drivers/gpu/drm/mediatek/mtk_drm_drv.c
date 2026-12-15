@@ -401,28 +401,41 @@ static bool mtk_drm_get_all_drm_priv(struct device *dev)
 	struct device_node *phandle = dev->parent->of_node;
 	const struct of_device_id *of_id;
 	struct device_node *node;
-	struct device *drm_dev;
 	unsigned int cnt = 0;
 	int i, j;
 
 	for_each_child_of_node(phandle->parent, node) {
-		struct platform_device *pdev;
-
 		of_id = of_match_node(mtk_drm_of_ids, node);
 		if (!of_id)
 			continue;
 
-		pdev = of_find_device_by_node(node);
-		if (!pdev)
-			continue;
+		if (node == phandle) {
+			/*
+			 * Short-circuit self-lookup (#60): when all components
+			 * probe before mmsys, platform_device_register_data()
+			 * triggers mtk_drm_bind() synchronously inside
+			 * device_add() before dev is linked into its parent's
+			 * klist_children, making device_find_child() return
+			 * NULL and leaving the DRM card unregistered.
+			 */
+			temp_drm_priv = drm_priv;
+		} else {
+			struct platform_device *pdev;
+			struct device *drm_dev;
 
-		drm_dev = device_find_child(&pdev->dev, NULL, mtk_drm_match);
-		put_device(&pdev->dev);
-		if (!drm_dev)
-			continue;
+			pdev = of_find_device_by_node(node);
+			if (!pdev)
+				continue;
 
-		temp_drm_priv = dev_get_drvdata(drm_dev);
-		put_device(drm_dev);
+			drm_dev = device_find_child(&pdev->dev, NULL, mtk_drm_match);
+			put_device(&pdev->dev);
+			if (!drm_dev)
+				continue;
+
+			temp_drm_priv = dev_get_drvdata(drm_dev);
+			put_device(drm_dev);
+		}
+
 		if (!temp_drm_priv)
 			continue;
 
