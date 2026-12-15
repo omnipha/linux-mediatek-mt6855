@@ -146,3 +146,45 @@ Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g7d43ff9980fb` (`
   - 5-sample bench readback (scale `0.002394202` m/s²/LSB, gyro `0.001065264` rad/s/LSB): `acc = (-479,3855,1767)`, `(-487,3855,1760)`, `(-478,3858,1760)`, `(-473,3859,1762)`, `(-478,3859,1788)`; `gyro = (4,-105,-23)`, `(5,-106,-22)`, `(0,-102,-20)`, `(3,-104,-22)`, `(2,-102,-20)`.
   - `iio-sensor-proxy`: `HasAccelerometer = true`, **`AccelerometerOrientation = "normal"`** (was `"bottom-up"` before `99c3a0a59`), `AccelerometerTilt = "tilted-up"`.
 - **Remaining gap (`#61` kept OPEN):** Physical rotation of the unit across the remaining poses (flat `face-up`, `bottom-up`, `left-up`, `right-up`) and dynamic gyro axis verification are hardware-gated on the unattended bench unit.
+
+## Live `MMC5603` Mount-Matrix (`direction = 3`) & Polarity/Offset Audit (`2026-12-15`, `7.3.8-gda4f8d1ad6cc`, `#63` CLOSED)
+
+Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-gda4f8d1ad6cc` (`da4f8d1ad`):
+
+- **Stock vendor frame derivation (no guesswork):**
+  - Stock `scp_a.bin` `sensor_dts` (`tinysys-scp-RV55_A_dram` @ `0xc36b0 + 0xd040..0xd07f`) sets `mmc5603` `bus_id = 0`, `slave_addr = 0x30`, **`direction = 3`**.
+  - Disassembly of `scp_sram.elf` `mmc5603_init` (`0xbf90a..0xbf964`, overlay VMA delta `0x6bfee`) confirms `"direction"` is stored at `dev+0xc`.
+  - Disassembly of `mmc5603_sample` (`0xbff9a..0xc0036`) confirms raw 16-bit big-endian registers `0x00..0x05` (`XOUT0..ZOUT1`) have `0x8000` subtracted with **zero pre-swap and zero pre-sign-flip**, then pass directly to `coordinate_map(direction, int32_t data[3])` (`0xbffee: jal 0x8d4ba` → SRAM `0x214cc`), followed by uniform `+1/1024` G/LSB (`0x4c91c`) × `+100.0` (`0x4ca48` → µT) scaling with no post-sign-flip.
+  - Disassembly of `coordinate_map` (`0x214cc..0x21534`, 8×6-byte table at `0x4cb50..0x4cb7f`, `[sign[0..2], map[0..2]]`) confirms it computes `tmp[map[i]] = data[i] * sign[i]` (`i = 0, 1, 2`) and writes `tmp[0..2]` back to `data[0..2]`.
+  - Table row `direction = 3` (`0x4cb62`) is `sign = [+1, -1, +1]`, `map = [1, 0, 2]`:
+    - `out_X = tmp[0] = -raw_Y`
+    - `out_Y = tmp[1] = +raw_X`
+    - `out_Z = tmp[2] = +raw_Z`
+  - Matrix form (`det = +1`, +90° CCW rotation about `+Z`):
+    ```
+    [  0, -1,  0 ]
+    [  1,  0,  0 ]
+    [  0,  0,  1 ]
+    ```
+  - **Android vs Linux IIO magnetometer frame:** Unlike accelerometers (where `iio-sensor-proxy` requires a 180° Z rotation from Android `direction = 0`), Linux IIO magnetometers (`Documentation/devicetree/bindings/iio/mount-matrix.txt`, lines 31–34 & 93–127) use the exact same device frame as Android (`+X` right, `+Y` top, `+Z` out of screen). Thus the Linux IIO `mount-matrix` is `M_dir3` directly: `"0", "-1", "0", "1", "0", "0", "0", "0", "1"` (`det = +1`).
+- **Live silicon physics cross-check (single-pose `SET`/`RESET`/`AUTO_SR` + 2-pose hard-iron cancellation):**
+  - Upright stand pose (`sh5001` Android `direction = 0`): `acc = (-485, +3861, +1768)` → upward unit vector `u_up = (-0.113, +0.903, +0.414)`, downward `u_down = (+0.113, -0.903, -0.414)` (`~24.6°` tilt back).
+  - Direct live I2C `SET`/`RESET`/`AUTO_SR` readback on `1-0030` (`ID = 0x12`):
+    - `SET` (`CTRL0=0x08` + `0x01`): `raw = (500669, 502007, 524978)`, centered `(-23619, -22281, +690)`
+    - `RESET` (`CTRL0=0x10` + `0x01`, state left by upstream `mmc5633_init()`): `raw = (548720, 550325, 531682)`, centered `(+24432, +26037, +7394)`
+    - `AUTO_SR` (`CTRL0=0x21`, same polarity used by stock `scp_a.bin` `0x08`/`0xa0`): `raw = (500235, 500113, 520898)`, centered `(-24053, -24175, -3390)`
+    - Bridge-offset-free `(SET - RESET)/2 = (-24025.5, -24159.0, -3352.0)` LSB → `(-146.64, -147.45, -20.46) µT` (`16384 LSB/G`), with bridge zero-field offset `(+406.5, +1878.0, +4042.0)` LSB (`+2.5, +11.5, +24.7 µT`).
+  - Transformed with `M_dir3`: `B_dev = (+147.45, -146.64, -20.46) µT` (`|B| = 208.96 µT`, includes uncalibrated local hard-iron bias from chassis/stand); downward projection `B_dev · u_down = +157.6 µT > 0` (downward, consistent with Northern-Hemisphere geomagnetic dip).
+  - **2-pose hard-iron-cancelling check:** Comparing the upright stand pose against a sideways pose (`acc = (-4597, +1497, +636)`, `Δu_down = (+0.83, +0.59, +0.28)`), the hard-iron-free `SET`-polarity field change was `ΔB_raw_set = (+36.2, -18.4, +8.1) µT`; applying `M_dir3` yields `ΔB_dev = (+18.4, +36.2, +8.1) µT` (`|ΔB| = 41.4 µT`, all 3 components positive, `ΔB_dev · Δu_down = +38.9 µT`, `cos θ = +0.89`), uniquely confirming `direction = 3` (`dir 0/1/2` yield `+21.5 / -34.4 / -16.9 µT`).
+- **Driver & DT (`da4f8d1ad`):**
+  - `drivers/iio/magnetometer/mmc5633.c`: reads DT `mount-matrix` via `iio_read_mount_matrix()` in `mmc5633_common_probe()` and exposes `IIO_MOUNT_MATRIX(IIO_SHARED_BY_DIR, mmc5633_get_mount_matrix)` (`/sys/bus/iio/devices/iio:device2/in_mount_matrix`) on the three `IIO_MAGN` channels; raw magnetometer and temperature channels unchanged.
+  - Wired `mount-matrix = "0", "-1", "0", "1", "0", "0", "0", "0", "1"` on `&i2c1` `mmc5633@30` in both `mt6855-cubot-kingkong-11.dts` and `drivers/soc/mediatek/mt6855-cubot-kingkong-11-overlay.dtso`.
+- **Live cold-boot measurement (`7.3.8-gda4f8d1ad6cc`, upright in bench stand, `151.66 s` uptime):**
+  - `dmesg`: `probe of 1-0030 with driver mmc5633_i2c returned 0 after 17118 usecs`.
+  - `/sys/bus/iio/devices/iio:device2/in_mount_matrix`: **`0, -1, 0; 1, 0, 0; 0, 0, 1`** (`det = +1.0`).
+  - Channels: `in_magn_scale = 0.000062500`, `in_magn_sampling_frequency = 1.200000`, `in_temp_raw = 62`, `in_temp_scale = 0.800000000`, `in_temp_offset = -75`.
+  - 5-sample bench readback (raw unsigned 20-bit, `M_dir3 * (raw - 524288)`):
+    - Sample 1: `raw = (548969, 550051, 531202)` → `M*raw = (-550051, 548969, 531202)`, centered `(+24681, +25763, +6914)` → `M*centered = (-25763, +24681, +6914)` (`-161.02, +154.26, +43.21 µT` at `0.00625 µT/LSB`)
+    - Sample 5: `raw = (548974, 550097, 531330)` → `M*raw = (-550097, 548974, 531330)`, centered `(+24686, +25809, +7042)` → `M*centered = (-25809, +24686, +7042)` (`-161.31, +154.29, +44.01 µT`)
+  - Non-regression on `iio:device0` (`sh5001`): `in_mount_matrix` unchanged (`-1, 0, 0; 0, -1, 0; 0, 0, 1`), `acc = (-523, 3860, 1761)`..`(-765, 3873, 1753)`, `gyro = (4, -104, -22)`..`(1, -104, -22)`, `iio-sensor-proxy` `HasAccelerometer = true`, `AccelerometerOrientation = "normal"`, `AccelerometerTilt = "tilted-up"`.
+- **Upstream `mmc5633.c` follow-up (`#64`):** Upstream `mmc5633_init()` ends on `MMC5633_CTRL0_RESET` (inverting all three axes `-B`, a `det = -1` reflection that must not be folded into `mount-matrix`) and omits `IIO_CHAN_INFO_OFFSET = -524288`; tracked separately in `#64` while keeping `#63` raw-channel semantics untouched.
