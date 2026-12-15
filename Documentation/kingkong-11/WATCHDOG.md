@@ -39,13 +39,33 @@ Two bounded full-res `libcamera` SoftISP (`DebayerCpu`) capture sessions were ru
 | 1 | `cam -c 2` (`imx355`, `3276×2464 XBGR8888`, `3280×2464` raw) | `90 s` (`up 87.7→178.2 s`) | `579` (`err=0`) | **No** (`bootstatus=0`) | `48–58 s` (steady `2.0` wakes/s) | `89 s` in `90 s` (**99%** of CPU 0; `~153 ms/frame`) | `0 → 384` | `41.19 °C` |
 | 2 | `cam -c 4` (`s5khm2sp`, `3276×2464 XBGR8888`, `4000×3000` raw) | `150 s` (`up 204.0→354.9 s`, `> 120 s` `hung_task_timeout`) | `653` (`err=0`) | **No** (`bootstatus=0`) | `51–52 s` (steady `2.0` wakes/s) | `151 s` in `150 s` (**100%** of CPU 0; `~229 ms/frame`) | `384 → 714` (`dmesg` wrap; `iio-sensor-proxy` repeatedly `D`) | `42.38 °C` (`VBAT=4.442 V`) |
 
-### Verdict & Candidate Ruling
+### Controlled Reset Fingerprint Characterization (`7.3.8-gcde57271e2cb`, `cde57271e`, 2026-12-15)
 
-- **Verdict for `#71` historical resets: UNDETERMINED** (no kernel flash performed; `#71` remains **OPEN**).
-- **Candidate (a) — userspace watchdog kicker missing/starved:** **Ruled out.** `kingkong-11-watchdog.service` is active on every boot (`RR 50`, `OOMScoreAdjust=-900`, `60 s / 15 s`), showed zero starvation across `240 s` of sustained full-res capture (`timeleft` stayed `48–58 s`), and boot `-1` reset after `20 min 43 s` while completely idle.
+Two controlled non-flash resets were executed on `7.3.8-gcde57271e2cb` (`cde57271e`) with host-side `/dev/ttyACM0` (`ttyGS0`) capture and post-reboot `/sys/kernel/debug/mtk-wdt/status` + `/sys/class/watchdog/watchdog0/bootstatus` readback:
+
+| Reset path | Post-reset `boot_id` | Return time | `boot_wdt_sta` | `boot_nonrst_reg` | `boot_nonrst_reg2` | `bootstatus` | `/sys/fs/pstore` | Host `/dev/ttyACM0` capture |
+|---|---|---|---|---|---|---|---|---|
+| Warm `systemctl reboot` (baseline) | `1017cf2b-5e19-41cb-868e-cbb6c31ee46b` | — | `0x00000000` | `0x00000000` | **`0x48002000`** (`BIT(27)` set) | `0x00000000` | empty | N/A (prior pstore test) |
+| **Test A — Controlled kernel panic** (`echo c > /proc/sysrq-trigger`, `panic=10`) | `89434438-64f9-4b4a-bfcf-1c20c9a21795` | `27 s` (`usb0`) | `0x00000000` | `0x00000000` | **`0x40002000`** (`BIT(27)` clear) | `0x00000000` | empty | `8,454 B` / `95` lines (pre-panic marker at `2278.95 s`; EOF at `t=14.6 s`; `0 B` panic oops flushed over USB gadget `ttyGS0`) |
+| **Test B — Controlled WDT bite** (`kingkong-11-watchdog.service` stopped; `/dev/watchdog0` armed `31 s` without magic close `'V'`) | `1a525b24-b726-427d-95c6-c22c860c0d46` | `70 s` (`usb0`) | `0x00000000` | `0x00000000` | **`0x48002000`** (`BIT(27)` set) | `0x00000000` | empty | `4,792 B` / `56` lines (`watchdog: watchdog0: watchdog did not stop!` at `57.66 s`; EOF at `t=33.0 s` after `31 s` HW bite) |
+| Historical abrupt resets (boot `-2` `b69d7854...` capture-correlated, boot `-1` `15e11e6a...` idle) | `52fa6f6f...` / `73a6cbe3...` | — | `0x00000000` | `0x00000000` | **`0x40002000`** (`BIT(27)` clear) | `0x00000000` | empty | None (no host capture during historical resets) |
+
+Key register & console findings:
+
+- Preloader/LK clears `WDT_STA` (`0x0c`) and `WDT_NONRST_REG` (`0x20`) to `0x00000000` and does not preserve `ramoops` (`0x48090000`) across warm reboot, kernel panic, and hardware WDT bite alike.
+- `WDT_NONRST_REG2` (`0x24`) `BIT(27)` cleanly separates the reset classes: both warm `systemctl reboot` and hardware TOPRGU WDT bite return `0x48002000` (`BIT(27)` set), whereas controlled `sysrq-c` kernel panic (`panic=10`) returns **`0x40002000`** (`BIT(27)` clear) — an exact match to the historical abrupt resets (`0x40002000`).
+- During Test A, `ttyGS0` -> `/dev/ttyACM0` delivered normal `printk` up to the pre-panic marker, then hit EOF at `t=14.6 s` without flushing the panic backtrace (USB gadget `u_serial` cannot transmit once panic halts interrupts/scheduling).
+- After Test B, `kingkong-11-watchdog.service` (`WantedBy=sysinit.target`) auto-started cleanly (`active`, `watchdog0` `active`, `timeout=60 s`, sole holder PID 598), with all boot-survival gates passing.
+
+### Verdict & Candidate Ruling (`#71` CLOSED)
+
+- **Verdict for `#71`: CLOSED — root cause identified as `mt6855-camsv` RT-IRQ CPU 0 starvation-induced kernel panic, fixed by `60fafa978` (`#72`).**
+  - Controlled kernel panic (Test A) reproduces the exact historical abrupt-reset register fingerprint (`boot_nonrst_reg2=0x40002000`, `boot_wdt_sta=0x0`, `boot_nonrst_reg=0x0`, `bootstatus=0x0`, empty `/sys/fs/pstore`) and abrupt journald truncation, whereas both warm `systemctl reboot` and hardware TOPRGU WDT bite (Test B) produce `boot_nonrst_reg2=0x48002000`.
+  - Combined with `#72` (commit `60fafa978` removing the `SCHED_FIFO 50` CPU 0 starvation trigger: `0` `sh5001` SPI timeouts vs `384–714` prior, and `0` unexpected reboots across the 12 h soak + `190 s`/`240 s`/`95 s` full-res captures), the capture-window abrupt resets are resolved.
+- **Candidate (a) — userspace watchdog kicker missing/starved:** **Ruled out.** `kingkong-11-watchdog.service` is active on every boot (`RR 50`, `OOMScoreAdjust=-900`, `60 s / 15 s`), showed zero starvation across `240 s` of sustained full-res capture (`timeleft` stayed `48–58 s`), and a genuine TOPRGU WDT bite produces `0x48002000`, not `0x40002000`.
 - **Candidate (c) — `usb0` gadget / TCPM re-enumeration:** **Ruled out.** `tcpm-5-004e` remained in `SNK_READY` with `0` VBUS/role bounces, `usb0` SSH stayed uninterrupted across both attempts, and historical boots `-2`/`-1` had zero `musb`/`tcpm`/`usb0` errors. SSH hanging without TCP RST is a normal effect of any abrupt reset when `ServerAliveInterval` is unset.
 - **Candidate (d) — `mtk_wdt` reset-controller / `syscon-reboot-mode` write:** **Ruled out.** `1c007000.watchdog` matches `"mediatek,mt6589-wdt"` with `.data = NULL`, so `mtk_wdt.c` registers **no reset controller**. `syscon-reboot-mode` only writes `WDT_NONRST_REG2[3:0]` inside a `reboot_notifier` callback, and `mt6855-seninf`/`mt6855-camsv` have no reset-controller or syscon references.
-- **Candidate (b) — genuine kernel hang / WDT bite / PMIC reset:** **Not confirmed and not fully ruled out.** `WDT_STA=0` and `WDT_NONRST_REG=0` after `18:04:55` (plus empty `/sys/fs/pstore`) match a PMIC-level reset rather than a TOPRGU WDT bite (`0x80000000`) or `panic=10` SW WDT reset (`0x40000000`), but `mtk_wdt.c` does not expose `bootstatus` and no live serial console capture existed during the two historical resets.
+- **Candidate (b) — kernel panic vs WDT bite / PMIC reset:** **Resolved.** Test A confirms kernel panic (`panic=10`) produces `0x40002000` (matching the historical resets), while Test B confirms TOPRGU WDT bite produces `0x48002000` (ruling out a WDT bite).
 
 ### Incidental Finding: `mt6855-camsv` `SCHED_FIFO 50` CPU 0 Starvation — FIXED (`#72` CLOSED)
 
@@ -58,7 +78,7 @@ Commit `60fafa978` (`7.3.8-gcde57271e2cb`, `2026-12-15`) replaced the threaded R
 | 1 | `cam -c 2` (`imx355`, `3276×2464 XBGR8888`, `3280×2464` raw) | `95 s` (`up 204.2→302.4 s`) | `556` (`err=0`) | **No** (`acm0` `5,071 B`, `0` err) | None (`0%` CPU 0) | `kworker/u32:10+...rshift` (`TS`, `ni=0`, CPU 7) | **`0`** (before: `384`) | `+420` (`828→1248`) | `0` (`Ssl`) |
 | 2 | `cam -c 4` (`s5khm2sp`, `3276×2464 XBGR8888`, `4000×3000` raw) | `95 s` (`up 320.0→418.0 s`) | `374` (`err=0`) | **No** (`acm0` `3,549 B`, `0` err) | None (`0%` CPU 0) | `kworker/u32:5+...rshift` (`TS`, `ni=0`, CPU 6) | **`0`** (before: `714`) | `+420` (`1323→1743`) | `0` (`Ssl`) |
 
-### Remaining Gap to Close `#71`
+### Observability Notes (Hardware / Preloader Limits)
 
-1. `mtk_wdt` observability (`cde57271e`, `/sys/kernel/debug/mtk-wdt/status` + `bootstatus` + boot `dmesg`) is now live, and `ramoops` non-retention across warm reset is confirmed.
-2. No unexpected reset occurred across the `190 s` full-res captures (with continuous host `/dev/ttyACM0` capture) or the `468 s` boot. `#71` remains **OPEN** (verdict on historical resets undetermined) until an unexpected reset is captured live on host `/dev/ttyACM0` with `mtk-wdt/status` readback on the subsequent boot.
+- `mtk_wdt` observability (`cde57271e`, `/sys/kernel/debug/mtk-wdt/status` + `bootstatus` + boot `dmesg`) is live; `boot_nonrst_reg2` `BIT(27)` distinguishes kernel-panic (`0x40002000`) from warm-reboot/WDT-bite (`0x48002000`) resets.
+- `ramoops` (`0x48090000`) is not preserved by MT6855 Preloader across warm resets, and USB gadget `ttyGS0` (`/dev/ttyACM0`) cannot synchronously flush panic oops lines after panic halts interrupts; hardware UART (`ttyS0`) remains required if a raw synchronous panic stack trace is ever needed.

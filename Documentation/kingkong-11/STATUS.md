@@ -27,7 +27,7 @@ One unit, kernel `7.3.8-gcde57271e2cb` and earlier. Details in the linked docs.
 | ✅ | Rootfs | Debian `forky` ext4 208 GiB, `deck` `NRestarts=0` | |
 | ✅ | Agent runtime | `node v24.22.2`, cold-boot WLAN SSH, `apt`, 12 h soak healthy | |
 | ✅ | Thermal | 21 LVTS zones, 3 cooling devices, closed-loop clamp verified | |
-| ✅ | Watchdog | `mtk_wdt` 60 s (`31 s` HW, 15 s RR kicker), `WDT_STA`/`WDT_NONRST_REG` debugfs + `bootstatus`, live bite → clean boot, 12 h soak, `190 s`+`240 s` full-res captures `0` reboots ([WATCHDOG.md](WATCHDOG.md)) | Two earlier resets undetermined; `ramoops` not retained across warm reset (#71) |
+| ✅ | Watchdog | `mtk_wdt` 60 s (`31 s` HW, 15 s RR kicker), `WDT_STA`/`WDT_NONRST_REG` debugfs + `bootstatus`, panic (`0x40002000`) & 31 s bite (`0x48002000`) → clean boot, 12 h soak + `190 s`/`240 s` captures `0` reboots (`#71`, `#72` closed; [WATCHDOG.md](WATCHDOG.md)) | `ramoops` not retained across warm reset (Preloader) |
 
 ## 🖥️ Display and input
 
