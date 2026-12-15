@@ -1696,7 +1696,6 @@
 				regulator-max-microvolt = <3500000>;
 				regulator-enable-ramp-delay = <680>;
 				regulator-allowed-modes = <0 2>;
-				status = "disabled";
 			};
 
 			mt6369_vcn33_2: vcn33-2 {
@@ -1705,7 +1704,6 @@
 				regulator-max-microvolt = <3500000>;
 				regulator-enable-ramp-delay = <680>;
 				regulator-allowed-modes = <0 2>;
-				status = "disabled";
 			};
 
 			mt6369_vaud28: vaud28 {
@@ -1767,7 +1765,6 @@
 			mt6363_vrfio18-supply = <&mt6363_vrfio18>;
 			mt6369_vcn33_1-supply = <&mt6369_vcn33_1>;
 			mt6369_vcn33_2-supply = <&mt6369_vcn33_2>;
-			status = "disabled";
 		};
 
 		mt6369_accdet: accdet {
@@ -1783,7 +1780,6 @@
 
 		mt6685_consys: consys {
 			compatible = "mediatek,mt6685-consys";
-			status = "disabled";
 		};
 
 		mt6685_rtc: rtc@580 {
