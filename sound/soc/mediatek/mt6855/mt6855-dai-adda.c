@@ -139,15 +139,15 @@ static int mtk_adda_mtkaif_cfg_event(struct snd_soc_dapm_widget *w,
 	if (!afe_priv->mtkaif_calibration_ok)
 		return 0;
 
-	if (afe_priv->mtkaif_phase_cycle[MT6855_MTKAIF_MISO_0] >=
+	if (afe_priv->mtkaif_phase_cycle[MT6855_MTKAIF_MISO_0] <
 	    afe_priv->mtkaif_phase_cycle[MT6855_MTKAIF_MISO_1]) {
-		delay_data = 1; /* delay MISO1 */
-		delay_cycle = afe_priv->mtkaif_phase_cycle[MT6855_MTKAIF_MISO_0] -
-			      afe_priv->mtkaif_phase_cycle[MT6855_MTKAIF_MISO_1];
-	} else {
-		delay_data = 0; /* delay MISO0 */
+		delay_data = 1; /* delay MISO0 */
 		delay_cycle = afe_priv->mtkaif_phase_cycle[MT6855_MTKAIF_MISO_1] -
 			      afe_priv->mtkaif_phase_cycle[MT6855_MTKAIF_MISO_0];
+	} else {
+		delay_data = 0; /* delay MISO1 */
+		delay_cycle = afe_priv->mtkaif_phase_cycle[MT6855_MTKAIF_MISO_0] -
+			      afe_priv->mtkaif_phase_cycle[MT6855_MTKAIF_MISO_1];
 	}
 
 	regmap_update_bits(afe->regmap, AFE_ADDA_MTKAIF_RX_CFG2,
@@ -182,8 +182,6 @@ static int mtk_adda_dl_event(struct snd_soc_dapm_widget *w,
 	case SND_SOC_DAPM_POST_PMD:
 		/* Wait >= 1/fs (125 us at 8 kHz) before gating DAC clocks */
 		usleep_range(125, 140);
-		mt6855_afe_gpio_select(afe, MT6855_AFE_GPIO_DAT_MOSI_OFF);
-		mt6855_afe_gpio_select(afe, MT6855_AFE_GPIO_CLK_MOSI_OFF);
 		clk_disable_unprepare(afe_priv->clk[CLK_DAC_PREDIS]);
 		clk_disable_unprepare(afe_priv->clk[CLK_DAC]);
 		break;
@@ -220,9 +218,6 @@ static int mtk_adda_ul_event(struct snd_soc_dapm_widget *w,
 		break;
 	case SND_SOC_DAPM_POST_PMD:
 		usleep_range(125, 140);
-		mt6855_afe_gpio_select(afe, MT6855_AFE_GPIO_DAT_MISO1_OFF);
-		mt6855_afe_gpio_select(afe, MT6855_AFE_GPIO_DAT_MISO0_OFF);
-		mt6855_afe_gpio_select(afe, MT6855_AFE_GPIO_CLK_MOSI_OFF);
 		clk_disable_unprepare(afe_priv->clk[CLK_ADC]);
 		break;
 	default:

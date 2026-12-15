@@ -80,8 +80,10 @@ enum {
 
 struct mt6855_afe_private {
 	struct clk **clk;
+	struct regmap *topckgen;
 	struct pinctrl *pinctrl;
 	struct pinctrl_state *pinctrl_states[MT6855_AFE_GPIO_NUM];
+	struct mutex gpio_lock;
 
 	void *dai_priv[MT6855_DAI_NUM];
 

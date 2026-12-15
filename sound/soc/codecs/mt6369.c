@@ -48,12 +48,58 @@ void mt6369_set_mtkaif_protocol(struct snd_soc_component *cmpnt,
 }
 EXPORT_SYMBOL_GPL(mt6369_set_mtkaif_protocol);
 
+static void mt6369_set_playback_gpio(struct mt6369_priv *priv)
+{
+	unsigned int val = 0;
+
+	/* Ensure AUD_CLK_MOSI (MODE2[5:3] = 1), DAT_MOSI (MODE3), SYNC/NLE (MODE4) */
+	regmap_read(priv->regmap, MT6369_GPIO_MODE2, &val);
+	if ((val & 0x38) != 0x08) {
+		regmap_write(priv->regmap, MT6369_GPIO_MODE2_CLR, 0x38);
+		regmap_write(priv->regmap, MT6369_GPIO_MODE2_SET, 0x08);
+	}
+	regmap_write(priv->regmap, MT6369_GPIO_MODE3_CLR, 0x3f);
+	regmap_write(priv->regmap, MT6369_GPIO_MODE3_SET, 0x09);
+	regmap_write(priv->regmap, MT6369_GPIO_MODE4_CLR, 0x07);
+	regmap_write(priv->regmap, MT6369_GPIO_MODE4_SET, 0x01);
+}
+
+static void mt6369_mtkaif_tx_enable(struct mt6369_priv *priv)
+{
+	if (priv->mtkaif_protocol == MT6369_MTKAIF_PROTOCOL_2_CLK_P2) {
+		regmap_update_bits(priv->regmap, MT6369_AFE_PMIC_NEWIF_CFG2,
+				   0xff, 0x10);
+		regmap_update_bits(priv->regmap, MT6369_AFE_PMIC_NEWIF_CFG3,
+				   0xff, 0x02);
+		regmap_update_bits(priv->regmap, MT6369_AFE_ADDA_MTKAIF_TX_CFG,
+				   0xff, 0x12);
+		regmap_update_bits(priv->regmap, MT6369_AFE_ADDA_MTKAIF_TX_CFG,
+				   0xff, 0x13);
+	} else if (priv->mtkaif_protocol == MT6369_MTKAIF_PROTOCOL_2) {
+		regmap_update_bits(priv->regmap, MT6369_AFE_PMIC_NEWIF_CFG2,
+				   0xff, 0x10);
+		regmap_update_bits(priv->regmap, MT6369_AFE_PMIC_NEWIF_CFG3,
+				   0xff, 0x02);
+		regmap_update_bits(priv->regmap, MT6369_AFE_ADDA_MTKAIF_TX_CFG,
+				   0xff, 0x11);
+	} else {
+		regmap_update_bits(priv->regmap, MT6369_AFE_PMIC_NEWIF_CFG2,
+				   0xff, 0x00);
+		regmap_update_bits(priv->regmap, MT6369_AFE_PMIC_NEWIF_CFG3,
+				   0xff, 0x00);
+		regmap_update_bits(priv->regmap, MT6369_AFE_ADDA_MTKAIF_TX_CFG,
+				   0xff, 0x11);
+	}
+}
+
 void mt6369_mtkaif_calibration_enable(struct snd_soc_component *cmpnt)
 {
 	struct mt6369_priv *priv = snd_soc_component_get_drvdata(cmpnt);
 
-	regmap_write(priv->regmap, MT6369_GPIO_MODE4_CLR, 0x3f);
-	regmap_write(priv->regmap, MT6369_GPIO_MODE4_SET, 0x09);
+	mt6369_set_playback_gpio(priv);
+	regmap_write(priv->regmap, MT6369_GPIO_MODE5_CLR, 0x3f);
+	regmap_write(priv->regmap, MT6369_GPIO_MODE5_SET, 0x09);
+	mt6369_mtkaif_tx_enable(priv);
 
 	mt6685_set_dcxo(true);
 
@@ -61,8 +107,8 @@ void mt6369_mtkaif_calibration_enable(struct snd_soc_component *cmpnt)
 	regmap_update_bits(priv->regmap, MT6369_AUDENC_ANA_CON12, BIT(0), BIT(0));
 	regmap_update_bits(priv->regmap, MT6369_AUD_TOP_CKPDN_CON0, 0x66, 0x00);
 
-	regmap_update_bits(priv->regmap, MT6369_AFE_ADDA_MTKAIF_CFG0, BIT(7), BIT(7));
 	regmap_update_bits(priv->regmap, MT6369_AFE_ADDA_MTKAIF_CFG1, BIT(7), BIT(7));
+	regmap_update_bits(priv->regmap, MT6369_AFE_ADDA_MTKAIF_CFG0, BIT(7), BIT(7));
 	regmap_update_bits(priv->regmap, MT6369_AFE_ADDA_MTKAIF_CFG2, BIT(7), BIT(7));
 }
 EXPORT_SYMBOL_GPL(mt6369_mtkaif_calibration_enable);
@@ -71,8 +117,8 @@ void mt6369_mtkaif_calibration_disable(struct snd_soc_component *cmpnt)
 {
 	struct mt6369_priv *priv = snd_soc_component_get_drvdata(cmpnt);
 
-	regmap_update_bits(priv->regmap, MT6369_AFE_ADDA_MTKAIF_CFG0, BIT(7), 0);
 	regmap_update_bits(priv->regmap, MT6369_AFE_ADDA_MTKAIF_CFG1, BIT(7), 0);
+	regmap_update_bits(priv->regmap, MT6369_AFE_ADDA_MTKAIF_CFG0, BIT(7), 0);
 	regmap_update_bits(priv->regmap, MT6369_AFE_ADDA_MTKAIF_CFG2, BIT(7), 0);
 
 	regmap_update_bits(priv->regmap, MT6369_AUD_TOP_CKPDN_CON0, 0x66, 0x66);
@@ -82,9 +128,9 @@ void mt6369_mtkaif_calibration_disable(struct snd_soc_component *cmpnt)
 	mt6685_set_dcxo(false);
 
 	regmap_update_bits(priv->regmap, MT6369_AFE_ADDA_MTKAIF_TX_CFG, 0xff, 0x10);
-	regmap_write(priv->regmap, MT6369_GPIO_MODE3, 0x3f);
+	regmap_write(priv->regmap, MT6369_GPIO_MODE3_CLR, 0x3f);
 	regmap_update_bits(priv->regmap, MT6369_GPIO_DIR0, 0x0c, 0x00);
-	regmap_write(priv->regmap, MT6369_GPIO_MODE4_CLR, 0x3f);
+	regmap_write(priv->regmap, MT6369_GPIO_MODE5_CLR, 0x3f);
 	regmap_update_bits(priv->regmap, MT6369_GPIO_DIR0, 0xc0, 0x00);
 }
 EXPORT_SYMBOL_GPL(mt6369_mtkaif_calibration_disable);
@@ -187,11 +233,11 @@ static int mt_ul_gpio_event(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		regmap_write(priv->regmap, MT6369_GPIO_MODE4_CLR, 0x3f);
-		regmap_write(priv->regmap, MT6369_GPIO_MODE4_SET, 0x09);
+		regmap_write(priv->regmap, MT6369_GPIO_MODE5_CLR, 0x3f);
+		regmap_write(priv->regmap, MT6369_GPIO_MODE5_SET, 0x09);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
-		regmap_write(priv->regmap, MT6369_GPIO_MODE4_CLR, 0x3f);
+		regmap_write(priv->regmap, MT6369_GPIO_MODE5_CLR, 0x3f);
 		regmap_update_bits(priv->regmap, MT6369_GPIO_DIR0, 0xc0, 0x00);
 		break;
 	default:
@@ -208,11 +254,10 @@ static int mt_dl_gpio_event(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		regmap_write(priv->regmap, MT6369_GPIO_MODE3, 0x3f);
-		regmap_update_bits(priv->regmap, MT6369_GPIO_DIR0, 0x0c, 0x00);
+		mt6369_set_playback_gpio(priv);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
-		regmap_write(priv->regmap, MT6369_GPIO_MODE3, 0x3f);
+		regmap_write(priv->regmap, MT6369_GPIO_MODE3_CLR, 0x3f);
 		regmap_update_bits(priv->regmap, MT6369_GPIO_DIR0, 0x0c, 0x00);
 		break;
 	default:
@@ -380,17 +425,10 @@ static int mt_mtkaif_tx_event(struct snd_soc_dapm_widget *w,
 		/* Enable UL AFE core and MTKAIF TX (protocol 2) */
 		regmap_update_bits(priv->regmap, MT6369_AFE_UL_DL_CON0, BIT(0), BIT(0));
 		regmap_write(priv->regmap, MT6369_AFE_UL_SRC_CON0_H, 0x00);
-		regmap_update_bits(priv->regmap, MT6369_AFE_PMIC_NEWIF_CFG2, 0xff, 0x10);
-		regmap_update_bits(priv->regmap, MT6369_AFE_PMIC_NEWIF_CFG3, 0xff, 0x02);
-		regmap_update_bits(priv->regmap, MT6369_AFE_ADDA_MTKAIF_TX_CFG,
-				   0xff,
-				   priv->mtkaif_protocol == MT6369_MTKAIF_PROTOCOL_1 ?
-				   0x10 : 0x12);
+		mt6369_mtkaif_tx_enable(priv);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
-		regmap_update_bits(priv->regmap, MT6369_AFE_PMIC_NEWIF_CFG2, 0xff, 0x00);
-		regmap_update_bits(priv->regmap, MT6369_AFE_PMIC_NEWIF_CFG3, 0xff, 0x00);
-		regmap_update_bits(priv->regmap, MT6369_AFE_ADDA_MTKAIF_TX_CFG, 0xff, 0x11);
+		regmap_update_bits(priv->regmap, MT6369_AFE_ADDA_MTKAIF_TX_CFG, 0xff, 0x10);
 		break;
 	default:
 		break;
@@ -517,7 +555,7 @@ static const struct snd_soc_dapm_widget mt6369_dapm_widgets[] = {
 			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 
 	/* Playback Path */
-	SND_SOC_DAPM_AIF_IN("AIF_RX", "AIF1 Playback", 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_IN("AIF1RX", "AIF1 Playback", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_MUX("DAC In Mux", SND_SOC_NOPM, 0, 0, &dac_in_mux_ctrl),
 	SND_SOC_DAPM_SUPPLY_S("SDM_FIFO_CLK", 14, MT6369_AFE_DL_SDM_CON4, 1, 0, NULL, 0),
 	SND_SOC_DAPM_SUPPLY_S("SDM", 15, SND_SOC_NOPM, 0, 0, mt_sdm_event,
@@ -579,7 +617,7 @@ static const struct snd_soc_dapm_widget mt6369_dapm_widgets[] = {
 
 static const struct snd_soc_dapm_route mt6369_dapm_routes[] = {
 	/* Playback */
-	{"DAC In Mux", "Normal Path", "AIF_RX"},
+	{"DAC In Mux", "Normal Path", "AIF1RX"},
 	{"DACL", NULL, "DAC In Mux"},
 	{"DACR", NULL, "DAC In Mux"},
 
@@ -745,9 +783,9 @@ static int mt6369_codec_init_reg(struct mt6369_priv *priv)
 	regmap_update_bits(priv->regmap, MT6369_DRV_CON5, 0xff, 0x88);
 
 	/* Default MTKAIF GPIO state */
-	regmap_write(priv->regmap, MT6369_GPIO_MODE3, 0x3f);
+	regmap_write(priv->regmap, MT6369_GPIO_MODE3_CLR, 0x3f);
 	regmap_update_bits(priv->regmap, MT6369_GPIO_DIR0, 0x0c, 0x00);
-	regmap_write(priv->regmap, MT6369_GPIO_MODE4_CLR, 0x3f);
+	regmap_write(priv->regmap, MT6369_GPIO_MODE5_CLR, 0x3f);
 	regmap_update_bits(priv->regmap, MT6369_GPIO_DIR0, 0xc0, 0x00);
 
 	regmap_update_bits(priv->regmap, MT6369_AFE_ADDA_MTKAIF_MISC, 0x24, 0x00);

@@ -56,6 +56,13 @@ static const struct of_device_id mtk_spmi_pmic_skip_children[] = {
 	{ .compatible = "mediatek,mt6363-consys" },
 	{ .compatible = "mediatek,mt6369-consys" },
 	{ .compatible = "mediatek,mt6685-consys" },
+	/*
+	 * Skip standalone platform device creation for mt6369-auxadc
+	 * ("mediatek,mt6368-auxadc", no mainline driver yet). Creating an
+	 * unbound platform device causes fw_devlink to defer mt6369codec
+	 * indefinitely at boot even after fwnode_dev_initialized().
+	 */
+	{ .compatible = "mediatek,mt6368-auxadc" },
 	{ /* sentinel */ }
 };
 
@@ -79,7 +86,7 @@ static int mtk_spmi_pmic_populate_children(struct device *dev)
 			continue;
 
 		if (of_match_node(mtk_spmi_pmic_skip_children, child)) {
-			dev_info(dev, "skipping %pOF (managed via CONNSYS SPMI path)\n",
+			dev_info(dev, "skipping %pOF (deferred/unmanaged child)\n",
 				 child);
 			continue;
 		}
@@ -137,6 +144,30 @@ static int mtk_spmi_pmic_probe(struct spmi_device *sdev)
 		dev_info(dev, "%s (USID 0x%x): SPMI bound, CID=0x%02x%02x\n",
 			 info->name, sdev->usid, hi, lo);
 
+	/*
+	 * Stock MT6369 audio nodes (mt6369codec, accdet) reference
+	 * mt6369-auxadc (skipped above; no mainline driver yet) and VANT18
+	 * (left boot-on by LK; deferred in Stage A regulator bring-up #45).
+	 * Mark both supplier fwnodes initialized BEFORE populating child
+	 * platform devices so fw_devlink never defers mt6369codec or accdet.
+	 */
+	if (!strcmp(info->name, "mt6369")) {
+		struct device_node *aux_np __free(device_node) =
+			of_get_child_by_name(dev->of_node, "mt6369-auxadc");
+		struct device_node *reg_np __free(device_node) =
+			of_get_child_by_name(dev->of_node, "regulators");
+
+		if (aux_np)
+			fwnode_dev_initialized(of_fwnode_handle(aux_np), true);
+
+		if (reg_np) {
+			struct device_node *vant_np __free(device_node) =
+				of_get_child_by_name(reg_np, "VANT18");
+			if (vant_np)
+				fwnode_dev_initialized(of_fwnode_handle(vant_np), true);
+		}
+	}
+
 	ret = mtk_spmi_pmic_populate_children(dev);
 	if (ret)
 		return ret;
@@ -171,27 +202,6 @@ static int mtk_spmi_pmic_probe(struct spmi_device *sdev)
 					return ret;
 			}
 		}
-
-		/*
-		 * Stock MT6369 audio nodes (mt6369codec, accdet) reference
-		 * mt6369-auxadc (no mainline driver yet) and VANT18 (left
-		 * boot-on by LK; deferred in Stage A regulator bring-up #45).
-		 * Mark those unbound supplier fwnodes initialized so fw_devlink
-		 * does not defer mt6369codec or mt6369-accdet indefinitely.
-		 */
-		if (!strcmp(info->name, "mt6369")) {
-			struct device_node *aux_np __free(device_node) =
-				of_get_child_by_name(dev->of_node, "mt6369-auxadc");
-			if (aux_np)
-				fwnode_dev_initialized(of_fwnode_handle(aux_np), true);
-
-			if (reg_np) {
-				struct device_node *vant_np __free(device_node) =
-					of_get_child_by_name(reg_np, "VANT18");
-				if (vant_np)
-					fwnode_dev_initialized(of_fwnode_handle(vant_np), true);
-			}
-		}
 	}
 
 	return 0;
@@ -201,6 +211,13 @@ static const struct of_device_id mtk_spmi_pmic_of_match[] = {
 	{ .compatible = "mediatek,mt6363", .data = &mt6363_info },
 	{ .compatible = "mediatek,mt6369", .data = &mt6369_info },
 	{ .compatible = "mediatek,mt6685", .data = &mt6685_info },
+	/*
+	 * Skip standalone platform device creation for mt6369-auxadc
+	 * ("mediatek,mt6368-auxadc", no mainline driver yet). Creating an
+	 * unbound platform device causes fw_devlink to defer mt6369codec
+	 * indefinitely at boot even after fwnode_dev_initialized().
+	 */
+	{ .compatible = "mediatek,mt6368-auxadc" },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, mtk_spmi_pmic_of_match);

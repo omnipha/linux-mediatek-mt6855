@@ -98,8 +98,10 @@
 #define AFE_ADDA_IIR_COEF_06_05		0x0298
 #define AFE_ADDA_IIR_COEF_08_07		0x029c
 #define AFE_ADDA_IIR_COEF_10_09		0x02a0
-#define AFE_ADDA_MTKAIF_SYNCWORD_CFG	0x032c
-#define AFE_ADDA_MTKAIF_MON0		0x0330
+
+/* Topckgen (0x10000000) MTKAIF syncword test/monitor registers */
+#define CKSYS_AUD_TOP_CFG		0x032c
+#define CKSYS_AUD_TOP_MON		0x0330
 
 /* UL1 (VUL12) interconnection switches (O21/O22 from ADDA_UL I03/I04) */
 #define AFE_CONN21			0x0470

@@ -24,7 +24,7 @@
 #include "../../codecs/mt6369-accdet.h"
 #include "mt6855-afe-common.h"
 
-#define MTKAIF_CALIB_MAX_PHASE		16
+#define MTKAIF_CALIB_MAX_PHASE		42
 
 struct mt6855_mt6369_priv {
 	struct snd_soc_jack headset_jack;
@@ -68,10 +68,11 @@ static void mt6855_mt6369_mtkaif_calibration(struct snd_soc_pcm_runtime *rtd)
 		snd_soc_rtd_to_codec(rtd, 0)->component;
 	struct mtk_base_afe *afe;
 	struct mt6855_afe_private *afe_priv;
-	int phase, phase_miso0 = 0, phase_miso1 = 0;
-	int cycle_miso0 = 0, cycle_miso1 = 0;
-	int miso0_valid_cnt = 0, miso1_valid_cnt = 0;
-	int miso0_first = -1, miso1_first = -1;
+	int phase, chosen_phase_0 = -1, chosen_phase_1 = -1;
+	int cycle_0 = -1, cycle_1 = -1;
+	int prev_cycle_0 = -1, prev_cycle_1 = -1;
+	int phase_cycle_0 = 0, phase_cycle_1 = 0;
+	bool calib_ok = true;
 	int ret;
 
 	if (!cmpnt_afe || !cmpnt_codec)
@@ -82,6 +83,12 @@ static void mt6855_mt6369_mtkaif_calibration(struct snd_soc_pcm_runtime *rtd)
 
 	mt6369_set_mtkaif_protocol(cmpnt_codec, MT6369_MTKAIF_PROTOCOL_2_CLK_P2);
 	afe_priv->mtkaif_protocol = MT6369_MTKAIF_PROTOCOL_2_CLK_P2;
+
+	if (!afe_priv->topckgen) {
+		dev_warn(rtd->card->dev,
+			 "MTKAIF calibration skipped: topckgen syscon unavailable\n");
+		return;
+	}
 
 	ret = pm_runtime_resume_and_get(afe->dev);
 	if (ret) {
@@ -97,66 +104,97 @@ static void mt6855_mt6369_mtkaif_calibration(struct snd_soc_pcm_runtime *rtd)
 
 	mt6369_mtkaif_calibration_enable(cmpnt_codec);
 
+	/* Enable protocol 2 + RX FIFO in AFE_AUD_PAD_TOP */
 	regmap_update_bits(afe->regmap, AFE_AUD_PAD_TOP, 0xff, 0xb8);
 	regmap_update_bits(afe->regmap, AFE_AUD_PAD_TOP, 0xff, 0xb9);
-	regmap_update_bits(afe->regmap, AFE_ADDA_MTKAIF_SYNCWORD_CFG, 0xffff, 0x0004);
 
-	for (phase = 0; phase < MTKAIF_CALIB_MAX_PHASE; phase++) {
-		unsigned int mon0 = 0;
+	/* Set test type to synchronizer pulse in topckgen (0x10000000 + 0x32c) */
+	regmap_update_bits(afe_priv->topckgen, CKSYS_AUD_TOP_CFG, 0xffff, 0x0004);
 
-		regmap_update_bits(afe->regmap, AFE_ADDA_MTKAIF_SYNCWORD_CFG,
-				   BIT(0), 0);
-		mt6369_set_mtkaif_calibration_phase(cmpnt_codec, phase, phase, 0);
-		regmap_update_bits(afe->regmap, AFE_ADDA_MTKAIF_SYNCWORD_CFG,
-				   BIT(0), BIT(0));
-		usleep_range(200, 250);
-		regmap_read(afe->regmap, AFE_ADDA_MTKAIF_MON0, &mon0);
+	for (phase = 0; phase <= MTKAIF_CALIB_MAX_PHASE && calib_ok; phase++) {
+		unsigned int monitor = 0;
+		int test_done_0 = 0, test_done_1 = 0;
+		int counter = 0;
 
-		if (mon0 & BIT(28)) {
-			if (miso0_first < 0)
-				miso0_first = phase;
-			miso0_valid_cnt++;
-			if (miso0_valid_cnt == 1)
-				cycle_miso0 = mon0 & 0xf;
+		mt6369_set_mtkaif_calibration_phase(cmpnt_codec,
+						    phase, phase, 0);
+		regmap_update_bits(afe_priv->topckgen,
+				   CKSYS_AUD_TOP_CFG, BIT(0), BIT(0));
+
+		cycle_0 = -1;
+		cycle_1 = -1;
+		while (!test_done_0 || !test_done_1) {
+			regmap_read(afe_priv->topckgen,
+				    CKSYS_AUD_TOP_MON, &monitor);
+
+			if (!test_done_0)
+				test_done_0 = (monitor >> 28) & 0x1;
+			if (!test_done_1)
+				test_done_1 = (monitor >> 29) & 0x1;
+
+			if (test_done_0)
+				cycle_0 = monitor & 0xf;
+			if (test_done_1)
+				cycle_1 = (monitor >> 4) & 0xf;
+
+			if (++counter > 10000) {
+				dev_warn(rtd->card->dev,
+					 "MTKAIF calib timeout at phase %d (cycle %d/%d mon=0x%08x)\n",
+					 phase, cycle_0, cycle_1, monitor);
+				calib_ok = false;
+				break;
+			}
 		}
-		if (mon0 & BIT(29)) {
-			if (miso1_first < 0)
-				miso1_first = phase;
-			miso1_valid_cnt++;
-			if (miso1_valid_cnt == 1)
-				cycle_miso1 = (mon0 >> 4) & 0xf;
+
+		if (phase == 0) {
+			prev_cycle_0 = cycle_0;
+			prev_cycle_1 = cycle_1;
 		}
+
+		if (cycle_0 != prev_cycle_0 && chosen_phase_0 < 0) {
+			chosen_phase_0 = phase - 1;
+			phase_cycle_0 = prev_cycle_0;
+		}
+		if (cycle_1 != prev_cycle_1 && chosen_phase_1 < 0) {
+			chosen_phase_1 = phase - 1;
+			phase_cycle_1 = prev_cycle_1;
+		}
+
+		regmap_update_bits(afe_priv->topckgen,
+				   CKSYS_AUD_TOP_CFG, BIT(0), 0);
+
+		if (chosen_phase_0 >= 0 && chosen_phase_1 >= 0)
+			break;
 	}
 
-	if (miso0_valid_cnt > 0)
-		phase_miso0 = miso0_first + miso0_valid_cnt / 2;
-	if (miso1_valid_cnt > 0)
-		phase_miso1 = miso1_first + miso1_valid_cnt / 2;
+	if (chosen_phase_0 < 0) {
+		chosen_phase_0 = 0;
+		calib_ok = false;
+	}
+	if (chosen_phase_1 < 0) {
+		chosen_phase_1 = 0;
+		calib_ok = false;
+	}
 
 	mt6369_set_mtkaif_calibration_phase(cmpnt_codec,
-					    phase_miso0, phase_miso1, 0);
+					    chosen_phase_0, chosen_phase_1, 0);
 
 	regmap_update_bits(afe->regmap, AFE_AUD_PAD_TOP, 0xff, 0xb8);
 	mt6369_mtkaif_calibration_disable(cmpnt_codec);
 
-	mt6855_afe_gpio_select(afe, MT6855_AFE_GPIO_DAT_MISO1_OFF);
-	mt6855_afe_gpio_select(afe, MT6855_AFE_GPIO_DAT_MISO0_OFF);
-	mt6855_afe_gpio_select(afe, MT6855_AFE_GPIO_DAT_MOSI_OFF);
-	mt6855_afe_gpio_select(afe, MT6855_AFE_GPIO_CLK_MOSI_OFF);
-
 	pm_runtime_put_sync(afe->dev);
 
-	afe_priv->mtkaif_chosen_phase[MT6855_MTKAIF_MISO_0] = phase_miso0;
-	afe_priv->mtkaif_chosen_phase[MT6855_MTKAIF_MISO_1] = phase_miso1;
-	afe_priv->mtkaif_phase_cycle[MT6855_MTKAIF_MISO_0] = cycle_miso0;
-	afe_priv->mtkaif_phase_cycle[MT6855_MTKAIF_MISO_1] = cycle_miso1;
-	afe_priv->mtkaif_calibration_ok = (miso0_valid_cnt > 0 || miso1_valid_cnt > 0);
+	afe_priv->mtkaif_chosen_phase[MT6855_MTKAIF_MISO_0] = chosen_phase_0;
+	afe_priv->mtkaif_chosen_phase[MT6855_MTKAIF_MISO_1] = chosen_phase_1;
+	afe_priv->mtkaif_phase_cycle[MT6855_MTKAIF_MISO_0] = phase_cycle_0;
+	afe_priv->mtkaif_phase_cycle[MT6855_MTKAIF_MISO_1] = phase_cycle_1;
+	afe_priv->mtkaif_calibration_ok = calib_ok;
 
 	dev_info(rtd->card->dev,
-		 "MTKAIF calibration %s: phase[0/1]=%d/%d cycle[0/1]=%d/%d valid=%d/%d\n",
+		 "MTKAIF calibration %s: phase[0/1]=%d/%d cycle[0/1]=%d/%d\n",
 		 afe_priv->mtkaif_calibration_ok ? "OK" : "fallback",
-		 phase_miso0, phase_miso1, cycle_miso0, cycle_miso1,
-		 miso0_valid_cnt, miso1_valid_cnt);
+		 chosen_phase_0, chosen_phase_1,
+		 phase_cycle_0, phase_cycle_1);
 }
 
 static int mt6855_mt6369_primary_init(struct snd_soc_pcm_runtime *rtd)

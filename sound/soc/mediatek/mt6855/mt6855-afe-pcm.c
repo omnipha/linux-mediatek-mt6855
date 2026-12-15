@@ -10,6 +10,7 @@
 #include <linux/arm-smccc.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/pinctrl/consumer.h>
@@ -429,7 +430,6 @@ static bool mt6855_is_volatile_reg(struct device *dev, unsigned int reg)
 	case AFE_IRQ_MCU_CLR:
 	case AFE_IRQ_MCU_STATUS:
 	case AFE_IRQ_MCU_MISS_CLR:
-	case AFE_ADDA_MTKAIF_MON0:
 		return true;
 	default:
 		return false;
@@ -489,19 +489,34 @@ static void mt6855_afe_gpio_init(struct mtk_base_afe *afe)
 			afe_priv->pinctrl_states[i] = st;
 		}
 	}
+
+	/*
+	 * Mux the 5 dedicated AP<->MT6369 MTKAIF pins (GPIO172/174/175/179/180)
+	 * to func1 at probe so MTKAIF calibration and ADDA capture/playback
+	 * always have active pad routing without tearing down CLK_MOSI across
+	 * concurrent playback/capture streams.
+	 */
+	mt6855_afe_gpio_select(afe, MT6855_AFE_GPIO_CLK_MOSI_ON);
+	mt6855_afe_gpio_select(afe, MT6855_AFE_GPIO_DAT_MOSI_ON);
+	mt6855_afe_gpio_select(afe, MT6855_AFE_GPIO_DAT_MISO0_ON);
+	mt6855_afe_gpio_select(afe, MT6855_AFE_GPIO_DAT_MISO1_ON);
 }
 
 int mt6855_afe_gpio_select(struct mtk_base_afe *afe, int gpio_state)
 {
 	struct mt6855_afe_private *afe_priv = afe->platform_priv;
+	int ret;
 
 	if (!afe_priv->pinctrl || gpio_state < 0 ||
 	    gpio_state >= MT6855_AFE_GPIO_NUM ||
 	    !afe_priv->pinctrl_states[gpio_state])
 		return 0;
 
-	return pinctrl_select_state(afe_priv->pinctrl,
-				    afe_priv->pinctrl_states[gpio_state]);
+	mutex_lock(&afe_priv->gpio_lock);
+	ret = pinctrl_select_state(afe_priv->pinctrl,
+				   afe_priv->pinctrl_states[gpio_state]);
+	mutex_unlock(&afe_priv->gpio_lock);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(mt6855_afe_gpio_select);
 
@@ -684,6 +699,15 @@ static int mt6855_afe_pcm_dev_probe(struct platform_device *pdev)
 	afe->dev = dev;
 	afe->preallocate_buffers = true;
 	mutex_init(&afe_priv->dram_resource_lock);
+	mutex_init(&afe_priv->gpio_lock);
+
+	afe_priv->topckgen = syscon_regmap_lookup_by_phandle(dev->of_node,
+							     "topckgen");
+	if (IS_ERR(afe_priv->topckgen)) {
+		dev_warn(dev, "topckgen syscon missing: %pe\n",
+			 afe_priv->topckgen);
+		afe_priv->topckgen = NULL;
+	}
 
 	ret = mt6855_init_clock(afe);
 	if (ret)
