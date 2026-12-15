@@ -28,6 +28,7 @@
 #include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/reboot.h>
 #include <linux/reset-controller.h>
 #include <linux/seq_file.h>
 #include <linux/types.h>
@@ -58,6 +59,7 @@
 #define WDT_MODE_IRQ_EN		(1 << 3)
 #define WDT_MODE_AUTO_START	(1 << 4)
 #define WDT_MODE_DUAL_EN	(1 << 6)
+#define WDT_MODE_DDR_RESERVE	(1 << 7)
 #define WDT_MODE_CNT_SEL	(1 << 8)
 #define WDT_MODE_KEY		0x22000000
 
@@ -69,6 +71,8 @@
 
 #define WDT_NONRST_REG		0x20
 #define WDT_NONRST_REG2		0x24
+#define WDT_NONRST2_BOOT_MASK		0x0f
+#define WDT_NONRST2_BOOT_DDR_RESERVE	0x06
 
 #define WDT_SWSYSRST_EN		0xfc
 
@@ -85,6 +89,7 @@ struct mtk_wdt_dev {
 	void __iomem *wdt_base;
 	spinlock_t lock; /* protects WDT_SWSYSRST reg */
 	struct reset_controller_dev rcdev;
+	struct notifier_block ddr_rsv_restart_nb;
 	struct dentry *debugfs_dir;
 	u32 boot_wdt_sta;
 	u32 boot_nonrst_reg;
@@ -93,11 +98,13 @@ struct mtk_wdt_dev {
 	bool disable_wdt_extrst;
 	bool reset_by_toprgu;
 	bool has_swsysrst_en;
+	bool ddr_reserve_on_reset;
 };
 
 struct mtk_wdt_data {
 	int toprgu_sw_rst_num;
 	bool has_swsysrst_en;
+	bool ddr_reserve_on_reset;
 };
 
 static const struct mtk_wdt_data mt2712_data = {
@@ -110,6 +117,10 @@ static const struct mtk_wdt_data mt6735_data = {
 
 static const struct mtk_wdt_data mt6795_data = {
 	.toprgu_sw_rst_num = MT6795_TOPRGU_SW_RST_NUM,
+};
+
+static const struct mtk_wdt_data mt6855_data = {
+	.ddr_reserve_on_reset = true,
 };
 
 static const struct mtk_wdt_data mt7986_data = {
@@ -241,6 +252,41 @@ static int toprgu_register_reset_controller(struct platform_device *pdev,
 	return ret;
 }
 
+static int mtk_wdt_ddr_rsv_restart_prep(struct notifier_block *nb,
+					unsigned long action, void *data)
+{
+	struct mtk_wdt_dev *mtk_wdt =
+		container_of(nb, struct mtk_wdt_dev, ddr_rsv_restart_nb);
+	void __iomem *wdt_base = mtk_wdt->wdt_base;
+	u32 reg;
+
+	/*
+	 * On MT6855, stock LK (dbgtop_drm_init) arms DBGTOP-DRM DDR_RESERVE_EN
+	 * (0x1000d000 BIT(0)) on every normal boot, but stock TF-A BL31
+	 * (plat/mediatek/drivers/rgu/rguv1_impl.c:rgu_sw_reset(0)) clears
+	 * DBGTOP DDR_RESERVE_EN, DBGTOP_LATCH_CTL, and WDT_MODE_DDR_RESERVE
+	 * on PSCI_0_2_FN_SYSTEM_RESET unless WDT_NONRST_REG2[3:0] carries
+	 * mode-ddr-reserve (0x6).
+	 *
+	 * Registered at priority 130 (just ahead of psci_sys_reset_nb at 129)
+	 * so both normal warm reboots and panic emergency_restart() preserve
+	 * DRAM (ramoops/pstore) across reset. Only arm 0x6 when bits [3:0] are
+	 * still 0, leaving explicit syscon-reboot-mode targets (e.g. recovery,
+	 * bootloader, charger) untouched.
+	 */
+	reg = readl(wdt_base + WDT_NONRST_REG2);
+	if ((reg & WDT_NONRST2_BOOT_MASK) == 0)
+		writel(reg | WDT_NONRST2_BOOT_DDR_RESERVE,
+		       wdt_base + WDT_NONRST_REG2);
+
+	return NOTIFY_DONE;
+}
+
+static void mtk_wdt_unregister_restart_prep(void *data)
+{
+	unregister_restart_handler(data);
+}
+
 static int mtk_wdt_restart(struct watchdog_device *wdt_dev,
 			   unsigned long action, void *data)
 {
@@ -253,6 +299,8 @@ static int mtk_wdt_restart(struct watchdog_device *wdt_dev,
 	/* Enable reset in order to issue a system reset instead of an IRQ */
 	reg = readl(wdt_base + WDT_MODE);
 	reg &= ~WDT_MODE_IRQ_EN;
+	if (mtk_wdt->ddr_reserve_on_reset)
+		reg |= WDT_MODE_DDR_RESERVE;
 	writel(reg | WDT_MODE_KEY, wdt_base + WDT_MODE);
 
 	while (1) {
@@ -515,10 +563,38 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	if (unlikely(err))
 		return err;
 
-	dev_info(dev, "Watchdog enabled (timeout=%d sec, nowayout=%d, sta=0x%08x, nonrst=0x%08x, nonrst2=0x%08x, bootstatus=0x%x)\n",
+	wdt_data = of_device_get_match_data(dev);
+	if (wdt_data) {
+		if (wdt_data->toprgu_sw_rst_num) {
+			err = toprgu_register_reset_controller(pdev,
+							       wdt_data->toprgu_sw_rst_num);
+			if (err)
+				return err;
+		}
+
+		mtk_wdt->has_swsysrst_en = wdt_data->has_swsysrst_en;
+		mtk_wdt->ddr_reserve_on_reset = wdt_data->ddr_reserve_on_reset;
+	}
+
+	if (mtk_wdt->ddr_reserve_on_reset && mtk_wdt->has_nonrst_regs) {
+		mtk_wdt->ddr_rsv_restart_nb.notifier_call =
+			mtk_wdt_ddr_rsv_restart_prep;
+		mtk_wdt->ddr_rsv_restart_nb.priority = 130;
+		err = register_restart_handler(&mtk_wdt->ddr_rsv_restart_nb);
+		if (err)
+			return err;
+		err = devm_add_action_or_reset(dev,
+					       mtk_wdt_unregister_restart_prep,
+					       &mtk_wdt->ddr_rsv_restart_nb);
+		if (err)
+			return err;
+	}
+
+	dev_info(dev, "Watchdog enabled (timeout=%d sec, nowayout=%d, sta=0x%08x, nonrst=0x%08x, nonrst2=0x%08x, bootstatus=0x%x, ddr_rsv=%d)\n",
 		 mtk_wdt->wdt_dev.timeout, nowayout,
 		 mtk_wdt->boot_wdt_sta, mtk_wdt->boot_nonrst_reg,
-		 mtk_wdt->boot_nonrst_reg2, mtk_wdt->wdt_dev.bootstatus);
+		 mtk_wdt->boot_nonrst_reg2, mtk_wdt->wdt_dev.bootstatus,
+		 mtk_wdt->ddr_reserve_on_reset && mtk_wdt->has_nonrst_regs);
 
 	mtk_wdt->debugfs_dir = debugfs_create_dir(DRV_NAME, NULL);
 	debugfs_create_file("status", 0444, mtk_wdt->debugfs_dir, mtk_wdt,
@@ -527,16 +603,6 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 				       mtk_wdt->debugfs_dir);
 	if (err)
 		return err;
-
-	wdt_data = of_device_get_match_data(dev);
-	if (wdt_data) {
-		err = toprgu_register_reset_controller(pdev,
-						       wdt_data->toprgu_sw_rst_num);
-		if (err)
-			return err;
-
-		mtk_wdt->has_swsysrst_en = wdt_data->has_swsysrst_en;
-	}
 
 	mtk_wdt->disable_wdt_extrst =
 		of_property_read_bool(dev->of_node, "mediatek,disable-extrst");
@@ -574,6 +640,7 @@ static const struct of_device_id mtk_wdt_dt_ids[] = {
 	{ .compatible = "mediatek,mt6589-wdt" },
 	{ .compatible = "mediatek,mt6735-wdt", .data = &mt6735_data },
 	{ .compatible = "mediatek,mt6795-wdt", .data = &mt6795_data },
+	{ .compatible = "mediatek,mt6855-wdt", .data = &mt6855_data },
 	{ .compatible = "mediatek,mt7986-wdt", .data = &mt7986_data },
 	{ .compatible = "mediatek,mt7988-wdt", .data = &mt7988_data },
 	{ .compatible = "mediatek,mt8183-wdt", .data = &mt8183_data },

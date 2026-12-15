@@ -505,6 +505,35 @@ dump_to_expdb() {
 	log_msg "initramfs: wrote boot snapshot to ${expdb_dev} @ 127MiB"
 }
 
+consume_expdb_kedump() {
+	# Stock LK kedump checks expdb[0..3] == 0xaee0dead on every normal boot;
+	# while that header stays unconsumed (no Android aee_aed daemon on
+	# Debian), LK overwrites 0x48090000 (ramoops) with the stale
+	# SYS_PSTORE_RAW from expdb and AEE-LK skips saving new WDT-bite dumps.
+	# Linux ramoops has already populated /sys/fs/pstore and initramfs has
+	# copied it to /run/pstore, so clearing only the 4 KiB header at
+	# expdb + 0 (leaving our snapshot at expdb + 127 MiB untouched) matches
+	# Android aee_aed's post-boot consumption.
+	expdb_dev=""
+	for ue in /sys/class/block/*/uevent; do
+		[ -r "$ue" ] || continue
+		if grep -qx 'PARTNAME=expdb' "$ue" 2>/dev/null; then
+			devname="$(sed -n 's/^DEVNAME=//p' "$ue" | head -n 1)"
+			if [ -n "$devname" ] && [ -b "/dev/${devname}" ]; then
+				expdb_dev="/dev/${devname}"
+				break
+			fi
+		fi
+	done
+	[ -n "${expdb_dev}" ] || return 0
+	magic="$(hexdump -n 4 -e '1/4 "%08x"' "${expdb_dev}" 2>/dev/null || true)"
+	if [ "${magic}" = "aee0dead" ]; then
+		dd if=/dev/zero of="${expdb_dev}" bs=4096 count=1 conv=notrunc 2>/dev/null || true
+		sync
+		log_msg "initramfs: consumed AEE kedump header (0xaee0dead) in ${expdb_dev}"
+	fi
+}
+
 paint_rgbw_fb0() {
 	# Display milestone (issue #6): paint 4 solid full-screen quadrants
 	# (top-left Red, top-right Green, bottom-left Blue, bottom-right White)
@@ -710,6 +739,7 @@ if [ -n "${ROOT_SPEC}" ]; then
 		r_i=$((r_i + 1))
 	done
 	if [ -n "${root_dev}" ]; then
+		consume_expdb_kedump
 		if mount -t "${ROOT_FSTYPE}" -o rw "${root_dev}" /mnt 2>/run/pstore/root-mount.log; then
 			log_msg "initramfs: mounted ${root_dev} (${ROOT_FSTYPE}, rw)"
 			switch_to_mnt || log_msg "initramfs: switch_to_mnt failed on ${root_dev}: ${ROOT_FALLBACK_REASON}"
