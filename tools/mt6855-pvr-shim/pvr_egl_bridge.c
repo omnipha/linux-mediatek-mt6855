@@ -70,7 +70,9 @@ typedef void (*__eglMustCastToProperFunctionPointerType)(void);
 #define EGL_READ                0x305A
 #define EGL_ALPHA_SIZE          0x3021
 #define EGL_PLATFORM_DEVICE_EXT 0x313F
+#define EGL_PLATFORM_GBM_KHR    0x31D7
 #define EGL_PLATFORM_WAYLAND_KHR 0x31D8
+#define EGL_PLATFORM_SURFACELESS_MESA 0x31DD
 #define EGL_DEVICE_EXT          0x322C
 #define EGL_NO_DEVICE_EXT       ((void *)0)
 #define EGL_DRM_DEVICE_FILE_EXT 0x3233
@@ -1386,7 +1388,9 @@ EGLDisplay eglGetPlatformDisplay(EGLenum platform, void *native_display, const E
             register_wl_dpy(native_display, dpy);
         return dpy;
     }
-    if (platform == EGL_PLATFORM_DEVICE_EXT) {
+    if (platform == EGL_PLATFORM_DEVICE_EXT ||
+        platform == EGL_PLATFORM_GBM_KHR ||
+        platform == EGL_PLATFORM_SURFACELESS_MESA) {
         if (!g_pvr.eglGetDisplay) return EGL_NO_DISPLAY;
         return g_pvr.eglGetDisplay(EGL_DEFAULT_DISPLAY);
     }
