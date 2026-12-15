@@ -833,6 +833,9 @@ static const struct mtk_clk_desc cam_rb_desc = {
  * MMINFRA_CONFIG (0x1e800000) — CG offsets and gate bits verified from stock
  * clk-mt6855-mmsys.ko and live /dev/mem reads (0x1e800100=0xfffffff8,
  * 0x1e800110=0xfffdffff). MM_INFRA PD (id=13) is always on.
+ * Keep these four MMINFRA SMI/GCE gates CLK_IS_CRITICAL: mediatek-drm/cmdq
+ * on LARB0 (which stays in physical bypass) depend on mminfra_smi and GCE
+ * remaining enabled when smi_disp_comm/disp_iommu runtime-suspend at idle.
  */
 static const struct mtk_gate_regs mminfra0_cg_regs = {
 	.set_ofs = 0x104,
@@ -847,12 +850,12 @@ static const struct mtk_gate_regs mminfra1_cg_regs = {
 };
 
 #define GATE_MMINFRA0(_id, _name, _parent, _shift)			\
-	GATE_MTK(_id, _name, _parent, &mminfra0_cg_regs, _shift,	\
-		 &mtk_clk_gate_ops_setclr)
+	GATE_MTK_FLAGS(_id, _name, _parent, &mminfra0_cg_regs, _shift,	\
+		       &mtk_clk_gate_ops_setclr, CLK_IS_CRITICAL)
 
 #define GATE_MMINFRA1(_id, _name, _parent, _shift)			\
-	GATE_MTK(_id, _name, _parent, &mminfra1_cg_regs, _shift,	\
-		 &mtk_clk_gate_ops_setclr)
+	GATE_MTK_FLAGS(_id, _name, _parent, &mminfra1_cg_regs, _shift,	\
+		       &mtk_clk_gate_ops_setclr, CLK_IS_CRITICAL)
 
 static const struct mtk_gate mminfra_config_clks[] = {
 	GATE_MMINFRA0(CLK_MMINFRA_GCE_D, "mminfra_gce_d", "clk26m", 0),

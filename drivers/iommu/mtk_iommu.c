@@ -122,6 +122,10 @@
 
 #define PERICFG_IOMMU_1				0x714
 
+/* MediaTek GenieZone EL2 hypervisor protected M4U page-table SMCs */
+#define MTK_HYPMMU_TYPE2_EN			0xbb00ffa4
+#define MTK_HYPMMU_TYPE2_INV			0xbb00ffa7
+
 #define HAS_4GB_MODE			BIT(0)
 /* HW will use the EMI clock if there isn't the "bclk". */
 #define HAS_BCLK			BIT(1)
@@ -149,6 +153,7 @@
 #define INT_ID_PORT_WIDTH_6		BIT(19)
 #define CFG_IFA_MASTER_IN_ATF		BIT(20)
 #define DL_WITH_MULTI_LARB		BIT(21)
+#define HAS_HYPMMU_TYPE2		BIT(22)
 
 #define MTK_IOMMU_HAS_FLAG_MASK(pdata, _x, mask)	\
 				((((pdata)->flags) & (mask)) == (_x))
@@ -260,6 +265,7 @@ struct mtk_iommu_data {
 	struct mtk_iommu_suspend_reg	reg;
 	struct iommu_group		*m4u_group[MTK_IOMMU_GROUP_MAX];
 	bool                            enable_4GB;
+	bool				hypmmu_type2_en;
 
 	struct iommu_device		iommu;
 	const struct mtk_iommu_plat_data *plat_data;
@@ -348,6 +354,11 @@ static LIST_HEAD(m4ulist);	/* List all the M4U HWs */
 
 static const struct mtk_iommu_iova_region single_domain[] = {
 	{.iova_base = 0,		.size = MTK_IOMMU_IOVA_SZ_4G},
+};
+
+/* MT6855 normal 32-bit IOVA window (0x1000..0xfbffffff, below 0xfc000000 share region) */
+static const struct mtk_iommu_iova_region mt6855_disp_domain[] = {
+	{.iova_base = SZ_4K,		.size = 0xfbfff000},
 };
 
 #define MT8192_MULTI_REGION_NR_MAX	6
@@ -683,6 +694,18 @@ static int mtk_iommu_domain_finalise(struct mtk_iommu_domain *dom,
 	else
 		dom->cfg.oas = 35;
 
+	if (MTK_IOMMU_HAS_FLAG(data->plat_data, HAS_HYPMMU_TYPE2)) {
+		struct arm_smccc_res res;
+
+		arm_smccc_smc(MTK_HYPMMU_TYPE2_EN, 0, 0, 0, 0, 0, 0, 0, &res);
+		if (res.a0 == 1) {
+			data->hypmmu_type2_en = true;
+			dom->cfg.coherent_walk = true;
+			dev_info(data->dev,
+				 "hyp-mmu type2 enabled, turning on coherent_walk\n");
+		}
+	}
+
 	dom->iop = alloc_io_pgtable_ops(ARM_V7S, &dom->cfg, data);
 	if (!dom->iop) {
 		dev_err(data->dev, "Failed to alloc io pgtable\n");
@@ -840,11 +863,37 @@ static void mtk_iommu_flush_iotlb_all(struct iommu_domain *domain)
 		mtk_iommu_tlb_flush_all(dom->bank->parent_data);
 }
 
+static void mtk_iommu_hypmmu_type2_inv(struct mtk_iommu_data *data,
+				       unsigned long iova, size_t size)
+{
+	struct arm_smccc_res res;
+	u64 end;
+
+	if (!size)
+		return;
+
+	end = (u64)iova + size - 1;
+	wmb(); /* Ensure shadow PTE updates are visible to EL2 hyp-mmu */
+	arm_smccc_smc(MTK_HYPMMU_TYPE2_INV,
+		      MTK_IOMMU_TLB_ADDR(iova),
+		      MTK_IOMMU_TLB_ADDR(end),
+		      0, 0, 0, 0, 0, &res);
+	if (res.a0)
+		dev_err_ratelimited(data->dev,
+				    "hyp-mmu type2_inv failed (%lu) iova=0x%lx..0x%llx\n",
+				    res.a0, iova, end);
+}
+
 static void mtk_iommu_iotlb_sync(struct iommu_domain *domain,
 				 struct iommu_iotlb_gather *gather)
 {
 	struct mtk_iommu_domain *dom = to_mtk_domain(domain);
 	size_t length = gather->end - gather->start + 1;
+
+	if (dom->bank->parent_data->hypmmu_type2_en &&
+	    gather->end >= gather->start)
+		mtk_iommu_hypmmu_type2_inv(dom->bank->parent_data,
+					   gather->start, length);
 
 	mtk_iommu_tlb_flush_range_sync(gather->start, length, dom->bank);
 }
@@ -853,6 +902,9 @@ static int mtk_iommu_sync_map(struct iommu_domain *domain, unsigned long iova,
 			      size_t size)
 {
 	struct mtk_iommu_domain *dom = to_mtk_domain(domain);
+
+	if (dom->bank->parent_data->hypmmu_type2_en)
+		mtk_iommu_hypmmu_type2_inv(dom->bank->parent_data, iova, size);
 
 	mtk_iommu_tlb_flush_range_sync(iova, size, dom->bank);
 	return 0;
@@ -1619,18 +1671,26 @@ static const unsigned int mt8192_larb_region_msk[MT8192_MULTI_REGION_NR_MAX][MTK
 	[5] = {[14] = BIT(4) | BIT(5)},		/* larb14 port4/5 */
 };
 
+/*
+ * MT6855 MM IOMMU (disp_iommu @ 0x1e802000): REG_MMU_PT_BASE_ADDR (0x000)
+ * holds a 32-bit page-table base (bits [6:0] are zeroed in HW/stock
+ * mtk_iommu.ko), so keep PGTABLE_PA_35_EN unset so L1/L2 page tables are
+ * allocated below 4 GiB (GFP_DMA32) while mapped buffers use 35-bit OAS.
+ * On units running GenieZone EL2 hypervisor (mblock platform_mtksmmu_protpgd),
+ * HAS_HYPMMU_TYPE2 syncs shadow ARMv7s PTEs into the EL2-protected page table.
+ */
 static const struct mtk_iommu_plat_data mt6855_data_disp = {
 	.m4u_plat     = M4U_MT8192,
 	.flags        = HAS_BCLK | HAS_SUB_COMM_2BITS | OUT_ORDER_WR_EN |
-			WR_THROT_EN | IOVA_34_EN | PGTABLE_PA_35_EN |
-			MTK_IOMMU_TYPE_MM,
+			WR_THROT_EN | IOVA_34_EN | MTK_IOMMU_TYPE_MM |
+			HAS_HYPMMU_TYPE2,
 	.inv_sel_reg  = REG_MMU_INV_SEL_GEN2,
 	.banks_num    = 1,
 	.banks_enable = {true},
-	.iova_region  = single_domain,
-	.iova_region_nr = ARRAY_SIZE(single_domain),
-	.larbid_remap = {{0}, {1}, {4}, {7}, {13, 14, 16, 17}, {9, 11, 20},
-			 {2}, {0}},
+	.iova_region  = mt6855_disp_domain,
+	.iova_region_nr = ARRAY_SIZE(mt6855_disp_domain),
+	.larbid_remap = {{0}, {1}, {2}, {9, 11, 20}, {7}, {4},
+			 {13, 17}, {14, 16}},
 };
 
 static const struct mtk_iommu_plat_data mt6893_data = {

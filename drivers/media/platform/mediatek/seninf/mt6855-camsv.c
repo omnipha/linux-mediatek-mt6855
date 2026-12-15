@@ -16,6 +16,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iommu.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -173,11 +174,8 @@ static void mt6855_camsv_program_buf(struct mt6855_camsv *camsv,
 	writel_relaxed(0, camsv->base + CAMSV_IMGO_OFST_ADDR);
 	writel_relaxed(xsize, camsv->base + CAMSV_IMGO_XSIZE);
 	writel_relaxed(ysize, camsv->base + CAMSV_IMGO_YSIZE);
-	writel_relaxed(stride | CAMSV_IMGO_STRIDE_BUS_EN,
-		       camsv->base + CAMSV_IMGO_STRIDE);
-	writel_relaxed(0, camsv->base + CAMSV_IMGO_CROP);
-	/* Notify CAMSV FBC that a fresh buffer address has been enqueued */
-	writel(CAMSV_IMGO_FBC_RCNT_INC, camsv->base + CAMSV_IMGO_FBC);
+	writel_relaxed(stride, camsv->base + CAMSV_IMGO_STRIDE);
+	writel(0, camsv->base + CAMSV_IMGO_CROP);
 }
 
 static void mt6855_camsv_hw_reset(struct mt6855_camsv *camsv)
@@ -367,10 +365,8 @@ static int mt6855_camsv_start_streaming(struct vb2_queue *q,
 		       0x7fffffffU, camsv->base + CAMSV_DMA_ERR_CTRL);
 	writel_relaxed(0xffffffffU, camsv->base + CAMSV_DMA_RSV1);
 
-	/* Configure FBC IMGO control (0x0a00): FBC_EN only (stock CAMSV_BUF_CTRL) */
+	/* Keep FBC disabled so IMGO_BASE_ADDR updates cleanly on every VS1 */
 	writel_relaxed(0, camsv->base + CAMSV_FBC_IMGO_CTL1);
-	writel_relaxed(CAMSV_FBC_IMGO_CTL1_EN,
-		       camsv->base + CAMSV_FBC_IMGO_CTL1);
 
 	/* Program initial DMA buffer and increment FBC */
 	spin_lock_irqsave(&camsv->buf_lock, flags);
@@ -390,15 +386,17 @@ static int mt6855_camsv_start_streaming(struct vb2_queue *q,
 		       CAMSV_INT_TG_DROP | CAMSV_INT_IMGO_ERR |
 		       CAMSV_INT_IMGO_OVERR, camsv->base + CAMSV_INT_EN);
 
-	/* Toggle DB_EN (0 -> 1) to latch double-buffered shadow registers */
+	/*
+	 * Enable CAMSV TG/PAK/IMGO with DB_EN=0 so CAMSV_IMGO_BASE_ADDR writes
+	 * during vertical blanking (PASS1_DON) take effect directly on the next
+	 * frame without needing CQ/FBC double-buffer reload.
+	 */
 	mod_en = CAMSV_MODULE_EN_TG | CAMSV_MODULE_EN_IMGO;
 	if (camsv->fmt_info->packed)
 		mod_en |= CAMSV_MODULE_EN_PAK;
 	else
 		mod_en |= CAMSV_MODULE_EN_PAK_SEL;
 	writel_relaxed(mod_en, camsv->base + CAMSV_MODULE_EN);
-	writel_relaxed(mod_en | CAMSV_MODULE_EN_DB_EN,
-		       camsv->base + CAMSV_MODULE_EN);
 	writel_relaxed(CAMSV_TG_SEN_MODE_CMOS_EN,
 		       camsv->base + CAMSV_TG_SEN_MODE);
 	writel(CAMSV_TG_VF_CON_VFDATA_EN, camsv->base + CAMSV_TG_VF_CON);
@@ -625,6 +623,11 @@ static int mt6855_camsv_probe(struct platform_device *pdev)
 	spin_lock_init(&camsv->buf_lock);
 	INIT_LIST_HEAD(&camsv->pending_bufs);
 	platform_set_drvdata(pdev, camsv);
+
+	/* Wait for mtk-iommu to attach when iommus is wired in DT */
+	if (of_property_present(dev->of_node, "iommus") &&
+	    !device_iommu_mapped(dev))
+		return -EPROBE_DEFER;
 
 	/* Resolve parent SENINF host when linked in DT so we share /dev/media0 */
 	seninf_np = of_parse_phandle(dev->of_node, "mediatek,seninf", 0);
