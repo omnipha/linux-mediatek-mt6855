@@ -27,6 +27,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
+#include <linux/workqueue.h>
 #include <media/media-entity.h>
 #include <media/v4l2-dev.h>
 #include <media/v4l2-device.h>
@@ -189,6 +190,9 @@ struct mt6855_camsv {
 	struct list_head pending_bufs;
 	struct list_head done_bufs;
 	struct mt6855_camsv_buffer *active_buf;
+	struct workqueue_struct *done_wq;
+	struct work_struct done_work;
+	bool stopping;
 	unsigned int sequence;
 	unsigned int irq_count;
 	unsigned int vs1_count;
@@ -297,14 +301,19 @@ static void mt6855_camsv_rshift10_buf(struct vb2_buffer *vb)
 	}
 }
 
-static irqreturn_t mt6855_camsv_irq_thread(int irq, void *data)
+static void mt6855_camsv_done_work(struct work_struct *work)
 {
-	struct mt6855_camsv *camsv = data;
+	struct mt6855_camsv *camsv =
+		container_of(work, struct mt6855_camsv, done_work);
 	struct mt6855_camsv_buffer *buf;
 	unsigned long flags;
 
 	for (;;) {
 		spin_lock_irqsave(&camsv->buf_lock, flags);
+		if (camsv->stopping) {
+			spin_unlock_irqrestore(&camsv->buf_lock, flags);
+			break;
+		}
 		buf = list_first_entry_or_null(&camsv->done_bufs,
 					       struct mt6855_camsv_buffer,
 					       list);
@@ -318,8 +327,6 @@ static irqreturn_t mt6855_camsv_irq_thread(int irq, void *data)
 		mt6855_camsv_rshift10_buf(&buf->vb.vb2_buf);
 		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
 	}
-
-	return IRQ_HANDLED;
 }
 
 static irqreturn_t mt6855_camsv_irq_handler(int irq, void *data)
@@ -327,7 +334,7 @@ static irqreturn_t mt6855_camsv_irq_handler(int irq, void *data)
 	struct mt6855_camsv *camsv = data;
 	struct mt6855_camsv_buffer *done = NULL;
 	unsigned long flags;
-	bool wake_thread = false;
+	bool queue_done = false;
 	u32 status;
 
 	status = readl(camsv->base + CAMSV_INT_STATUS);
@@ -377,17 +384,19 @@ static irqreturn_t mt6855_camsv_irq_handler(int irq, void *data)
 			done->vb.field = V4L2_FIELD_NONE;
 			if (!camsv->fmt_info->packed && rshift10) {
 				list_add_tail(&done->list, &camsv->done_bufs);
-				wake_thread = true;
+				queue_done = !camsv->stopping;
 				done = NULL;
 			}
 		}
 		spin_unlock_irqrestore(&camsv->buf_lock, flags);
 
-		if (done)
+		if (queue_done)
+			queue_work(camsv->done_wq, &camsv->done_work);
+		else if (done)
 			vb2_buffer_done(&done->vb.vb2_buf, VB2_BUF_STATE_DONE);
 	}
 
-	return wake_thread ? IRQ_WAKE_THREAD : IRQ_HANDLED;
+	return IRQ_HANDLED;
 }
 
 static int mt6855_camsv_queue_setup(struct vb2_queue *q,
@@ -523,6 +532,7 @@ static int mt6855_camsv_start_streaming(struct vb2_queue *q,
 
 	/* Program initial DMA buffer and increment FBC */
 	spin_lock_irqsave(&camsv->buf_lock, flags);
+	camsv->stopping = false;
 	if (!list_empty(&camsv->pending_bufs)) {
 		camsv->active_buf =
 			list_first_entry(&camsv->pending_bufs,
@@ -568,6 +578,11 @@ static int mt6855_camsv_start_streaming(struct vb2_queue *q,
 			writel_relaxed(0, camsv->base + CAMSV_TG_VF_CON);
 			writel_relaxed(0, camsv->base + CAMSV_INT_EN);
 			writel(0, camsv->base + CAMSV_MODULE_EN);
+			synchronize_irq(camsv->irq);
+			spin_lock_irqsave(&camsv->buf_lock, flags);
+			camsv->stopping = true;
+			spin_unlock_irqrestore(&camsv->buf_lock, flags);
+			cancel_work_sync(&camsv->done_work);
 			mt6855_camsv_return_all_bufs(camsv,
 						     VB2_BUF_STATE_QUEUED);
 			pm_runtime_put_sync(camsv->dev);
@@ -581,6 +596,7 @@ static int mt6855_camsv_start_streaming(struct vb2_queue *q,
 static void mt6855_camsv_stop_streaming(struct vb2_queue *q)
 {
 	struct mt6855_camsv *camsv = vb2_get_drv_priv(q);
+	unsigned long flags;
 
 	if (camsv->seninf_dev)
 		mt6855_seninf_stream(camsv->seninf_dev, 0, 0, 0, false);
@@ -591,6 +607,12 @@ static void mt6855_camsv_stop_streaming(struct vb2_queue *q)
 	writel(0, camsv->base + CAMSV_MODULE_EN);
 
 	synchronize_irq(camsv->irq);
+
+	spin_lock_irqsave(&camsv->buf_lock, flags);
+	camsv->stopping = true;
+	spin_unlock_irqrestore(&camsv->buf_lock, flags);
+
+	cancel_work_sync(&camsv->done_work);
 	mt6855_camsv_return_all_bufs(camsv, VB2_BUF_STATE_ERROR);
 	pm_runtime_put_sync(camsv->dev);
 }
@@ -813,6 +835,7 @@ static int mt6855_camsv_probe(struct platform_device *pdev)
 	spin_lock_init(&camsv->buf_lock);
 	INIT_LIST_HEAD(&camsv->pending_bufs);
 	INIT_LIST_HEAD(&camsv->done_bufs);
+	INIT_WORK(&camsv->done_work, mt6855_camsv_done_work);
 	platform_set_drvdata(pdev, camsv);
 
 	/* Wait for mtk-iommu to attach when iommus is wired in DT */
@@ -859,10 +882,15 @@ static int mt6855_camsv_probe(struct platform_device *pdev)
 		goto err_put_seninf;
 	}
 
-	ret = devm_request_threaded_irq(dev, camsv->irq,
-					mt6855_camsv_irq_handler,
-					mt6855_camsv_irq_thread,
-					0, dev_name(dev), camsv);
+	camsv->done_wq = devm_alloc_ordered_workqueue(dev, "%s-rshift", 0,
+						      dev_name(dev));
+	if (!camsv->done_wq) {
+		ret = -ENOMEM;
+		goto err_put_seninf;
+	}
+
+	ret = devm_request_irq(dev, camsv->irq, mt6855_camsv_irq_handler,
+			       0, dev_name(dev), camsv);
 	if (ret) {
 		dev_err_probe(dev, ret, "failed to request CAMSV IRQ\n");
 		goto err_put_seninf;
