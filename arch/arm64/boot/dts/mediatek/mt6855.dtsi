@@ -569,6 +569,17 @@
 			status = "disabled";
 		};
 
+		i2c4: i2c@11ed3000 {
+			compatible = "mediatek,mt6855-i2c", "mediatek,mt6983-i2c";
+			reg = <0 0x11ed3000 0 0x1000>,
+			      <0 0x11300300 0 0x100>;
+			interrupts = <GIC_SPI 404 IRQ_TYPE_LEVEL_HIGH>;
+			clock-div = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		i2c5: i2c@11b20000 {
 			compatible = "mediatek,mt6855-i2c", "mediatek,mt6983-i2c";
 			reg = <0 0x11b20000 0 0x1000>,
@@ -762,6 +773,7 @@
 
 			seninf1: seninf@0 {
 				reg = <0>;
+				mediatek,csi-port = <0>;
 				status = "disabled";
 			};
 

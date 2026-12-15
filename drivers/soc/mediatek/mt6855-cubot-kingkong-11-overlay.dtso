@@ -26,6 +26,9 @@
  *     CMMCLK3 (GPIO100, 24 MHz), RST (GPIO32), PDN (GPIO26), VCAMIO/VCAMA/
  *     VCAMA1/VCAMD regulators (GPIO182/121/120/119), and 3-trio C-PHY
  *     CSI1/SENINF3 link on mt6855-seninf
+ *   - #51 camera front selfie (s5kgd1sp): i2c4 s5kgd1sp@10 (samsung,s5kgd1sp),
+ *     CMMCLK0 (GPIO97, 24 MHz), RST (GPIO29), VCAMIO/VCAMA/VCAMD regulators
+ *     (GPIO182/5/113), and 4-lane D-PHY CSI0/SENINF1 link on mt6855-seninf
  *   - #52 camera night vision (imx350 Stage A): i2c8 imx350@10 (sony,imx350),
  *     CMMCLK2 (GPIO99, 24 MHz), RST (GPIO31), shared VCAMIO/VCAMA/VCAMD
  *     regulators (GPIO182/117/9), and CSI3/SENINF7 link on mt6855-seninf
@@ -191,6 +194,31 @@
 
 		pins-cam-s5khm2sp-pdn {
 			pinmux = <PINMUX_GPIO26__FUNC_GPIO26>;
+			output-low;
+		};
+	};
+
+	kk11_cam1_vcama_pins: kk11-cam1-vcama-pins {
+		pins-cam1-vcama {
+			pinmux = <PINMUX_GPIO5__FUNC_GPIO5>;
+			output-low;
+		};
+	};
+
+	kk11_cam1_vcamd_pins: kk11-cam1-vcamd-pins {
+		pins-cam1-vcamd {
+			pinmux = <PINMUX_GPIO113__FUNC_GPIO113>;
+			output-low;
+		};
+	};
+
+	kk11_cam_s5kgd1sp_pins: kk11-cam-s5kgd1sp-pins {
+		pins-cam-s5kgd1sp-mclk {
+			pinmux = <PINMUX_GPIO97__FUNC_CMMCLK0>;
+		};
+
+		pins-cam-s5kgd1sp-rst {
+			pinmux = <PINMUX_GPIO29__FUNC_GPIO29>;
 			output-low;
 		};
 	};
@@ -390,6 +418,30 @@
 		pinctrl-0 = <&kk11_cam0_vcamd_pins>;
 	};
 
+	kk11_cam1_vcama: regulator-cam1-vcama {
+		compatible = "regulator-fixed";
+		regulator-name = "cam1_vcama";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&pio 5 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&kk11_cam1_vcama_pins>;
+	};
+
+	kk11_cam1_vcamd: regulator-cam1-vcamd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam1_vcamd";
+		regulator-min-microvolt = <1050000>;
+		regulator-max-microvolt = <1050000>;
+		gpio = <&pio 113 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&kk11_cam1_vcamd_pins>;
+	};
+
 	kk11_seninf: seninf@1a004000 {
 		compatible = "mediatek,mt6855-seninf";
 		reg = <0x0 0x1a004000 0x0 0x8000>,
@@ -416,6 +468,23 @@
 			      <&csi_efuse2>, <&csi_efuse3>;
 		nvmem-cell-names = "csi_efuse0", "csi_efuse1",
 				   "csi_efuse2", "csi_efuse3";
+
+		/*
+		 * Stock KingKong 11 CUSTOM_CFG maps cam1 (s5kgd1sp, CMMCLK0)
+		 * to CSI0 -> SENINF1 (offset 0x0000 in 0x1a004000, PHY
+		 * 0x11c80000..0x11c83fff, 4-lane MIPI D-PHY).
+		 */
+		seninf@0 {
+			reg = <0>;
+			mediatek,csi-port = <0>;
+
+			port {
+				kk11_seninf_ep3: endpoint {
+					data-lanes = <1 2 3 4>;
+					remote-endpoint = <&kk11_s5kgd1sp_ep>;
+				};
+			};
+		};
 
 		/*
 		 * Stock KingKong 11 CUSTOM_CFG maps cam0 (s5khm2sp, CMMCLK3)
@@ -587,6 +656,35 @@
 	};
 };
 
+&i2c4 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
+	s5kgd1sp@10 {
+		compatible = "samsung,s5kgd1sp";
+		reg = <0x10>;
+		clocks = <&topckgen_clk CLK_TOP_CAMTG_SEL>;
+		assigned-clocks = <&topckgen_clk CLK_TOP_CAMTG_SEL>;
+		assigned-clock-parents = <&topckgen_clk CLK_TOP_UNIVP_192M_D8>;
+		reset-gpios = <&pio 29 GPIO_ACTIVE_LOW>;
+		avdd-supply = <&kk11_cam1_vcama>;
+		dvdd-supply = <&kk11_cam1_vcamd>;
+		dovdd-supply = <&kk11_cam_vcamio>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&kk11_cam_s5kgd1sp_pins>;
+		orientation = <0>;
+
+		port {
+			kk11_s5kgd1sp_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <432000000>;
+				remote-endpoint = <&kk11_seninf_ep3>;
+			};
+		};
+	};
+};
+
 &i2c6 {
 	#address-cells = <1>;
 	#size-cells = <0>;
@@ -665,6 +763,10 @@
 };
 
 &{/i2c@11ed2000/camera_main@1a} {
+	status = "disabled";
+};
+
+&{/i2c@11ed3000/camera_sub@12} {
 	status = "disabled";
 };
 
