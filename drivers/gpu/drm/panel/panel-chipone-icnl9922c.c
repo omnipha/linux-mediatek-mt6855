@@ -11,6 +11,7 @@
 #include <linux/backlight.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/device.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
@@ -18,6 +19,7 @@
 #include <linux/of.h>
 
 #include <drm/display/drm_dsc.h>
+#include <drm/drm_connector.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
@@ -40,6 +42,8 @@ struct icnl9922c_panel {
 	struct gpio_desc *bias_pos_gpio;
 	struct gpio_desc *bias_neg_gpio;
 	struct dentry *debugfs_dir;
+	struct device *bl_orig_parent;
+	bool bl_reparented;
 	bool prepared;
 };
 
@@ -478,8 +482,35 @@ static int icnl9922c_unprepare(struct drm_panel *panel)
 static int icnl9922c_get_modes(struct drm_panel *panel,
 			       struct drm_connector *connector)
 {
+	struct icnl9922c_panel *ctx = to_icnl9922c(panel);
 	struct drm_display_mode *mode;
 	int count = 0;
+
+	if (!ctx->bl_reparented && ctx->panel.backlight && connector->kdev) {
+		struct device *bl_dev = &ctx->panel.backlight->dev;
+
+		if (bl_dev->parent != connector->kdev) {
+			struct device *orig = get_device(bl_dev->parent);
+			int ret = device_move(bl_dev, connector->kdev,
+					      DPM_ORDER_DEV_AFTER_PARENT);
+			if (!ret) {
+				ctx->bl_orig_parent = orig;
+				ctx->bl_reparented = true;
+				dev_info(&ctx->dsi->dev,
+					 "attached backlight %s to DRM connector %s\n",
+					 dev_name(bl_dev),
+					 dev_name(connector->kdev));
+			} else {
+				put_device(orig);
+				dev_warn(&ctx->dsi->dev,
+					 "failed to attach backlight %s to %s: %d\n",
+					 dev_name(bl_dev),
+					 dev_name(connector->kdev), ret);
+			}
+		} else {
+			ctx->bl_reparented = true;
+		}
+	}
 
 	mode = drm_mode_duplicate(connector->dev, &icnl9922c_mode_60hz);
 	if (!mode)
@@ -588,6 +619,14 @@ static int icnl9922c_probe(struct mipi_dsi_device *dsi)
 static void icnl9922c_remove(struct mipi_dsi_device *dsi)
 {
 	struct icnl9922c_panel *ctx = mipi_dsi_get_drvdata(dsi);
+
+	if (ctx->bl_reparented && ctx->panel.backlight) {
+		device_move(&ctx->panel.backlight->dev, ctx->bl_orig_parent,
+			    DPM_ORDER_NONE);
+		put_device(ctx->bl_orig_parent);
+		ctx->bl_orig_parent = NULL;
+		ctx->bl_reparented = false;
+	}
 
 	mipi_dsi_detach(dsi);
 	drm_panel_remove(&ctx->panel);
