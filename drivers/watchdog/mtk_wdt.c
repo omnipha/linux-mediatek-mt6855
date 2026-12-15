@@ -18,6 +18,7 @@
 #include <dt-bindings/reset/mt8188-resets.h>
 #include <dt-bindings/reset/mt8192-resets.h>
 #include <dt-bindings/reset/mt8195-resets.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/init.h>
@@ -28,6 +29,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/reset-controller.h>
+#include <linux/seq_file.h>
 #include <linux/types.h>
 #include <linux/watchdog.h>
 #include <linux/interrupt.h>
@@ -41,6 +43,12 @@
 
 #define WDT_RST			0x08
 #define WDT_RST_RELOAD		0x1971
+
+#define WDT_STA			0x0c
+#define WDT_STA_HW_WDT_RST	BIT(31)
+#define WDT_STA_SW_WDT_RST	BIT(30)
+#define WDT_STA_IRQ_WDT_RST	BIT(29)
+#define WDT_STA_THERMAL_RST	(BIT(18) | BIT(16))
 
 #define WDT_MODE		0x00
 #define WDT_MODE_EN		(1 << 0)
@@ -59,6 +67,9 @@
 #define WDT_SWSYSRST		0x18U
 #define WDT_SWSYS_RST_KEY	0x88000000
 
+#define WDT_NONRST_REG		0x20
+#define WDT_NONRST_REG2		0x24
+
 #define WDT_SWSYSRST_EN		0xfc
 
 #define DRV_NAME		"mtk-wdt"
@@ -74,6 +85,11 @@ struct mtk_wdt_dev {
 	void __iomem *wdt_base;
 	spinlock_t lock; /* protects WDT_SWSYSRST reg */
 	struct reset_controller_dev rcdev;
+	struct dentry *debugfs_dir;
+	u32 boot_wdt_sta;
+	u32 boot_nonrst_reg;
+	u32 boot_nonrst_reg2;
+	bool has_nonrst_regs;
 	bool disable_wdt_extrst;
 	bool reset_by_toprgu;
 	bool has_swsysrst_en;
@@ -374,14 +390,16 @@ static irqreturn_t mtk_wdt_isr(int irq, void *arg)
 
 static const struct watchdog_info mtk_wdt_info = {
 	.identity	= DRV_NAME,
-	.options	= WDIOF_SETTIMEOUT |
+	.options	= WDIOF_CARDRESET |
+			  WDIOF_SETTIMEOUT |
 			  WDIOF_KEEPALIVEPING |
 			  WDIOF_MAGICCLOSE,
 };
 
 static const struct watchdog_info mtk_wdt_pt_info = {
 	.identity	= DRV_NAME,
-	.options	= WDIOF_SETTIMEOUT |
+	.options	= WDIOF_CARDRESET |
+			  WDIOF_SETTIMEOUT |
 			  WDIOF_PRETIMEOUT |
 			  WDIOF_KEEPALIVEPING |
 			  WDIOF_MAGICCLOSE,
@@ -397,11 +415,44 @@ static const struct watchdog_ops mtk_wdt_ops = {
 	.restart	= mtk_wdt_restart,
 };
 
+static int mtk_wdt_status_show(struct seq_file *s, void *unused)
+{
+	struct mtk_wdt_dev *mtk_wdt = s->private;
+	void __iomem *base = mtk_wdt->wdt_base;
+
+	seq_printf(s, "boot_wdt_sta:     0x%08x\n", mtk_wdt->boot_wdt_sta);
+	if (mtk_wdt->has_nonrst_regs) {
+		seq_printf(s, "boot_nonrst_reg:  0x%08x\n",
+			   mtk_wdt->boot_nonrst_reg);
+		seq_printf(s, "boot_nonrst_reg2: 0x%08x\n",
+			   mtk_wdt->boot_nonrst_reg2);
+	}
+	seq_printf(s, "bootstatus:       0x%08x\n", mtk_wdt->wdt_dev.bootstatus);
+	seq_printf(s, "live_wdt_mode:    0x%08x\n", readl(base + WDT_MODE));
+	seq_printf(s, "live_wdt_length:  0x%08x\n", readl(base + WDT_LENGTH));
+	seq_printf(s, "live_wdt_sta:     0x%08x\n", readl(base + WDT_STA));
+	if (mtk_wdt->has_nonrst_regs) {
+		seq_printf(s, "live_nonrst_reg:  0x%08x\n",
+			   readl(base + WDT_NONRST_REG));
+		seq_printf(s, "live_nonrst_reg2: 0x%08x\n",
+			   readl(base + WDT_NONRST_REG2));
+	}
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(mtk_wdt_status);
+
+static void mtk_wdt_debugfs_remove(void *data)
+{
+	debugfs_remove_recursive(data);
+}
+
 static int mtk_wdt_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct mtk_wdt_dev *mtk_wdt;
 	const struct mtk_wdt_data *wdt_data;
+	struct resource *res;
 	int err, irq;
 
 	mtk_wdt = devm_kzalloc(dev, sizeof(*mtk_wdt), GFP_KERNEL);
@@ -410,9 +461,24 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, mtk_wdt);
 
-	mtk_wdt->wdt_base = devm_platform_ioremap_resource(pdev, 0);
+	mtk_wdt->wdt_base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(mtk_wdt->wdt_base))
 		return PTR_ERR(mtk_wdt->wdt_base);
+
+	mtk_wdt->boot_wdt_sta = readl(mtk_wdt->wdt_base + WDT_STA);
+	if (resource_size(res) >= WDT_NONRST_REG2 + sizeof(u32)) {
+		mtk_wdt->has_nonrst_regs = true;
+		mtk_wdt->boot_nonrst_reg =
+			readl(mtk_wdt->wdt_base + WDT_NONRST_REG);
+		mtk_wdt->boot_nonrst_reg2 =
+			readl(mtk_wdt->wdt_base + WDT_NONRST_REG2);
+	}
+
+	if (mtk_wdt->boot_wdt_sta & (WDT_STA_HW_WDT_RST | WDT_STA_SW_WDT_RST |
+				     WDT_STA_IRQ_WDT_RST))
+		mtk_wdt->wdt_dev.bootstatus |= WDIOF_CARDRESET;
+	if (mtk_wdt->boot_wdt_sta & WDT_STA_THERMAL_RST)
+		mtk_wdt->wdt_dev.bootstatus |= WDIOF_OVERHEAT;
 
 	irq = platform_get_irq_optional(pdev, 0);
 	if (irq > 0) {
@@ -449,8 +515,18 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	if (unlikely(err))
 		return err;
 
-	dev_info(dev, "Watchdog enabled (timeout=%d sec, nowayout=%d)\n",
-		 mtk_wdt->wdt_dev.timeout, nowayout);
+	dev_info(dev, "Watchdog enabled (timeout=%d sec, nowayout=%d, sta=0x%08x, nonrst=0x%08x, nonrst2=0x%08x, bootstatus=0x%x)\n",
+		 mtk_wdt->wdt_dev.timeout, nowayout,
+		 mtk_wdt->boot_wdt_sta, mtk_wdt->boot_nonrst_reg,
+		 mtk_wdt->boot_nonrst_reg2, mtk_wdt->wdt_dev.bootstatus);
+
+	mtk_wdt->debugfs_dir = debugfs_create_dir(DRV_NAME, NULL);
+	debugfs_create_file("status", 0444, mtk_wdt->debugfs_dir, mtk_wdt,
+			    &mtk_wdt_status_fops);
+	err = devm_add_action_or_reset(dev, mtk_wdt_debugfs_remove,
+				       mtk_wdt->debugfs_dir);
+	if (err)
+		return err;
 
 	wdt_data = of_device_get_match_data(dev);
 	if (wdt_data) {
