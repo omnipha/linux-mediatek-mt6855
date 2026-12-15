@@ -773,6 +773,7 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&cam_s5khm2sp_pins>;
 		orientation = <1>;
+		rotation = <270>;
 
 		port {
 			s5khm2sp_ep: endpoint {
@@ -909,6 +910,7 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&cam_s5kgd1sp_pins>;
 		orientation = <0>;
+		rotation = <90>;
 
 		port {
 			s5kgd1sp_ep: endpoint {
@@ -1040,6 +1042,7 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&cam_imx355_pins>;
 		orientation = <1>;
+		rotation = <270>;
 
 		port {
 			imx355_ep: endpoint {
@@ -1074,6 +1077,7 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&cam_imx350_pins>;
 		orientation = <1>;
+		rotation = <270>;
 
 		port {
 			imx350_ep: endpoint {

@@ -40,6 +40,20 @@
 #define MT6855_SENINF_MAX_INSTANCES	8
 #define MT6855_SENINF_MAX_PADS		(MT6855_SENINF_MAX_INSTANCES + 1)
 #define MT6855_SENINF_EFUSE_CELLS	4
+#define MT6855_SENINF_MIN_WIDTH		64U
+#define MT6855_SENINF_MAX_WIDTH		8192U
+#define MT6855_SENINF_MIN_HEIGHT	64U
+#define MT6855_SENINF_MAX_HEIGHT	6144U
+#define MT6855_SENINF_DEF_WIDTH		3280U
+#define MT6855_SENINF_DEF_HEIGHT	2464U
+
+static const u32 mt6855_seninf_mbus_codes[] = {
+	MEDIA_BUS_FMT_SRGGB10_1X10,
+	MEDIA_BUS_FMT_SGRBG10_1X10,
+	MEDIA_BUS_FMT_SGBRG10_1X10,
+	MEDIA_BUS_FMT_SBGGR10_1X10,
+	MEDIA_BUS_FMT_Y10_1X10,
+};
 
 static unsigned int cam_mux = 2;
 module_param(cam_mux, uint, 0644);
@@ -621,19 +635,155 @@ int mt6855_seninf_link_camsv(struct device *seninf_dev,
 }
 EXPORT_SYMBOL_GPL(mt6855_seninf_link_camsv);
 
+static bool mt6855_seninf_mbus_code_valid(u32 code)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(mt6855_seninf_mbus_codes); i++) {
+		if (mt6855_seninf_mbus_codes[i] == code)
+			return true;
+	}
+
+	return false;
+}
+
+static void mt6855_seninf_init_fmt(struct v4l2_mbus_framefmt *mf)
+{
+	mf->width = MT6855_SENINF_DEF_WIDTH;
+	mf->height = MT6855_SENINF_DEF_HEIGHT;
+	mf->code = MEDIA_BUS_FMT_SRGGB10_1X10;
+	mf->field = V4L2_FIELD_NONE;
+	mf->colorspace = V4L2_COLORSPACE_RAW;
+	mf->xfer_func = V4L2_XFER_FUNC_NONE;
+	mf->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	mf->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+}
+
+static int mt6855_seninf_init_state(struct v4l2_subdev *sd,
+				    struct v4l2_subdev_state *state)
+{
+	struct mt6855_seninf *seninf = container_of(sd, struct mt6855_seninf, sd);
+	unsigned int i;
+
+	for (i = 0; i <= seninf->source_pad; i++) {
+		struct v4l2_mbus_framefmt *mf =
+			v4l2_subdev_state_get_format(state, i);
+
+		if (mf)
+			mt6855_seninf_init_fmt(mf);
+	}
+
+	return 0;
+}
+
+static int mt6855_seninf_enum_mbus_code(struct v4l2_subdev *sd,
+					struct v4l2_subdev_state *state,
+					struct v4l2_subdev_mbus_code_enum *code)
+{
+	if (code->index >= ARRAY_SIZE(mt6855_seninf_mbus_codes))
+		return -EINVAL;
+
+	code->code = mt6855_seninf_mbus_codes[code->index];
+	return 0;
+}
+
+static int mt6855_seninf_enum_frame_size(struct v4l2_subdev *sd,
+					 struct v4l2_subdev_state *state,
+					 struct v4l2_subdev_frame_size_enum *fse)
+{
+	if (fse->index > 0)
+		return -EINVAL;
+
+	if (!mt6855_seninf_mbus_code_valid(fse->code))
+		return -EINVAL;
+
+	fse->min_width = MT6855_SENINF_MIN_WIDTH;
+	fse->max_width = MT6855_SENINF_MAX_WIDTH;
+	fse->min_height = MT6855_SENINF_MIN_HEIGHT;
+	fse->max_height = MT6855_SENINF_MAX_HEIGHT;
+	return 0;
+}
+
+static int mt6855_seninf_set_fmt(struct v4l2_subdev *sd,
+				 struct v4l2_subdev_state *state,
+				 struct v4l2_subdev_format *format)
+{
+	struct mt6855_seninf *seninf = container_of(sd, struct mt6855_seninf, sd);
+	struct v4l2_mbus_framefmt *mf;
+
+	if (format->pad == seninf->source_pad) {
+		mf = v4l2_subdev_state_get_format(state, format->pad);
+		if (!mf)
+			return -EINVAL;
+		format->format = *mf;
+		return 0;
+	}
+
+	if (!mt6855_seninf_mbus_code_valid(format->format.code))
+		format->format.code = MEDIA_BUS_FMT_SRGGB10_1X10;
+
+	format->format.width = clamp_t(u32, ALIGN(format->format.width, 4),
+				       MT6855_SENINF_MIN_WIDTH,
+				       MT6855_SENINF_MAX_WIDTH);
+	format->format.height = clamp_t(u32, ALIGN(format->format.height, 2),
+					MT6855_SENINF_MIN_HEIGHT,
+					MT6855_SENINF_MAX_HEIGHT);
+	format->format.field = V4L2_FIELD_NONE;
+	format->format.colorspace = V4L2_COLORSPACE_RAW;
+	format->format.xfer_func = V4L2_XFER_FUNC_NONE;
+	format->format.ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	format->format.quantization = V4L2_QUANTIZATION_FULL_RANGE;
+
+	mf = v4l2_subdev_state_get_format(state, format->pad);
+	if (!mf)
+		return -EINVAL;
+	*mf = format->format;
+
+	/* Propagate sink pad format to the single pass-through source pad. */
+	mf = v4l2_subdev_state_get_format(state, seninf->source_pad);
+	if (mf)
+		*mf = format->format;
+
+	return 0;
+}
+
 static int mt6855_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct mt6855_seninf *seninf = container_of(sd, struct mt6855_seninf, sd);
+	struct v4l2_subdev_state *state;
+	struct v4l2_mbus_framefmt *mf;
+	u32 width = MT6855_SENINF_DEF_WIDTH;
+	u32 height = MT6855_SENINF_DEF_HEIGHT;
 
-	return mt6855_seninf_stream(seninf->dev, 3280, 2464, 0x2b, !!enable);
+	state = v4l2_subdev_lock_and_get_active_state(sd);
+	mf = v4l2_subdev_state_get_format(state, seninf->source_pad);
+	if (mf && mf->width && mf->height) {
+		width = mf->width;
+		height = mf->height;
+	}
+	v4l2_subdev_unlock_state(state);
+
+	return mt6855_seninf_stream(seninf->dev, width, height, 0x2b, !!enable);
 }
+
+static const struct v4l2_subdev_internal_ops mt6855_seninf_internal_ops = {
+	.init_state = mt6855_seninf_init_state,
+};
 
 static const struct v4l2_subdev_video_ops mt6855_seninf_video_ops = {
 	.s_stream = mt6855_seninf_s_stream,
 };
 
+static const struct v4l2_subdev_pad_ops mt6855_seninf_pad_ops = {
+	.enum_mbus_code = mt6855_seninf_enum_mbus_code,
+	.enum_frame_size = mt6855_seninf_enum_frame_size,
+	.get_fmt = v4l2_subdev_get_fmt,
+	.set_fmt = mt6855_seninf_set_fmt,
+};
+
 static const struct v4l2_subdev_ops mt6855_seninf_subdev_ops = {
 	.video = &mt6855_seninf_video_ops,
+	.pad = &mt6855_seninf_pad_ops,
 };
 
 static int mt6855_seninf_runtime_resume(struct device *dev)
@@ -1147,6 +1297,8 @@ static int mt6855_seninf_probe(struct platform_device *pdev)
 	}
 
 	seninf->mdev.dev = dev;
+	strscpy(seninf->mdev.driver_name, "mtk-seninf",
+		sizeof(seninf->mdev.driver_name));
 	strscpy(seninf->mdev.model, "MT6855 SENINF", sizeof(seninf->mdev.model));
 	media_device_init(&seninf->mdev);
 
@@ -1158,6 +1310,7 @@ static int mt6855_seninf_probe(struct platform_device *pdev)
 	mt6855_seninf_parse_instances(seninf);
 
 	v4l2_subdev_init(&seninf->sd, &mt6855_seninf_subdev_ops);
+	seninf->sd.internal_ops = &mt6855_seninf_internal_ops;
 	seninf->sd.owner = THIS_MODULE;
 	seninf->sd.dev = dev;
 	seninf->sd.flags = V4L2_SUBDEV_FL_HAS_DEVNODE;
@@ -1174,9 +1327,13 @@ static int mt6855_seninf_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_v4l2_unreg;
 
-	ret = v4l2_device_register_subdev(&seninf->v4l2_dev, &seninf->sd);
+	ret = v4l2_subdev_init_finalize(&seninf->sd);
 	if (ret)
 		goto err_entity_cleanup;
+
+	ret = v4l2_device_register_subdev(&seninf->v4l2_dev, &seninf->sd);
+	if (ret)
+		goto err_subdev_cleanup;
 
 	v4l2_async_nf_init(&seninf->notifier, &seninf->v4l2_dev);
 	seninf->notifier.ops = &mt6855_seninf_notify_ops;
@@ -1200,6 +1357,8 @@ static int mt6855_seninf_probe(struct platform_device *pdev)
 err_nf_cleanup:
 	v4l2_async_nf_cleanup(&seninf->notifier);
 	v4l2_device_unregister_subdev(&seninf->sd);
+err_subdev_cleanup:
+	v4l2_subdev_cleanup(&seninf->sd);
 err_entity_cleanup:
 	media_entity_cleanup(&seninf->sd.entity);
 err_v4l2_unreg:
@@ -1222,6 +1381,7 @@ static void mt6855_seninf_remove(struct platform_device *pdev)
 	if (seninf->mdev_registered)
 		media_device_unregister(&seninf->mdev);
 	v4l2_device_unregister_subdev(&seninf->sd);
+	v4l2_subdev_cleanup(&seninf->sd);
 	media_entity_cleanup(&seninf->sd.entity);
 	v4l2_device_unregister(&seninf->v4l2_dev);
 	media_device_cleanup(&seninf->mdev);

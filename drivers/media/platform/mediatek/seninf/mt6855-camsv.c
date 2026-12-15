@@ -18,6 +18,7 @@
 #include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/iopoll.h>
+#include <linux/media-bus-format.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -44,8 +45,24 @@
 #define MT6855_CAMSV_DEF_HEIGHT		2464U
 #define MT6855_CAMSV_STRIDE_ALIGN	16U
 
+static bool rshift10 = true;
+module_param(rshift10, bool, 0644);
+MODULE_PARM_DESC(rshift10,
+		 "Right-align unpacked 10-bit CAMSV frames from bits [13:4] to [9:0] (default true)");
+
+static bool expose_packed;
+module_param(expose_packed, bool, 0644);
+MODULE_PARM_DESC(expose_packed,
+		 "Expose hardware CAMSV_PAK packed 10-bit formats (default false)");
+
+static unsigned int pak_mode_raw10 = CAMSV_PAK_MODE_RAW10;
+module_param(pak_mode_raw10, uint, 0644);
+MODULE_PARM_DESC(pak_mode_raw10,
+		 "CAMSV_PAK[4:0] mode value for packed RAW10 (default 0x09)");
+
 struct mt6855_camsv_fmt {
 	u32 fourcc;
+	u32 mbus_code;
 	u8 bpp_num;
 	u8 bpp_den;
 	u8 hw_fmt;
@@ -56,6 +73,7 @@ struct mt6855_camsv_fmt {
 static const struct mt6855_camsv_fmt mt6855_camsv_formats[] = {
 	{
 		.fourcc = V4L2_PIX_FMT_SRGGB10,
+		.mbus_code = MEDIA_BUS_FMT_SRGGB10_1X10,
 		.bpp_num = 16,
 		.bpp_den = 8,
 		.hw_fmt = CAMSV_FMT_SEL_RAW10,
@@ -63,15 +81,8 @@ static const struct mt6855_camsv_fmt mt6855_camsv_formats[] = {
 		.packed = false,
 	},
 	{
-		.fourcc = V4L2_PIX_FMT_SRGGB10P,
-		.bpp_num = 10,
-		.bpp_den = 8,
-		.hw_fmt = CAMSV_FMT_SEL_RAW10,
-		.mipi_dt = 0x2b,
-		.packed = true,
-	},
-	{
 		.fourcc = V4L2_PIX_FMT_SGRBG10,
+		.mbus_code = MEDIA_BUS_FMT_SGRBG10_1X10,
 		.bpp_num = 16,
 		.bpp_den = 8,
 		.hw_fmt = CAMSV_FMT_SEL_RAW10,
@@ -80,6 +91,7 @@ static const struct mt6855_camsv_fmt mt6855_camsv_formats[] = {
 	},
 	{
 		.fourcc = V4L2_PIX_FMT_SGBRG10,
+		.mbus_code = MEDIA_BUS_FMT_SGBRG10_1X10,
 		.bpp_num = 16,
 		.bpp_den = 8,
 		.hw_fmt = CAMSV_FMT_SEL_RAW10,
@@ -88,6 +100,7 @@ static const struct mt6855_camsv_fmt mt6855_camsv_formats[] = {
 	},
 	{
 		.fourcc = V4L2_PIX_FMT_SBGGR10,
+		.mbus_code = MEDIA_BUS_FMT_SBGGR10_1X10,
 		.bpp_num = 16,
 		.bpp_den = 8,
 		.hw_fmt = CAMSV_FMT_SEL_RAW10,
@@ -96,6 +109,7 @@ static const struct mt6855_camsv_fmt mt6855_camsv_formats[] = {
 	},
 	{
 		.fourcc = V4L2_PIX_FMT_Y10,
+		.mbus_code = MEDIA_BUS_FMT_Y10_1X10,
 		.bpp_num = 16,
 		.bpp_den = 8,
 		.hw_fmt = CAMSV_FMT_SEL_RAW10,
@@ -103,7 +117,44 @@ static const struct mt6855_camsv_fmt mt6855_camsv_formats[] = {
 		.packed = false,
 	},
 	{
+		.fourcc = V4L2_PIX_FMT_SRGGB10P,
+		.mbus_code = MEDIA_BUS_FMT_SRGGB10_1X10,
+		.bpp_num = 10,
+		.bpp_den = 8,
+		.hw_fmt = CAMSV_FMT_SEL_RAW10,
+		.mipi_dt = 0x2b,
+		.packed = true,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_SGRBG10P,
+		.mbus_code = MEDIA_BUS_FMT_SGRBG10_1X10,
+		.bpp_num = 10,
+		.bpp_den = 8,
+		.hw_fmt = CAMSV_FMT_SEL_RAW10,
+		.mipi_dt = 0x2b,
+		.packed = true,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_SGBRG10P,
+		.mbus_code = MEDIA_BUS_FMT_SGBRG10_1X10,
+		.bpp_num = 10,
+		.bpp_den = 8,
+		.hw_fmt = CAMSV_FMT_SEL_RAW10,
+		.mipi_dt = 0x2b,
+		.packed = true,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_SBGGR10P,
+		.mbus_code = MEDIA_BUS_FMT_SBGGR10_1X10,
+		.bpp_num = 10,
+		.bpp_den = 8,
+		.hw_fmt = CAMSV_FMT_SEL_RAW10,
+		.mipi_dt = 0x2b,
+		.packed = true,
+	},
+	{
 		.fourcc = V4L2_PIX_FMT_Y10P,
+		.mbus_code = MEDIA_BUS_FMT_Y10_1X10,
 		.bpp_num = 10,
 		.bpp_den = 8,
 		.hw_fmt = CAMSV_FMT_SEL_RAW10,
@@ -136,6 +187,7 @@ struct mt6855_camsv {
 
 	spinlock_t buf_lock;
 	struct list_head pending_bufs;
+	struct list_head done_bufs;
 	struct mt6855_camsv_buffer *active_buf;
 	unsigned int sequence;
 	unsigned int irq_count;
@@ -149,16 +201,27 @@ struct mt6855_camsv {
 	const struct mt6855_camsv_fmt *fmt_info;
 };
 
-static const struct mt6855_camsv_fmt *mt6855_camsv_find_fmt(u32 fourcc)
+static const struct mt6855_camsv_fmt *mt6855_camsv_find_fmt_exact(u32 fourcc)
 {
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(mt6855_camsv_formats); i++) {
-		if (mt6855_camsv_formats[i].fourcc == fourcc)
-			return &mt6855_camsv_formats[i];
+		const struct mt6855_camsv_fmt *fmt = &mt6855_camsv_formats[i];
+
+		if (fmt->packed && !expose_packed)
+			continue;
+		if (fmt->fourcc == fourcc)
+			return fmt;
 	}
 
-	return &mt6855_camsv_formats[0];
+	return NULL;
+}
+
+static const struct mt6855_camsv_fmt *mt6855_camsv_find_fmt(u32 fourcc)
+{
+	const struct mt6855_camsv_fmt *fmt = mt6855_camsv_find_fmt_exact(fourcc);
+
+	return fmt ? fmt : &mt6855_camsv_formats[0];
 }
 
 static void mt6855_camsv_fill_pix_fmt(struct v4l2_pix_format *pix,
@@ -208,11 +271,63 @@ static void mt6855_camsv_hw_reset(struct mt6855_camsv *camsv)
 	writel(0, camsv->base + CAMSV_SW_CTL);
 }
 
+static void mt6855_camsv_rshift10_buf(struct vb2_buffer *vb)
+{
+	void *vaddr = vb2_plane_vaddr(vb, 0);
+	unsigned long size = vb2_get_plane_payload(vb, 0);
+	u64 *p64;
+	u16 *p16;
+	size_t n64, rem;
+
+	if (!vaddr || !size)
+		return;
+
+	p64 = vaddr;
+	n64 = size / sizeof(u64);
+	while (n64--) {
+		*p64 = (*p64 >> 4) & 0x03ff03ff03ff03ffULL;
+		p64++;
+	}
+
+	p16 = (u16 *)p64;
+	rem = (size % sizeof(u64)) / sizeof(u16);
+	while (rem--) {
+		*p16 = (*p16 >> 4) & 0x03ffU;
+		p16++;
+	}
+}
+
+static irqreturn_t mt6855_camsv_irq_thread(int irq, void *data)
+{
+	struct mt6855_camsv *camsv = data;
+	struct mt6855_camsv_buffer *buf;
+	unsigned long flags;
+
+	for (;;) {
+		spin_lock_irqsave(&camsv->buf_lock, flags);
+		buf = list_first_entry_or_null(&camsv->done_bufs,
+					       struct mt6855_camsv_buffer,
+					       list);
+		if (buf)
+			list_del(&buf->list);
+		spin_unlock_irqrestore(&camsv->buf_lock, flags);
+
+		if (!buf)
+			break;
+
+		mt6855_camsv_rshift10_buf(&buf->vb.vb2_buf);
+		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+	}
+
+	return IRQ_HANDLED;
+}
+
 static irqreturn_t mt6855_camsv_irq_handler(int irq, void *data)
 {
 	struct mt6855_camsv *camsv = data;
 	struct mt6855_camsv_buffer *done = NULL;
 	unsigned long flags;
+	bool wake_thread = false;
 	u32 status;
 
 	status = readl(camsv->base + CAMSV_INT_STATUS);
@@ -256,17 +371,23 @@ static irqreturn_t mt6855_camsv_irq_handler(int irq, void *data)
 			list_del(&camsv->active_buf->list);
 			mt6855_camsv_program_buf(camsv, camsv->active_buf);
 		}
-		spin_unlock_irqrestore(&camsv->buf_lock, flags);
-
 		if (done) {
 			done->vb.vb2_buf.timestamp = ktime_get_ns();
 			done->vb.sequence = camsv->sequence++;
 			done->vb.field = V4L2_FIELD_NONE;
-			vb2_buffer_done(&done->vb.vb2_buf, VB2_BUF_STATE_DONE);
+			if (!camsv->fmt_info->packed && rshift10) {
+				list_add_tail(&done->list, &camsv->done_bufs);
+				wake_thread = true;
+				done = NULL;
+			}
 		}
+		spin_unlock_irqrestore(&camsv->buf_lock, flags);
+
+		if (done)
+			vb2_buffer_done(&done->vb.vb2_buf, VB2_BUF_STATE_DONE);
 	}
 
-	return IRQ_HANDLED;
+	return wake_thread ? IRQ_WAKE_THREAD : IRQ_HANDLED;
 }
 
 static int mt6855_camsv_queue_setup(struct vb2_queue *q,
@@ -324,6 +445,10 @@ static void mt6855_camsv_return_all_bufs(struct mt6855_camsv *camsv,
 		vb2_buffer_done(&camsv->active_buf->vb.vb2_buf, state);
 		camsv->active_buf = NULL;
 	}
+	list_for_each_entry_safe(buf, tmp, &camsv->done_bufs, list) {
+		list_del(&buf->list);
+		vb2_buffer_done(&buf->vb.vb2_buf, state);
+	}
 	list_for_each_entry_safe(buf, tmp, &camsv->pending_bufs, list) {
 		list_del(&buf->list);
 		vb2_buffer_done(&buf->vb.vb2_buf, state);
@@ -366,9 +491,16 @@ static int mt6855_camsv_start_streaming(struct vb2_queue *q,
 	writel_relaxed(0, camsv->base + CAMSV_IMGO_FH_EN);
 	writel_relaxed(camsv->fmt_info->hw_fmt, camsv->base + CAMSV_FMT_SEL);
 	pak_val = (camsv->fmt_info->packed ?
-		   CAMSV_PAK_MODE_RAW10 : CAMSV_PAK_MODE_UNPACK) |
+		   (pak_mode_raw10 & 0x1fU) : CAMSV_PAK_MODE_UNPACK) |
 		  (pix_mode << CAMSV_PAK_DBL_MODE_SHIFT);
 	writel_relaxed(pak_val, camsv->base + CAMSV_PAK);
+	if (camsv->fmt_info->packed) {
+		u32 cont = readl_relaxed(camsv->base + CAMSV_PAK_CONT);
+
+		cont = (cont & ~CAMSV_PAK_CONT_OBIT_MASK) |
+		       CAMSV_PAK_CONT_OBIT_RAW10;
+		writel_relaxed(cont, camsv->base + CAMSV_PAK_CONT);
+	}
 
 	/* Configure TG grab window (0x0138 / 0x013c) */
 	writel_relaxed(camsv->pix_fmt.width << 16,
@@ -482,10 +614,41 @@ static int mt6855_camsv_querycap(struct file *file, void *priv,
 static int mt6855_camsv_enum_fmt(struct file *file, void *priv,
 				 struct v4l2_fmtdesc *f)
 {
-	if (f->index >= ARRAY_SIZE(mt6855_camsv_formats))
+	unsigned int i, match = 0;
+
+	for (i = 0; i < ARRAY_SIZE(mt6855_camsv_formats); i++) {
+		const struct mt6855_camsv_fmt *fmt = &mt6855_camsv_formats[i];
+
+		if (fmt->packed && !expose_packed)
+			continue;
+		if (f->mbus_code && fmt->mbus_code != f->mbus_code)
+			continue;
+		if (match == f->index) {
+			f->pixelformat = fmt->fourcc;
+			return 0;
+		}
+		match++;
+	}
+
+	return -EINVAL;
+}
+
+static int mt6855_camsv_enum_framesizes(struct file *file, void *priv,
+					struct v4l2_frmsizeenum *fsize)
+{
+	if (fsize->index != 0)
 		return -EINVAL;
 
-	f->pixelformat = mt6855_camsv_formats[f->index].fourcc;
+	if (!mt6855_camsv_find_fmt_exact(fsize->pixel_format))
+		return -EINVAL;
+
+	fsize->type = V4L2_FRMSIZE_TYPE_STEPWISE;
+	fsize->stepwise.min_width = MT6855_CAMSV_MIN_WIDTH;
+	fsize->stepwise.max_width = MT6855_CAMSV_MAX_WIDTH;
+	fsize->stepwise.step_width = 4;
+	fsize->stepwise.min_height = MT6855_CAMSV_MIN_HEIGHT;
+	fsize->stepwise.max_height = MT6855_CAMSV_MAX_HEIGHT;
+	fsize->stepwise.step_height = 2;
 	return 0;
 }
 
@@ -527,6 +690,7 @@ static int mt6855_camsv_s_fmt(struct file *file, void *priv,
 static const struct v4l2_ioctl_ops mt6855_camsv_ioctl_ops = {
 	.vidioc_querycap = mt6855_camsv_querycap,
 	.vidioc_enum_fmt_vid_cap = mt6855_camsv_enum_fmt,
+	.vidioc_enum_framesizes = mt6855_camsv_enum_framesizes,
 	.vidioc_g_fmt_vid_cap = mt6855_camsv_g_fmt,
 	.vidioc_try_fmt_vid_cap = mt6855_camsv_try_fmt,
 	.vidioc_s_fmt_vid_cap = mt6855_camsv_s_fmt,
@@ -534,6 +698,7 @@ static const struct v4l2_ioctl_ops mt6855_camsv_ioctl_ops = {
 	.vidioc_querybuf = vb2_ioctl_querybuf,
 	.vidioc_qbuf = vb2_ioctl_qbuf,
 	.vidioc_dqbuf = vb2_ioctl_dqbuf,
+	.vidioc_expbuf = vb2_ioctl_expbuf,
 	.vidioc_create_bufs = vb2_ioctl_create_bufs,
 	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
 	.vidioc_streamon = vb2_ioctl_streamon,
@@ -647,6 +812,7 @@ static int mt6855_camsv_probe(struct platform_device *pdev)
 	mutex_init(&camsv->lock);
 	spin_lock_init(&camsv->buf_lock);
 	INIT_LIST_HEAD(&camsv->pending_bufs);
+	INIT_LIST_HEAD(&camsv->done_bufs);
 	platform_set_drvdata(pdev, camsv);
 
 	/* Wait for mtk-iommu to attach when iommus is wired in DT */
@@ -693,8 +859,10 @@ static int mt6855_camsv_probe(struct platform_device *pdev)
 		goto err_put_seninf;
 	}
 
-	ret = devm_request_irq(dev, camsv->irq, mt6855_camsv_irq_handler,
-			       0, dev_name(dev), camsv);
+	ret = devm_request_threaded_irq(dev, camsv->irq,
+					mt6855_camsv_irq_handler,
+					mt6855_camsv_irq_thread,
+					0, dev_name(dev), camsv);
 	if (ret) {
 		dev_err_probe(dev, ret, "failed to request CAMSV IRQ\n");
 		goto err_put_seninf;
@@ -738,7 +906,8 @@ static int mt6855_camsv_probe(struct platform_device *pdev)
 	camsv->vdev.v4l2_dev = camsv->v4l2_dev;
 	camsv->vdev.queue = &camsv->queue;
 	camsv->vdev.lock = &camsv->lock;
-	camsv->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING;
+	camsv->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING |
+				  V4L2_CAP_IO_MC;
 	strscpy(camsv->vdev.name, MT6855_CAMSV_DRV_NAME,
 		sizeof(camsv->vdev.name));
 	video_set_drvdata(&camsv->vdev, camsv);
