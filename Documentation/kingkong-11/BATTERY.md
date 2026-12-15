@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Battery, Charger & Direct-Charge Pump (`#24`, `#43`)
 
-> **Status:** Verified live on silicon (`#24` and `#43` **CLOSED** on `7.3.8-gb76e7b369464`, 2026-12-14): `mt6375-battery` (`5-0034`, `DEV_INFO=0x72`) and `mt6375-tcpc` (`5-004e`, irq 22) expose `/sys/class/power_supply/{battery,mt6375-usb,tcpm-source-psy-5-004e}`, `/sys/class/typec/port0/*`, and `/sys/bus/i2c/devices/5-0034/charge_enable`; live `charge_enable` `1→0→1` ADC state transitions, simultaneous `SC853x` (`i2c-3 @ 0x61`, `DEV_ID=0x03`, `0x00..0x2f` dump) idle monitoring, and `/sys/class/leds/red` `battery-charging` kernel LED trigger all verified. No upstream `CONFIG_CHARGER_MT6375`, `CONFIG_BATTERY_MEGACHARGER`, or `SC853x` driver exists in `v7.3.8` (optional future 9 V PPS direct-charge enhancement).
+> **Status:** Live on `7.3.8-g61a542f714e2` (#24, #43, #62 closed): `mt6375-battery` on `i2c-5 @ 0x34`, `mt6375-tcpc` on `i2c-5 @ 0x4e`, `SC853x` on `i2c-3 @ 0x61` (idle). Pack NTC via MT6375 HK2 `0x64` (`BATON`/`VREF`) = `27.5 °C`. JEITA guard programs `CHG_VCHG 0x2d→0x37` (4.45 V) with `TE` on; `IC_STAT=0x07 CHG_DONE` → `status=Full`. #65 open: fix `d2649242c` built, needs one flash to verify tethered 100 %.
 
 ## Stock Hardware Verification (`vendor_boot_a` DTB + `dtbo_a`)
 

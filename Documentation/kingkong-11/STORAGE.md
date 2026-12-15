@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Storage (UFS 3.1 + microSD / MSDC1, `#35`)
 
-> **Status:** UFS 3.1 (256 GB, 6 LUNs) is live and verified (`ufshcd-mtk` `rc=0`, rootfs `ext4 rw`). microSD (`mmc1` / MSDC1): **live at UHS-I SDR104 (`200 MHz`, 4-bit, `1.80 V` signaling) on `7.3.8-g41d57ff2d1a8` (`41d57ff2d`, 2026-12-15)** after fixing `cd-gpios` `GPIO14` polarity to `GPIO_ACTIVE_HIGH` (matching stock FDT and `MT6369_LDO_VMCH_EINT=0x04`); `/dev/mmcblk0` (`SA16G`, `14.4 GiB`, `/dev/mmcblk0p1`) mount, `mkfs.vfat`, `mkfs.ext4`, 128 MiB cold-cache R/W integrity (`10.8 MB/s` write / `76.9 MB/s` read), and controller unbind/rebind re-enumeration all pass (`0` errors). `#35` stays OPEN only for physical tray eject/re-insert CD hot-plug transition (`GPIO14` `hi -> lo -> hi` IRQ).
+> **Status:** UFS 3.1 256 GB live (`ufshcd-mtk` `rc=0`, rootfs `ext4 rw`). microSD on `7.3.8-g41d57ff2d1a8`: UHS-I SDR104 200 MHz, `/dev/mmcblk0p1` 14.4 GiB, `mkfs.vfat`+`mkfs.ext4`+128 MiB cold-cache R/W verified. #35 open: physical tray eject/re-insert hot-plug.
 
 ## Stock Wiring (`vendor_boot_a` FDT + `mtk-mmc.ko`)
 

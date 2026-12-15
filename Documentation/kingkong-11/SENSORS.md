@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Motion & Environment Sensors Audit (`#31`)
 
-> **Status:** Stock hardware audit (`#31` closed), AP-remux bring-up (`#32` closed), and Senodia `SH5001` IIO SPI driver (`#49` closed) verified on silicon (`7.3.8-g232ad5d7e0c1`, 2026-12-14): `SH5001` (`spi2.0`, `WHO_AM_I=0xA1`, `CONFIG_SENSORS_SH5001=y`) bound live as `/sys/bus/iio/devices/iio:device0` with verified gravity vector (`~1.04 g`), 50 Hz `iio-trig-hrtimer` buffer capture, and `iio-sensor-proxy` orientation detection; `MMC5603` (`i2c-1 @ 0x30`, ID `0x12`) bound live as `/sys/bus/iio/devices/iio:device2`; `STK3A5X` (`i2c-1 @ 0x46`) proven unfitted on this SKU after remuxing and scanning `i2c-9` (`GPIO155/156`) + all 12 AP I2C buses with all sensor rails ON. LVTS thermal zones (`#19`) and NFC (`#29`) are excluded.
+> **Status:** Live on `7.3.8-g61a542f714e2`: `SH5001` 6-axis IMU on `spi2.0` (`iio:device0`), `MMC5603` compass on `i2c-1 @ 0x30` (`iio:device2`), both with mount matrices (#49, #61, #63, #64). `STK3A5X` ALS/PS not fitted (all 12 AP I2C buses scanned). Full live-tree inventory in [Live Full-Tree Sensor Audit](#live-full-tree-sensor-audit-2026-12-15-73-8-g41d57ff2d1a8).
 
 ## Audited Stock Artifacts (Reused from `#30` in `/tmp`, Not Committed)
 

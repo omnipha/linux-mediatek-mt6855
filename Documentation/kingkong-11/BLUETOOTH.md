@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Bluetooth Bring-Up Prep & CONNAC 1.x Stack Audit (`#34`)
 
-> **Status:** Read-only stack audit, firmware inventory (read-only SSH from device `/vendor/firmware`), and repo-side `CONFIG_BT` / `CONFIG_BT_HCIUART` defconfig prep complete. **Soak gate active (`#22`/`#23`):** zero flashes, zero reboots, zero module loads, zero CONNSYS power-cycles, zero writes to the device. On-device BT power-on and `hci0` bring-up wait until after the 12 h soak finishes.
+> **Status:** `hci_mtk_stp.ko` bound `mt6631-bt` over `wmt_drv` STP (`#47` closed): `hci0` `UP RUNNING`, BT 5.4, live BLE scan, 0 errors, `93fd2c380` CONNSYS deferral intact.
 
 ---
 
