@@ -128,3 +128,21 @@ Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g232ad5d7e0c1` (`
   - `/dev/i2c-2..8` (`0x08..0x77`): only known board devices ACK (`i2c-3`: `0x42`, `0x61`; `i2c-5`: MT6375 `0x1a/34/4a/4e/55/64`; `i2c-6`: `0x35`, `0x52`; camera buses `i2c-2/4/7/8` empty when powered off). `i2c-0/10/11` unused in stock `dtbo_a`.
 - **Supply rails & factory calibration:** Both sensor supply rails (`mt6363_vio18` `1.82 V` and `mt6369_vio28` `2.80 V`, HW reg `0x1bcf=0x01`, `0x1d9d=0x09`) plus `vaux18`/`vaud28`/`vusb` are ON in hardware; unused `mt6369_vtp` (`0x1c15=0x00`, `0x1da5=0x04` 1.8 V reset default) is never configured by stock DT/Preloader/LK. Stock `nvcfg.bin` (`/mnt/vendor/nvcfg/sensor/`) contains only `acc_cali.json`, `mag_bias.json`, and `mag_cali.json` (zero ALS/PS calibration files), while `ProjectConfig.mk` enables `MTK_ULTRASND_PROXIMITY = yes` and stock `vendor_boot_a` wires `snd_scp_ultra` (ultrasonic proximity).
 - **Verdict:** No optical `stk3a5x` IC is populated on this KingKong 11 unit (`#32` closed; no driver follow-up needed).
+
+## Live `SH5001` Mount-Matrix & `iio-sensor-proxy` Orientation Fix (`2026-12-15`, `7.3.8-g7d43ff9980fb`, `#61` OPEN for 4-pose check)
+
+Measured on Cubot KingKong 11 (`KINGKONG_11`), mainline `7.3.8-g7d43ff9980fb` (`99c3a0a59`):
+
+- **Stock vendor frame derivation (no guesswork):**
+  - Stock `scp_a.bin` `sensor_dts` (`tinysys-scp-RV55_A_dram+0xd000..0xd03f`) sets `sh5001` `direction = 0`.
+  - Disassembly of `scp_sram.elf` `coordinate_map` (`0x214cc`, table `0x4cb50`) confirms `direction = 0` is `sign=(+1, +1, +1), map=(0, 1, 2)` (identity in Android coordinates: `+X` right, `+Y` top, `+Z` out of screen). Disassembly of `sh5001` sample readout (`0xbd854..0xbd892`) confirms raw 16-bit LE registers `0x00..0x0b` pass directly into `coordinate_map(direction, raw)` with no pre-swap or sign flip.
+  - Cross-check against bench pose: the unit stands upright in a phone stand tilted back `~25°` (confirmed by `images/cam-s5khm2sp-rear-main-2026-12-15.png`), giving raw accel `(-478, +3857, +1767)` → `(-1.14, +9.23, +4.23) m/s²` (`|a| = 10.22 m/s²`, `atan2(4.23, 9.23) = +24.6°`), matching Android `direction = 0`.
+  - Disassembly of `/usr/libexec/iio-sensor-proxy` (`0x7880..0x7b30`) confirms `orientation_calc()` expects `y < 0` for `normal`, `y > 0` for `bottom-up`, `x > 0` for `left-up`, `x < 0` for `right-up`, and `tilt_calc()` expects `z > 0` for `face-up`/`tilted-up`. Thus the Android → Linux IIO transform is a `180°` rotation around Z (`det = +1`): `mount-matrix = "-1", "0", "0", "0", "-1", "0", "0", "0", "1"`. Without it, portrait and both landscape poses are inverted `180°`.
+- **Driver & DT (`99c3a0a59`):**
+  - `drivers/iio/imu/sh5001.c`: reads DT `mount-matrix` via `iio_read_mount_matrix()` and exposes `IIO_MOUNT_MATRIX(IIO_SHARED_BY_DIR, sh5001_get_mount_matrix)` (`/sys/bus/iio/devices/iio:device0/in_mount_matrix`) across all 6 accel and gyro channels (overridable via DT or udev `ACCEL_MOUNT_MATRIX`).
+  - Wired `mount-matrix` in `mt6855-cubot-kingkong-11.dts` and `drivers/soc/mediatek/mt6855-cubot-kingkong-11-overlay.dtso`.
+- **Live cold-boot measurement (`7.3.8-g7d43ff9980fb`, upright in bench stand):**
+  - `/sys/bus/iio/devices/iio:device0/in_mount_matrix`: `-1, 0, 0; 0, -1, 0; 0, 0, 1`
+  - 5-sample bench readback (scale `0.002394202` m/s²/LSB, gyro `0.001065264` rad/s/LSB): `acc = (-479,3855,1767)`, `(-487,3855,1760)`, `(-478,3858,1760)`, `(-473,3859,1762)`, `(-478,3859,1788)`; `gyro = (4,-105,-23)`, `(5,-106,-22)`, `(0,-102,-20)`, `(3,-104,-22)`, `(2,-102,-20)`.
+  - `iio-sensor-proxy`: `HasAccelerometer = true`, **`AccelerometerOrientation = "normal"`** (was `"bottom-up"` before `99c3a0a59`), `AccelerometerTilt = "tilted-up"`.
+- **Remaining gap (`#61` kept OPEN):** Physical rotation of the unit across the remaining poses (flat `face-up`, `bottom-up`, `left-up`, `right-up`) and dynamic gyro axis verification are hardware-gated on the unattended bench unit.

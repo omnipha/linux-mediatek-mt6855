@@ -82,9 +82,12 @@ explicitly ignores).
 ## Userspace Stack (Debian arm64 + Omnipha `keel` / `deck` / `rudder`)
 
 - Base: Debian arm64 (`forky`) bootstrapped on the build host via `mmdebstrap`.
-- Init & networking: `systemd-sysv`, `dbus`, `udev`, `systemd-networkd`
+- Init & networking: `systemd-sysv`, `dbus`, `udev`, `upower` (`upowerd`, required for `deck`'s top-panel battery percentage & charging icon via `org.freedesktop.UPower`, `#62`), `systemd-networkd`
   (managing `usb0` `172.16.42.1/24` + built-in DHCP server `.2..20`, no
   router/DNS advertised), `openssh-server` (key-only), `sudo`, `seatd`.
+  - `kingkong-11-rootfs-sync` enables `upower.service`, orders `deck.service`
+    after it via `/etc/systemd/system/deck.service.d/30-upower.conf`, and sets
+    `show-battery-percentage=true` in `/etc/dconf/db/local.d/10-kingkong11-battery`.
 - Omnipha UI stack (built from `omnipha/keel`, `omnipha/deck`,
   `omnipha/rudder`; never Debian `phosh`/`phoc`/`squeekboard`):
   - `keel` (Wayland compositor) configured in `/etc/deck/keel.ini` for

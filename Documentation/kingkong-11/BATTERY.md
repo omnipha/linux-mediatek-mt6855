@@ -164,3 +164,13 @@ Measured on Cubot KingKong 11 (`KINGKONG_11`) on full Debian cold boot (5 V teth
   - `chg_en=1` (restored): `status=Charging`, `charge_type=Fast`, `VBAT=4362000` µV, `IBAT=35000` µA, `VBUS=5031000` µV, `IBUS=472000` µA, `led_red=1`, `SC853x` unchanged (`0x03=0x03 0x0b=0x87`).
   - `/sys/class/leds/red` cleanly restored to `trigger=none`, `brightness=0`; `AW2013` (`3-0045`) NACKed (`-ENXIO`, confirmed unfitted on this SKU in `#38` post-soak verification; discrete `GPIO115` `/sys/class/leds/red` is the fitted indicator LED).
 - **Closure (`#43` closed):** Both repo-side (DT + defconfig 0 warnings, `BATTERY.md` SC853x path & gap) and device-side (`/sys/class/power_supply/{battery,mt6375-usb,tcpm-source-psy-5-004e}`, `charge_enable` ADC transition, SC853x monitoring, LED trigger) acceptance met. Optional future enhancement: mainline SC853x driver + 9 V USB-PD PPS negotiation (`sink-pdos`) and unplugged discharging readout.
+
+## Userspace UPower & `deck` Battery Indicator (`2026-12-15`, `7.3.8-g7d43ff9980fb`, `#62` CLOSED)
+
+- **Root cause:** Kernel `/sys/class/power_supply/battery` reported live `CAPACITY=93`, `STATUS=Charging`, `VOLTAGE_NOW=4362000` µV, but the Debian rootfs lacked the `upower` package (`libupower-glib3` only, no `upowerd` / `org.freedesktop.UPower.service`), leaving `deck`'s `PhoshBatteryManager` (`UpClient` → `up_client_get_display_device()`) with no display device (`0%` / missing battery icon).
+- **Fix (`7d43ff998`):** Installed Debian `upower` (`1.91.5-1+b1`) in the rootfs and reconciled `upower.service` enablement, `/etc/systemd/system/deck.service.d/30-upower.conf` (`Wants`/`After=upower.service`), and `/etc/dconf/db/local.d/10-kingkong11-battery` (`show-battery-percentage=true`) in [`kingkong-11-rootfs-sync`](kingkong-11-rootfs-sync).
+- **Live cold-boot verification (`7.3.8-g7d43ff9980fb`):**
+  - `upower.service` `active`, `org.freedesktop.UPower` owned on the system bus by `upowerd`.
+  - `upower -i /org/freedesktop/UPower/devices/DisplayDevice`: `present: yes`, `percentage: 93%`, `state: charging`, `icon-name: battery-full-charging-symbolic`.
+  - Live `charge_enable` (`5-0034`) `1 → 0 → 1` transition verified on UPower `DisplayDevice`: `charging` (`battery-full-charging-symbolic`) → `fully-charged` (`battery-full-charged-symbolic`) → `charging` (`battery-full-charging-symbolic`).
+  - `deck` top panel renders live `93%` + charging icon ([screenshot](images/deck-battery-93pct-orientation-normal-2026-12-15.png)); `0` `on_battery_clicked` or UPower D-Bus errors in `journalctl -b`.
