@@ -1,6 +1,6 @@
 # Cubot KingKong 11 · Camera Subsystem Audit (`#30`)
 
-> **Status:** All 4 cameras have in-tree V4L2 drivers with proven live raw capture (#50, #51, #52, #53, #55 closed): `s5khm2sp` 108 MP, `s5kgd1sp` 32 MP, `imx350` 20 MP mono, `imx355` 8 MP → SENINF → CAMSV, 100 % non-zero frames, bit-exact SMPTE bars. Offline raw→PNG converter + V4L2 exposure/gain verified (#59). Flash/torch/IR LED verified (#33). #67 open: real-time `libcamera` SoftISP/3A preview. Hardware ISP6s out of scope.
+> **Status:** All 4 cameras have in-tree V4L2 drivers with proven live raw capture (#50, #51, #52, #53, #55 closed): `s5khm2sp` 108 MP, `s5kgd1sp` 32 MP, `imx350` 20 MP mono, `imx355` 8 MP → SENINF → CAMSV, 100 % non-zero frames, bit-exact SMPTE bars. Offline raw→PNG converter + V4L2 exposure/gain verified (#59). Flash/torch/IR LED verified (#33). **#67 Stage 1 (kernel/V4L2 media prep) verified live on `7.3.8-g279f568273c6`**: `libcamera 0.7.2` `cam --list` matches `mtk-seninf` and enumerates all 4 cameras with verified `Rotation`/`Location`, `VIDIOC_EXPBUF`, right-aligned `bits [9:0]` DMA, and `/dev/udmabuf`. #67 remains open for Stage 2–3 (`libcamera` SoftISP/3A live capture & PipeWire/viewfinder). Hardware ISP6s out of scope.
 
 ## Audited Stock Artifacts (Extracted to `/tmp`, Not Committed)
 
@@ -425,15 +425,37 @@ Installed directly from Debian `forky` arm64 repositories on the device (no sour
   - `Available cameras:` is **empty** as expected — confirming `"mt6855-seninf"` does not match `SimplePipelineHandler`'s `"mtk-seninf"` entry and `configuration.yaml` `supported_devices` only toggles `software_isp` on already-matched drivers.
   - Device node permissions verified ready for `user`: `/dev/media0`, `/dev/video0`, `/dev/v4l-subdev0..4` are `root:video 0660+`; `/dev/dma_heap/system` is `root:render 0660`; `user` belongs to both `video` and `render`.
 
-### 3. Staged Implementation Plan (`#67` — Deferred to Follow-Up Package)
+### 3. Stage 1 Kernel / V4L2 Media Prep — Verified Live (`2026-12-15`, `7.3.8-g279f568273c6`, Commit `279f56827`, `#67` OPEN for Stages 2–3)
 
-1. **Stage 1 — Kernel media/V4L2 metadata & CAMSV fixes (1 flash in next package):**
-   - `mt6855-seninf.c`: set `mdev.driver` to `"mtk-seninf"` and add pass-through `v4l2_subdev_pad_ops` (`init_state`, `get_fmt`, `set_fmt`, `enum_mbus_code`, `enum_frame_size`) + `v4l2_subdev_init_finalize()`.
-   - `mt6855-camsv.c`: add `.vidioc_expbuf = vb2_ioctl_expbuf`, `.vidioc_enum_framesizes`, and fix 10-bit pixel right-alignment (`bits [9:0]`) or `CAMSV_PAK` MIPI RAW10 packed mode (+ `SGRBG10P`/`SGBRG10P`/`SBGGR10P`).
-   - Board DTS + overlay `.dtso`: add verified `rotation = <...>` properties to all 4 sensor nodes (`V4L2_CID_CAMERA_SENSOR_ROTATION`).
-   - `omnipha_mt6855_defconfig`: enable `CONFIG_UDMABUF=y`.
-2. **Stage 2 — `libcamera` `SimplePipelineHandler` + `SoftwareIsp` / `ipa_soft_simple` bring-up:**
+Implemented in commit `279f56827` (0 warnings under `LLVM=1 W=1` on all touched `.o` and `.dtbo`) and verified live on Cubot KingKong 11 (`KINGKONG_11`), kernel `7.3.8-g279f568273c6`:
+
+- **`mt6855-seninf.c` (`mdev.driver_name = "mtk-seninf"` + pass-through pad ops):**
+  - Renamed media device driver string from `"mt6855-seninf"` to `"mtk-seninf"` so upstream Debian `libcamera v0.7.2` `SimplePipelineHandler::supportedDevices[]` matches automatically.
+  - Added `v4l2_subdev_pad_ops` (`enum_mbus_code`, `enum_frame_size`, `get_fmt`, `set_fmt`), `v4l2_subdev_internal_ops` (`init_state`), and `v4l2_subdev_init_finalize()` / `v4l2_subdev_cleanup()`, propagating sink-pad format changes (`0..3`) cleanly onto the source pad (`4`) for `SimplePipelineHandler::setupFormats()`.
+- **`mt6855-camsv.c` & `mt6855-seninf-regs.h` (`VIDIOC_EXPBUF`, `enum_framesizes`, `V4L2_CAP_IO_MC`, right-aligned 10-bit):**
+  - Added `.vidioc_expbuf = vb2_ioctl_expbuf` (live `VIDIOC_EXPBUF` on `/dev/video0`: `rc=0`, `dmabuf_fd=4`, `fstat_size=24,002,560 B`), `.vidioc_enum_framesizes` (stepwise `64..8192 × 64..6144`, step `4×2`), and `V4L2_CAP_IO_MC` with `f->mbus_code` filtering in `VIDIOC_ENUM_FMT` so `SimplePipelineHandler` maps each sensor's bus code directly to its exact matching V4L2 fourcc (`Y10 `, `RG10`, `BA10`).
+  - Added threaded-IRQ 64-bit SWAR right-alignment (`rshift10=true` default) shifting CAMSV unpacked 10-bit pixels from `bits [13:4]` (`0..16368`) to spec-compliant V4L2 `bits [9:0]` (`0..1023`). Live `s5khm2sp` SMPTE color-bar capture (`4000×3000 BA10`, 3 frames, `irq=46 vs1=23 pass1=23 err=0 seq=6`) confirmed `frame2_row0_min=0`, `max=1023`, `bars=[1023, 1023, 1023, 1023, 0, 0, 0, 0]`, `upper6bits_nonzero=0`.
+  - Updated `CAMSV_PAK_MODE_RAW10 = 0x09` (replacing invalid `0x01`) + `CAMSV_PAK_CONT (0x02d0) = 0x0e << 16` from stock `libimageio_plat_drv.so` (`CAMSV_TOP_CTRL::_config`) and added packed entries (`SGRBG10P`/`SGBRG10P`/`SBGGR10P`) behind `expose_packed=false` default. Live silicon probe with `expose_packed=1` on `s5khm2sp` `pgAA` confirmed CAMSV hardware `PAK` mode still asserts `CAMSV_INT_TG_DROP` (`last_sta=0x41`, `pass1=0 err=2`), and stock `NormalSvIOPipe` only uses `0x09` for MTK-packed `eImgFmt_BAYER10` (not MIPI RAW10); keeping `expose_packed=false` + `rshift10=true` as default gives `libcamera` reliable, zero-error right-aligned 10-bit capture.
+- **Verified sensor mounting `rotation` DT properties (`mt6855-cubot-kingkong-11.dts` & `mt6855-cubot-kingkong-11-overlay.dtso`):**
+  - Derived from read-only stock `vendor_a` `/lib64/mt6855/libcameracustom.so` `CUSTOM_CFG` table (`orientation` CW: `s5khm2sp=90`, `s5kgd1sp=270`, `imx350=90`, `imx355=90` → Linux DT CCW `(360 - CW) % 360`: rear `270`, front `90`) and cross-checked against all 4 captured bench PNGs (`cam-*-2026-12-15.png`).
+  - Live `v4l2-ctl --list-ctrls` & `cam -c 1..4 -p` verification:
+    - `/dev/v4l-subdev1` (`imx350 8-0010`): `camera_orientation=1 (Back)`, `camera_sensor_rotation=270` (`Location=1`, `Rotation=270`, `PixelArraySize=5184x3880`)
+    - `/dev/v4l-subdev2` (`imx355 7-001a`): `camera_orientation=1 (Back)`, `camera_sensor_rotation=270` (`Location=1`, `Rotation=270`, `PixelArraySize=3280x2464`)
+    - `/dev/v4l-subdev3` (`s5kgd1sp 4-0010`): `camera_orientation=0 (Front)`, `camera_sensor_rotation=90` (`Location=0`, `Rotation=90`, `PixelArraySize=6560x4928`)
+    - `/dev/v4l-subdev4` (`s5khm2sp 2-0010`): `camera_orientation=1 (Back)`, `camera_sensor_rotation=270` (`Location=1`, `Rotation=270`, `PixelArraySize=12000x9000`)
+- **`CONFIG_UDMABUF=y` (`omnipha_mt6855_defconfig`):** Present in `/proc/config.gz`; `/dev/udmabuf` (`crw-rw----+ root kvm`) live alongside `/dev/dma_heap/system` (`root:render 0660`).
+- **Live `cam --list` & `SimplePipeline:DEBUG` output (both `root` and uid `1000` `user`):**
+  - `SimplePipelineHandler` matches `mtk-seninf` and registers all 4 cameras cleanly:
+    1. `Internal back camera (/base/i2c@11db3000/imx350@10)`
+    2. `Internal back camera (/base/i2c@11db2000/imx355@1a)`
+    3. `Internal front camera (/base/i2c@11ed3000/s5kgd1sp@10)`
+    4. `Internal back camera (/base/i2c@11ed2000/s5khm2sp@10)`
+  - Camera idle state verified after tests: `mt6855-cam_main`/`cam_suba`/`cam_subb`/`csi_rx` all `off-0`; all 16 camera/flash/IR GPIOs (`4, 5, 9, 20, 21, 26, 29, 30, 31, 32, 113, 117, 119, 120, 121, 182`) rest `out lo`.
+
+### 4. Remaining Scope (`#67` Stages 2–3 — Deferred to Follow-Up Package)
+
+1. **Stage 2 — `libcamera` `SimplePipelineHandler` + `SoftwareIsp` / `ipa_soft_simple` bring-up:**
    - Install `/etc/libcamera/configuration.yaml` with `pipelines.simple.supported_devices: [{driver: mtk-seninf, software_isp: true}]` (reconciled in `kingkong-11-rootfs-sync`).
-   - Verify `cam --list` enumerates all 4 sensors under `mtk-seninf`, capture live debayered RGB frames with active AE/AG/AWB via `cam -c N --capture=10` (both `DebayerCpu` and `LIBCAMERA_SOFTISP_MODE=gpu` `DebayerEGL` on IMG BXM-8-256), and tune per-sensor black level / gain behavior.
-3. **Stage 3 — PipeWire / portal / `deck` viewfinder integration:**
+   - Capture live debayered RGB frames with active AE/AG/AWB via `cam -c N --capture=10` (both `DebayerCpu` and `LIBCAMERA_SOFTISP_MODE=gpu` `DebayerEGL` on IMG BXM-8-256), and tune per-sensor black level / gain behavior (note `imx350` is monochrome `Y10` and `imx355`/`imx350` use inverse SMIA gain `1024/(1024-val)` vs linear `val/32` on `s5khm2sp`/`s5kgd1sp`).
+2. **Stage 3 — PipeWire / portal / `deck` viewfinder integration:**
    - Install `xdg-desktop-portal` + verify `wireplumber 0.5.19` + `libspa-0.2-libcamera` expose the cameras as PipeWire video sources (`wpctl status`) and stream live viewfinder previews on `deck`/`keel` with `0` IOMMU/kernel faults.

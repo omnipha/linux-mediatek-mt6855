@@ -10,7 +10,7 @@
 
 ✅ works · 🟡 partial · ⚪ not fitted / no driver · 🔴 blocked
 
-One unit, kernel `7.3.8-gba69b76e423f` and earlier. Details in the linked docs.
+One unit, kernel `7.3.8-g279f568273c6` and earlier. Details in the linked docs.
 
 [⬅ Overview](../../README.md) · [Measurements](status-details.md) · [Issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
 
@@ -33,7 +33,7 @@ One unit, kernel `7.3.8-gba69b76e423f` and earlier. Details in the linked docs.
 
 | | Area | State | Open |
 |---|---|---|---|
-| 🟡 | Display (front) | DRM/KMS/DSI/DSC 1080×2400 @60 Hz, PWM `0..1023`, DPMS, no `flip_done` timeouts (#60); sysfs backlight write works | On-screen slider changes nothing — two `raw` backlights, deck picks the wrong one (#68) |
+| ✅ | Display (front) | DRM/KMS/DSI/DSC 1080×2400 @60 Hz, PWM `0..1023`, DPMS, no `flip_done` timeouts (#60); `lcd-backlight` parented to `card0-DSI-1`, `deck` slider drives front (`805→14→799`), rear held `12/16` (#68) | Optional owner visual slider check |
 | 🟡 | Display (rear tiny LCD) | ST77916 360×360 on `spi0.0`, `/dev/fb1`, backlight `12/16`, `keel` scanout (#54) | Owner visual check |
 | 🟡 | GPU | IMG BXM-8-256, `pvrsrvkm_mt6855`, Vulkan WSI live, 60 FPS, `HWR=0` | Mesa Volcanic (#17) |
 | ✅ | Touch (front) | ICNL9922C `event5`, 1080×2400, 10 slots | Corner coords, 2-finger MT |
@@ -60,10 +60,10 @@ One unit, kernel `7.3.8-gba69b76e423f` and earlier. Details in the linked docs.
 | | Area | State | Open |
 |---|---|---|---|
 | ✅ | Audio | Speaker + earpiece + AMIC (`rms 13.6–17.8`, 11× on haptic), `mt6369-accdet`+`fsa4480` (#27, #46) | USB-C headset plug (#46) |
-| ✅ | Camera rear main | `s5khm2sp` 108 MP `0x1ad2`, `4000×3000 BA10`, 100 % nz, AE/gain monotonic (#50, #59); `libcamera 0.7.2` rootfs prep & audit done | Stage 1–3 kernel/SoftISP/3A (#67) |
-| ✅ | Camera front | `s5kgd1sp` 32 MP `0x0841`, `3280×2464 BA10`, 100 % nz (#51, #59); `libcamera 0.7.2` rootfs prep & audit done | Stage 1–3 kernel/SoftISP/3A (#67) |
-| ✅ | Camera night vision | `imx350` 20 MP `0x0350`, `2592×1936 Y10`, IR LED response (#52, #59); `libcamera 0.7.2` rootfs prep & audit done | Stage 1–3 kernel/SoftISP/3A (#67) |
-| ✅ | Camera ultrawide | `imx355` 8 MP `0x0355`, `3280×2464 RG10`, 100 % nz (#53, #55, #59); `libcamera 0.7.2` rootfs prep & audit done | Stage 1–3 kernel/SoftISP/3A (#67) |
+| ✅ | Camera rear main | `s5khm2sp` 108 MP `0x1ad2`, `4000×3000 BA10` right-aligned `bits [9:0]`, `rotation=270`, `cam --list` `mtk-seninf` (#50, #59, #67 Stage 1) | Stage 2–3 SoftISP/3A/PipeWire (#67) |
+| ✅ | Camera front | `s5kgd1sp` 32 MP `0x0841`, `3280×2464 BA10`, `rotation=90`, `cam --list` `mtk-seninf` (#51, #59, #67 Stage 1) | Stage 2–3 SoftISP/3A/PipeWire (#67) |
+| ✅ | Camera night vision | `imx350` 20 MP `0x0350`, `2592×1936 Y10`, IR LED response, `rotation=270`, `cam --list` `mtk-seninf` (#52, #59, #67 Stage 1) | Stage 2–3 SoftISP/3A/PipeWire (#67) |
+| ✅ | Camera ultrawide | `imx355` 8 MP `0x0355`, `3280×2464 RG10`, `rotation=270`, `cam --list` `mtk-seninf` (#53, #55, #59, #67 Stage 1) | Stage 2–3 SoftISP/3A/PipeWire (#67) |
 | ✅ | Flash, torch, IR LED | `sgm3140` `white:flash`, `leds-gpio` `ir:torch`, default off (#33) | |
 | 🟡 | Sensors | `sh5001` IMU + `mmc5603` mag live with mount matrices, `AUTO_SR` polarity, `-524288` offset (#49, #63, #64) | 4-pose rotation (#61) |
 | 🟡 | Battery, charger | `mt6375-battery` + HK2 pack NTC `30.8 °C`; `CHG_VCHG 0x37` (4.45 V), `CHG_AICR 0x32` (1.3 A TCPM-synced, 0 OCP bounces), `CHG_DONE` (`0x07`) → `Full` / `100 %` (`4.440 V`), `upower` `fully-charged` (#24, #43, #62, #65, #70); `i2c-5 @ 0x1a` BM bank ACKs (no mainline GM30); `charge_enable 1→0` holds `100 %` 40.7 s | Physical cable-unplug ±1 % / 30 s verification (#69) |
