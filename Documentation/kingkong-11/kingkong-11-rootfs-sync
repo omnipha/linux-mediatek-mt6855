@@ -22,6 +22,8 @@ while [ "$#" -gt 0 ]; do
 done
 
 mkdir -p \
+	"${ROOT}/etc/dconf/db/local.d" \
+	"${ROOT}/etc/dconf/profile" \
 	"${ROOT}/etc/deck" \
 	"${ROOT}/etc/modprobe.d" \
 	"${ROOT}/etc/modules-load.d" \
@@ -436,6 +438,38 @@ if [ -f "${ROOT}/usr/lib/systemd/system/ssh.service" ]; then
 	ln -sf /usr/lib/systemd/system/ssh.service \
 		"${ROOT}/etc/systemd/system/multi-user.target.wants/ssh.service"
 fi
+if [ -f "${ROOT}/usr/lib/systemd/system/upower.service" ]; then
+	ln -sf /usr/lib/systemd/system/upower.service \
+		"${ROOT}/etc/systemd/system/graphical.target.wants/upower.service"
+else
+	echo "kingkong-11-rootfs-sync: note: upower package not installed (deck battery indicator requires upowerd)" >&2
+fi
+
+cat > "${ROOT}/etc/systemd/system/deck.service.d/30-upower.conf" <<'EOF'
+[Unit]
+Wants=upower.service
+After=upower.service
+EOF
+chmod 0644 "${ROOT}/etc/systemd/system/deck.service.d/30-upower.conf"
+
+if [ ! -f "${ROOT}/etc/dconf/profile/user" ]; then
+	cat > "${ROOT}/etc/dconf/profile/user" <<'EOF'
+user-db:user
+system-db:local
+EOF
+	chmod 0644 "${ROOT}/etc/dconf/profile/user"
+fi
+
+cat > "${ROOT}/etc/dconf/db/local.d/10-kingkong11-battery" <<'EOF'
+[org/gnome/desktop/interface]
+show-battery-percentage=true
+EOF
+chmod 0644 "${ROOT}/etc/dconf/db/local.d/10-kingkong11-battery"
+
+if [ -z "${ROOT}" ] && command -v dconf >/dev/null 2>&1; then
+	dconf update >/dev/null 2>&1 || true
+fi
+
 if [ -f "${ROOT}/usr/lib/systemd/system/deck.service" ]; then
 	ln -sf /usr/lib/systemd/system/deck.service \
 		"${ROOT}/etc/systemd/system/graphical.target.wants/deck.service"
