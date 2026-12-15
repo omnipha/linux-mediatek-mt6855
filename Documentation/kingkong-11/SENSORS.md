@@ -229,7 +229,7 @@ Every `status = "okay"` node in the live runtime DT was enumerated and every I2C
 | IIO device | Driver | Channels | State |
 |---|---|---|---|
 | `iio:device0` | `sh5001` (`senodia,sh5001`, `spi2.0`, `WHO_AM_I = 0xA1`) | `in_accel_{x,y,z}`, `in_anglvel_{x,y,z}`, `in_mount_matrix` (`-1,0,0; 0,-1,0; 0,0,1`) | ✅ live, `#49` CLOSED, `#61` OPEN for 4-pose |
-| `iio:device1` | `MT6363` auxadc | 16 channels: `bat_adc`, `batt_temp`, `chip_temp`, `cdt_v`, `vcore_temp`, `vproc_temp`, `vgpu_temp`, `sys_sns_v`, `tref_v`, `in1_v`–`in7_v` | ✅ live, pack-NTC not yet wired into `mt6375-battery` (#65) |
+| `iio:device1` | `MT6363` auxadc | 16 channels: `bat_adc`, `batt_temp`, `chip_temp`, `cdt_v`, `vcore_temp`, `vproc_temp`, `vgpu_temp`, `sys_sns_v`, `tref_v`, `in1_v`–`in7_v` | ✅ 16/16 ch read cleanly (`#74` CLOSED; 8 populated, `bat_adc`/`batt_temp`/`in2_v`–`in7_v` unwired on board; pack NTC is on MT6375 HK2 `#65`) |
 | `iio:device2` | `mmc5603` (`memsic,mmc5603`, `i2c-1 @ 0x30`, ID `0x12`) | `in_magn_{x,y,z}`, `in_magn_offset` (`-524288`), `in_mount_matrix` (`0,-1,0; 1,0,0; 0,0,1`), `in_temp` | ✅ live, `#63`/`#64` CLOSED |
 
 ### Live SPI devices (4)

@@ -1,4 +1,4 @@
-# Cubot KingKong 11 · PMIC Base (`#26`, `#45`)
+# Cubot KingKong 11 · PMIC Base & AUXADC (`#26`, `#45`, `#74`)
 
 > **Status:** `#26` PMIC base (`MT6363`, `MT6369`, `MT6685` MFDs + 35 `mt6363-regulator` rails + `mt6363-auxadc` + `mt6363-keys` + `mt6685-rtc`) and `#45` MT6369 regulator + full Stage B/C CONNSYS PMIC handoff (`CONFIG_MFD_MT6369_CONSYS=y` + `CONFIG_MFD_MT6369_CONSYS_STAGE_B=y`, 10 `mt6369-regulator` rails including `VCN33_1`/`VCN33_2`, `MT6363` `VRFIO18`/`VCN13`, `MT6685 CONCK`, and `PMRC RC6..9`; `93fd2c380` deferral lifted) verified live on `7.3.8-gcfccca970ca2` (`638 s` continuous soak, 2026-12-15) and **CLOSED**.
 
@@ -149,3 +149,39 @@ Implemented in `cfccca970` (`mfd/regulator: mt6369-consys: implement opt-in Stag
   - CONNSYS RF calibration: `Calibration start` → `Calibration end`, `gWiFiCalResult=0x00000000fa62c661`, `Backup success`, `wmt call wlan probe ok`; `0` `mt6855_spmi_*` raw-SPMI calls; `0` `[STP] <ASSERT>`, SError, panic, Oops, BUG, IOMMU fault, `flip_done` timeout, or disabled RF rails; `devices_deferred` empty (`0` lines).
   - Full-system non-regression: `ufshcd-mtk` `rc=0` (`81,571 µs`), `/dev/sdc66 ext4 rw`, `systemd running` (`0` failed units), SSH over `wlan0` and `usb0`, `wlan0` ping `0%` loss (`1.963 ms` avg), BT `hci0 UP RUNNING`, `deck.service` `active/running` (`NRestarts=0`), PVR `Driver Status: OK` / `Firmware Status: OK` / `HWR Event Count: 0`, `watchdog0` `active 60` (`bootstatus=0`), front `card0-DSI-1` + rear `card2-SPI-1` connected, audio `card 0 [mt6855mt6369]` intact.
   - Non-CONNSYS dual-owned / TEE / OTP / alias MT6369 rails (`VSRAM_CORE`, `VDIGRF`, `VANT18`, `VPA`, `VFP`, `VTP`, `VEFUSE`, `VMCH_EINT_{HIGH,LOW}`) remain intentionally unbound.
+
+## MT6363 AUXADC Bring-Up & Channel Verification (`#74` — VERIFIED LIVE & CLOSED, 2026-12-15)
+
+### Root Cause (`drivers/iio/adc/mt6359-auxadc.c`)
+
+Audit of upstream `drivers/iio/adc/mt6359-auxadc.c` against MediaTek's MT6363/MT6373 register map (`include/linux/mfd/mt6363/registers.h`, `lk2`/`coreboot` `mt6363_sdmadc`) and live MT6363 SPMI regmap `0-04` revealed three bugs in the driver's MT6363 (and MT6373) tables:
+
+1. **Missing `PMIC_AUXADC_SDMADC_CON0` address (`-EIO` on `in1_v`–`in7_v`):** `mt6363_auxadc_regs[]` omitted `[PMIC_AUXADC_SDMADC_CON0]`, leaving it `0x0000`. Every read of `VIN1`–`VIN7` called `regmap_update_bits(regmap, 0x0000, 0x1f, ext_sel)` over SPMI, immediately failing with `-EIO`. Real MT6363/MT6373 hardware address: `0x11c4` (hardware default `0x80`, preserved by `0x1f` bitmask).
+2. **Wrong ADC data-register offsets relative to `ADC0` (`0x1088`):**
+   - `VSYSSNS` (`sys_sns_v`): upstream used index `6` (`0x1094`, reads `0x0000` -> `-ETIMEDOUT` -> `"Resetting stuck ADC!"`); actual register `MT6363_AUXADC_ADC_CH14_L` is **`0x10d8`** (index **`40`**).
+   - `VCORE_TEMP` / `VPROC_TEMP` / `VGPU_TEMP`: upstream used indices `38/39/40` (`0x10d4/0x10d6/0x10d8`), causing `vcore_temp`/`vproc_temp` to time out and `vgpu_temp` to **silently read the low 12 bits of `VSYSSNS` (`0x10d8`)** (`1964`). Actual registers `ADC38_L`–`ADC40_L` (`CH4_BY_THR1..3`) are **`0x10c4/0x10c6/0x10c8`** (indices **`30/31/32`**).
+   - `VIN1`–`VIN7` (and MT6373 `VIN1`–`VIN5`): upstream used index `45` (`0x10e2`, would time out after fixing `SDMADC_CON0`); actual register `MT6363_AUXADC_ADC_CH12_L` is **`0x10d2`** (index **`37`**).
+3. **Pull-up cleanup on error:** `mt6359_auxadc_read_adc()` now restores `MT6363_PULLUP_RES_OPEN` on `SDMADC_CON0` unconditionally even if sampling returns an error, preserving the sampling error code.
+
+### Live Verification (`7.3.8-g9c19485f0dac`, `9c19485f0`, `boot_id 1f940dc7-e8e1-4279-90c6-8589f8e9fd97`, 2026-12-15)
+
+All 16 channels under `/sys/bus/iio/devices/iio:device1` (`MT6363`) read cleanly across 3 consecutive interleaved full passes (`48/48` reads in `75.1 ms`, `0` timeouts, `0` `-EIO`, `0` `"Resetting stuck ADC!"` in `dmesg`, zero cross-channel bleed on shared `0x10d2`, post-read `0x11c4 = 0x99` confirming bit 7 preserved and `PURES=OPEN` restored):
+
+| Channel | Sysfs | HW Reg (idx) | Scale | Pass 1 / 2 / 3 raw | Avg dt | Computed / Notes | Board status |
+|---|---|---|---|---|---|---|---|
+| `sys_sns_v` | `in_voltage4_raw` | `0x10d8` (`40`) | `5520` | `26529 / 26525 / 26522` | `1.87 ms` | `4468.3 mV` (`4.468 V` VSYS bus) | ✅ populated |
+| `tref_v` | `in_voltage5_raw` | `0x109e` (`11`) | `2760` | `2714 / 2714 / 2714` | `0.98 ms` | `1828.8 mV` (`1.829 V` VTREF18) | ✅ populated |
+| `chip_temp` | `in_temp3_raw` | `0x1090` (`4`) | `1840` | `1481 / 1481 / 1479` | `0.65 ms` | `665 mV` PMIC die sensor (`ts1`) | ✅ populated |
+| `vcore_temp` | `in_temp6_raw` | `0x10c4` (`30`) | `1840` | `1473 / 1474 / 1473` | `0.65 ms` | `662 mV` PMIC die sensor (`ts2`) | ✅ populated |
+| `vproc_temp` | `in_temp7_raw` | `0x10c6` (`31`) | `1840` | `1490 / 1490 / 1490` | `0.68 ms` | `669 mV` PMIC die sensor (`ts3`) | ✅ populated |
+| `vgpu_temp` | `in_temp8_raw` | `0x10c8` (`32`) | `1840` | `1484 / 1484 / 1481` | `0.67 ms` | `666 mV` PMIC die sensor (`ts4`, was `1964` `VSYSSNS` alias) | ✅ populated |
+| `cdt_v` | `in_temp1_raw` | `0x108c` (`2`) | `1840` | `484 / 483 / 487` | `0.69 ms` | `218 mV` (`VCDT` charger detect divider) | ✅ populated |
+| `in1_v` | `in_voltage9_raw` | `0x10d2` (`37`) | `1840` | `16486 / 16486 / 16485` | `2.33 ms` | `925.8 mV` (board 100 kΩ NTC divider; stock `md_auxadc`) | ✅ populated |
+| `bat_adc` | `in_resistance0_raw` | `0x1088` (`0`) | `7360` | `0 / 1 / 0` | `1.50 ms` | Converts cleanly; VBAT monitored on MT6375 (`i2c-5 @ 0x34`) | 🟡 unwired on board |
+| `batt_temp` | `in_temp2_raw` | `0x108e` (`3`) | `2760` | `2 / 2 / 2` | `0.96 ms` | Converts cleanly; pack NTC monitored on MT6375 HK2 (`#65`) | 🟡 unwired on board |
+| `in2_v` | `in_voltage10_raw` | `0x10d2` (`37`) | `1840` | `240 / 239 / 240` | `2.29 ms` | `13.5 mV` floor (no stock DT consumer) | 🟡 unwired on board |
+| `in3_v` | `in_voltage11_raw` | `0x10d2` (`37`) | `1840` | `238 / 238 / 238` | `2.31 ms` | `13.4 mV` floor (no stock DT consumer) | 🟡 unwired on board |
+| `in4_v` | `in_voltage12_raw` | `0x10d2` (`37`) | `1840` | `241 / 242 / 242` | `2.34 ms` | `13.6 mV` floor (no stock DT consumer) | 🟡 unwired on board |
+| `in5_v` | `in_voltage13_raw` | `0x10d2` (`37`) | `1840` | `242 / 242 / 243` | `2.30 ms` | `13.6 mV` floor (no stock DT consumer) | 🟡 unwired on board |
+| `in6_v` | `in_voltage14_raw` | `0x10d2` (`37`) | `1840` | `237 / 237 / 237` | `2.30 ms` | `13.3 mV` floor (no stock DT consumer) | 🟡 unwired on board |
+| `in7_v` | `in_voltage15_raw` | `0x10d2` (`37`) | `1840` | `240 / 240 / 240` | `2.37 ms` | `13.5 mV` floor (no stock DT consumer) | 🟡 unwired on board |
