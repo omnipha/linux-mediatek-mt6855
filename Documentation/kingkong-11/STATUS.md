@@ -27,7 +27,7 @@ One unit, kernel `7.3.8-g279f568273c6` and earlier. Details in the linked docs.
 | ✅ | Rootfs | Debian `forky` ext4 208 GiB, `deck` `NRestarts=0` | |
 | ✅ | Agent runtime | `node v24.22.2`, cold-boot WLAN SSH, `apt`, 12 h soak healthy | |
 | ✅ | Thermal | 21 LVTS zones, 3 cooling devices, closed-loop clamp verified | |
-| ✅ | Watchdog | `mtk_wdt` 60 s, live bite → clean boot, 12 h soak | |
+| ✅ | Watchdog | `mtk_wdt` 60 s (`31 s` HW, 15 s RR kicker), live bite → clean boot, 12 h soak, 240 s full-res capture `0` reboots ([WATCHDOG.md](WATCHDOG.md)) | Two earlier resets undetermined (#71) |
 
 ## 🖥️ Display and input
 
@@ -79,6 +79,6 @@ Barometer · hall · SAR · ALS/PS (`stk3a5x` `0x46` NACK) · camera EEPROMs + A
 
 ## 🔗 Docs
 
-[Measurements](status-details.md) · [DT binding](DT-BINDING.md) · [Boot reset](BOOT-RESET-ANALYSIS.md) · [Rootfs](ROOTFS.md) · [Storage](STORAGE.md) · [Display](DISPLAY.md) · [Rear touch](REAR-TOUCH.md) · [GPU](GPU-STATUS.md) · [Agent runtime](AGENT-RUNTIME.md) · [Audio](AUDIO.md) · [Cameras](CAMERA.md) · [Sensors](SENSORS.md) · [Battery](BATTERY.md) · [Bluetooth](BLUETOOTH.md) · [Modem/GPS/NFC](MODEM-GPS-NFC.md) · [Fingerprint](FINGERPRINT.md) · [HWRNG](HWRNG.md) · [PMIC](PMIC.md) · [USB OTG](USB-OTG.md) · [Issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
+[Measurements](status-details.md) · [DT binding](DT-BINDING.md) · [Boot reset](BOOT-RESET-ANALYSIS.md) · [Watchdog](WATCHDOG.md) · [Rootfs](ROOTFS.md) · [Storage](STORAGE.md) · [Display](DISPLAY.md) · [Rear touch](REAR-TOUCH.md) · [GPU](GPU-STATUS.md) · [Agent runtime](AGENT-RUNTIME.md) · [Audio](AUDIO.md) · [Cameras](CAMERA.md) · [Sensors](SENSORS.md) · [Battery](BATTERY.md) · [Bluetooth](BLUETOOTH.md) · [Modem/GPS/NFC](MODEM-GPS-NFC.md) · [Fingerprint](FINGERPRINT.md) · [HWRNG](HWRNG.md) · [PMIC](PMIC.md) · [USB OTG](USB-OTG.md) · [Issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
 
 Firmware and calibration stay on the device. Not an installer: flashing can brick the phone.
