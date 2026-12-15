@@ -1807,7 +1807,7 @@
 	bus-width = <4>;
 	max-frequency = <200000000>;
 	cap-sd-highspeed;
-	cd-gpios = <&pio 14 GPIO_ACTIVE_LOW>;
+	cd-gpios = <&pio 14 GPIO_ACTIVE_HIGH>;
 	no-mmc;
 	no-sdio;
 	status = "okay";

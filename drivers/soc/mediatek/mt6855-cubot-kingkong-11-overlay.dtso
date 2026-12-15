@@ -16,7 +16,7 @@
  *   - #33 flash/torch/IR LED: sgmicro,sgm3140 (GPIO20/21 -> white:flash)
  *     and gpio-leds child ir-led (GPIO4 -> ir:torch)
  *   - #35 microSD: mmc1 compatible ("mediatek,mt6855-mmc", "mediatek,mt8183-mmc")
- *     and active-low cd-gpios (GPIO14)
+ *     and active-high cd-gpios (GPIO14, matching stock FDT & MT6369 VMCH EINT)
  *   - #36 vibrator: regulator-haptic on &mt6369_vibr (2.8-3.5 V)
  *   - #40 rugged key & AP keypad: gpio-keys on GPIO60 (active-low, KEY_F1,
  *     10 ms debounce) and AP kp@1c00e000 (mediatek,kp, KEY_VOLUMEUP on hw 0,
@@ -314,7 +314,7 @@
 
 &mmc1 {
 	compatible = "mediatek,mt6855-mmc", "mediatek,mt8183-mmc";
-	cd-gpios = <&pio 14 GPIO_ACTIVE_LOW>;
+	cd-gpios = <&pio 14 GPIO_ACTIVE_HIGH>;
 	status = "okay";
 };
 
