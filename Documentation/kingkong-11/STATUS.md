@@ -10,7 +10,7 @@
 
 ✅ works · 🟡 partial · ⚪ not fitted / no driver · 🔴 blocked
 
-One unit, kernel `7.3.8-g279f568273c6` and earlier. Details in the linked docs.
+One unit, kernel `7.3.8-gcde57271e2cb` and earlier. Details in the linked docs.
 
 [⬅ Overview](../../README.md) · [Measurements](status-details.md) · [Issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
 
@@ -27,7 +27,7 @@ One unit, kernel `7.3.8-g279f568273c6` and earlier. Details in the linked docs.
 | ✅ | Rootfs | Debian `forky` ext4 208 GiB, `deck` `NRestarts=0` | |
 | ✅ | Agent runtime | `node v24.22.2`, cold-boot WLAN SSH, `apt`, 12 h soak healthy | |
 | ✅ | Thermal | 21 LVTS zones, 3 cooling devices, closed-loop clamp verified | |
-| ✅ | Watchdog | `mtk_wdt` 60 s (`31 s` HW, 15 s RR kicker), live bite → clean boot, 12 h soak, 240 s full-res capture `0` reboots ([WATCHDOG.md](WATCHDOG.md)) | Two earlier resets undetermined (#71) |
+| ✅ | Watchdog | `mtk_wdt` 60 s (`31 s` HW, 15 s RR kicker), `WDT_STA`/`WDT_NONRST_REG` debugfs + `bootstatus`, live bite → clean boot, 12 h soak, `190 s`+`240 s` full-res captures `0` reboots ([WATCHDOG.md](WATCHDOG.md)) | Two earlier resets undetermined; `ramoops` not retained across warm reset (#71) |
 
 ## 🖥️ Display and input
 
@@ -60,12 +60,12 @@ One unit, kernel `7.3.8-g279f568273c6` and earlier. Details in the linked docs.
 | | Area | State | Open |
 |---|---|---|---|
 | ✅ | Audio | Speaker + earpiece + AMIC (`rms 13.6–17.8`, 11× on haptic), `mt6369-accdet`+`fsa4480` (#27, #46) | USB-C headset plug (#46) |
-| ✅ | Camera rear main | `s5khm2sp` 108 MP `0x1ad2`, `4000×3000 BA10` `bits [9:0]`, `rotation=270`; `libcamera 0.7.2` SoftISP (`DebayerCpu` & PowerVR `DebayerEGL`) + 3A + PipeWire/portal `25/25` live (`#50`, `#59`, `#67` closed) | Optional owner viewfinder / colour check |
+| ✅ | Camera rear main | `s5khm2sp` 108 MP `0x1ad2`, `4000×3000 BA10` `bits [9:0]`, `rotation=270`; `libcamera 0.7.2` SoftISP (`DebayerCpu` & PowerVR `DebayerEGL`) + 3A + PipeWire/portal live; `95 s` full-res `374` fr, `0` IMU SPI timeouts (`#50`, `#59`, `#67`, `#72` closed) | Optional owner viewfinder / colour check |
 | ✅ | Camera front | `s5kgd1sp` 32 MP `0x0841`, `3280×2464 BA10`, `rotation=90`; `libcamera 0.7.2` SoftISP `DebayerCpu` + 3A + PipeWire `15/15` live (`#51`, `#59`, `#67` closed) | Optional owner viewfinder / colour check |
 | ✅ | Camera night vision | `imx350` 20 MP `0x0350`, `2592×1936 Y10`/`R10` raw mono (no debayer), IR LED response, `rotation=270`; `libcamera` + PipeWire exposed (`#52`, `#59`, `#67` closed) | Optional owner viewfinder check |
-| ✅ | Camera ultrawide | `imx355` 8 MP `0x0355`, `3280×2464 RG10`, `rotation=270`; `libcamera 0.7.2` SoftISP `DebayerCpu` `3276×2464` + 3A + PipeWire exposed (`#53`, `#55`, `#59`, `#67` closed) | Optional owner viewfinder / colour check |
+| ✅ | Camera ultrawide | `imx355` 8 MP `0x0355`, `3280×2464 RG10`, `rotation=270`; `libcamera 0.7.2` SoftISP `DebayerCpu` `3276×2464` + 3A + PipeWire live; `95 s` full-res `556` fr, `0` IMU SPI timeouts (`#53`, `#55`, `#59`, `#67`, `#72` closed) | Optional owner viewfinder / colour check |
 | ✅ | Flash, torch, IR LED | `sgm3140` `white:flash`, `leds-gpio` `ir:torch`, default off (#33) | |
-| 🟡 | Sensors | `sh5001` IMU + `mmc5603` mag live with mount matrices, `AUTO_SR` polarity, `-524288` offset (#49, #63, #64) | 4-pose rotation (#61) |
+| 🟡 | Sensors | `sh5001` IMU + `mmc5603` mag live with mount matrices, `AUTO_SR` polarity, `-524288` offset; `0` `spi2` timeouts during `190 s` full-res camera capture (#49, #63, #64, #72) | 4-pose rotation (#61) |
 | 🟡 | Battery, charger | `mt6375-battery` + HK2 pack NTC `30.8 °C`; `CHG_VCHG 0x37` (4.45 V), `CHG_AICR 0x32` (1.3 A TCPM-synced, 0 OCP bounces), `CHG_DONE` (`0x07`) → `Full` / `100 %` (`4.440 V`), `upower` `fully-charged` (#24, #43, #62, #65, #70); `i2c-5 @ 0x1a` BM bank ACKs (no mainline GM30); `charge_enable 1→0` holds `100 %` 40.7 s | Physical cable-unplug ±1 % / 30 s verification (#69) |
 | ⚪ | PMIC ADC | `iio:device1` 16 channels (`bat_adc`, `batt_temp`, `chip_temp`, `cdt_v`, `tref_v`, …) | |
 | ⚪ | Camera AF / EEPROM | All 8 stock nodes NACK — no VCM AF, no OTP calibration | |
