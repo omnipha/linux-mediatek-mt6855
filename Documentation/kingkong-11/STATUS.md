@@ -20,7 +20,7 @@ One unit, kernel `7.3.8-gcde57271e2cb` and earlier. Details in the linked docs.
 |---|---|---|---|
 | ✅ | Boot | Mainline boots from `boot_a`; stock `vendor_boot_a`/`dtbo_a` untouched; built-in DTBO overlay binds board nodes (#48) | |
 | ✅ | Storage | UFS 3.1 256 GB, `ufshcd-mtk` `rc=0`, rootfs `ext4 rw`, logs in `expdb` | |
-| 🟡 | Storage (microSD) | UHS-I SDR104 200 MHz, `/dev/mmcblk0p1` 14.4 GiB; `mkfs.vfat`+`mkfs.ext4`+R/W pass (#35) | Tray eject/re-insert hot-plug (#35) |
+| 🟡 | Storage (microSD) | UHS-I SDR104 200 MHz, `/dev/mmcblk0p1` 14.4 GiB, `mkfs.vfat`+`mkfs.ext4`+R/W pass (`#35` closed) | Tray hot-plug — owner (runbook §3) |
 | ✅ | PMIC | MT6363/MT6369/MT6685 on `spmi-mtk`; Stage B/C CONNSYS handoff live, `0` raw-SPMI calls (#45) | |
 | ✅ | RTC | `mt6685-rtc` `/dev/rtc0`, ticking | |
 | 🔴 | Entropy | No TRNG in TF-A; `/dev/hwrng` `-ENODEV` (#39) | Blocked on TF-A (#39) |
@@ -37,7 +37,7 @@ One unit, kernel `7.3.8-gcde57271e2cb` and earlier. Details in the linked docs.
 | 🟡 | Display (rear tiny LCD) | ST77916 360×360 on `spi0.0`, `/dev/fb1`, backlight `12/16`, `keel` scanout (#54) | Owner visual check |
 | 🟡 | GPU | IMG BXM-8-256, `pvrsrvkm_mt6855`, Vulkan WSI live, 60 FPS, `HWR=0` | Mesa Volcanic (#17) |
 | ✅ | Touch (front) | ICNL9922C `event5`, 1080×2400, 10 slots | Corner coords, 2-finger MT |
-| 🟡 | Touch (rear) | Hynitron CST816x `6-0015`, `ABS_X/Y` `0..359`, `WL_OUTPUT=SPI-1` (#57) | Rear-glass finger touch (#57) |
+| 🟡 | Touch (rear) | Hynitron CST816x `6-0015`, `ABS_X/Y` `0..359`, `WL_OUTPUT=SPI-1` (`#57` closed) | Rear-glass finger touch — owner (runbook §2) |
 | ✅ | Keys | `mtk-kpd` `event0` (volume up/down, power), `gpio-keys` `event1` (`KEY_F1`), `mt6363-keys` `event2`; owner confirms volume works (#40) | |
 | 🔴 | Fingerprint | Goodix G3S on `spi1.0`, unbound | Vendor TEE/TA (#37) |
 
@@ -47,7 +47,7 @@ One unit, kernel `7.3.8-gcde57271e2cb` and earlier. Details in the linked docs.
 |---|---|---|---|
 | ✅ | Wi-Fi | MT6631, auto-reconnect, RF cal pass, 638 s soak (#45) | |
 | ✅ | USB (device/gadget) | CDC-ECM + CDC-ACM gadget SSH | |
-| 🟡 | USB (host) | TCPC `SNK_READY`, `port0-partner` 1.5 A, `device→host→device` verified | OTG peripheral + VBUS boost (#25, #42) |
+| 🟡 | USB (host) | TCPC `SNK_READY`, `port0-partner` 1.5 A, `device→host→device` verified (`#42`/`#25` closed) | OTG peripheral + VBUS boost — bench hardware (runbook §4) |
 | ✅ | Bluetooth | `hci0` `UP RUNNING`, BT 5.4, BLE scan 9+ peers (#47) | |
 | 🔴 | FM radio | MT6631 block, no antenna path, no driver (#44) | Deferred (#44) |
 | 🔴 | Modem, cellular | Gen97 5G, `md1img_a/b` present, SIM1 inserted; no mainline CCCI/DPMAIF/CCMNI/RIL (#66) | Deferred upstream (#66) |
@@ -65,8 +65,8 @@ One unit, kernel `7.3.8-gcde57271e2cb` and earlier. Details in the linked docs.
 | ✅ | Camera night vision | `imx350` 20 MP `0x0350`, `2592×1936 Y10`/`R10` raw mono (no debayer), IR LED response, `rotation=270`; `libcamera` + PipeWire exposed (`#52`, `#59`, `#67` closed) | Optional owner viewfinder check |
 | ✅ | Camera ultrawide | `imx355` 8 MP `0x0355`, `3280×2464 RG10`, `rotation=270`; `libcamera 0.7.2` SoftISP `DebayerCpu` `3276×2464` + 3A + PipeWire live; `95 s` full-res `556` fr, `0` IMU SPI timeouts (`#53`, `#55`, `#59`, `#67`, `#72` closed) | Optional owner viewfinder / colour check |
 | ✅ | Flash, torch, IR LED | `sgm3140` `white:flash`, `leds-gpio` `ir:torch`, default off (#33) | |
-| 🟡 | Sensors | `sh5001` IMU + `mmc5603` mag live with mount matrices, `AUTO_SR` polarity, `-524288` offset; `0` `spi2` timeouts during `190 s` full-res camera capture (#49, #63, #64, #72) | 4-pose rotation (#61) |
-| 🟡 | Battery, charger | `mt6375-battery` + HK2 pack NTC `30.8 °C`; `CHG_VCHG 0x37` (4.45 V), `CHG_AICR 0x32` (1.3 A TCPM-synced, 0 OCP bounces), `CHG_DONE` (`0x07`) → `Full` / `100 %` (`4.440 V`), `upower` `fully-charged` (#24, #43, #62, #65, #70); `i2c-5 @ 0x1a` BM bank ACKs (no mainline GM30); `charge_enable 1→0` holds `100 %` 40.7 s | Physical cable-unplug ±1 % / 30 s verification (#69) |
+| 🟡 | Sensors | `sh5001` IMU + `mmc5603` mag live with mount matrices, `AUTO_SR` polarity, `-524288` offset; `0` `spi2` timeouts during `190 s` full-res camera capture (#49, #63, #64, #72, `#61` closed) | 4-pose rotation — owner (runbook §1) |
+| 🟡 | Battery, charger | `mt6375-battery` + HK2 pack NTC `30.8 °C`; `CHG_VCHG 0x37` (4.45 V), `CHG_AICR 0x32` (1.3 A TCPM-synced, 0 OCP bounces), `CHG_DONE` (`0x07`) → `Full` / `100 %` (`4.440 V`), `upower` `fully-charged` (#24, #43, #62, #65, #70); `i2c-5 @ 0x1a` BM bank ACKs (no mainline GM30); `charge_enable 1→0` holds `100 %` 40.7 s | Physical cable-unplug ±1 % / 30 s — owner (runbook §5; `#69` closed) |
 | ⚪ | PMIC ADC | `iio:device1` 16 channels (`bat_adc`, `batt_temp`, `chip_temp`, `cdt_v`, `tref_v`, …) | |
 | ⚪ | Camera AF / EEPROM | All 8 stock nodes NACK — no VCM AF, no OTP calibration | |
 | ⚪ | Secondary audio ICs | `aw883xx@34`, `rt5512`, `gate_ic@11`, `wl28661d`, `rt6160` NACK | |
@@ -79,6 +79,6 @@ Barometer · hall · SAR · ALS/PS (`stk3a5x` `0x46` NACK) · camera EEPROMs + A
 
 ## 🔗 Docs
 
-[Measurements](status-details.md) · [DT binding](DT-BINDING.md) · [Boot reset](BOOT-RESET-ANALYSIS.md) · [Watchdog](WATCHDOG.md) · [Rootfs](ROOTFS.md) · [Storage](STORAGE.md) · [Display](DISPLAY.md) · [Rear touch](REAR-TOUCH.md) · [GPU](GPU-STATUS.md) · [Agent runtime](AGENT-RUNTIME.md) · [Audio](AUDIO.md) · [Cameras](CAMERA.md) · [Sensors](SENSORS.md) · [Battery](BATTERY.md) · [Bluetooth](BLUETOOTH.md) · [Modem/GPS/NFC](MODEM-GPS-NFC.md) · [Fingerprint](FINGERPRINT.md) · [HWRNG](HWRNG.md) · [PMIC](PMIC.md) · [USB OTG](USB-OTG.md) · [Issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
+[Measurements](status-details.md) · [DT binding](DT-BINDING.md) · [Boot reset](BOOT-RESET-ANALYSIS.md) · [Watchdog](WATCHDOG.md) · [Rootfs](ROOTFS.md) · [Storage](STORAGE.md) · [Display](DISPLAY.md) · [Rear touch](REAR-TOUCH.md) · [GPU](GPU-STATUS.md) · [Agent runtime](AGENT-RUNTIME.md) · [Audio](AUDIO.md) · [Cameras](CAMERA.md) · [Sensors](SENSORS.md) · [Battery](BATTERY.md) · [Bluetooth](BLUETOOTH.md) · [Modem/GPS/NFC](MODEM-GPS-NFC.md) · [Fingerprint](FINGERPRINT.md) · [HWRNG](HWRNG.md) · [PMIC](PMIC.md) · [USB OTG](USB-OTG.md) · [Owner verification](OWNER-VERIFICATION-RUNBOOK.md) · [Issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
 
 Firmware and calibration stay on the device. Not an installer: flashing can brick the phone.
