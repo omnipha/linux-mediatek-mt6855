@@ -25,6 +25,7 @@ mkdir -p \
 	"${ROOT}/etc/dconf/db/local.d" \
 	"${ROOT}/etc/dconf/profile" \
 	"${ROOT}/etc/deck" \
+	"${ROOT}/etc/libcamera" \
 	"${ROOT}/etc/modprobe.d" \
 	"${ROOT}/etc/modules-load.d" \
 	"${ROOT}/etc/ssh/sshd_config.d" \
@@ -137,6 +138,43 @@ cat > "${ROOT}/etc/deck/keel.ini" <<'EOF'
 scale = 2
 EOF
 chmod 0644 "${ROOT}/etc/deck/keel.ini"
+
+# libcamera Software ISP for MT6855 SENINF/CAMSV (mtk-seninf).
+# Default to DebayerCpu so PipeWire/WirePlumber and non-PVR clients never hit
+# Mesa llvmpipe; override per-process with LIBCAMERA_SOFTISP_MODE=gpu under
+# /usr/local/bin/pvr-wayland-run to use IMG BXM-8-256 DebayerEGL.
+# Pairs with Debian packages: libcamera0.7, libcamera-ipa, libcamera-tools,
+# gstreamer1.0-libcamera, gstreamer1.0-pipewire, gstreamer1.0-tools,
+# libspa-0.2-libcamera, pipewire, wireplumber, xdg-desktop-portal.
+cat > "${ROOT}/etc/libcamera/configuration.yaml" <<'EOF'
+%YAML 1.1
+---
+# Cubot KingKong 11 (MT6855): enable libcamera Software ISP for mtk-seninf.
+# Default to DebayerCpu so PipeWire/WirePlumber and non-PVR clients never hit
+# Mesa llvmpipe; override per-process with LIBCAMERA_SOFTISP_MODE=gpu under
+# /usr/local/bin/pvr-wayland-run to use IMG BXM-8-256 DebayerEGL.
+version: 1
+configuration:
+  software_isp:
+    mode: cpu
+  pipelines:
+    simple:
+      supported_devices:
+        - driver: mtk-seninf
+          software_isp: true
+...
+EOF
+chmod 0644 "${ROOT}/etc/libcamera/configuration.yaml"
+
+# Remove any empty/truncated per-sensor IPA YAML files that would disable SoftISP;
+# sensors fall back cleanly to upstream /usr/share/libcamera/ipa/simple/uncalibrated.yaml
+# with automatic BlackLevel calibration.
+for _ipa in imx355 s5kgd1sp s5khm2sp; do
+	_f="${ROOT}/usr/share/libcamera/ipa/simple/${_ipa}.yaml"
+	if [ -f "${_f}" ] && [ ! -s "${_f}" ]; then
+		rm -f "${_f}"
+	fi
+done
 
 # Early setup script: idempotently verify the USB-C gadget link and DRM node
 # before seatd/deck start.
