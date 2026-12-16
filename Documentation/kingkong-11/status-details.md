@@ -8,6 +8,19 @@ Rule: only measured results land here, with model, kernel version, commit and da
 
 ## Measured
 
+- **2026-12-16 `20:35Z` (`21:35 CET`), Cubot KingKong 11 (`KINGKONG_11`), running mainline `7.3.8-gbaaaa3604772` (`boot_id 2993f33f-1ab1-430f-8666-d69368a15c0a`, `uptime -s 2026-12-16 21:07:20`, NO reboot, no service restart) — `#79` live deployment of `c9b3e9c31` FD-leak fix in `/usr/local/sbin/kingkong-11-ttygs0-getty` (KEPT OPEN pending physical USB host):**
+  - **Pre-deploy verification:**
+    - `diff -u /usr/local/sbin/kingkong-11-ttygs0-getty Documentation/kingkong-11/kingkong-11-ttygs0-getty` confirmed the only difference between the live `13:19` helper (`3,538 B`, `root:root`) and the repo helper (`3,698 B`) was the `c9b3e9c31` `open_udc_watches()` FD-leak fix (`fd = None` + `os.close(fd)` on `OSError` after `os.open()`).
+    - `python3 -B -m unittest discover -s Documentation/kingkong-11/tests -p 'test_ttygs0_getty.py' -v` passed `9/9` tests in `0.396 s` (`rc=0`).
+  - **Deployment & post-deploy file verification:**
+    - Deployed via `sudo /usr/local/sbin/kingkong-11-rootfs-sync --src /home/user/github_repos/linux-mediatek-mt6855/Documentation/kingkong-11` (`rc=0`, staged repo helpers into `/usr/local/sbin/` and ran `systemctl daemon-reload`).
+    - Post-deploy `diff -u /usr/local/sbin/kingkong-11-ttygs0-getty Documentation/kingkong-11/kingkong-11-ttygs0-getty` exited `0` (identical; SHA-256 `e1ed058d102c210c6861df5ff81ab4290ba0ca73930c928d21aa61cf53752560`), with `/usr/local/sbin/kingkong-11-ttygs0-getty` `-rwxr-xr-x 1 root root 3698 Dec 16 21:35`.
+  - **Live service & lock verification (unchanged, no restart):**
+    - `serial-getty@ttyGS0.service`: stayed `active (running)`, `MainPID=834` (`ExecMainStartTimestamp=Wed 2026-12-16 21:07:47 CET`, `NRestarts=0`), unchanged from pre-deploy (`deck.service` untouched: `active (running)`, `MainPID=866`, `NRestarts=0`). Note: existing `PID 834` keeps running the pre-deploy script image in memory without a service restart/reboot.
+    - `lslocks`: `0` `/dev/console` `flock` locks held by `kingkong-11-ttygs0-getty` or blocked in PID 1 (`/sbin/init` `STAT=Ss`, `WCHAN=-`).
+    - UDC state: `/sys/class/udc/musb-hdrc.2.auto/state = not attached`.
+  - **Remaining `#79` gate:** Issue `#79` remains OPEN — host-attached `usb0` CDC-ECM SSH and configured `ttyGS0` getty verification still require a physical USB host. Preserved stashes `20581d31136e9761c32df9a22b10b473b7b9f12b` and `71cf0183d5ecdf583e858b753417911a7d50d83f` untouched.
+
 - **2026-12-16 `20:36`–`20:42 CET`, Cubot KingKong 11 (`KINGKONG_11`), `#69` isolated KUnit `arm64` single-object compile check & host-side userspace harness (`2617ecbaf`, zero driver runtime changes, zero device/defconfig edits, no flash/reboot — `#69` stays OPEN pending physical `>= 30 s` unplug):**
   - **Bounded `arm64` single-object compile check (`out/kunit/.config`):**
     - Verified available memory (`MemAvailable=13267 MiB >= 6144 MiB`) and compiled only `drivers/power/supply/mt6375-battery.o` against the existing isolated KUnit config (`CONFIG_ARM64=y`, `CONFIG_CC_IS_CLANG=y`, `CONFIG_HZ=250`, `CONFIG_KUNIT=y`, `CONFIG_BATTERY_MT6375=y`, `CONFIG_BATTERY_MT6375_KUNIT_TEST=y`; `arch/arm64/configs/omnipha_mt6855_defconfig` untouched):
@@ -47,8 +60,8 @@ Rule: only measured results land here, with model, kernel version, commit and da
   - **Versioned regression suite (`Documentation/kingkong-11/tests/`):**
     - Added [test_ttygs0_getty.py](tests/test_ttygs0_getty.py) (`9` tests covering `udc_configured()` positive/negative/multi-UDC/non-UTF8/absent/unreadable states, `tty_ready()` `S_IFCHR`/non-char/error paths, `open_udc_watches()`/`close_watches()`/`unregister_watches()` cleanup and FD-leak guard, `wait_for_udc()` gating + dynamic UDC path changes + poll-read `OSError` recovery, in-process `_StopSignal` and disposable `SIGTERM`/`SIGINT`/`SIGHUP` child-process termination while waiting, `os.execv` `agetty` args + `TERM` fallback for unset/`""`/`dumb`, and `execv` `OSError` exit `1`) and [test_rootfs_sync.py](tests/test_rootfs_sync.py) (`2` tests verifying `kingkong-11-rootfs-sync` confinement to `--root "$TMP_ROOT"`, idempotency across consecutive runs under `umask 0077`, `0755`/`0644` permissions and contents of `10-kingkong11-udc.conf`/`kingkong-11-ttygs0-getty`/`kingkong-11-rootfs-sync`, and invalid-argument handling).
     - Documented single run command in [ROOTFS.md](ROOTFS.md): `python3 -B -m unittest discover -s Documentation/kingkong-11/tests -v`.
-  - **Repo-only bugfix in [kingkong-11-ttygs0-getty](kingkong-11-ttygs0-getty) (not deployed to live system):**
-    - Fixed an FD leak in `open_udc_watches()` where `fd = os.open(...)` stayed open if `os.lseek()` or `os.read()` subsequently raised `OSError` (which would leak an FD per poll loop while `watches.keys() != current_paths`). Live `/usr/local/sbin/kingkong-11-ttygs0-getty` was intentionally left untouched.
+  - **Repo-only bugfix in [kingkong-11-ttygs0-getty](kingkong-11-ttygs0-getty) (not deployed to live system at `16:23 CET`; subsequently deployed live on `2026-12-16 21:35 CET` above):**
+    - Fixed an FD leak in `open_udc_watches()` where `fd = os.open(...)` stayed open if `os.lseek()` or `os.read()` subsequently raised `OSError` (which would leak an FD per poll loop while `watches.keys() != current_paths`). At `16:23 CET`, live `/usr/local/sbin/kingkong-11-ttygs0-getty` was intentionally left untouched.
   - **Verification (`11/11` mocked/isolated tests passed across 3 consecutive runs, `~0.80 s`/run, `rc=0`):**
     - `python3 -m py_compile` on `kingkong-11-ttygs0-getty` and `tests/*.py`: `rc=0`; `sh -n Documentation/kingkong-11/kingkong-11-rootfs-sync`: `rc=0`; `git diff --check`: clean.
     - All USB gadget and tty checks in this suite are mocked/isolated regressions, **not** physical USB evidence; host-attached `usb0` CDC-ECM SSH and `ttyGS0` `agetty` when UDC is `configured` remain unverified (`#79` stays OPEN). Existing `stash@{0}` (`71cf0183d5ecdf583e858b753417911a7d50d83f`) preserved untouched.
