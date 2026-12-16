@@ -1,0 +1,235 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# kingkong-11 screen idle blank (user space)
+# Blacks out the panel after KINGKONG11_SCREEN_IDLE_S seconds of input inactivity
+# by setting the backlight to 0. The DRM output stays enabled, so the touchscreen
+# keeps delivering events and any real input event restores the previous brightness.
+# No lock screen, no suspend, no power-save mode.
+
+import errno
+import glob
+import os
+import select
+import signal
+import stat
+import struct
+import sys
+import time
+
+BL_DIR = "/sys/class/backlight/lcd-backlight"
+IDLE_S = float(os.environ.get("KINGKONG11_SCREEN_IDLE_S", "300"))
+POLL_MAX = 1.0
+
+# Linux struct input_event: struct timeval (2x long) + u16 type + u16 code + s32 value
+INPUT_EVENT_FMT = "llHHi"
+INPUT_EVENT_SIZE = struct.calcsize(INPUT_EVENT_FMT)
+EV_SYN = 0x00
+
+fds = {}          # path -> (fd, (st_dev, st_ino, st_rdev))
+fd_to_path = {}   # fd -> path
+dead_ids = {}     # path -> (st_dev, st_ino, st_rdev) of disconnected nodes
+poller = select.poll()
+saved = None
+blanked = False
+last = time.monotonic()
+
+
+def bl_read():
+    with open(os.path.join(BL_DIR, "brightness"), "r") as f:
+        return int(f.read().strip())
+
+
+def bl_write(v):
+    with open(os.path.join(BL_DIR, "brightness"), "w") as f:
+        f.write(str(int(v)))
+
+
+def stat_id(st):
+    return (st.st_dev, st.st_ino, st.st_rdev)
+
+
+def close_device(path, mark_dead=False, reason=None):
+    entry = fds.pop(path, None)
+    if entry is None:
+        return
+    fd, dev_id = entry
+    fd_to_path.pop(fd, None)
+    try:
+        poller.unregister(fd)
+    except (KeyError, OSError):
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    if mark_dead:
+        dead_ids[path] = dev_id
+    if reason:
+        print(
+            "closed %s (fd=%d ino=%d, %s)" % (path, fd, dev_id[1], reason),
+            flush=True,
+        )
+
+
+def close_devices():
+    for path in list(fds.keys()):
+        close_device(path, mark_dead=False)
+    dead_ids.clear()
+
+
+def sync_devices():
+    current = {}
+    for path in sorted(glob.glob("/dev/input/event*")):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if not stat.S_ISCHR(st.st_mode):
+            continue
+        current[path] = stat_id(st)
+
+    for path in list(dead_ids.keys()):
+        if current.get(path) != dead_ids[path]:
+            dead_ids.pop(path, None)
+
+    for path, (_fd, dev_id) in list(fds.items()):
+        cur_id = current.get(path)
+        if cur_id is None:
+            close_device(path, mark_dead=False, reason="removed")
+        elif cur_id != dev_id:
+            close_device(path, mark_dead=False, reason="recreated")
+
+    for path, cur_id in current.items():
+        if path in fds or dead_ids.get(path) == cur_id:
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            open_id = stat_id(os.fstat(fd))
+        except OSError:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            continue
+        if dead_ids.get(path) == open_id:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            continue
+        fds[path] = (fd, open_id)
+        fd_to_path[fd] = path
+        poller.register(fd, select.POLLIN)
+        print("opened %s (fd=%d ino=%d)" % (path, fd, open_id[1]), flush=True)
+
+
+def read_events(fd):
+    """Drain available input_event records from fd.
+    Returns (had_real_event, disconnected).
+    """
+    had_event = False
+    while True:
+        try:
+            data = os.read(fd, INPUT_EVENT_SIZE * 64)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return had_event, False
+            return had_event, True
+        if not data:
+            return had_event, True
+        usable = len(data) - (len(data) % INPUT_EVENT_SIZE)
+        for off in range(0, usable, INPUT_EVENT_SIZE):
+            _sec, _usec, ev_type, _code, _value = struct.unpack_from(
+                INPUT_EVENT_FMT, data, off
+            )
+            if ev_type != EV_SYN:
+                had_event = True
+
+
+def blank():
+    global saved, blanked
+    if blanked:
+        return
+    cur = bl_read()
+    if cur > 0:
+        saved = cur
+    bl_write(0)
+    blanked = True
+    print("blanked (saved brightness %s)" % saved, flush=True)
+
+
+def unblank():
+    global saved, blanked, last
+    if not blanked:
+        return
+    last = time.monotonic()
+    if saved:
+        bl_write(saved)
+    blanked = False
+    print("unblanked (restored %s)" % saved, flush=True)
+
+
+def restore(signum=None, frame=None):
+    try:
+        unblank()
+    except OSError:
+        pass
+    close_devices()
+    sys.exit(0)
+
+
+def main():
+    global last
+    signal.signal(signal.SIGTERM, restore)
+    signal.signal(signal.SIGINT, restore)
+    signal.signal(signal.SIGUSR1, lambda *a: unblank())
+
+    last = time.monotonic()
+    sync_devices()
+    while True:
+        sync_devices()
+        now = time.monotonic()
+        if not blanked and now - last >= IDLE_S:
+            blank()
+            last = time.monotonic()
+        remaining = 0.0 if blanked else max(0.0, IDLE_S - (time.monotonic() - last))
+        timeout = min(POLL_MAX, remaining) if remaining > 0 else POLL_MAX
+        events = []
+        if fds:
+            try:
+                events = poller.poll(int(max(1, round(timeout * 1000))))
+            except InterruptedError:
+                continue
+            except (OSError, ValueError):
+                close_devices()
+                time.sleep(timeout)
+                continue
+        else:
+            time.sleep(timeout)
+
+        had_activity = False
+        for fd, revents in events:
+            path = fd_to_path.get(fd)
+            disconnected = bool(
+                revents & (select.POLLHUP | select.POLLERR | select.POLLNVAL)
+            )
+            if revents & select.POLLIN:
+                ev_active, rd_disc = read_events(fd)
+                if ev_active:
+                    had_activity = True
+                if rd_disc:
+                    disconnected = True
+            if disconnected and path is not None:
+                close_device(path, mark_dead=True, reason="disconnected")
+        if had_activity:
+            last = time.monotonic()
+            if blanked:
+                unblank()
+
+
+if __name__ == "__main__":
+    main()

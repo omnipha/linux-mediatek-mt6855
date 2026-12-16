@@ -10,7 +10,7 @@
 
 ✅ works · 🟡 partial · ⚪ not fitted / no driver · 🔴 blocked
 
-One unit, kernel `7.3.8-g76551e4c9508` and earlier. Details in the linked docs.
+One unit, kernel `7.3.8-g15cebd2feb12` and earlier. Details in the linked docs.
 
 [⬅ Overview](../../README.md) · [Measurements](status-details.md) · [Issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
 
@@ -33,7 +33,7 @@ One unit, kernel `7.3.8-g76551e4c9508` and earlier. Details in the linked docs.
 
 | | Area | State | Open |
 |---|---|---|---|
-| ✅ | Display (front) | DRM/KMS/DSI/DSC 1080×2400 @60 Hz, PWM `0..1023`, DPMS, no `flip_done` timeouts (#60); `lcd-backlight` parented to `card0-DSI-1`, `deck` slider drives front (`805→14→799`), rear held `12/16` (#68) | Optional owner visual slider check |
+| ✅ | Display (front) | DRM/KMS/DSI/DSC 1080×2400 @60 Hz, PWM `0..1023`, DPMS, no `flip_done` timeouts (#60); `lcd-backlight` parented to `card0-DSI-1`, `deck` slider drives front (`805→14→799`), rear held `12/16` (#68); `kingkong11-screen-idle` versioned, `300 s` blank / `5.9 ms` wake, `event3` rebind safe, `99.99%→0.1%` CPU (#78 closed; [DISPLAY.md](DISPLAY.md)) | Optional owner visual slider check |
 | 🟡 | Display (rear tiny LCD) | ST77916 360×360 on `spi0.0`, `/dev/fb1`, backlight `12/16`, `keel` scanout (#54) | Owner visual check |
 | 🟡 | GPU | IMG BXM-8-256, `pvrsrvkm_mt6855`, Vulkan WSI live, 60 FPS, `HWR=0` (#17) | Upstream Mesa Volcanic |
 | 🟡 | Touch (front) | ICNL9922C `event6`, 1080×2400, 10 slots, `spi3.0`; `#76` fix committed (`15cebd2fe`), `7.3.8-g15cebd2feb12` build ready | Flash + reboot & ≥2000-event touch verification pending owner go (also corner coords, 2-finger MT) |

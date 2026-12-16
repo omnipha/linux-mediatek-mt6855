@@ -194,6 +194,16 @@ Live and visually verified on Cubot KingKong 11 as of commit `f7a03601f` (`7.3.8
   - Independent rear path check: writing `6` → `12` to `/sys/class/backlight/tiny-lcd-backlight/brightness` changed `rear` (`12 → 6 → 12`) while leaving `lcd-backlight/brightness` untouched at `799`.
   - *(Note: direct physical brightness response of `lcd-backlight` PWM was previously webcam-verified in `#16`; a live slider visual spot-check on the physical screen remains optional for the owner.)*
 
+#### Screen Idle Blank Service Fix (`#78`, Verified Live on `7.3.8-g15cebd2feb12`, `2026-12-16`)
+
+- **Root cause:** The previous inline `kingkong11-screen-idle` script used `select.select()` on `/dev/input/event*` descriptors, set `last = time.monotonic()` before reading, swallowed `OSError` (`ENODEV`) without closing disconnected FDs, and skipped reopening any path still present in `fds`. After touchscreen (`spi3.0`, `/dev/input/event3`) rebinds, the deleted `evdev` FD returned readable immediately on every loop iteration, spinning at `99.99%` CPU (`8h 21m 57s` CPU over `8h 30m 37s` wall time) and preventing the `300 s` idle blank from ever triggering.
+- **Fix ([`Documentation/kingkong-11/kingkong11-screen-idle`](kingkong11-screen-idle), installed by [`kingkong-11-rootfs-sync`](kingkong-11-rootfs-sync)):** Moved the script into a standalone versioned file keeping `/sys/class/backlight/lcd-backlight`, `KINGKONG11_SCREEN_IDLE_S=300`, `SIGUSR1` unblank, and `SIGTERM`/`SIGINT` brightness restoration unchanged. Switched to `select.poll()`, track `(st_dev, st_ino, st_rdev)` per `/dev/input/event*` node, immediately close and drop FDs on `POLLHUP | POLLERR | POLLNVAL`, EOF, `ENODEV`, node removal, or inode change (preventing reopening a still-unlinking dead inode), open recreated nodes within one `1.0 s` poll cycle, and parse `struct input_event` so only non-`EV_SYN` events count as activity.
+- **Live verification (`7.3.8-g15cebd2feb12`, `2026-12-16`):**
+  - **Before (PID `1224`):** `98.3%` avg / `99.99%` instantaneous CPU (`200/200` ticks over `2.0 s`), `fd=6 -> /dev/input/event3 (deleted)` while `/dev/input/event3` was inode `2221`, backlight stuck at `195`.
+  - **`SIGTERM` restore (`KINGKONG11_SCREEN_IDLE_S=2`):** blanked `195 → 0`, `SIGTERM` exited `rc=0` and restored `0 → 195`.
+  - **Live `spi3.0` (`chipone-icnl9922c`) unbind/rebind (PID `23692`, default `300 s`):** unbind closed stale `fd=6` (`ino=2221`) in `26.3 ms` (`0` deleted FDs); rebind created `ino=2226` and the service opened `fd=6 -> ino=2226` in `0.994 s` (`1.008 s` from bind, within one `1.0 s` poll cycle); post-rebind `5 s` CPU `0.20%` (`1` tick).
+  - **Default `300 s` idle blank & real-input wake:** blanked at `300.007 s` (`09:05:12.704 → 09:10:12.711`, unaffected by the `09:05:34` rebind, `brightness=0`, `362 ms` total CPU over `340 s` = `0.1%`); `EV_SYN`-only write on `/dev/uinput` did not wake (`bl=0`); real `EV_KEY` `KEY_F24` event woke in `5.9 ms` (`brightness=195`); destroying the virtual device closed `fd=10` in `28.5 ms`; post-test `5 s` CPU `0.20%` (`0.1%` overall, `STAT=Ss`, `0` deleted FDs).
+
 #### Remaining items after clean native DRM/DSI/DSC bring-up
 
 - **Backlight & DPMS follow-ups:** `disp_pwm0` (`CONFIG_PWM_MTK_DISP` + clock wiring), I2C6 `i2c_lcd_bias@3e` (`i2c-mt65xx` MT6855 support), and runtime display-off/re-init (DPMS) testing.
