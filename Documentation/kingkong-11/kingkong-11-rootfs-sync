@@ -32,6 +32,7 @@ mkdir -p \
 	"${ROOT}/etc/systemd/journald.conf.d" \
 	"${ROOT}/etc/systemd/network" \
 	"${ROOT}/etc/systemd/system/deck.service.d" \
+	"${ROOT}/etc/systemd/system/serial-getty@ttyGS0.service.d" \
 	"${ROOT}/etc/systemd/system/systemd-logind.service.d" \
 	"${ROOT}/etc/systemd/system/graphical.target.wants" \
 	"${ROOT}/etc/systemd/system/multi-user.target.wants" \
@@ -566,7 +567,29 @@ chmod 0644 "${ROOT}/etc/systemd/system/kingkong11-screen-idle.service"
 ln -sf ../kingkong11-screen-idle.service \
 	"${ROOT}/etc/systemd/system/multi-user.target.wants/kingkong11-screen-idle.service"
 
-for helper in kingkong-11-kernel-update kingkong-11-ufs-verify kingkong-11-rootfs-grow kingkong-11-watchdog kingkong-11-rootfs-sync kingkong11-screen-idle; do
+# Prevent serial-getty@ttyGS0.service from acquiring /dev/console flock or
+# blocking in n_tty_write on /dev/ttyGS0 when the USB gadget UDC is unattached
+# (issue #79). Keep kernel console=ttyGS0 and USB console recovery intact:
+# kingkong-11-ttygs0-getty waits for UDC state == "configured" before exec'ing
+# agetty on ttyGS0.
+cat > "${ROOT}/etc/systemd/system/serial-getty@ttyGS0.service.d/10-kingkong11-udc.conf" <<'EOF'
+[Unit]
+StartLimitIntervalSec=0
+
+[Service]
+TTYPath=
+TTYReset=no
+TTYVHangup=no
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+Environment=TERM=vt220
+ExecStart=
+ExecStart=-/usr/local/sbin/kingkong-11-ttygs0-getty
+EOF
+chmod 0644 "${ROOT}/etc/systemd/system/serial-getty@ttyGS0.service.d/10-kingkong11-udc.conf"
+
+for helper in kingkong-11-kernel-update kingkong-11-ufs-verify kingkong-11-rootfs-grow kingkong-11-watchdog kingkong-11-rootfs-sync kingkong-11-ttygs0-getty kingkong11-screen-idle; do
 	src="${SRC_DIR}/${helper}"
 	dst="${ROOT}/usr/local/sbin/${helper}"
 	if [ -f "${src}" ]; then

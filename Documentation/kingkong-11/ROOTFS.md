@@ -154,6 +154,14 @@ explicitly ignores).
   - `deck.service.d/10-kingkong11.conf` uses exponential restart backoff
     (`RestartSec=2s`, `RestartSteps=5`, `RestartMaxDelaySec=30s`) instead of a
     tight 5 s crashloop.
+  - `/etc/systemd/system/serial-getty@ttyGS0.service.d/10-kingkong11-udc.conf`
+    and [kingkong-11-ttygs0-getty](kingkong-11-ttygs0-getty) (`/usr/local/sbin/kingkong-11-ttygs0-getty`,
+    issue `#79`): clears `TTYPath=`, sets `TTYReset=no` / `TTYVHangup=no` /
+    `StandardInput=null` / `StandardOutput=journal`, and waits on
+    `/sys/class/udc/*/state` (`POLLPRI`) until a USB host reaches `configured`
+    before `exec`ing `agetty` on `ttyGS0`. Keeps `console=ttyGS0,115200n8`,
+    `ttyGS0` getty when attached, and `usb0` CDC-ECM SSH intact while
+    preventing `/dev/console` `flock` deadlocks when UDC is `not attached`.
 
 ### Unlock & Lockscreen (2026-12-13, no lock, no PIN)
 

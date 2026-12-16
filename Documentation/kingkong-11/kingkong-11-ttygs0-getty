@@ -1,0 +1,144 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Wait for a USB gadget UDC to reach "configured" before exec'ing agetty on
+# /dev/ttyGS0. Prevents serial-getty@ttyGS0.service from opening /dev/ttyGS0 or
+# holding /dev/console flock while UDC is "not attached" (issue #79).
+
+import glob
+import os
+import select
+import signal
+import stat
+import sys
+import time
+
+TTY_NAME = "ttyGS0"
+TTY_DEV = "/dev/ttyGS0"
+UDC_GLOB = "/sys/class/udc/*/state"
+AGETTY_BIN = "/usr/sbin/agetty"
+POLL_INTERVAL_MS = 2000
+
+
+class _StopSignal(Exception):
+    pass
+
+
+def _handle_stop(_signum, _frame):
+    raise _StopSignal()
+
+
+def udc_configured():
+    for path in sorted(glob.glob(UDC_GLOB)):
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                if f.read().strip() == "configured":
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def tty_ready():
+    try:
+        st = os.stat(TTY_DEV)
+        return stat.S_ISCHR(st.st_mode)
+    except OSError:
+        return False
+
+
+def open_udc_watches():
+    watches = {}
+    for path in sorted(glob.glob(UDC_GLOB)):
+        try:
+            fd = os.open(path, os.O_RDONLY)
+            # Initial read resets kernfs_notify pending state before POLLPRI.
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.read(fd, 64)
+            watches[path] = fd
+        except OSError:
+            continue
+    return watches
+
+
+def close_watches(watches):
+    for fd in watches.values():
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    watches.clear()
+
+
+def unregister_watches(poller, watches):
+    for fd in watches.values():
+        try:
+            poller.unregister(fd)
+        except (KeyError, OSError):
+            pass
+
+
+def wait_for_udc():
+    watches = {}
+    poller = select.poll()
+    try:
+        while True:
+            if udc_configured() and tty_ready():
+                return True
+
+            current_paths = sorted(glob.glob(UDC_GLOB))
+            if current_paths != sorted(watches.keys()):
+                unregister_watches(poller, watches)
+                close_watches(watches)
+                watches = open_udc_watches()
+                for fd in watches.values():
+                    poller.register(fd, select.POLLPRI)
+
+            events = poller.poll(POLL_INTERVAL_MS)
+            for fd, _ev in events:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    os.read(fd, 64)
+                except OSError:
+                    unregister_watches(poller, watches)
+                    close_watches(watches)
+                    break
+    except _StopSignal:
+        return False
+    finally:
+        close_watches(watches)
+
+
+def main():
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+    signal.signal(signal.SIGHUP, _handle_stop)
+
+    if not wait_for_udc():
+        return 0
+
+    term = os.environ.get("TERM") or "vt220"
+    if term == "dumb":
+        term = "vt220"
+
+    try:
+        os.execv(
+            AGETTY_BIN,
+            [
+                AGETTY_BIN,
+                "--noreset",
+                "--noclear",
+                "--keep-baud",
+                "115200,57600,38400,9600",
+                TTY_NAME,
+                term,
+            ],
+        )
+    except OSError as exc:
+        print(f"kingkong-11-ttygs0-getty: exec {AGETTY_BIN} failed: {exc}", file=sys.stderr)
+        time.sleep(2)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
