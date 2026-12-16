@@ -9,6 +9,7 @@
 # and on the live KingKong 11 Debian rootfs (ROOT="").
 
 set -eu
+umask 022
 
 ROOT="${ROOT:-}"
 SRC_DIR="${SRC_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}"
@@ -587,6 +588,7 @@ Environment=TERM=vt220
 ExecStart=
 ExecStart=-/usr/local/sbin/kingkong-11-ttygs0-getty
 EOF
+chmod 0755 "${ROOT}/etc/systemd/system/serial-getty@ttyGS0.service.d"
 chmod 0644 "${ROOT}/etc/systemd/system/serial-getty@ttyGS0.service.d/10-kingkong11-udc.conf"
 
 for helper in kingkong-11-kernel-update kingkong-11-ufs-verify kingkong-11-rootfs-grow kingkong-11-watchdog kingkong-11-rootfs-sync kingkong-11-ttygs0-getty kingkong11-screen-idle; do
