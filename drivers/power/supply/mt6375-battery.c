@@ -772,9 +772,9 @@ static int mt6375_bat_status_from_state(int online, int chg_en, int ic_stat,
 	}
 }
 
-static void mt6375_update_capacity_locked(struct mt6375_battery *b)
+static void mt6375_update_capacity_at(struct mt6375_battery *b,
+				      unsigned long now)
 {
-	unsigned long now = jiffies;
 	bool online = b->vbus_mv > 4000;
 	int status = mt6375_bat_status_from_state(online, b->chg_en,
 						  b->ic_stat, b->ibat_ma);
@@ -857,6 +857,11 @@ static void mt6375_update_capacity_locked(struct mt6375_battery *b)
 		b->cap_pct--;
 		b->cap_last_jiffies = now;
 	}
+}
+
+static void mt6375_update_capacity_locked(struct mt6375_battery *b)
+{
+	mt6375_update_capacity_at(b, jiffies);
 }
 
 static void mt6375_sample_locked(struct mt6375_battery *b, bool force)
@@ -1605,3 +1610,7 @@ module_i2c_driver(mt6375_battery_driver);
 
 MODULE_DESCRIPTION("MediaTek MT6375 PMU battery and charger monitor");
 MODULE_LICENSE("GPL");
+
+#if IS_ENABLED(CONFIG_BATTERY_MT6375_KUNIT_TEST)
+#include "mt6375-battery-test.c"
+#endif
