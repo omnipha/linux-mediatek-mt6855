@@ -122,7 +122,41 @@ PASS: `status` → `Discharging` immediately, `capacity` holds `100` for ≥ 60 
 then steps down at most 1 % per 60 s. The driver guarantees this (`ba69b76e4`);
 a larger drop within 30 s of unplug would be a real defect.
 
-## 6. Hardening observations worth capturing in evidence
+## 6. #76 — ICNL9922C physical front-touch verification (~2 min)
+
+Run the bounded read-only logger (auto-selects `Chipone ICNL9922C Touchscreen`
+with `EV_ABS` + `BTN_TOUCH` + `INPUT_PROP_DIRECT` + MT-B slots; opens
+`O_RDONLY | O_NONBLOCK`, never calls `EVIOCGRAB`, and never writes to the
+device):
+
+```sh
+python3 -B Documentation/kingkong-11/tests/front_touch_logger.py \
+  --min-events 2000 --max-events 20000 --duration 60 --timeout 75 --progress
+```
+
+While it runs (up to `60 s`, or add `--stop-on-pass` to exit as soon as all
+gates pass):
+
+1. Sweep one finger smoothly across the front panel and touch inside all four
+   corners (within `180 px` of each edge on the `1080×2400` panel: top-left,
+   top-right, bottom-left, bottom-right).
+2. Perform a 2-finger drag or pinch for at least `5` `SYN_REPORT` frames so
+   multi-touch slots `[0, 1]` are exercised simultaneously.
+3. Keep fingers moving while touching; lift fingers cleanly when pausing or
+   when done.
+
+Dead-window rule: a `SYN_REPORT` gap `> 2.00 s` **while at least one finger
+slot is active** (or an active slot left unclosed `> 2.00 s` at capture end)
+fails as a dead window. An idle interval after all fingers are released
+(`active_slots == 0`) is excluded and does **not** fail.
+
+PASS: exit code `0`, `passed=true`, `physical_touch_proof=true`,
+`input_events >= 2000`, `all_corners_covered=true`, `two_finger_frames >= 5`,
+and `dead_window_detected=false`. Paste the printed summary and `JSON_SUMMARY`
+into issue `#76`. FAIL: exit code `1` (or `2` on missing device); paste the
+output and `dmesg | grep -iE 'icnl9922c|spi3'` into `#76`.
+
+## 7. Hardening observations worth capturing in evidence
 
 - SH5001: on `7.3.8-gcde57271e2cb`, direct reads across a 256-LSB byte
   boundary can tear (`#73`; convergent-read fix merged on `main`, pending the
