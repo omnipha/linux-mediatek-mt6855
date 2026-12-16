@@ -162,6 +162,13 @@ explicitly ignores).
     before `exec`ing `agetty` on `ttyGS0`. Keeps `console=ttyGS0,115200n8`,
     `ttyGS0` getty when attached, and `usb0` CDC-ECM SSH intact while
     preventing `/dev/console` `flock` deadlocks when UDC is `not attached`.
+    - Isolated regression suite (mocked `unittest` + temporary-root `kingkong-11-rootfs-sync`
+      idempotency in [tests/test_ttygs0_getty.py](tests/test_ttygs0_getty.py) and
+      [tests/test_rootfs_sync.py](tests/test_rootfs_sync.py); no root, hardware, or live
+      sysfs/tty/service access — not a substitute for physical host-attached USB testing):
+      ```sh
+      python3 -B -m unittest discover -s Documentation/kingkong-11/tests -v
+      ```
 
 ### Unlock & Lockscreen (2026-12-13, no lock, no PIN)
 

@@ -50,6 +50,7 @@ def tty_ready():
 def open_udc_watches():
     watches = {}
     for path in sorted(glob.glob(UDC_GLOB)):
+        fd = None
         try:
             fd = os.open(path, os.O_RDONLY)
             # Initial read resets kernfs_notify pending state before POLLPRI.
@@ -57,6 +58,11 @@ def open_udc_watches():
             os.read(fd, 64)
             watches[path] = fd
         except OSError:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             continue
     return watches
 
