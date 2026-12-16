@@ -8,7 +8,8 @@ Rule: only measured results land here, with model, kernel version, commit and da
 
 ## Measured
 
-- **2026-12-16 `12:17Z`–`12:20Z` (`13:17`–`13:20 CET`), Cubot KingKong 11 (`KINGKONG_11`), running mainline `7.3.8-gbaaaa3604772` (`boot_id 96eb18bf-65a2-4955-a20b-0e0e61f896d4`, `uptime -s 2026-12-16 13:13:36`) — `#79` live rootfs sync & `/dev/console` unlock VERIFIED LIVE (CLOSED; no reboot, no flash):**
+- **2026-12-16 `12:17Z`–`12:20Z` (`13:17`–`13:20 CET`), Cubot KingKong 11 (`KINGKONG_11`), running mainline `7.3.8-gbaaaa3604772` (`boot_id 96eb18bf-65a2-4955-a20b-0e0e61f896d4`, `uptime -s 2026-12-16 13:13:36`) — `#79` live rootfs sync & `/dev/console` unlock verified at runtime (OPEN pending post-fix unattached reboot & attached SSH check; no reboot, no flash):**
+  - **Pre-sync diff & unrelated-config check:** Dry-run of `kingkong-11-rootfs-sync --root <tmp>` against the live rootfs showed 30/31 existing managed files were already identical, 1 file updated (`kingkong-11-rootfs-sync`), and 2 new files (`10-kingkong11-udc.conf`, `kingkong-11-ttygs0-getty`); zero unrelated live configuration was overwritten.
   - **Pre-sync baseline (`13:17 CET`):** `/sys/class/udc/musb-hdrc.2.auto/state` = `not attached`; `serial-getty@ttyGS0.service` active with PID `826` (`(agetty)`) holding `FLOCK WRITE` on `/dev/console` (`fd 3 -> /dev/console`, `fd 0,1,2 -> /dev/ttyGS0`) and blocked in `wait_woken` ← `n_tty_write`.
   - **Backup & `rootfs-sync` umask fix:** Backed up all 32 existing target files into `/var/backups/kingkong11-rootfs-sync-issue79/`. First `sudo` sync exposed that root's `umask 0077` created `/etc/systemd/system/serial-getty@ttyGS0.service.d` with mode `0700` (causing unprivileged `systemctl cat serial-getty@ttyGS0.service` to fail with `Permission denied`); fixed `Documentation/kingkong-11/kingkong-11-rootfs-sync` to set `umask 022` and explicit `chmod 0755` on `${ROOT}/etc/systemd/system/serial-getty@ttyGS0.service.d`, then re-ran `sudo kingkong-11-rootfs-sync`, `sudo systemctl daemon-reload`, and `sudo systemctl restart serial-getty@ttyGS0.service`.
   - **Post-sync live verification (`13:19 CET`):**
@@ -16,7 +17,8 @@ Rule: only measured results land here, with model, kernel version, commit and da
     - `systemctl status serial-getty@ttyGS0.service`: `active (running)`, `Main PID: 6568 (/usr/bin/python3 /usr/local/sbin/kingkong-11-ttygs0-getty)`.
     - `sudo lslocks | grep -F /dev/console`: empty (`0` `/dev/console` locks); `ps` shows only `ttyS0` `agetty` (PID `827`), `0` `ttyGS0` `agetty` processes while UDC is `not attached`.
     - `/proc/6568/fd`: only `0 -> /dev/null`, `1,2 -> socket:[35173]`, `3 -> /sys/devices/platform/soc/11210000.usb0/musb-hdrc.2.auto/udc/musb-hdrc.2.auto/state`.
-    - Live diff against a fresh `--root <tmp>` sync: zero differences; `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` (`67,108,864 B`) untouched. (No reboot performed per package scope.)
+    - Live diff against a fresh `--root <tmp>` sync: zero differences; `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` (`67,108,864 B`) untouched.
+  - **Remaining `#79` acceptance checks (not yet tested):** post-fix `sudo systemctl reboot` with UDC `not attached` reaching a new `boot_id` and `uptime -s` without PID 1 deadlock, plus host-attached `usb0` CDC-ECM SSH and `ttyGS0` getty check.
 
 - **2026-12-16 `12:02Z`–`12:12Z`, Cubot KingKong 11 (`KINGKONG_11`), running mainline `7.3.8-g15cebd2feb12` (`boot_id 429951b0-dbc2-4f62-9b3c-47208ccea68b`, `uptime -s 2026-12-16 00:34:02`) — `#79` `serial-getty@ttyGS0` `/dev/console` flock root-cause confirmation & repo-side fix staged (OPEN, repository-side preparation only; live rootfs untouched, device still on old boot with `09:48` reboot stuck):**
   - **Read-only live state & binary root-cause confirmation (no processes signalled, no services restarted, no `/etc` writes, no flash, no reboot):**

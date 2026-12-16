@@ -46,7 +46,7 @@ One unit, kernel `7.3.8-gbaaaa3604772` and earlier. Details in the linked docs.
 | | Area | State | Open |
 |---|---|---|---|
 | ✅ | Wi-Fi | MT6631, auto-reconnect, RF cal pass, 638 s soak (#45) | |
-| ✅ | USB (device/gadget) | CDC-ECM + CDC-ACM gadget SSH; `#79` live rootfs synced on `7.3.8-gbaaaa3604772` (`10-kingkong11-udc.conf` + `kingkong-11-ttygs0-getty`): `0` `/dev/console` locks, `0` `ttyGS0` `agetty` while UDC `not attached` (`#79` closed) | |
+| 🟡 | USB (device/gadget) | CDC-ECM + CDC-ACM gadget SSH; `#79` live rootfs synced on `7.3.8-gbaaaa3604772` (`10-kingkong11-udc.conf` + `kingkong-11-ttygs0-getty`): `0` `/dev/console` locks, `0` `ttyGS0` `agetty` while UDC `not attached` (not yet reboot-verified) | Post-fix unattached `sudo systemctl reboot` (new `boot_id` / `uptime -s`, zero PID 1 deadlock) and host-attached `usb0` CDC-ECM SSH + `ttyGS0` getty (`#79`) |
 | 🟡 | USB (host) | TCPC `SNK_READY`, `port0-partner` 1.5 A, `device→host→device` verified (`#42`/`#25` closed) | OTG peripheral + VBUS boost — bench hardware (runbook §4) |
 | ✅ | Bluetooth | `hci0` `UP RUNNING`, BT 5.4, BLE scan 9+ peers (#47) | |
 | 🔴 | FM radio | MT6631 block, no antenna path, no driver (#44) | Deferred (no antenna path) |
