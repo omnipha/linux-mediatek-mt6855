@@ -1,7 +1,7 @@
 # Cubot KingKong 11 (`kingkong-11`) · Baseline Desktop Apps (#80)
 
 - **Target:** Cubot KingKong 11 (`KINGKONG_11`), kernel `7.3.8-gbaaaa3604772`, Debian arm64 (`forky`), `deck` `0.59.0-1omnipha8` + `keel` `0.59.0-1omnipha7` (`WLR_RENDERER=gles2` on PowerVR BXM-8-256) + `rudder` `0.59.0-1omnipha7`
-- **Measured:** `2026-12-16 20:55 CET` (live session on `wayland-0`, `deck.service` `active (running)`, `NRestarts=0`)
+- **Measured:** `2026-12-16 20:55 CET` (initial install & live launch) and `2026-12-16 21:20 CET` (post-reboot verification on boot `2993f33f-1ab1-430f-8666-d69368a15c0a`, started `2026-12-16 21:07:20` via `uptime -s`; live session on `wayland-0`, `deck.service` `active (running)`, `MainPID=866`, `NRestarts=0`)
 - **Disk footprint:** `161 MB` archives downloaded, `668 MB` installed (`6` upgraded, `223` newly installed, `0` removed, `67` held — no `dist-upgrade`); `/` (`PARTLABEL=linux`, `/dev/sdc66`) `28G` used / `167G` free (`15%`).
 
 ## Installed Package Set (Debian `forky/main`)
@@ -34,7 +34,7 @@ sudo apt-get install -y --no-install-recommends \
   gnome-snapshot loupe librsvg2-common
 ```
 
-- **Persistence:** `Documentation/kingkong-11/kingkong-11-rootfs-sync` (`/usr/local/sbin/kingkong-11-rootfs-sync`) reconciles `/etc/` runtime units/config and `/usr/local/sbin/` helpers only; it does not track or prune `apt`/`dpkg` packages. Because `/` is a persistent `ext4` filesystem on `PARTLABEL=linux` (`/dev/sdc66`), installed packages, `/var/lib/dpkg`, and `/usr/share/applications/*.desktop` persist across reboots on UFS. *(Post-reboot confirmation intentionally deferred — no reboot in `#80` bring-up.)*
+- **Persistence:** `Documentation/kingkong-11/kingkong-11-rootfs-sync` (`/usr/local/sbin/kingkong-11-rootfs-sync`) reconciles `/etc/` runtime units/config and `/usr/local/sbin/` helpers only; it does not track or prune `apt`/`dpkg` packages. Because `/` is a persistent `ext4` filesystem on `PARTLABEL=linux` (`/dev/sdc66`), installed packages, `/var/lib/dpkg`, and `/usr/share/applications/*.desktop` persist across reboots on UFS. **Post-reboot confirmed (`2026-12-16 21:20 CET`):** after a clean reboot (`a2752a2f-8d66-42ca-a064-a9f73c33410a`, started `18:15:45` / journal `18:16:02 CET`, ended `21:06:44 CET` → `2993f33f-1ab1-430f-8666-d69368a15c0a`, `uptime -s 2026-12-16 21:07:20` / journal `21:07:44 CET`), `dpkg-query` confirmed all `10` apps plus `librsvg2-common` remain `install ok installed` at the exact versions listed above.
 - **Flatpak follow-up (not installed):** `flatpak` and Flathub are not installed in this baseline (`apt` Debian packages only). Optional follow-up for third-party mobile apps (e.g. from Flathub aarch64): `sudo apt-get install -y flatpak && flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo`.
 
 ## Launching Apps
@@ -54,19 +54,22 @@ kgx
 
 ## Live Verification (`2026-12-16`)
 
-1. **App grid & `Gio.AppInfo`:** `Gio.AppInfo.get_all().filter(a => a.should_show())` returned `TOTAL_SHOULD_SHOW=10` matching the 10 installed `.desktop` entries. `grim -o DSI-1` live capture showed Contacts in the favorites bar and all 9 other icons (`Calculator`, `Calendar`, `Camera`, `Clocks`, `Console`, `Files`, `Image Viewer`, `Text Editor`, `Weather`) rendered in the Deck grid (`deck.service` `active (running)`, `MainPID=663`/`791`, `NRestarts=0`).
-2. **Per-app live Wayland launch (`WAYLAND_DEBUG=1`, `GSK_DEBUG=renderer`):** All `10/10` apps stayed alive (`alive=1`), received `xdg_toplevel.configure` and committed `wl_surface.commit()` (`mapped=1`), and ran with `0` crashes:
-   - `gnome-console` (`kgx`): `alive=1`, `mapped=1`, `GskVulkanRenderer`
-   - `gnome-text-editor`: `alive=1`, `mapped=1`, `GskVulkanRenderer`
-   - `gnome-calculator`: `alive=1`, `mapped=1`, `GskVulkanRenderer`
-   - `gnome-clocks`: `alive=1`, `mapped=1`, `GskVulkanRenderer`
-   - `gnome-calendar`: `alive=1`, `mapped=1`, `GskVulkanRenderer`
-   - `gnome-contacts`: `alive=1`, `mapped=1`, `GskVulkanRenderer`
-   - `gnome-weather`: `alive=1`, `mapped=1`, `GskVulkanRenderer`
-   - `nautilus`: `alive=1`, `mapped=1`, `GskVulkanRenderer`
-   - `gnome-snapshot` (`snapshot`): `alive=1`, `mapped=1`, `GskVulkanRenderer`
-   - `loupe`: `alive=1`, `mapped=1`, `GskVulkanRenderer`
+Initial live verification (`20:55 CET`, pre-reboot boot `a2752a2f-8d66-42ca-a064-a9f73c33410a`) and post-reboot verification (`21:19–21:21 CET`, boot `2993f33f-1ab1-430f-8666-d69368a15c0a`, `uptime -s 2026-12-16 21:07:20`) both passed for all `10/10` apps:
+
+1. **App grid & `Gio.AppInfo`:** `Gio.AppInfo.get_all().filter(a => a.should_show())` returned `TOTAL_SHOULD_SHOW=10` matching the 10 installed `.desktop` entries both before and after reboot. Post-reboot `grim -o DSI-1` live capture (`21:19`) showed Contacts in the favorites bar and all 9 other icons (`Calculator`, `Calendar`, `Camera`, `Clocks`, `Console`, `Files`, `Image Viewer`, `Text Editor`, `Weather`) rendered in the Deck grid.
+2. **Per-app live Wayland launch (`WAYLAND_DEBUG=1`, `GSK_DEBUG=renderer`):** Post-reboot, all `10/10` apps launched sequentially on `wayland-0` stayed alive (`alive=1`), received `xdg_toplevel.configure` (`2` events each) and committed `wl_surface.attach` + `wl_surface.commit()` (`mapped=1`), with `0` crashes, `0` Wayland protocol errors, and `0` fatal GL/renderer errors:
+   - `gnome-console` (`kgx`): `alive=1`, `mapped=1`, `GskVulkanRenderer` (`10` commits, `9` attaches)
+   - `gnome-text-editor`: `alive=1`, `mapped=1`, `GskVulkanRenderer` (`30` commits, `28` attaches)
+   - `gnome-calculator`: `alive=1`, `mapped=1`, `GskVulkanRenderer` (`30` commits, `28` attaches)
+   - `gnome-clocks`: `alive=1`, `mapped=1`, `GskVulkanRenderer` (`3` commits, `1` attach)
+   - `gnome-calendar`: `alive=1`, `mapped=1`, `GskVulkanRenderer` (`3` commits, `2` attaches)
+   - `gnome-contacts`: `alive=1`, `mapped=1`, `GskVulkanRenderer` (`3` commits, `2` attaches)
+   - `gnome-weather`: `alive=1`, `mapped=1`, `GskVulkanRenderer` (`3` commits, `1` attach)
+   - `nautilus`: `alive=1`, `mapped=1`, `GskVulkanRenderer` (`5` commits, `4` attaches)
+   - `gnome-snapshot` (`snapshot`): `alive=1`, `mapped=1`, `GskVulkanRenderer` (`54` commits, `53` attaches)
+   - `loupe`: `alive=1`, `mapped=1`, `GskVulkanRenderer` (`3` commits, `1` attach)
+   - Post-test session & GPU health: `deck.service` stayed `active (running)` (`MainPID=866`, `NRestarts=0`), and `/proc/pvr/status` reported `Driver Status: OK`, `Firmware Status: OK`, `HWR Event Count: 0` (`Server Errors: 2`, unchanged from pre-test baseline).
 3. **Renderer & output notes:**
-   - **GPU path:** GTK 4.24 (`libgtk-4-1 4.24.1+ds-1`) probes EGL/GLES first (`Not using GL: No EGL configuration available` with `gralloc.rogue.so` `buffer_mtk_init` non-fatal `alog` stderr messages) and selects `GskVulkanRenderer`, loading `/opt/pvr-ddk-1.15/shim/libvulkan_pvr_ddk115.so` + `vulkan.mtk.so` on PowerVR BXM-8-256 (`Driver Status: OK`, `Firmware Status: OK`, `HWR Event Count: 0`). `GSK_RENDERER=cairo` also works as a software fallback.
-   - **Non-fatal warnings:** `org.a11y.Bus` (`at-spi2-core` not installed); `gnome-calculator` missing offline currency cache; `nautilus` `org.gnome.Mutter.ServiceChannel` absent on `keel`.
-   - **`SPI-1` vs `DSI-1` CLI placement:** `wayland-info` exposes `SPI-1` (`360×360`) before `DSI-1` (`1080×2400`); CLI launches without recent front-touch focus can initially map onto `SPI-1`, whereas Deck grid launches on `DSI-1` target `DSI-1`.
+   - **Deck compositor vs. app renderer:** `keel` (the Deck compositor) runs on PowerVR BXM-8-256 with `WLR_RENDERER=gles2` (`WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128`, `#77`). By contrast, the GTK 4.24 (`libgtk-4-1 4.24.1+ds-1`) client apps probe `Not using Vulkan: no dmabuf support` and EGL/GLES (`Not using GL: No EGL configuration available` with non-fatal `gralloc.rogue.so` `buffer_mtk_init` `alog` stderr messages) and select `GskVulkanRenderer`, rendering via the PowerVR Vulkan ICD (`VK_ICD_FILENAMES=/opt/pvr-ddk-1.15/shim/pvr_ddk115_icd.json`) while `keel` composites their surfaces with GLES2. `GSK_RENDERER=cairo` also works as a software fallback.
+   - **Non-fatal warnings:** `org.a11y.Bus` (`at-spi2-core` not installed); `gnome-clocks` GeoClue2 `AccessDenied`; `gnome-calculator` missing offline currency cache; `gnome-weather` Adwaita/Gjs deprecation warnings; `nautilus` `org.gnome.Mutter.ServiceChannel` absent on `keel`; `gnome-snapshot` portal request proxy warning.
+   - **`SPI-1` vs `DSI-1` CLI placement:** `wayland-info` exposes `SPI-1` (`360×360`) before `DSI-1` (`1080×2400`); CLI launches without recent front-touch focus initially configure at `360×360` (`SPI-1`), whereas Deck grid launches on `DSI-1` target `DSI-1`.
