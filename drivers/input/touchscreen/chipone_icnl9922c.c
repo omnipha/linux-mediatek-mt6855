@@ -188,31 +188,51 @@ static int icnl9922c_prog_write(struct icnl9922c_ts *ts, u32 addr,
 	};
 	struct spi_message msg;
 	u16 hdr_crc, dat_crc;
-	int ret;
+	int attempt, ret = -EIO;
 
 	if (len > ICNL9922C_PROG_CHUNK_SIZE)
 		return -EINVAL;
 
-	memset(ts->tx_buf, 0, xfer.len);
-	ts->tx_buf[0] = ICNL9922C_PROG_DEV_ADDR;
-	ts->tx_buf[1] = (addr >> 16) & 0xff;
-	ts->tx_buf[2] = (addr >> 8) & 0xff;
-	ts->tx_buf[3] = addr & 0xff;
-	ts->tx_buf[4] = (len >> 16) & 0xff;
-	ts->tx_buf[5] = (len >> 8) & 0xff;
-	ts->tx_buf[6] = len & 0xff;
-	hdr_crc = ~icnl9922c_crc16(ts->tx_buf, 7);
-	put_unaligned_be16(hdr_crc, &ts->tx_buf[7]);
-	/* bytes 9..12 are 4 dummy zeroes */
-	memcpy(&ts->tx_buf[13], data, len);
-	dat_crc = ~icnl9922c_crc16(data, len);
-	put_unaligned_be16(dat_crc, &ts->tx_buf[13 + len]);
-	/* bytes 15+len..17+len are 3 tail zeroes */
+	for (attempt = 0; attempt < 12; attempt++) {
+		memset(ts->tx_buf, 0, xfer.len);
+		ts->tx_buf[0] = ICNL9922C_PROG_DEV_ADDR;
+		ts->tx_buf[1] = (addr >> 16) & 0xff;
+		ts->tx_buf[2] = (addr >> 8) & 0xff;
+		ts->tx_buf[3] = addr & 0xff;
+		ts->tx_buf[4] = (len >> 16) & 0xff;
+		ts->tx_buf[5] = (len >> 8) & 0xff;
+		ts->tx_buf[6] = len & 0xff;
+		hdr_crc = ~icnl9922c_crc16(ts->tx_buf, 7);
+		put_unaligned_be16(hdr_crc, &ts->tx_buf[7]);
+		/* bytes 9..12 are 4 dummy zeroes */
+		memcpy(&ts->tx_buf[13], data, len);
+		dat_crc = ~icnl9922c_crc16(data, len);
+		put_unaligned_be16(dat_crc, &ts->tx_buf[13 + len]);
+		/* bytes 15+len..17+len are 3 tail zeroes (ROM clocks out ACK 0x0a) */
 
-	spi_message_init(&msg);
-	spi_message_add_tail(&xfer, &msg);
-	ret = spi_sync(ts->spi, &msg);
-	udelay(100);
+		spi_message_init(&msg);
+		spi_message_add_tail(&xfer, &msg);
+		ret = spi_sync(ts->spi, &msg);
+		udelay(200);
+		if (ret)
+			continue;
+
+		/*
+		 * ROM bootloader clocks 0x0a in tail byte [16 + len] (e.g.
+		 * 0a 0a for SRAM writes, 0a aa for BOOT_MODE_WR=0x03) when
+		 * the write is accepted, and 0x00/0xe0 when dropped during a
+		 * TDDI 60 Hz scan busy window.
+		 */
+		if (ts->rx_buf[16 + len] == 0x0a)
+			return 0;
+
+		dev_dbg(&ts->spi->dev,
+			"prog_write 0x%05x len=%zu try %d NACK tail=%*ph\n",
+			addr, len, attempt, 3, &ts->rx_buf[15 + len]);
+		ret = -EIO;
+		usleep_range(1000, 1500);
+	}
+
 	return ret;
 }
 
@@ -231,7 +251,7 @@ static int icnl9922c_prog_read(struct icnl9922c_ts *ts, u32 addr,
 	if (len > ICNL9922C_PROG_CHUNK_SIZE)
 		return -EINVAL;
 
-	for (attempt = 0; attempt < 5; attempt++) {
+	for (attempt = 0; attempt < 12; attempt++) {
 		memset(ts->tx_buf, 0, xfer.len);
 		ts->tx_buf[0] = ICNL9922C_PROG_DEV_ADDR | 0x01;
 		ts->tx_buf[1] = (addr >> 16) & 0xff;
@@ -246,7 +266,7 @@ static int icnl9922c_prog_read(struct icnl9922c_ts *ts, u32 addr,
 		spi_message_init(&msg);
 		spi_message_add_tail(&xfer, &msg);
 		ret = spi_sync(ts->spi, &msg);
-		udelay(100);
+		udelay(200);
 		if (ret)
 			continue;
 
@@ -276,7 +296,7 @@ static int icnl9922c_prog_write_verify(struct icnl9922c_ts *ts, u32 addr,
 	if (!rb)
 		return -ENOMEM;
 
-	for (attempt = 0; attempt < 4; attempt++) {
+	for (attempt = 0; attempt < 12; attempt++) {
 		ret = icnl9922c_prog_write(ts, addr, data, len);
 		if (ret)
 			continue;
@@ -503,12 +523,14 @@ static int icnl9922c_tcs_read_1cs(struct icnl9922c_ts *ts, u16 cmd,
 	calc_crc = icnl9922c_crc16(ts->rx_buf, datlen - 2);
 	/*
 	 * In 1-CS mode the firmware streams its pre-staged touchinfo frame
-	 * whose echoed command word carries class 0 (0x4003) or class 1
-	 * (0x4103). Match stock cts_tcs_spi_read_1_cs() by validating CRC-16
-	 * while rejecting all-zero/dummy tails.
+	 * whose echoed command word carries the last 2-CS command processed
+	 * by the firmware (e.g. 0x4003 FW_ID, 0x4005 FW_VER, 0x2217/0x2218
+	 * INT self-test) rather than 0x4103. Match stock cts_tcs_spi_read_1_cs()
+	 * by validating CRC-16 while rejecting all-zero, 0x7f busy, and 0xff
+	 * floating bus patterns.
 	 */
-	if (rx_crc != calc_crc ||
-	    (echo_cmd != cmd && echo_cmd != (cmd & ~0x0100U))) {
+	if (rx_crc != calc_crc || echo_cmd == 0x0000 ||
+	    echo_cmd == 0x5555 || echo_cmd == 0x7f7f || echo_cmd == 0xffff) {
 		dev_dbg(&ts->spi->dev,
 			"tcs_1cs cmd=0x%04x len=%u fail: echo=0x%04x crc=0x%04x/0x%04x head=%*ph tail=%*ph\n",
 			cmd, datlen, echo_cmd, rx_crc, calc_crc,
@@ -573,11 +595,32 @@ static int icnl9922c_load_sram_firmware_locked(struct icnl9922c_ts *ts)
 		return ret;
 	}
 
-	for (attempt = 0; attempt < 3; attempt++) {
+	for (attempt = 0; attempt < 10; attempt++) {
+		u8 mode = 0;
+		int rd_ret;
+
 		ret = icnl9922c_prog_write(ts, ICNL9922C_REG_BOOT_MODE_WR,
 					   &mode_sram, 1);
-		if (!ret)
+		if (ret) {
+			usleep_range(1500, 2000);
+			continue;
+		}
+
+		usleep_range(3000, 4000);
+		rd_ret = icnl9922c_prog_read(ts, ICNL9922C_REG_BOOT_MODE_RD,
+					     &mode, 1);
+		if (rd_ret || mode == ICNL9922C_BOOT_MODE_SRAM) {
+			ret = 0;
 			break;
+		}
+		if (mode == ICNL9922C_BOOT_MODE_CRC_ERR) {
+			dev_err(dev, "SRAM CRC check failed in ROM (boot_mode=0x%02x)\n",
+				mode);
+			return -EIO;
+		}
+		dev_dbg(dev, "BOOT_MODE_WR attempt %d left boot_mode=0x%02x, retrying\n",
+			attempt + 1, mode);
+		ret = -EIO;
 		usleep_range(2000, 3000);
 	}
 	if (ret) {
@@ -585,7 +628,7 @@ static int icnl9922c_load_sram_firmware_locked(struct icnl9922c_ts *ts)
 		return ret;
 	}
 
-	msleep(40);
+	msleep(50);
 	atomic_inc(&ts->fw_reload_count);
 	dev_info(dev, "downloaded & verified %zu bytes to SRAM (crc32=0x%08x, base=0x%05x)\n",
 		 ts->fw_size, fw_crc, crc_base);
@@ -598,12 +641,14 @@ static int icnl9922c_bringup_locked(struct icnl9922c_ts *ts, bool force_reload)
 	struct device *dev = &ts->spi->dev;
 	u8 fw_id_buf[4] = {};
 	u8 fw_ver_buf[4] = {};
+	u8 last_rx[9] = {};
 	int dl_try, ret = -EIO;
 
 	if (!force_reload) {
 		ret = icnl9922c_tcs_read_2cs_retry(ts, ICNL9922C_CMD_FW_ID,
 						   fw_id_buf, sizeof(fw_id_buf),
 						   ICNL9922C_TCS_RETRIES, true);
+		memcpy(last_rx, ts->rx_buf, sizeof(last_rx));
 	}
 
 	for (dl_try = 0; dl_try < 3 && ret; dl_try++) {
@@ -611,12 +656,13 @@ static int icnl9922c_bringup_locked(struct icnl9922c_ts *ts, bool force_reload)
 			return -ECANCELED;
 
 		dev_info(dev, "ICNL9922C loading SRAM firmware (try %d, raw rx=%*ph)\n",
-			 dl_try + 1, 9, ts->rx_buf);
+			 dl_try + 1, 9, last_rx);
 		ret = icnl9922c_load_sram_firmware_locked(ts);
 		if (!ret) {
 			ret = icnl9922c_tcs_read_2cs_retry(ts, ICNL9922C_CMD_FW_ID,
 							   fw_id_buf, sizeof(fw_id_buf),
 							   ICNL9922C_TCS_RETRIES, false);
+			memcpy(last_rx, ts->rx_buf, sizeof(last_rx));
 			if (ret) {
 				u8 mode = 0;
 
@@ -633,7 +679,7 @@ static int icnl9922c_bringup_locked(struct icnl9922c_ts *ts, bool force_reload)
 	if (ret) {
 		ts->online = false;
 		dev_err(dev, "ICNL9922C FW_ID read failed after SRAM load (%d, raw rx=%*ph)\n",
-			ret, 9, ts->rx_buf);
+			ret, 9, last_rx);
 		return ret;
 	}
 
@@ -680,7 +726,7 @@ static irqreturn_t icnl9922c_irq_handler(int irq, void *dev_id)
 
 	atomic_inc(&ts->irq_count);
 
-	for (attempt = 0; attempt < 3; attempt++) {
+	for (attempt = 0; attempt < 5; attempt++) {
 		ret = icnl9922c_tcs_read_1cs(ts, ICNL9922C_CMD_GET_TOUCHINFO,
 					     info, sizeof(info));
 		if (!ret)
@@ -689,13 +735,15 @@ static irqreturn_t icnl9922c_irq_handler(int irq, void *dev_id)
 			rom_detected = true;
 			break;
 		}
-		usleep_range(150, 250);
+		usleep_range(300, 500);
 	}
 
 	if (ret && !rom_detected) {
-		/* Fallback to 2-CS read if 1-CS failed */
+		/* Fallback to 2-CS read (112 B payload + 5 B tail = 117 B) */
 		ret = icnl9922c_tcs_read_2cs(ts, ICNL9922C_CMD_GET_TOUCHINFO,
-					     info, sizeof(info));
+					     info,
+					     ICNL9922C_TOUCHINFO_LEN -
+					     ICNL9922C_TCS_RX_TAIL_LEN);
 		if (ret && ts->rx_buf[0] == 0x55 && ts->rx_buf[1] == 0x55)
 			rom_detected = true;
 	}
