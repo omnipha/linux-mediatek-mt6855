@@ -429,23 +429,26 @@ exit 0
 EOF
 chmod 0755 "${ROOT}/usr/local/sbin/kingkong-11-deck-poststart"
 
-# MT6855 currently has no mainline 3D GPU driver (PowerVR BXM-8-256), so keel
-# renders via wlroots pixman software renderer onto native DRM/KMS (/dev/dri/card0).
-# Also harden startup ordering, PAM/XDG_RUNTIME_DIR retry backoff, and VT7 recovery.
+# MT6855 IMG BXM-8-256 GPU (PowerVR DDK 1.15 shim + pvrsrvkm_mt6855.ko):
+# run keel with wlroots GLES2 renderer on /dev/dri/renderD128, ordered after
+# kingkong11-gpu-init.service. Also harden startup ordering, PAM/XDG_RUNTIME_DIR
+# retry backoff, and VT7 recovery.
 cat > "${ROOT}/etc/systemd/system/deck.service.d/10-kingkong11.conf" <<'EOF'
 [Unit]
-Wants=dbus.service systemd-logind.service seatd.service
-After=dbus.socket dbus.service systemd-logind.service systemd-user-sessions.service seatd.service kingkong-11-early-setup.service
+Wants=dbus.service systemd-logind.service seatd.service kingkong11-gpu-init.service
+After=dbus.socket dbus.service systemd-logind.service systemd-user-sessions.service seatd.service kingkong-11-early-setup.service kingkong11-gpu-init.service
 StartLimitIntervalSec=0
 
 [Service]
 Environment=DECK_VT=7
 Environment=WLR_BACKENDS=drm,libinput
 Environment=WLR_LIBINPUT_NO_DEVICES=1
-Environment=WLR_RENDERER=pixman
+Environment=WLR_RENDERER=gles2
+Environment=WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128
 Environment=WLR_NO_HARDWARE_CURSORS=1
-Environment=LIBGL_ALWAYS_SOFTWARE=1
-Environment=GSK_RENDERER=cairo
+Environment=PVR_DDK_ROOT=/opt/pvr-ddk-1.15
+Environment=LD_LIBRARY_PATH=/opt/pvr-ddk-1.15/shim/glibc-gl:/opt/pvr-ddk-1.15/shim:/opt/pvr-ddk-1.15/lib64
+Environment=VK_ICD_FILENAMES=/opt/pvr-ddk-1.15/shim/pvr_ddk115_icd.json
 TimeoutStartSec=60
 Restart=always
 RestartSec=2s

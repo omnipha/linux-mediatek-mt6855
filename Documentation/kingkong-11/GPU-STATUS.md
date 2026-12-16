@@ -412,3 +412,23 @@ Enabled mainline MediaTek LVTS (`drivers/thermal/mediatek/lvts_thermal.c`, dual-
 | Live Stage-1 clamp (`43/46 °C` trip test, `24 s`) | `44.8–45.3 °C` | `44.2–44.6 °C` | `39.9 °C` | `39 °C` | `3,312–3,900 mW` | **`1` (`720 MHz` cap)** | **`720 MHz` (`656.25 mV`)** | **`40 FPS` (`25.51 ms`), stabilized below 46 °C, `HWR=0`** |
 | Live Stage-2 clamp (`41/43 °C` trip test, `18 s`) | `40.3–42.3 °C` | `40.5–41.5 °C` | `38.0 °C` | `38 °C` | `3,230–3,702 mW` | **`2` (`480 MHz` cap)** | **`480 MHz` (`593.75 mV`)** | **`31 FPS` (`32.47 ms`), `480↔720 MHz` closed-loop, `HWR=0`** |
 | Cooldown & default trips restored (`65/75/85 °C`) | `36.17 °C` | `37.37 °C` | `36.86 °C` | `37 °C` | `2,447 mW` | **`0` (`950 MHz` cap)** | `390 MHz` (`575.00 mV`) | Auto-unclamped `state 2→1→0`; post-clamp 4-scene Score **212** (`terrain 49 FPS`), `vkcube` **975.5 FPS IMM**, `grim 21,988 B`, `HWR=0`, `deck NRestarts=0`, `wlan0 UP` |
+
+---
+
+## 8. `rootfs-sync` Regression & `deck.service` GLES2 Reconcile (`#77`, 2026-12-16)
+
+- **Observed regression (`7.3.8-g15cebd2feb12`, `2026-12-16`):** Running `kingkong-11-rootfs-sync` on `2026-12-15 18:31` overwrote `/etc/systemd/system/deck.service.d/10-kingkong11.conf` with the older pixman template (`WLR_RENDERER=pixman`, `LIBGL_ALWAYS_SOFTWARE=1`, `GSK_RENDERER=cairo`, no `kingkong11-gpu-init.service` ordering). Live `keel` (PID `911`) booted on pixman (`Renderer did not support importing DMA-BUFs`, no `zwp_linux_dmabuf_v1` in `wayland-info`, `GPU Utilisation: 0%`) even though `kingkong11-gpu-init.service` (`active (exited)`), `pvrsrvkm_mt6855.ko`, `/dev/dri/renderD128`, and all `13/13` PVR DDK `1.15` blobs (`mt6855-extract-pvr-ddk.sh --check`: `VERIFY OK`) were healthy.
+- **Rootfs-sync & live drop-in fix (staged, NOT yet applied to running `deck.service`):**
+  - Updated `Documentation/kingkong-11/kingkong-11-rootfs-sync`, `/usr/local/sbin/kingkong-11-rootfs-sync`, and `/etc/systemd/system/deck.service.d/10-kingkong11.conf` to:
+    - Order `deck.service` after `kingkong11-gpu-init.service` (`Wants=` + `After=`).
+    - Set `WLR_RENDERER=gles2`, `WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128`, keep `WLR_NO_HARDWARE_CURSORS=1`.
+    - Remove `LIBGL_ALWAYS_SOFTWARE=1` and `GSK_RENDERER=cairo`.
+    - Set `PVR_DDK_ROOT=/opt/pvr-ddk-1.15`, `LD_LIBRARY_PATH=/opt/pvr-ddk-1.15/shim/glibc-gl:/opt/pvr-ddk-1.15/shim:/opt/pvr-ddk-1.15/lib64`, and `VK_ICD_FILENAMES=/opt/pvr-ddk-1.15/shim/pvr_ddk115_icd.json` so `keel` resolves `libEGL.so.1`/`libGLESv2.so.2` to the PowerVR DDK `1.15` shim rather than Mesa's `libEGL_mesa.so.0`.
+  - **Pre-apply isolated smoke test (headless `keel -v`, separate `XDG_RUNTIME_DIR`, live `deck.service` untouched):**
+    - Without `LD_LIBRARY_PATH`: fails `DRI2: failed to load driver` / `Failed to create a GLES2 renderer` on `/dev/dri/renderD128` (Mesa has no `pvr` driver).
+    - With the staged environment: `Opening DRM render node '/dev/dri/renderD128'`, `EGL vendor: Imagination Technologies`, `Creating GLES2 renderer`, `Using OpenGL ES 3.2 build 1.15@6133110`, `GL renderer: PowerVR B-Series BXM-8-256`. Non-GL session binaries (`/usr/libexec/deck`, `/usr/bin/rudder`, `/usr/bin/gnome-session`, `python3`, `node`, `bash`) resolve zero libraries from `/opt/pvr-ddk-1.15/`.
+- **Status (`#77` OPEN — awaiting owner/supervisor Deck restart):** `deck.service` was intentionally not restarted from the on-device worker session (restarting `deck.service` terminates the agent runtime). Remaining apply step:
+  ```sh
+  sudo systemctl daemon-reload && sudo systemctl restart deck.service
+  ```
+  Post-apply acceptance checks pending after restart: `journalctl -t keel` shows `Creating GLES2 renderer` and `PowerVR B-Series BXM-8-256`; `wayland-info` lists `zwp_linux_dmabuf_v1`; `/proc/pvr/status` shows `GPU Utilisation > 0%` on motion; front display, backlight, touch, and `kingkong11-screen-idle` remain functional. If the GPU path fails after apply, restore `WLR_RENDERER=pixman` as fallback and capture logs.
