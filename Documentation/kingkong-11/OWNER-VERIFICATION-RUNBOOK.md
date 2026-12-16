@@ -110,17 +110,42 @@ PASS: peripheral enumerates in `host` role with ~5 V VBUS boost, clean return to
 
 ## 5. #69 — cable unplug capacity hold (~2 min, optional confirmation)
 
-Start from a full battery (`status = Full`, `capacity = 100`, tethered).
+Start from a tethered phone (`status = Full`, `capacity = 100`, or stable
+`Charging`) over **WLAN SSH** (so unplugging USB-C does not drop your shell).
+Run the bounded read-only logger (reads only
+`/sys/class/power_supply/battery/{capacity,status,voltage_now,current_now}` with
+`O_RDONLY`, recording monotonic and wall-clock timestamps; never writes sysfs,
+I2C, debugfs, or charger controls):
 
 ```sh
-for i in $(seq 1 12); do date +%T; cat /sys/class/power_supply/battery/capacity \
-  /sys/class/power_supply/battery/status; sleep 5; done
-# unplug the cable right after starting the loop
+python3 -B Documentation/kingkong-11/tests/battery_unplug_logger.py \
+  --duration 90 --interval 1 --timeout 105 --progress
 ```
 
-PASS: `status` → `Discharging` immediately, `capacity` holds `100` for ≥ 60 s
-then steps down at most 1 % per 60 s. The driver guarantees this (`ba69b76e4`);
-a larger drop within 30 s of unplug would be a real defect.
+While it runs (`90 s`):
+
+1. Leave the USB-C cable plugged in for the first `3–5 s` so the logger records a
+   pre-unplug baseline (`Full` / `Charging`).
+2. Physically unplug the USB-C cable and keep it unplugged until the `90 s` run
+   completes (capturing both the `30 s` and `60 s` post-unplug checkpoints).
+
+Exact PASS/FAIL criteria:
+
+- **PASS:** exit code `0`, `passed=true`, `physical_unplug_proof=true`,
+  `transition.detected=true` (`from_status != Discharging` → `Discharging`),
+  `observed_duration_s >= 30.0` with `continuous_discharging_s >= 30.0` (no
+  premature replug), `window_30s_within_1pct=true` (`max_drop <= 1%` and
+  `largest_step <= 1%` in `0..30 s`), `window_60s_within_1pct=true`, and
+  `no_step_gt_1pct=true` (at normal cell voltage `voltage_now > 3450000` µV, the
+  driver holds capacity across the `60 s` window and steps down at most `1%`
+  per `60 s` after hold expiry). Paste the printed summary and `JSON_SUMMARY`
+  line into issue `#69`.
+- **FAIL:** exit code `1` (or `2` on sysfs read/argument error) — any `> 1%`
+  capacity drop within `30 s` of unplug (`window_30s_within_1pct=false`), any
+  downward step `> 1%` (`no_step_gt_1pct=false`), missing pre-unplug baseline or
+  no transition to `Discharging` (`transition.detected=false`), or `< 30 s`
+  continuous `Discharging` observation. Paste the printed summary,
+  `JSON_SUMMARY`, and `dmesg | grep -iE 'mt6375|tcpm|battery'` into `#69`.
 
 ## 6. #76 — ICNL9922C physical front-touch verification (~2 min)
 
