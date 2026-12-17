@@ -59,6 +59,11 @@ MODULE_PARM_DESC(allow_md1_release,
 
 #define MD_BOOT_STATUS_EXP_GEN93	0x54430007U
 #define MD_BOOT_STATUS_EXP_GEN97	0x5443000cU
+#define MD_BOOT_STATUS_EXP_GEN98P	0x5443000fU
+#define MD_BOOT_STATUS_EXP_GEN99	0x54430012U
+#define MD_BOOT_STATUS_S1_MIN		0x53310000U
+#define MD_BOOT_STATUS_S1_MAX		0x533100ffU
+#define MD1_HS1_WAIT_MS			5000U
 
 /* TOPCKGEN (0x10000000) */
 #define TOPCKGEN_CLK_MODE		0x000
@@ -72,9 +77,15 @@ MODULE_PARM_DESC(allow_md1_release,
 /* Bits matching clk-mt8192 / MT6855 clk-dbg-mt6855 order */
 #define IFRAO_CG1_CCIF_MASK		(BIT(12) | BIT(13) | BIT(23) | BIT(26))
 #define IFRAO_CG3_CCIF_MASK		(BIT(10) | BIT(29))
+/* MT6855_POWER_DOMAIN_MD bus_prot_mask bp_table: INFRASYS1_MD (0), EMISYS0_MD (1) */
+#define IFRAO_TOPAXI_PROT_SET2		0xc54
 #define IFRAO_TOPAXI_PROT_CLR2		0xc58
 #define IFRAO_TOPAXI_PROT_STA2		0xc5c
 #define IFRAO_MD1_BUS_PROT_BIT		BIT(9)
+#define IFRAO_TOPAXI_PROT_SET3		0xc64
+#define IFRAO_TOPAXI_PROT_CLR3		0xc68
+#define IFRAO_TOPAXI_PROT_STA3		0xc6c
+#define IFRAO_MD1_EMI_PROT_BITS		(BIT(16) | BIT(17))
 
 /* INFRACFG (0x1020e000) */
 #define INFRACFG_CCIF_RST_SET		0xf50
@@ -100,7 +111,8 @@ MODULE_PARM_DESC(allow_md1_release,
 #define CCIF_TCHNUM			0x00c
 #define CCIF_RCHNUM			0x010
 #define CCIF_ACK			0x014
-#define CCIF_IRQ_MASK			0x024
+#define CCIF_IRQ0_MASK			0x020
+#define CCIF_IRQ1_MASK			0x024
 #define CCIF_SRAM_BASE			0x100
 #define CCIF_SRAM_SIZE_DEF		0x200
 #define CCIF_SRAM_NBRT_OFF		0x1f4
@@ -151,6 +163,8 @@ struct mtk_md1_boot {
 	int irq0;
 	int irq1;
 	u32 sram_size;
+	u32 md_gen;
+	u32 md_sub_ver;
 	u32 power_flow_cfg;
 	u32 srclken_o1;
 	u32 smem_0d_md_phy;
@@ -170,6 +184,65 @@ static struct platform_device *mtk_md1_boot_pdev;
 static bool is_hs1_header(const u32 *words)
 {
 	return words[1] == 0 && words[3] == CCIF_HS1_RESERVED;
+}
+
+enum mtk_md1_boot_status_class {
+	MD1_STATUS_EXPECTED_POST_BROM = 0,
+	MD1_STATUS_S1_PROGRESS,
+	MD1_STATUS_ZERO_WITH_SRAM,
+	MD1_STATUS_POWERON_FAIL,
+	MD1_STATUS_BROM_FAIL,
+};
+
+/*
+ * Mirrors get_expected_boot_status_val() in MiCode beryl-u-oss
+ * md_sys1_platform.c (MT6855 DT mediatek,md_generation = 0x1899 == 6297).
+ */
+static u32 mtk_md1_expected_boot_status(u32 md_gen, u32 md_sub_ver)
+{
+	if (md_gen <= 6295)
+		return md_sub_ver ? MD_BOOT_STATUS_EXP_GEN97 : MD_BOOT_STATUS_EXP_GEN93;
+	if (md_gen == 6297)
+		return MD_BOOT_STATUS_EXP_GEN97;
+	if (md_gen == 6298)
+		return md_sub_ver ? MD_BOOT_STATUS_EXP_GEN98P : MD_BOOT_STATUS_EXP_GEN97;
+
+	return MD_BOOT_STATUS_EXP_GEN99;
+}
+
+/*
+ * Mirrors md_cd_dump_debug_register() and mdee_dumper_v5.c md_HS1_Fail_dump():
+ * boot0 == expected or 0x53310000..0x533100ff (or 0 with non-zero SRAM) means
+ * MD passed BROM / reached HS1 stage, whereas (boot0 == 0 && sram0 == 0) is
+ * power-on fail and any other value is BROM fail.
+ */
+static enum mtk_md1_boot_status_class
+mtk_md1_classify_boot_status(u32 boot0, u32 sram0, u32 expected)
+{
+	if (boot0 == expected)
+		return MD1_STATUS_EXPECTED_POST_BROM;
+	if (boot0 >= MD_BOOT_STATUS_S1_MIN && boot0 <= MD_BOOT_STATUS_S1_MAX)
+		return MD1_STATUS_S1_PROGRESS;
+	if (boot0 == 0)
+		return sram0 == 0 ? MD1_STATUS_POWERON_FAIL : MD1_STATUS_ZERO_WITH_SRAM;
+
+	return MD1_STATUS_BROM_FAIL;
+}
+
+static const char *mtk_md1_boot_status_desc(enum mtk_md1_boot_status_class cls)
+{
+	switch (cls) {
+	case MD1_STATUS_EXPECTED_POST_BROM:
+		return "expected post-BROM status (HS1 stage)";
+	case MD1_STATUS_S1_PROGRESS:
+		return "S1 post-BROM progress (HS1 stage)";
+	case MD1_STATUS_ZERO_WITH_SRAM:
+		return "boot0 zero with non-zero CCIF SRAM (HS1 stage)";
+	case MD1_STATUS_POWERON_FAIL:
+		return "HS0 power-on fail (boot0=0, sram0=0)";
+	default:
+		return "HS0 bootrom fail";
+	}
 }
 
 static int parse_lk_smem_0d(struct device *dev, struct device_node *md_np,
@@ -337,18 +410,145 @@ static void check_md_regulators(struct mtk_md1_boot *ctx, struct device_node *md
 	put_device(&md_pdev->dev);
 }
 
+static void md1_topclkgen_set(struct mtk_md1_boot *ctx, bool off)
+{
+	u32 val;
+
+	if (ctx->power_flow_cfg & BIT(4))
+		return;
+
+	val = readl(ctx->topckgen + TOPCKGEN_CLK_MODE);
+	if (off)
+		val |= TOPCKGEN_MD_CLK_MASK;
+	else
+		val &= ~TOPCKGEN_MD_CLK_MASK;
+	writel(val, ctx->topckgen + TOPCKGEN_CLK_MODE);
+}
+
+static void md1_flight_mode_set(struct mtk_md1_boot *ctx, bool enable)
+{
+	struct arm_smccc_res res;
+
+	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCCI_SMC_OP_FLIGHT_MODE,
+		      enable ? 1 : 0, 0, 0, 0, 0, 0, &res);
+	dev_info(ctx->dev, "SMC flight_mode(%d): a0=0x%lx a1=0x%lx\n",
+		 enable ? 1 : 0, res.a0, res.a1);
+}
+
+static int md1_bus_prot_update(struct mtk_md1_boot *ctx, u32 ctrl_off,
+			       u32 sta_off, u32 mask, bool enable)
+{
+	u32 val, target = enable ? mask : 0;
+	int ret;
+
+	writel(mask, ctx->infracfg_ao + ctrl_off);
+	ret = readl_poll_timeout(ctx->infracfg_ao + sta_off, val,
+				 (val & mask) == target, 10, 10000);
+	if (ret)
+		dev_err(ctx->dev,
+			"bus prot %s timeout (ctrl=0x%03x sta=0x%03x val=0x%08x mask=0x%08x)\n",
+			enable ? "set" : "clr", ctrl_off, sta_off, val, mask);
+
+	return ret;
+}
+
+static void unmask_ccif_clocks(struct mtk_md1_boot *ctx)
+{
+	u32 cg1, cg3;
+
+	/* Ensure infracfg_ao CCIF clock gates are unmasked (0 = unmasked) */
+	cg1 = readl(ctx->infracfg_ao + IFRAO_CG1_STA);
+	if (cg1 & IFRAO_CG1_CCIF_MASK)
+		writel(cg1 & IFRAO_CG1_CCIF_MASK, ctx->infracfg_ao + IFRAO_CG1_CLR);
+	cg3 = readl(ctx->infracfg_ao + IFRAO_CG3_STA);
+	if (cg3 & IFRAO_CG3_CCIF_MASK)
+		writel(cg3 & IFRAO_CG3_CCIF_MASK, ctx->infracfg_ao + IFRAO_CG3_CLR);
+	dev_info(ctx->dev, "ifrao ccif gates: cg1_sta=0x%08x->0x%08x cg3_sta=0x%08x->0x%08x\n",
+		 cg1, readl(ctx->infracfg_ao + IFRAO_CG1_STA),
+		 cg3, readl(ctx->infracfg_ao + IFRAO_CG3_STA));
+}
+
+static int md_start_platform_and_power_off(struct mtk_md1_boot *ctx)
+{
+	struct arm_smccc_res res;
+	u32 pwr_con, pwr_sta, val;
+	int i, ret;
+
+	/* md_start_platform: wait up to 100 * 20 ms for LK-stage BROM PASS */
+	for (i = 0; i < 100; i++) {
+		arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCCI_SMC_OP_MD1_CTRL,
+			      CCCI_SUB_WAIT_BROM_PASS, 0, 0, 0, 0, 0, &res);
+		if (res.a0 == 0)
+			break;
+		msleep(20);
+	}
+	dev_info(ctx->dev, "SMC BROM_PASS(%d iters): a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx\n",
+		 i, res.a0, res.a1, res.a2, res.a3);
+
+	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCCI_SMC_OP_MD1_CTRL,
+		      CCCI_SUB_GET_BROM_RAW, 0, 0, 0, 0, 0, &res);
+	dev_info(ctx->dev, "SMC BROM_RAW: a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx\n",
+		 res.a0, res.a1, res.a2, res.a3);
+
+	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCCI_SMC_OP_MD1_CTRL,
+		      CCCI_SUB_GET_BOOT_STATUS, 0, 0, 0, 0, 0, &res);
+	dev_info(ctx->dev, "boot_status(pre-off): status0=0x%08lx status1=0x%08lx\n",
+		 res.a1, res.a2);
+
+	/*
+	 * Stock LK leaves MD1 MTCMOS ON after MD_LK_BOOT_UP. MiCode
+	 * md_start_platform() calls md_cd_power_off(md, 0) so the subsequent
+	 * md_cd_power_on() + MD_KERNEL_BOOT_UP performs a clean cold boot.
+	 */
+	pwr_con = readl(ctx->scpsys + SPM_MD1_PWR_CON);
+	pwr_sta = readl(ctx->scpsys + SPM_PWR_STATUS);
+	if ((pwr_sta & SPM_PWR_STA_MD1_BIT) || (pwr_con & SPM_MD1_PWR_ACK)) {
+		dev_info(ctx->dev, "powering OFF LK-enabled MD1 MTCMOS (con=0x%08x sta=0x%08x)\n",
+			 pwr_con, pwr_sta);
+		ret = md1_bus_prot_update(ctx, IFRAO_TOPAXI_PROT_SET2,
+					  IFRAO_TOPAXI_PROT_STA2,
+					  IFRAO_MD1_BUS_PROT_BIT, true);
+		if (ret)
+			return ret;
+		ret = md1_bus_prot_update(ctx, IFRAO_TOPAXI_PROT_SET3,
+					  IFRAO_TOPAXI_PROT_STA3,
+					  IFRAO_MD1_EMI_PROT_BITS, true);
+		if (ret)
+			return ret;
+
+		writel(readl(ctx->scpsys + SPM_MD1_PWR_CON) & ~SPM_MD1_PWR_ON,
+		       ctx->scpsys + SPM_MD1_PWR_CON);
+		ret = readl_poll_timeout(ctx->scpsys + SPM_PWR_STATUS, val,
+					 !(val & SPM_PWR_STA_MD1_BIT), 10, 10000);
+		if (ret) {
+			dev_err(ctx->dev, "MD1 MTCMOS disable timeout (sta=0x%08x)\n", val);
+			return ret;
+		}
+
+		writel(readl(ctx->scpsys + SPM_MD1_SRAM_ISO) | 0x3U,
+		       ctx->scpsys + SPM_MD1_SRAM_ISO);
+		writel(readl(ctx->scpsys + SPM_MD1_PWR_CON) & ~SPM_MD1_PWR_RST_B,
+		       ctx->scpsys + SPM_MD1_PWR_CON);
+		dev_info(ctx->dev, "MD1 MTCMOS powered OFF (con=0x%08x sta=0x%08x)\n",
+			 readl(ctx->scpsys + SPM_MD1_PWR_CON), val);
+	} else {
+		dev_info(ctx->dev, "MD1 MTCMOS already OFF (con=0x%08x sta=0x%08x)\n",
+			 pwr_con, pwr_sta);
+	}
+
+	md1_flight_mode_set(ctx, true);
+	md1_topclkgen_set(ctx, true);
+	usleep_range(1000, 2000);
+	return 0;
+}
+
 static int ensure_md1_power_and_clocks(struct mtk_md1_boot *ctx)
 {
-	u32 val, pwr_con, pwr_sta, cg1, cg3;
-	struct arm_smccc_res res;
+	u32 val;
 	int ret;
 
 	/* 1. md_cd_topclkgen_on (!(power_flow_cfg & BIT(4))) */
-	if (!(ctx->power_flow_cfg & BIT(4))) {
-		val = readl(ctx->topckgen + TOPCKGEN_CLK_MODE);
-		if (val & TOPCKGEN_MD_CLK_MASK)
-			writel(val & ~TOPCKGEN_MD_CLK_MASK, ctx->topckgen + TOPCKGEN_CLK_MODE);
-	}
+	md1_topclkgen_set(ctx, false);
 
 	/* 2. mtk_ccci_cfg_srclken_o1_on (power_flow_cfg & BIT(1)) */
 	if (ctx->power_flow_cfg & BIT(1)) {
@@ -362,46 +562,38 @@ static int ensure_md1_power_and_clocks(struct mtk_md1_boot *ctx)
 	}
 
 	/* 3. flight_mode_set_by_atf(0) */
-	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCCI_SMC_OP_FLIGHT_MODE,
-		      0, 0, 0, 0, 0, 0, &res);
-	dev_info(ctx->dev, "SMC flight_mode(0): a0=0x%lx a1=0x%lx\n",
-		 res.a0, res.a1);
+	md1_flight_mode_set(ctx, false);
 
-	/* 4. MD1 MTCMOS check / enable (only enable if off) */
-	pwr_con = readl(ctx->scpsys + SPM_MD1_PWR_CON);
-	pwr_sta = readl(ctx->scpsys + SPM_PWR_STATUS);
-	if ((pwr_sta & SPM_PWR_STA_MD1_BIT) && (pwr_con & SPM_MD1_PWR_ACK)) {
-		dev_info(ctx->dev, "MD1 MTCMOS already ON (con=0x%08x sta=0x%08x)\n",
-			 pwr_con, pwr_sta);
-	} else {
-		writel(readl(ctx->scpsys + SPM_MD1_SRAM_ISO) & ~0x3U,
-		       ctx->scpsys + SPM_MD1_SRAM_ISO);
-		writel(readl(ctx->scpsys + SPM_MD1_PWR_CON) | SPM_MD1_PWR_RST_B,
-		       ctx->scpsys + SPM_MD1_PWR_CON);
-		writel(readl(ctx->scpsys + SPM_MD1_PWR_CON) | SPM_MD1_PWR_ON,
-		       ctx->scpsys + SPM_MD1_PWR_CON);
-		ret = readl_poll_timeout(ctx->scpsys + SPM_PWR_STATUS, val,
-					 val & SPM_PWR_STA_MD1_BIT, 10, 10000);
-		if (ret) {
-			dev_err(ctx->dev, "MD1 MTCMOS enable timeout (sta=0x%08x)\n", val);
-			return ret;
-		}
-		writel(IFRAO_MD1_BUS_PROT_BIT, ctx->infracfg_ao + IFRAO_TOPAXI_PROT_CLR2);
-		dev_info(ctx->dev, "MD1 MTCMOS powered ON (con=0x%08x sta=0x%08x prot2=0x%08x)\n",
-			 readl(ctx->scpsys + SPM_MD1_PWR_CON), val,
-			 readl(ctx->infracfg_ao + IFRAO_TOPAXI_PROT_STA2));
+	/* 4. Cold-power MD1 MTCMOS ON (mtk-scpsys-mt6855 MD domain order) */
+	writel(readl(ctx->scpsys + SPM_MD1_SRAM_ISO) & ~0x3U,
+	       ctx->scpsys + SPM_MD1_SRAM_ISO);
+	writel(readl(ctx->scpsys + SPM_MD1_PWR_CON) | SPM_MD1_PWR_RST_B,
+	       ctx->scpsys + SPM_MD1_PWR_CON);
+	writel(readl(ctx->scpsys + SPM_MD1_PWR_CON) | SPM_MD1_PWR_ON,
+	       ctx->scpsys + SPM_MD1_PWR_CON);
+	ret = readl_poll_timeout(ctx->scpsys + SPM_PWR_STATUS, val,
+				 val & SPM_PWR_STA_MD1_BIT, 10, 10000);
+	if (ret) {
+		dev_err(ctx->dev, "MD1 MTCMOS enable timeout (sta=0x%08x)\n", val);
+		return ret;
 	}
 
-	/* 5. Ensure infracfg_ao CCIF clock gates are unmasked (0 = unmasked) */
-	cg1 = readl(ctx->infracfg_ao + IFRAO_CG1_STA);
-	if (cg1 & IFRAO_CG1_CCIF_MASK)
-		writel(cg1 & IFRAO_CG1_CCIF_MASK, ctx->infracfg_ao + IFRAO_CG1_CLR);
-	cg3 = readl(ctx->infracfg_ao + IFRAO_CG3_STA);
-	if (cg3 & IFRAO_CG3_CCIF_MASK)
-		writel(cg3 & IFRAO_CG3_CCIF_MASK, ctx->infracfg_ao + IFRAO_CG3_CLR);
-	dev_info(ctx->dev, "ifrao ccif gates: cg1_sta=0x%08x->0x%08x cg3_sta=0x%08x->0x%08x\n",
-		 cg1, readl(ctx->infracfg_ao + IFRAO_CG1_STA),
-		 cg3, readl(ctx->infracfg_ao + IFRAO_CG3_STA));
+	ret = md1_bus_prot_update(ctx, IFRAO_TOPAXI_PROT_CLR3,
+				  IFRAO_TOPAXI_PROT_STA3,
+				  IFRAO_MD1_EMI_PROT_BITS, false);
+	if (ret)
+		return ret;
+	ret = md1_bus_prot_update(ctx, IFRAO_TOPAXI_PROT_CLR2,
+				  IFRAO_TOPAXI_PROT_STA2,
+				  IFRAO_MD1_BUS_PROT_BIT, false);
+	if (ret)
+		return ret;
+
+	dev_info(ctx->dev,
+		 "MD1 MTCMOS powered ON (con=0x%08x sta=0x%08x prot2=0x%08x prot3=0x%08x)\n",
+		 readl(ctx->scpsys + SPM_MD1_PWR_CON), val,
+		 readl(ctx->infracfg_ao + IFRAO_TOPAXI_PROT_STA2),
+		 readl(ctx->infracfg_ao + IFRAO_TOPAXI_PROT_STA3));
 
 	return 0;
 }
@@ -436,32 +628,12 @@ static void reset_ccif_and_write_nbrt(struct mtk_md1_boot *ctx)
 static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 {
 	struct arm_smccc_res res;
+	enum mtk_md1_boot_status_class status_cls;
 	unsigned long flags;
 	u32 sram[CCIF_HS1_MAX_WORDS];
-	u32 rchnum, irq0_cnt, irq1_cnt, boot0, boot1;
-	int i, wait_rc;
+	u32 rchnum, irq0_cnt, irq1_cnt, boot0, boot1, expected;
+	int wait_rc;
 	bool got_hs1;
-
-	/* md_start_platform: wait up to 100 * 20 ms for BROM PASS */
-	for (i = 0; i < 100; i++) {
-		arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCCI_SMC_OP_MD1_CTRL,
-			      CCCI_SUB_WAIT_BROM_PASS, 0, 0, 0, 0, 0, &res);
-		if (res.a0 == 0)
-			break;
-		msleep(20);
-	}
-	dev_info(ctx->dev, "SMC BROM_PASS(%d iters): a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx\n",
-		 i, res.a0, res.a1, res.a2, res.a3);
-
-	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCCI_SMC_OP_MD1_CTRL,
-		      CCCI_SUB_GET_BROM_RAW, 0, 0, 0, 0, 0, &res);
-	dev_info(ctx->dev, "SMC BROM_RAW: a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx\n",
-		 res.a0, res.a1, res.a2, res.a3);
-
-	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCCI_SMC_OP_MD1_CTRL,
-		      CCCI_SUB_GET_BOOT_STATUS, 0, 0, 0, 0, 0, &res);
-	dev_info(ctx->dev, "boot_status(pre): status0=0x%08lx status1=0x%08lx\n",
-		 res.a1, res.a2);
 
 	/* md_cd_let_md_go: BL31 writes 1 to MD boot_slave 0x20000024 */
 	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCCI_SMC_OP_MD1_CTRL,
@@ -469,11 +641,11 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 	dev_info(ctx->dev, "SMC LET_MD_GO: a0=0x%lx status0=0x%lx status1=0x%lx slave=0x%lx\n",
 		 res.a0, res.a1, res.a2, res.a3);
 
-	/* Wait for CCIF HS1 interrupt or poll RCHNUM/SRAM up to 2000 ms */
+	/* Wait for CCIF HS1 interrupt or poll RCHNUM/SRAM */
 	wait_rc = wait_event_timeout(ctx->hs1_wq,
 				     READ_ONCE(ctx->hs1_captured) ||
 				     (readl(ctx->ap_ccif + CCIF_RCHNUM) & CCIF_HS1_CH_BIT),
-				     msecs_to_jiffies(2000));
+				     msecs_to_jiffies(MD1_HS1_WAIT_MS));
 
 	/* Also snapshot if HS1 landed before wait or IRQ not triggered */
 	spin_lock_irqsave(&ctx->lock, flags);
@@ -492,18 +664,21 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 		      CCCI_SUB_GET_BOOT_STATUS, 0, 0, 0, 0, 0, &res);
 	boot0 = (u32)res.a1;
 	boot1 = (u32)res.a2;
+	expected = mtk_md1_expected_boot_status(ctx->md_gen, ctx->md_sub_ver);
+	status_cls = mtk_md1_classify_boot_status(boot0, sram[0], expected);
 
 	dev_info(ctx->dev,
-		 "post-release (wait_rc=%d): boot0=0x%08x boot1=0x%08x irq=(%u,%u) rchnum=0x%08x ex=%d\n",
-		 wait_rc, boot0, boot1, irq0_cnt, irq1_cnt, rchnum,
-		 !!(rchnum & CCIF_EX_CH_MASK));
+		 "post-release (wait_rc=%d): boot0=0x%08x (exp=0x%08x, %s) boot1=0x%08x irq=(%u,%u) rchnum=0x%08x ex=%d\n",
+		 wait_rc, boot0, expected, mtk_md1_boot_status_desc(status_cls),
+		 boot1, irq0_cnt, irq1_cnt, rchnum, !!(rchnum & CCIF_EX_CH_MASK));
 	dev_info(ctx->dev,
-		 "AP_CCIF0 regs: CON=0x%08x BUSY=0x%08x START=0x%08x RCH=0x%08x MASK=0x%08x\n",
+		 "AP_CCIF0 regs: CON=0x%08x BUSY=0x%08x START=0x%08x RCH=0x%08x MASK0=0x%08x MASK1=0x%08x\n",
 		 readl(ctx->ap_ccif + CCIF_CON),
 		 readl(ctx->ap_ccif + CCIF_BUSY),
 		 readl(ctx->ap_ccif + CCIF_START),
 		 readl(ctx->ap_ccif + CCIF_RCHNUM),
-		 readl(ctx->ap_ccif + CCIF_IRQ_MASK));
+		 readl(ctx->ap_ccif + CCIF_IRQ0_MASK),
+		 readl(ctx->ap_ccif + CCIF_IRQ1_MASK));
 	dev_info(ctx->dev,
 		 "AP_CCIF0 SRAM[0..7]: %08x %08x %08x %08x %08x %08x %08x %08x\n",
 		 sram[0], sram[1], sram[2], sram[3],
@@ -516,10 +691,8 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 		 got_hs1, sram[0], sram[1], sram[2], sram[3]);
 
 	if (!got_hs1)
-		dev_warn(ctx->dev, "CCIF HS1 pattern not observed within timeout\n");
-	if (boot0 != MD_BOOT_STATUS_EXP_GEN97 && boot0 != MD_BOOT_STATUS_EXP_GEN93)
-		dev_info(ctx->dev, "note: boot0=0x%08x (gen97 expected=0x%08x)\n",
-			 boot0, MD_BOOT_STATUS_EXP_GEN97);
+		dev_warn(ctx->dev, "CCIF HS1 pattern not observed within %u ms (%s)\n",
+			 MD1_HS1_WAIT_MS, mtk_md1_boot_status_desc(status_cls));
 
 	return 0;
 }
@@ -595,6 +768,8 @@ static int mtk_md1_boot_probe(struct platform_device *pdev)
 		ret = -EINVAL;
 		goto out_put_nodes;
 	}
+	ctx->md_gen = md_gen;
+	of_property_read_u32(md_np, "mediatek,md_sub_version", &ctx->md_sub_ver);
 	of_property_read_u32(md_np, "mediatek,power_flow_config", &ctx->power_flow_cfg);
 	of_property_read_u32(md_np, "mediatek,srclken_o1", &ctx->srclken_o1);
 	if (of_property_read_u32(ccif_np, "mediatek,sram_size", &ctx->sram_size))
@@ -618,9 +793,7 @@ static int mtk_md1_boot_probe(struct platform_device *pdev)
 
 	check_md_regulators(ctx, md_np);
 
-	ret = ensure_md1_power_and_clocks(ctx);
-	if (ret)
-		goto out_unmap;
+	unmask_ccif_clocks(ctx);
 
 	ctx->irq0 = of_irq_get(ccif_np, 0);
 	ctx->irq1 = of_irq_get(ccif_np, 1);
@@ -646,6 +819,15 @@ static int mtk_md1_boot_probe(struct platform_device *pdev)
 	}
 
 	reset_ccif_and_write_nbrt(ctx);
+
+	ret = md_start_platform_and_power_off(ctx);
+	if (ret)
+		goto out_unmap;
+
+	ret = ensure_md1_power_and_clocks(ctx);
+	if (ret)
+		goto out_unmap;
+
 	ret = release_md1_and_verify_hs1(ctx);
 	goto out_put_nodes;
 

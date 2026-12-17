@@ -2,7 +2,11 @@
 """Host unit tests for MT6855 MD1 boot / CCIF HS1 driver constants and tag parsing."""
 
 import pathlib
+import re
+import shutil
 import struct
+import subprocess
+import tempfile
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parents[3]
@@ -44,9 +48,19 @@ class TestMtkMd1Boot(unittest.TestCase):
         self.assertIn("0xc2000505U", src)
         self.assertIn("0x7274626eU", src)
         self.assertIn("0x5555ffffU", src)
+        self.assertIn("0x54430007U", src)
         self.assertIn("0x5443000cU", src)
+        self.assertIn("0x5443000fU", src)
+        self.assertIn("0x54430012U", src)
+        self.assertIn("0x53310000U", src)
+        self.assertIn("0x533100ffU", src)
         self.assertIn("0x0b160001U", src)
         self.assertIn("BIT(26)", src)
+        self.assertIn("0xc64", src)
+        self.assertIn("0xc68", src)
+        self.assertIn("(BIT(16) | BIT(17))", src)
+        self.assertIn("0x020", src)
+        self.assertIn("0x024", src)
 
     def test_allow_md1_release_guard_and_kconfig_default_n(self):
         src = DRV.read_text()
@@ -61,15 +75,78 @@ class TestMtkMd1Boot(unittest.TestCase):
         guard_pos = probe_body.find("if (!allow_md1_release)")
         self.assertGreater(guard_pos, -1)
         self.assertIn("return -EPERM;", probe_body[guard_pos : guard_pos + 300])
-        for op in (
+        ordered_ops = (
             "devm_kzalloc",
             "of_iomap",
             "check_md_regulators",
-            "ensure_md1_power_and_clocks",
+            "unmask_ccif_clocks",
+            "request_irq",
             "reset_ccif_and_write_nbrt",
+            "md_start_platform_and_power_off",
+            "ensure_md1_power_and_clocks",
             "release_md1_and_verify_hs1",
-        ):
-            self.assertLess(guard_pos, probe_body.find(op))
+        )
+        prev = guard_pos
+        for op in ordered_ops:
+            pos = probe_body.find(op)
+            self.assertGreater(pos, guard_pos, f"{op} must follow guard")
+            self.assertGreater(pos, prev, f"{op} out of release sequence order")
+            prev = pos
+
+    def test_c_boot_status_helpers(self):
+        src = DRV.read_text()
+        macros = "\n".join(
+            line
+            for line in src.splitlines()
+            if line.startswith("#define MD_BOOT_STATUS_")
+        )
+        m = re.search(
+            r"(enum mtk_md1_boot_status_class \{.*?return \"HS0 bootrom fail\";\n\t\}\n\})",
+            src,
+            re.S,
+        )
+        self.assertIsNotNone(m, "Failed to extract boot status helper block")
+        cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
+        self.assertIsNotNone(cc, "Need a host C compiler to execute C helpers")
+
+        harness = f"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef uint32_t u32;
+{macros}
+{m.group(1)}
+int main(void) {{
+    u32 exp97 = mtk_md1_expected_boot_status(0x1899, 0);
+    assert(exp97 == 0x5443000cU);
+    assert(mtk_md1_expected_boot_status(6295, 0) == 0x54430007U);
+    assert(mtk_md1_expected_boot_status(6295, 1) == 0x5443000cU);
+    assert(mtk_md1_expected_boot_status(6298, 0) == 0x5443000cU);
+    assert(mtk_md1_expected_boot_status(6298, 1) == 0x5443000fU);
+    assert(mtk_md1_expected_boot_status(6299, 0) == 0x54430012U);
+
+    assert(mtk_md1_classify_boot_status(0x5443000cU, 0, exp97) == MD1_STATUS_EXPECTED_POST_BROM);
+    assert(mtk_md1_classify_boot_status(0x53310000U, 0, exp97) == MD1_STATUS_S1_PROGRESS);
+    assert(mtk_md1_classify_boot_status(0x533100ffU, 0, exp97) == MD1_STATUS_S1_PROGRESS);
+    assert(mtk_md1_classify_boot_status(0x53310100U, 0, exp97) == MD1_STATUS_BROM_FAIL);
+    assert(mtk_md1_classify_boot_status(0x54430007U, 0, exp97) == MD1_STATUS_BROM_FAIL);
+    assert(mtk_md1_classify_boot_status(0x53320000U, 0, exp97) == MD1_STATUS_BROM_FAIL);
+    assert(mtk_md1_classify_boot_status(0U, 0U, exp97) == MD1_STATUS_POWERON_FAIL);
+    assert(mtk_md1_classify_boot_status(0U, 1U, exp97) == MD1_STATUS_ZERO_WITH_SRAM);
+    assert(mtk_md1_boot_status_desc(MD1_STATUS_EXPECTED_POST_BROM)[0] != '\\0');
+    assert(mtk_md1_boot_status_desc(MD1_STATUS_S1_PROGRESS)[0] != '\\0');
+    assert(mtk_md1_boot_status_desc(MD1_STATUS_ZERO_WITH_SRAM)[0] != '\\0');
+    assert(mtk_md1_boot_status_desc(MD1_STATUS_POWERON_FAIL)[0] != '\\0');
+    assert(mtk_md1_boot_status_desc(MD1_STATUS_BROM_FAIL)[0] != '\\0');
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            c_path = pathlib.Path(td) / "test_helpers.c"
+            bin_path = pathlib.Path(td) / "test_helpers"
+            c_path.write_text(harness)
+            subprocess.run([cc, "-Wall", "-Wextra", "-Werror", str(c_path), "-o", str(bin_path)], check=True)
+            subprocess.run([str(bin_path)], check=True)
 
     def test_parse_nc_smem_0d_valid(self):
         buf = bytearray(512)
