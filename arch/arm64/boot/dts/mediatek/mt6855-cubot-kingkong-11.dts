@@ -102,6 +102,18 @@
 	};
 
 	/*
+	 * Legacy MediaTek TF-A secure RNG over SiP SMC (#83): stock
+	 * vendor_boot_a FDT exposes /hwrng with 16-bit big-endian
+	 * method-fid 0x026a (32-bit fast SiP FID 0x8200026a) and quality 900.
+	 */
+	hwrng: hwrng {
+		compatible = "arm,sec-rng";
+		methods = "smc";
+		method-fid = /bits/ 16 <0x26a>;
+		quality = /bits/ 16 <900>;
+	};
+
+	/*
 	 * Rear camera flash/torch charge-pump driver (SGM3140) verified from
 	 * stock dtbo_a fragments 15/16 and sgm3140.ko: GPIO20 EN, GPIO21
 	 * FLASH/STROBE (both active-high, driven low on probe).

@@ -488,6 +488,19 @@ config HW_RANDOM_MTK
 
 	  If unsure, say Y.
 
+config HW_RANDOM_MTK_SEC
+	tristate "MediaTek legacy TF-A sec-rng SMCCC HWRNG support"
+	depends on HAVE_ARM_SMCCC && OF
+	help
+	  This driver provides hardware random number generator support for
+	  legacy MediaTek TF-A firmware exposing an "arm,sec-rng" device tree
+	  node with a 32-bit fast SiP SMCCC function ID ("method-fid").
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mtk-sec-rng.
+
+	  If unsure, say N.
+
 config HW_RANDOM_S390
 	tristate "S390 True Random Number Generator support"
 	depends on S390

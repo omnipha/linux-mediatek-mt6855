@@ -8,6 +8,17 @@ Rule: only measured results land here, with model, kernel version, commit and da
 
 ## Measured
 
+- **2026-12-17 `07:22Z` (`08:22 CET`), Cubot KingKong 11 (`KINGKONG_11`), `7.3.8-gbaaaa3604772`, `#83` legacy `arm,sec-rng` driver & live module smoke test (NO reboot, NO flash, `spi1` untouched — `#83` stays OPEN for across-reboot validation):**
+  - **Downstream SMC ABI established:** From downstream MediaTek `drivers/char/hw_random/sec-rng.c` (Motorola `kernel-mtk` `mt6855.dts`, Nothing `mt6886`, TCL `mt9653`, `ikko_mindone`), `/hwrng` (`compatible = "arm,sec-rng"`, `methods = "smc"`, `method-fid = [02 6a]` big-endian `u16` `0x026a`, `quality = [03 84]` `900`) uses 32-bit fast SiP SMCCC call `ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, ARM_SMCCC_SMC_32, ARM_SMCCC_OWNER_SIP, 0x026a) = 0x8200026a` with `x1 = 0x74726e67` (`"trng"`). EL3 returns four `u32` random words in `res.a0..res.a3` (`16` bytes/call; all-zero indicates no entropy; `SMCCC_RET_NOT_SUPPORTED` in `a0` with `a1..a3 == 0` indicates unsupported FID).
+  - **Driver, board DT, and smoke tooling added (compile-guarded, `default n` in Kconfig):**
+    - Added [`drivers/char/hw_random/mtk-sec-rng.c`](../../drivers/char/hw_random/mtk-sec-rng.c) (`CONFIG_HW_RANDOM_MTK_SEC`, `0` `checkpatch.pl` errors/warnings, `0` `LLVM=1 W=1` compiler warnings) + `Kconfig`/`Makefile` entries.
+    - Added `/hwrng` board DT reference to [`arch/arm64/boot/dts/mediatek/mt6855-cubot-kingkong-11.dts`](../../arch/arm64/boot/dts/mediatek/mt6855-cubot-kingkong-11.dts) (`make O=out ARCH=arm64 LLVM=1 mediatek/mt6855-cubot-kingkong-11.dtb` passed, `method-fid = [02 6a]`, `quality = [03 84]`).
+    - Added bounded smoke & diagnostic script [`hwrng_smoke.py`](tests/hwrng_smoke.py) and unit tests [`test_hwrng_smoke.py`](tests/test_hwrng_smoke.py) (`4/4` unit tests passed).
+  - **Live module verification (`mtk-sec-rng.ko`, `vermagic: 7.3.8-gbaaaa3604772 SMP preempt mod_unload aarch64`):**
+    - `insmod` bound `/hwrng` in `613 µs`: `mtk-sec-rng hwrng: registered legacy sec-rng (smc FID 0x8200026a, quality 900)`; `rng_available = mtk-sec-rng none`, `rng_current = mtk-sec-rng`, `rng_quality = 900`.
+    - `hwrng_smoke.py` (`1 MiB` = `1,048,576 B` raw read): `elapsed=20.176 s`, `rate=50.75 KiB/s`, `sha256_prefix=441b70a7514bc28d`, `unique16=65536/65536`, `unique32=262136/262144`, `byte_range=[3930, 4296]`, `ones_ratio=0.49982`, `shannon_entropy=7.99981 bits/byte`, `chi2_df255=276.84`; unaligned short reads (`1`, `7`, `17`, `31` B) and `O_NONBLOCK` 32 B read passed.
+    - `rmmod` -> `rng_current=none` -> `insmod` re-bind (`562 µs`) + 16 KiB read (`50.72 KiB/s`) passed with 0 kernel warnings/errors in `dmesg`. See [HWRNG.md](HWRNG.md).
+
 - **2026-12-17 (`08:15 CET`), docs reconciliation only (no hardware change, no reboot):** `#76` front touch moved to ✅ on the SRAM-reload/DPMS/SPI-read evidence plus the owner's real-use confirmation; the `>=2000` events/60 s logger gate is an optional stress test, not acceptance. `irq_count=0` on boot `255a056b` is explained by idle blank (`lcd-backlight=0` since `23:15`). Removed owner-only framing from rows whose work is engineering (`#83`, `#85`, `#87`, `#89`-`#91`). microSD and SIM1 are inserted. Runbook input-node names corrected (front `event4`, rear `event3` on this boot).
 
 - **2026-12-17 `07:05Z` (`08:05 CET`), Cubot KingKong 11 (`KINGKONG_11`), `7.3.8-gbaaaa3604772` at `c9ea40ecc`, `#81` task 1 disassembly & pstore audit only (NO fix, NO crash reproduction, NO module load/unload, NO driver/config changes, NO build, NO reboot — `#81` stays OPEN):**

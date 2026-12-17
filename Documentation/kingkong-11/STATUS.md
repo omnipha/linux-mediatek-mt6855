@@ -23,7 +23,7 @@ One unit, kernel `7.3.8-gbaaaa3604772` and earlier. Details in the linked docs.
 | 🟡 | Storage (microSD) | UHS-I SDR104 200 MHz, `/dev/mmcblk0p1` 14.4 GiB present on current boot, `mkfs.vfat`+`mkfs.ext4`+R/W pass (`#35` closed) | Tray hot-plug at next natural removal (#82) |
 | ✅ | PMIC | MT6363/MT6369/MT6685 on `spmi-mtk`; Stage B/C CONNSYS handoff live, `0` raw-SPMI calls (#45) | |
 | ✅ | RTC | `mt6685-rtc` `/dev/rtc0`, ticking | |
-| 🔴 | Entropy | `/dev/hwrng` exists (major 10:183) but dead: `rng_available=none`, `rng_current=none`, 16-byte read returns 0 B; `CONFIG_HW_RANDOM{,_ARM_SMCCC_TRNG,_MTK}=y`; stock TF-A `arm,sec-rng` SMC `0x6a02` is not DEN 0098 (#39 closed) | #83: legacy `arm,sec-rng` SMC `0x6a02` driver — own engineering |
+| 🟡 | Entropy | `mtk-sec-rng` live via module smoke test (`arm,sec-rng` SMC `0x8200026a`, `rng_current=mtk-sec-rng`, `quality=900`): 1 MiB `/dev/hwrng` read passed (`50.75 KiB/s`, `65536/65536` unique 16 B blocks, `entropy=7.99981`, [HWRNG.md](HWRNG.md)) | #83: enable in defconfig & verify across-reboot bind on next kernel build |
 | ✅ | Rootfs | Debian `forky` ext4 208 GiB, `deck` `NRestarts=0` | |
 | ✅ | Agent runtime | `node v24.24.0`, cold-boot WLAN SSH, `apt`, 12 h soak healthy | |
 | 🟡 | Boot stability | `mtk_smi_larb_config_port_gen2_general` NULL deref on `mt6855_camsv` load, Oops+panic at boot `aa85e688` (2026-12-16 23:08:53); current boot `255a056b` (since 23:09:40) healthy, `0` failed units. Cause of the preceding 23:08:06 reset unproven | #81 |
