@@ -1,0 +1,810 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (c) 2026 Omnipha
+ *
+ * Pure, hardware-free helpers for MediaTek MT6855 / Gen97 CCCI handshake
+ * (HS1 -> HS2 -> HS3) over SoC CCIF (#96).
+ *
+ * Contains zero MMIO, IRQ, SMC, or device-resource allocation calls.
+ */
+
+#include <linux/errno.h>
+#include <linux/export.h>
+#include <linux/module.h>
+#include <linux/string.h>
+#include <linux/types.h>
+#include <linux/unaligned.h>
+
+#include "mtk-ccci-hs.h"
+
+struct mtk_ccci_rt_feature_wire {
+	u8 feature_id;
+	u8 support_info;
+	u8 reserved[2];
+	__le32 data_len;
+} __packed;
+
+static u8 pack_feat(u8 mask, u8 ver)
+{
+	return (u8)((mask & 0x0fU) | ((ver & 0x0fU) << 4));
+}
+
+static u8 unpack_feat_mask(u8 val)
+{
+	return val & 0x0fU;
+}
+
+static u8 unpack_feat_ver(u8 val)
+{
+	return (val >> 4) & 0x0fU;
+}
+
+static int append_rt_tlv(u8 *dst, size_t cap, size_t *pos,
+			 u8 feat_id, u8 mask, u8 ver,
+			 const void *payload, u32 data_len)
+{
+	struct mtk_ccci_rt_feature_wire hdr;
+
+	if (*pos > cap || cap - *pos < MTK_CCCI_RT_FEAT_HDR_SIZE)
+		return -ENOSPC;
+	if (data_len > cap - *pos - MTK_CCCI_RT_FEAT_HDR_SIZE)
+		return -ENOSPC;
+
+	hdr.feature_id = feat_id;
+	hdr.support_info = pack_feat(mask, ver);
+	hdr.reserved[0] = 0;
+	hdr.reserved[1] = 0;
+	hdr.data_len = cpu_to_le32(data_len);
+
+	memcpy(dst + *pos, &hdr, sizeof(hdr));
+	*pos += sizeof(hdr);
+
+	if (data_len > 0 && payload) {
+		memcpy(dst + *pos, payload, data_len);
+		*pos += data_len;
+	}
+
+	return 0;
+}
+
+static void put_le32_at(void *base, size_t off, u32 val)
+{
+	put_unaligned_le32(val, (u8 *)base + off);
+}
+
+static void write_ccci_hdr(void *buf, u32 data0, u32 data1,
+			   u16 ch, u16 seq, bool assert_bit, u32 reserved)
+{
+	u32 word2 = ((u32)ch & MTK_CCCI_HDR_CH_MASK) |
+		    (((u32)seq << MTK_CCCI_HDR_SEQ_SHIFT) & MTK_CCCI_HDR_SEQ_MASK) |
+		    (assert_bit ? MTK_CCCI_HDR_ASSERT_BIT : 0U);
+
+	put_le32_at(buf, 0x00, data0);
+	put_le32_at(buf, 0x04, data1);
+	put_le32_at(buf, 0x08, word2);
+	put_le32_at(buf, 0x0c, reserved);
+}
+
+static void read_ccci_hdr(const void *buf, u32 *data0, u32 *data1,
+			  u16 *ch, u16 *seq, bool *assert_bit, u32 *reserved)
+{
+	u32 word2 = get_unaligned_le32((const u8 *)buf + 0x08);
+
+	*data0 = get_unaligned_le32((const u8 *)buf + 0x00);
+	*data1 = get_unaligned_le32((const u8 *)buf + 0x04);
+	*ch = (u16)(word2 & MTK_CCCI_HDR_CH_MASK);
+	*seq = (u16)((word2 & MTK_CCCI_HDR_SEQ_MASK) >> MTK_CCCI_HDR_SEQ_SHIFT);
+	*assert_bit = !!(word2 & MTK_CCCI_HDR_ASSERT_BIT);
+	*reserved = get_unaligned_le32((const u8 *)buf + 0x0c);
+}
+
+enum mtk_ccci_ctrl_msg_kind mtk_ccci_classify_ctrl_msg(const void *buf, size_t len)
+{
+	u32 data0, data1, reserved;
+	u16 ch, seq;
+	bool assert_bit;
+
+	if (!buf || len < MTK_CCCI_HDR_SIZE)
+		return MTK_CCCI_CTRL_INVALID;
+
+	read_ccci_hdr(buf, &data0, &data1, &ch, &seq, &assert_bit, &reserved);
+	if (ch != MTK_CCCI_CH_CONTROL_RX)
+		return MTK_CCCI_CTRL_INVALID;
+
+	switch (data1) {
+	case MTK_CCCI_MSG_MD_INIT_START_BOOT:
+		return reserved == MTK_CCCI_CHK_ID_HS1 ?
+			MTK_CCCI_CTRL_HS1 : MTK_CCCI_CTRL_HS3_READY;
+	case MTK_CCCI_MSG_MD_EX:
+		return MTK_CCCI_CTRL_MD_EX;
+	case MTK_CCCI_MSG_MD_EX_REC_OK:
+		return MTK_CCCI_CTRL_MD_EX_REC_OK;
+	case MTK_CCCI_MSG_MD_EX_PASS:
+		return MTK_CCCI_CTRL_MD_EX_PASS;
+	case MTK_CCCI_MSG_DRV_VER_ERROR:
+		return MTK_CCCI_CTRL_DRV_VER_ERROR;
+	default:
+		return MTK_CCCI_CTRL_UNKNOWN;
+	}
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_classify_ctrl_msg);
+
+int mtk_ccci_parse_hs1(const void *buf, size_t len, struct mtk_ccci_hs1_info *out)
+{
+	const u8 *p = buf;
+	u32 data0, data1, reserved;
+	u32 head_pat, tail_pat;
+	u16 ch, seq;
+	bool assert_bit;
+	size_t i;
+
+	if (!buf || !out)
+		return -EINVAL;
+
+	if (len != MTK_CCCI_HS1_LEGACY_SIZE && len != MTK_CCCI_HS1_FULL_SIZE)
+		return -EINVAL;
+
+	read_ccci_hdr(buf, &data0, &data1, &ch, &seq, &assert_bit, &reserved);
+	if (ch != MTK_CCCI_CH_CONTROL_RX ||
+	    data1 != MTK_CCCI_MSG_MD_INIT_START_BOOT ||
+	    reserved != MTK_CCCI_CHK_ID_HS1)
+		return -EPROTO;
+
+	memset(out, 0, sizeof(*out));
+	out->data0 = data0;
+	out->channel = ch;
+	out->seq_num = seq;
+	out->assert_bit = assert_bit;
+
+	if (len == MTK_CCCI_HS1_LEGACY_SIZE) {
+		out->has_feature_query = false;
+		return 0;
+	}
+
+	/* struct md_query_ap_feature at +16: head(4), feat[64](64), tail(4) */
+	head_pat = get_unaligned_le32(p + MTK_CCCI_HDR_SIZE);
+	tail_pat = get_unaligned_le32(p + MTK_CCCI_HDR_SIZE + 4 + MTK_CCCI_FEATURE_COUNT);
+	if (head_pat != MTK_CCCI_MD_FEATURE_PATTERN ||
+	    tail_pat != MTK_CCCI_MD_FEATURE_PATTERN)
+		return -EBADMSG;
+
+	out->has_feature_query = true;
+	for (i = 0; i < MTK_CCCI_FEATURE_COUNT; i++) {
+		u8 raw = p[MTK_CCCI_HDR_SIZE + 4 + i];
+
+		out->features[i].support_mask = unpack_feat_mask(raw);
+		out->features[i].version = unpack_feat_ver(raw);
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_parse_hs1);
+
+void mtk_ccci_hs2_cfg_init_gen97(struct mtk_ccci_hs2_cfg *cfg)
+{
+	if (!cfg)
+		return;
+
+	memset(cfg, 0, sizeof(*cfg));
+	cfg->md_gen = 6297U;
+	cfg->ccmni_mtu = MTK_CCCI_DEFAULT_NET_MTU;
+
+	/* Mirrors config_ap_side_feature() in eccci/ccci_modem.c for md_gen=6297 */
+	cfg->ap_features[MTK_CCCI_FT_BOOT_INFO].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_EXCEPTION_SMEM].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_CCIF_SMEM].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_SMART_LOGGING_SMEM].support_mask = MTK_CCCI_FEAT_NOT_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_MD1MD3_SMEM].support_mask = MTK_CCCI_FEAT_NOT_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_MISC_HIF_DMA_REMAP].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_MISC_RTC_32K_LESS].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_MISC_RANDOM_SEED].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_MISC_GPS_COCLOCK].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_MISC_SBP_ID].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_MISC_CCCI].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_MISC_CLIB_TIME].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_MISC_C2K].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_MD_IMAGE_START_MEM].support_mask = MTK_CCCI_FEAT_OPTIONAL_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_CCISM_SMEM].support_mask = MTK_CCCI_FEAT_NOT_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_CCB_SMEM].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_DHL_RAW_SMEM].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_DT_NETD_SMEM].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_DT_USB_SMEM].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_EE_AFTER_EPOF].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_AP_CCMNI_MTU].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_MISC_CUSTOMER_VAL].support_mask = MTK_CCCI_FEAT_NOT_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_MISC_C2K_MEID].support_mask = MTK_CCCI_FEAT_NOT_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_LWA_SMEM].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_AUDIO_RAW_SMEM].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_MULTI_MD_MPU].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_CCISM_SMEM_EXP].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_MD_PHY_CAPTURE].support_mask = MTK_CCCI_FEAT_NOT_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_MD_CONSYS_SMEM].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_MD_USIP_SMEM].support_mask = MTK_CCCI_FEAT_OPTIONAL_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_MD_MTEE_SMEM_EN].support_mask = MTK_CCCI_FEAT_OPTIONAL_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_MD_POS_SMEM].support_mask = MTK_CCCI_FEAT_NOT_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_UDC_RAW_SMEM].support_mask = MTK_CCCI_FEAT_NOT_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_MD_WIFI_PROXY_SMEM].support_mask = MTK_CCCI_FEAT_OPTIONAL_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_NVRAM_CACHE_SMEM].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_SECURITY_SMEM].support_mask = MTK_CCCI_FEAT_NOT_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_MD_MEM_AP_VIEW_INF].support_mask = MTK_CCCI_FEAT_OPTIONAL_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_AMMS_DRDI_COPY].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_MD_DATA_SMEM_INF].support_mask = MTK_CCCI_FEAT_NOT_SUPPORT;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_hs2_cfg_init_gen97);
+
+static void negotiate_feature(const struct mtk_ccci_feat_cap *md,
+			      const struct mtk_ccci_feat_cap *ap,
+			      u8 *out_mask, u8 *out_ver, int *err)
+{
+	*err = 0;
+
+	if (md->support_mask == MTK_CCCI_FEAT_MUST_SUPPORT &&
+	    ap->support_mask < MTK_CCCI_FEAT_MUST_SUPPORT) {
+		*err = -EOPNOTSUPP;
+		return;
+	}
+
+	switch (md->support_mask) {
+	case MTK_CCCI_FEAT_NOT_EXIST:
+	case MTK_CCCI_FEAT_MUST_SUPPORT:
+		*out_mask = md->support_mask;
+		*out_ver = md->version;
+		break;
+	case MTK_CCCI_FEAT_OPTIONAL_SUPPORT:
+		if (md->version == ap->version &&
+		    ap->support_mask >= MTK_CCCI_FEAT_MUST_SUPPORT)
+			*out_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+		else
+			*out_mask = MTK_CCCI_FEAT_NOT_SUPPORT;
+		*out_ver = ap->version;
+		break;
+	case MTK_CCCI_FEAT_BACKWARD_COMPAT:
+		if (md->version >= ap->version &&
+		    ap->support_mask >= MTK_CCCI_FEAT_MUST_SUPPORT)
+			*out_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
+		else
+			*out_mask = MTK_CCCI_FEAT_NOT_SUPPORT;
+		*out_ver = ap->version;
+		break;
+	default:
+		*out_mask = MTK_CCCI_FEAT_NOT_SUPPORT;
+		*out_ver = ap->version;
+		break;
+	}
+}
+
+static void encode_shm_payload(const struct mtk_ccci_hs2_cfg *cfg,
+			       enum mtk_ccci_smem_user_id uid,
+			       u32 size_override, u8 payload[8],
+			       u64 *announced_mask)
+{
+	u32 addr = cfg->smem[uid].md_view_phy;
+	u32 size = size_override ? size_override : cfg->smem[uid].size;
+
+	put_le32_at(payload, 0, addr);
+	put_le32_at(payload, 4, size);
+	if (size > 0 || addr > 0)
+		*announced_mask |= (1ULL << uid);
+}
+
+static void encode_misc_words(u8 payload[16], u32 w0, u32 w1, u32 w2, u32 w3)
+{
+	put_le32_at(payload, 0, w0);
+	put_le32_at(payload, 4, w1);
+	put_le32_at(payload, 8, w2);
+	put_le32_at(payload, 12, w3);
+}
+
+static int append_feature_payload(u8 *smem_buf, size_t smem_cap, size_t *pos,
+				  u8 feat_id, u8 mask, u8 ver,
+				  const struct mtk_ccci_hs2_cfg *cfg,
+				  bool *multi_md_mpu, u64 *announced_mask)
+{
+	u8 payload[48];
+	u32 ccb_total = 0;
+	u32 i;
+
+	if (mask != MTK_CCCI_FEAT_MUST_SUPPORT)
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, NULL, 0);
+
+	memset(payload, 0, sizeof(payload));
+
+	switch (feat_id) {
+	case MTK_CCCI_FT_BOOT_INFO:
+		encode_misc_words(payload, MTK_CCCI_CH_CONTROL_RX,
+				  cfg->booting_start_id, cfg->boot_attributes, 0);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 16);
+
+	case MTK_CCCI_FT_EXCEPTION_SMEM:
+		encode_shm_payload(cfg, MTK_SMEM_USER_RAW_MDCCCI_DBG,
+				   MTK_CCCI_EE_SMEM_TOTAL_SIZE, payload, announced_mask);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+
+	case MTK_CCCI_FT_CCIF_SMEM:
+		encode_shm_payload(cfg, MTK_SMEM_USER_CCISM_MCU, 0, payload, announced_mask);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+
+	case MTK_CCCI_FT_CCISM_SMEM:
+		encode_shm_payload(cfg, MTK_SMEM_USER_CCISM_SCP, 0, payload, announced_mask);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+
+	case MTK_CCCI_FT_CCB_SMEM:
+		for (i = MTK_SMEM_USER_CCB_DHL; i <= MTK_SMEM_USER_CCB_META; i++) {
+			if (cfg->smem[i].size > 0) {
+				ccb_total += cfg->smem[i].size;
+				*announced_mask |= (1ULL << i);
+			}
+		}
+		if (cfg->smem[MTK_SMEM_USER_RAW_CCB_CTRL].size > 0 ||
+		    cfg->smem[MTK_SMEM_USER_RAW_CCB_CTRL].md_view_phy > 0)
+			*announced_mask |= (1ULL << MTK_SMEM_USER_RAW_CCB_CTRL);
+		encode_misc_words(payload,
+				  cfg->smem[MTK_SMEM_USER_RAW_CCB_CTRL].md_view_phy,
+				  cfg->smem[MTK_SMEM_USER_RAW_CCB_CTRL].size,
+				  cfg->smem[MTK_SMEM_USER_CCB_DHL].md_view_phy,
+				  ccb_total);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 16);
+
+	case MTK_CCCI_FT_DHL_RAW_SMEM:
+		encode_shm_payload(cfg, MTK_SMEM_USER_RAW_DHL, 0, payload, announced_mask);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+
+	case MTK_CCCI_FT_LWA_SMEM:
+		encode_shm_payload(cfg, MTK_SMEM_USER_RAW_LWA, 0, payload, announced_mask);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+
+	case MTK_CCCI_FT_MD_DATA_SMEM_INF:
+		if (cfg->smem[MTK_SMEM_USER_MD_DATA].size == 0)
+			return 0;
+		encode_shm_payload(cfg, MTK_SMEM_USER_MD_DATA, 0, payload, announced_mask);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+
+	case MTK_CCCI_FT_MULTI_MD_MPU:
+		*multi_md_mpu = true;
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, NULL, 0);
+
+	case MTK_CCCI_FT_DT_NETD_SMEM:
+		encode_shm_payload(cfg, MTK_SMEM_USER_RAW_NETD, 0, payload, announced_mask);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+
+	case MTK_CCCI_FT_DT_USB_SMEM:
+		encode_shm_payload(cfg, MTK_SMEM_USER_RAW_USB, 0, payload, announced_mask);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+
+	case MTK_CCCI_FT_SMART_LOGGING_SMEM:
+		encode_shm_payload(cfg, MTK_SMEM_USER_SMART_LOGGING, 0, payload, announced_mask);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+
+	case MTK_CCCI_FT_MD1MD3_SMEM:
+		encode_shm_payload(cfg, MTK_SMEM_USER_RAW_MD2MD, 0, payload, announced_mask);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+
+	case MTK_CCCI_FT_MISC_HIF_DMA_REMAP:
+	case MTK_CCCI_FT_MISC_RTC_32K_LESS:
+	case MTK_CCCI_FT_MISC_GPS_COCLOCK:
+	case MTK_CCCI_FT_EE_AFTER_EPOF:
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 16);
+
+	case MTK_CCCI_FT_MISC_RANDOM_SEED:
+		encode_misc_words(payload, cfg->random_seed, 0, 0, 0);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 16);
+
+	case MTK_CCCI_FT_MISC_SBP_ID:
+		encode_misc_words(payload, cfg->sbp_code, cfg->wm_id, 0, 0);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 16);
+
+	case MTK_CCCI_FT_MISC_CCCI:
+		encode_misc_words(payload, 0x3U, 0, 0, 0);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 16);
+
+	case MTK_CCCI_FT_MISC_CLIB_TIME:
+		encode_misc_words(payload,
+				  (u32)(cfg->unix_sec & 0xffffffffULL),
+				  (u32)(cfg->unix_sec >> 32),
+				  cfg->tz_min, cfg->dst_time);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 16);
+
+	case MTK_CCCI_FT_MISC_C2K:
+		encode_misc_words(payload, cfg->c2k_flags, 0, 0, 0);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 16);
+
+	case MTK_CCCI_FT_MD_IMAGE_START_MEM:
+		put_le32_at(payload, 0, cfg->md_img_md_phy);
+		put_le32_at(payload, 4, cfg->md_img_size);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+
+	case MTK_CCCI_FT_AP_CCMNI_MTU:
+		put_le32_at(payload, 0, cfg->ccmni_mtu);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 4);
+
+	case MTK_CCCI_FT_FAST_HEADER:
+		put_le32_at(payload, 0, 1U);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 4);
+
+	case MTK_CCCI_FT_AUDIO_RAW_SMEM:
+		encode_shm_payload(cfg, MTK_SMEM_USER_RAW_AUDIO, 0, payload, announced_mask);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+
+	case MTK_CCCI_FT_CCISM_SMEM_EXP:
+		encode_shm_payload(cfg, MTK_SMEM_USER_CCISM_MCU_EXP, 0, payload, announced_mask);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+
+	case MTK_CCCI_FT_MD_PHY_CAPTURE:
+		if (cfg->md_gen >= 6297U) {
+			put_le32_at(payload, 0, 0);
+			put_le32_at(payload, 4, cfg->sib_size);
+		} else {
+			encode_shm_payload(cfg, MTK_SMEM_USER_RAW_PHY_CAP, 0,
+					   payload, announced_mask);
+		}
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+
+	case MTK_CCCI_FT_UDC_RAW_SMEM:
+		encode_misc_words(payload,
+				  cfg->smem[MTK_SMEM_USER_RAW_UDC_DATA].md_view_phy,
+				  cfg->smem[MTK_SMEM_USER_RAW_UDC_DATA].size,
+				  cfg->smem[MTK_SMEM_USER_RAW_UDC_DESCTAB].md_view_phy,
+				  cfg->smem[MTK_SMEM_USER_RAW_UDC_DESCTAB].size);
+		if (cfg->smem[MTK_SMEM_USER_RAW_UDC_DATA].size > 0)
+			*announced_mask |= (1ULL << MTK_SMEM_USER_RAW_UDC_DATA);
+		if (cfg->smem[MTK_SMEM_USER_RAW_UDC_DESCTAB].size > 0)
+			*announced_mask |= (1ULL << MTK_SMEM_USER_RAW_UDC_DESCTAB);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 16);
+
+	case MTK_CCCI_FT_MD_CONSYS_SMEM:
+		encode_shm_payload(cfg, MTK_SMEM_USER_RAW_MD_CONSYS, 0, payload, announced_mask);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+
+	case MTK_CCCI_FT_MD_USIP_SMEM:
+		encode_shm_payload(cfg, MTK_SMEM_USER_RAW_USIP, 0, payload, announced_mask);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+
+	case MTK_CCCI_FT_MD_MTEE_SMEM_EN:
+		put_le32_at(payload, 0, cfg->mtee_enabled);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 4);
+
+	case MTK_CCCI_FT_MD_POS_SMEM:
+		encode_shm_payload(cfg, MTK_SMEM_USER_RAW_AMMS_POS, 0, payload, announced_mask);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+
+	case MTK_CCCI_FT_MD_WIFI_PROXY_SMEM:
+		encode_shm_payload(cfg, MTK_SMEM_USER_MD_WIFI_PROXY, 0, payload, announced_mask);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+
+	case MTK_CCCI_FT_NVRAM_CACHE_SMEM:
+		encode_shm_payload(cfg, MTK_SMEM_USER_MD_NVRAM_CACHE, 0, payload, announced_mask);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+
+	case MTK_CCCI_FT_SECURITY_SMEM:
+		encode_shm_payload(cfg, MTK_SMEM_USER_SECURITY_SMEM, 0, payload, announced_mask);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+
+	case MTK_CCCI_FT_MD_MEM_AP_VIEW_INF:
+		encode_misc_words(payload, 0U, cfg->bank0_size,
+				  (u32)(cfg->bank0_ap_phy & 0xffffffffULL),
+				  (u32)(cfg->bank0_ap_phy >> 32));
+		encode_misc_words(payload + 16, cfg->bank4_nc_md_phy, cfg->bank4_nc_size,
+				  (u32)(cfg->bank4_nc_ap_phy & 0xffffffffULL),
+				  (u32)(cfg->bank4_nc_ap_phy >> 32));
+		encode_misc_words(payload + 32, cfg->bank4_c_md_phy, cfg->bank4_c_size,
+				  (u32)(cfg->bank4_c_ap_phy & 0xffffffffULL),
+				  (u32)(cfg->bank4_c_ap_phy >> 32));
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 48);
+
+	case MTK_CCCI_FT_AMMS_DRDI_COPY:
+		encode_shm_payload(cfg, MTK_SMEM_USER_MD_DRDI, 0, payload, announced_mask);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+
+	default:
+		return 0;
+	}
+}
+
+int mtk_ccci_build_hs2(const struct mtk_ccci_hs1_info *hs1,
+		       const struct mtk_ccci_hs2_cfg *cfg,
+		       void *sram_buf, size_t sram_cap,
+		       void *smem_buf, size_t smem_cap,
+		       struct mtk_ccci_hs2_result *res)
+{
+	u8 *smem = smem_buf;
+	u8 *sram = sram_buf;
+	u8 *payload;
+	size_t smem_limit;
+	size_t pos = 0;
+	u64 announced_mask = 0;
+	bool multi_md_mpu = false;
+	u32 rt_md_phy;
+	u32 pkt_sz;
+	u8 i;
+	int ret;
+
+	if (!hs1 || !cfg || !sram_buf || !smem_buf || !res)
+		return -EINVAL;
+
+	if (!hs1->has_feature_query)
+		return -EINVAL;
+
+	rt_md_phy = cfg->smem[MTK_SMEM_USER_RAW_RUNTIME_DATA].md_view_phy;
+	if (!rt_md_phy ||
+	    cfg->smem[MTK_SMEM_USER_RAW_RUNTIME_DATA].size < MTK_CCCI_SMEM_RUNTIME_TOTAL_SZ)
+		return -EINVAL;
+
+	smem_limit = smem_cap < MTK_CCCI_SMEM_RUNTIME_AP_SIZE ?
+		     smem_cap : MTK_CCCI_SMEM_RUNTIME_AP_SIZE;
+
+	for (i = 0; i < MTK_CCCI_FEATURE_COUNT; i++) {
+		u8 mask = 0;
+		u8 ver = 0;
+
+		negotiate_feature(&hs1->features[i], &cfg->ap_features[i], &mask, &ver, &ret);
+		if (ret)
+			return ret;
+
+		ret = append_feature_payload(smem, smem_limit, &pos, i, mask, ver,
+					     cfg, &multi_md_mpu, &announced_mask);
+		if (ret)
+			return ret;
+	}
+
+	pkt_sz = multi_md_mpu ? MTK_CCCI_HS2_V2_1_PKT_SIZE : MTK_CCCI_HS2_V2_PKT_SIZE;
+	if (sram_cap < pkt_sz)
+		return -ENOSPC;
+
+	memset(sram, 0, pkt_sz);
+	write_ccci_hdr(sram, 0U, pkt_sz, MTK_CCCI_CH_CONTROL_TX, 0U, false,
+		       MTK_CCCI_CHK_ID_HS1);
+	payload = sram + MTK_CCCI_HDR_SIZE;
+
+	/* Common ap_query_md_feature prefix (+0x00..+0x57) */
+	put_le32_at(payload, 0x00, MTK_CCCI_AP_FEATURE_PATTERN);
+	payload[0x04 + 1] = pack_feat(0U, 1U); /* feature_set[1] ver=1, mask=0 */
+	put_le32_at(payload, 0x44, multi_md_mpu ?
+		    MTK_CCCI_SHM_MULTI_MD_MPU : MTK_CCCI_SHM_INTERNAL_MODEM);
+	put_le32_at(payload, 0x48, rt_md_phy);
+	put_le32_at(payload, 0x4c, MTK_CCCI_SMEM_RUNTIME_AP_SIZE);
+	put_le32_at(payload, 0x50, rt_md_phy + MTK_CCCI_SMEM_RUNTIME_AP_SIZE);
+	put_le32_at(payload, 0x54, MTK_CCCI_SMEM_RUNTIME_MD_SIZE);
+
+	if (multi_md_mpu) {
+		put_le32_at(payload, 0x58, cfg->bank4_nc_md_phy);
+		put_le32_at(payload, 0x5c, cfg->bank4_nc_size);
+		put_le32_at(payload, 0x60, cfg->bank4_c_md_phy);
+		put_le32_at(payload, 0x64, cfg->bank4_c_size);
+		put_le32_at(payload, 0x98, MTK_CCCI_AP_FEATURE_PATTERN);
+	} else {
+		put_le32_at(payload, 0x58, cfg->bank4_nc_md_phy);
+		put_le32_at(payload, 0x5c, cfg->bank4_nc_size);
+		put_le32_at(payload, 0x60, MTK_CCCI_AP_FEATURE_PATTERN);
+	}
+
+	announced_mask |= (1ULL << MTK_SMEM_USER_RAW_RUNTIME_DATA);
+
+	res->sram_len = pkt_sz;
+	res->smem_len = (u32)pos;
+	res->multi_md_mpu_support = multi_md_mpu;
+	res->announced_smem_mask = announced_mask;
+	res->feature_count = (u8)MTK_CCCI_FEATURE_COUNT;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_build_hs2);
+
+int mtk_ccci_check_hs3(const void *buf, size_t len, struct mtk_ccci_hs3_info *out)
+{
+	u32 data0, data1, reserved;
+	u16 ch, seq;
+	bool assert_bit;
+
+	if (!buf || !out)
+		return -EINVAL;
+
+	if (len < MTK_CCCI_HDR_SIZE)
+		return -EINVAL;
+
+	read_ccci_hdr(buf, &data0, &data1, &ch, &seq, &assert_bit, &reserved);
+	if (ch != MTK_CCCI_CH_CONTROL_RX ||
+	    data1 != MTK_CCCI_MSG_MD_NORMAL_BOOT ||
+	    reserved == MTK_CCCI_CHK_ID_HS1)
+		return -EPROTO;
+
+	out->data0 = data0;
+	out->channel = ch;
+	out->seq_num = seq;
+	out->assert_bit = assert_bit;
+	out->boot_ready_id = reserved;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_check_hs3);
+
+void mtk_ccci_hs_fsm_init(struct mtk_ccci_hs_fsm *fsm)
+{
+	if (!fsm)
+		return;
+
+	memset(fsm, 0, sizeof(*fsm));
+	fsm->state = MTK_CCCI_HS_GATED;
+	fsm->fail_reason = MTK_CCCI_FAIL_NONE;
+	fsm->boot_timeout_ms = MTK_CCCI_BOOT_TIMEOUT_MS;
+	fsm->ex_rec_ok_timeout_ms = MTK_CCCI_EX_REC_OK_TIMEOUT_MS;
+	fsm->ex_pass_timeout_ms = MTK_CCCI_EX_PASS_TIMEOUT_MS;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_hs_fsm_init);
+
+int mtk_ccci_hs_fsm_tick(struct mtk_ccci_hs_fsm *fsm, u64 now_ms)
+{
+	if (!fsm)
+		return -EINVAL;
+
+	switch (fsm->state) {
+	case MTK_CCCI_HS_WAIT_HS1:
+		if (!fsm->fs_ongoing && now_ms >= fsm->boot_deadline_ms) {
+			fsm->state = MTK_CCCI_HS_EXCEPTION;
+			fsm->fail_reason = MTK_CCCI_FAIL_HS1_TIMEOUT;
+			return -ETIMEDOUT;
+		}
+		break;
+	case MTK_CCCI_HS_WAIT_HS2_TX:
+	case MTK_CCCI_HS_WAIT_HS3:
+		if (!fsm->fs_ongoing && now_ms >= fsm->boot_deadline_ms) {
+			fsm->state = MTK_CCCI_HS_EXCEPTION;
+			fsm->fail_reason = MTK_CCCI_FAIL_HS2_TIMEOUT;
+			return -ETIMEDOUT;
+		}
+		break;
+	case MTK_CCCI_HS_EXCEPTION:
+		if (fsm->fail_reason == MTK_CCCI_FAIL_EE &&
+		    !fsm->ex_rec_ok_seen && now_ms >= fsm->ex_deadline_ms) {
+			fsm->fail_reason = MTK_CCCI_FAIL_EX_REC_OK_TIMEOUT;
+			return -ETIMEDOUT;
+		}
+		if ((fsm->fail_reason == MTK_CCCI_FAIL_EE ||
+		     fsm->fail_reason == MTK_CCCI_FAIL_WDT) &&
+		    !fsm->ex_pass_seen && now_ms >= fsm->ex_deadline_ms) {
+			fsm->fail_reason = MTK_CCCI_FAIL_EX_PASS_TIMEOUT;
+			return -ETIMEDOUT;
+		}
+		break;
+	default:
+		break;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_hs_fsm_tick);
+
+int mtk_ccci_hs_fsm_step(struct mtk_ccci_hs_fsm *fsm,
+			 enum mtk_ccci_hs_event ev, u64 now_ms)
+{
+	int ret;
+
+	if (!fsm)
+		return -EINVAL;
+
+	ret = mtk_ccci_hs_fsm_tick(fsm, now_ms);
+	if (ret && ev != MTK_CCCI_FSM_EV_STOP)
+		return ret;
+
+	if (ev == MTK_CCCI_FSM_EV_FS_IN) {
+		fsm->fs_ongoing = true;
+		return 0;
+	}
+	if (ev == MTK_CCCI_FSM_EV_FS_OUT) {
+		fsm->fs_ongoing = false;
+		if (fsm->state == MTK_CCCI_HS_WAIT_HS1 ||
+		    fsm->state == MTK_CCCI_HS_WAIT_HS2_TX ||
+		    fsm->state == MTK_CCCI_HS_WAIT_HS3)
+			fsm->boot_deadline_ms = now_ms + fsm->boot_timeout_ms;
+		return 0;
+	}
+
+	if (ev == MTK_CCCI_FSM_EV_STOP) {
+		if (fsm->state == MTK_CCCI_HS_GATED)
+			return 0;
+		if (fsm->state == MTK_CCCI_HS_STOPPING) {
+			fsm->state = MTK_CCCI_HS_GATED;
+			fsm->fs_ongoing = false;
+			return 0;
+		}
+		fsm->state = MTK_CCCI_HS_STOPPING;
+		fsm->fs_ongoing = false;
+		return 0;
+	}
+
+	if (ev == MTK_CCCI_FSM_EV_MD_EX) {
+		if (fsm->state == MTK_CCCI_HS_GATED || fsm->state == MTK_CCCI_HS_STOPPING) {
+			fsm->fail_reason = MTK_CCCI_FAIL_INVALID_TRANSITION;
+			return -EPROTO;
+		}
+		fsm->state = MTK_CCCI_HS_EXCEPTION;
+		fsm->fail_reason = MTK_CCCI_FAIL_EE;
+		fsm->ex_rec_ok_seen = false;
+		fsm->ex_pass_seen = false;
+		fsm->ex_deadline_ms = now_ms + fsm->ex_rec_ok_timeout_ms;
+		return 0;
+	}
+
+	if (ev == MTK_CCCI_FSM_EV_WDT) {
+		if (fsm->state == MTK_CCCI_HS_GATED || fsm->state == MTK_CCCI_HS_STOPPING) {
+			fsm->fail_reason = MTK_CCCI_FAIL_INVALID_TRANSITION;
+			return -EPROTO;
+		}
+		fsm->state = MTK_CCCI_HS_EXCEPTION;
+		fsm->fail_reason = MTK_CCCI_FAIL_WDT;
+		fsm->ex_rec_ok_seen = false;
+		fsm->ex_pass_seen = false;
+		fsm->ex_deadline_ms = now_ms + fsm->ex_pass_timeout_ms;
+		return 0;
+	}
+
+	switch (fsm->state) {
+	case MTK_CCCI_HS_GATED:
+		if (ev == MTK_CCCI_FSM_EV_START) {
+			fsm->state = MTK_CCCI_HS_WAIT_HS1;
+			fsm->fail_reason = MTK_CCCI_FAIL_NONE;
+			fsm->fs_ongoing = false;
+			fsm->hs1_seen = false;
+			fsm->hs2_sent = false;
+			fsm->hs3_seen = false;
+			fsm->ex_rec_ok_seen = false;
+			fsm->ex_pass_seen = false;
+			fsm->boot_deadline_ms = now_ms + fsm->boot_timeout_ms;
+			return 0;
+		}
+		break;
+
+	case MTK_CCCI_HS_WAIT_HS1:
+		if (ev == MTK_CCCI_FSM_EV_HS1) {
+			fsm->hs1_seen = true;
+			fsm->state = MTK_CCCI_HS_WAIT_HS2_TX;
+			return 0;
+		}
+		break;
+
+	case MTK_CCCI_HS_WAIT_HS2_TX:
+		if (ev == MTK_CCCI_FSM_EV_HS2_SENT) {
+			fsm->hs2_sent = true;
+			fsm->state = MTK_CCCI_HS_WAIT_HS3;
+			return 0;
+		}
+		break;
+
+	case MTK_CCCI_HS_WAIT_HS3:
+		if (ev == MTK_CCCI_FSM_EV_HS3) {
+			fsm->hs3_seen = true;
+			fsm->fs_ongoing = false;
+			fsm->state = MTK_CCCI_HS_READY;
+			return 0;
+		}
+		break;
+
+	case MTK_CCCI_HS_READY:
+		/* Late/duplicate HS3 is ignored in eccci fsm_broadcast_state() */
+		if (ev == MTK_CCCI_FSM_EV_HS3)
+			return -EALREADY;
+		break;
+
+	case MTK_CCCI_HS_EXCEPTION:
+		if (ev == MTK_CCCI_FSM_EV_MD_EX_REC_OK) {
+			fsm->ex_rec_ok_seen = true;
+			fsm->ex_deadline_ms = now_ms + fsm->ex_pass_timeout_ms;
+			return 0;
+		}
+		if (ev == MTK_CCCI_FSM_EV_MD_EX_PASS) {
+			fsm->ex_pass_seen = true;
+			return 0;
+		}
+		break;
+
+	case MTK_CCCI_HS_STOPPING:
+		break;
+	}
+
+	fsm->fail_reason = MTK_CCCI_FAIL_INVALID_TRANSITION;
+	return -EPROTO;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_hs_fsm_step);
+
+MODULE_AUTHOR("Omnipha");
+MODULE_DESCRIPTION("Pure MT6855 Gen97 CCCI HS1-HS3 handshake helpers");
+MODULE_LICENSE("GPL");

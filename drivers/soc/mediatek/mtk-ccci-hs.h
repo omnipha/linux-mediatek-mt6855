@@ -1,0 +1,362 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Copyright (c) 2026 Omnipha
+ *
+ * Pure, hardware-free helpers for the MediaTek MT6855 / Gen97 CCCI boot
+ * handshake (HS1 -> HS2 -> HS3) over SoC CCIF (#96).
+ *
+ * Protocol definitions and timeouts match MiCode/Xiaomi_Kernel_OpenSource
+ * (branch beryl-u-oss, drivers/misc/mediatek/eccci/) and stock KingKong 11
+ * ccci_ccif.ko / ccci_md_all.ko.
+ */
+
+#ifndef __MTK_CCCI_HS_H__
+#define __MTK_CCCI_HS_H__
+
+#include <linux/types.h>
+
+/* Gen97 CCIF channels (eccci/hif/ccif_hif_reg.h) */
+#define MTK_CCIF_CH_NUM			24U
+#define MTK_CCIF_H2D_RINGQ0		0U
+#define MTK_CCIF_D2H_RINGQ0		0U
+#define MTK_CCIF_H2D_SRAM		15U
+#define MTK_CCIF_D2H_SRAM		15U
+#define MTK_CCIF_D2H_EX_INIT		16U
+#define MTK_CCIF_D2H_EX_INIT_DONE	17U
+#define MTK_CCIF_D2H_EX_CLEARQ_DONE	18U
+#define MTK_CCIF_D2H_EX_ALLQ_RESET	19U
+#define MTK_CCIF_AP_MD_PEER_WAKEUP	20U
+#define MTK_CCIF_AP_MD_SEQ_ERROR	21U
+#define MTK_CCIF_AP_MD_DATA_NOTIFY	23U
+
+/* CCIF SRAM layout offsets (eccci/hif/ccif_hif_reg.h, ccci_hif_ccif.h) */
+#define MTK_CCIF_SRAM_MMIO_OFF		0x100U
+#define MTK_CCIF_SRAM_SIZE		0x200U
+#define MTK_CCCI_HS1_SRAM_OFF		0x000U
+#define MTK_CCCI_HS1_DATA_SRAM_OFF	0x010U
+#define MTK_CCCI_HS2_SRAM_OFF		0x0f0U
+#define MTK_CCCI_HS2_DATA_SRAM_OFF	0x100U
+#define MTK_CCCI_NBRT_SRAM_OFF		0x1f4U
+
+/* CCCI logical channels (eccci/inc/ccci_core.h) */
+#define MTK_CCCI_CH_CONTROL_RX		0U
+#define MTK_CCCI_CH_CONTROL_TX		1U
+#define MTK_CCCI_CH_SYSTEM_RX		2U
+#define MTK_CCCI_CH_SYSTEM_TX		3U
+#define MTK_CCCI_CH_UART1_RX		6U
+#define MTK_CCCI_CH_UART1_TX		8U
+#define MTK_CCCI_CH_UART2_RX		10U
+#define MTK_CCCI_CH_UART2_TX		12U
+#define MTK_CCCI_CH_FS_RX		14U
+#define MTK_CCCI_CH_FS_TX		15U
+#define MTK_CCCI_CH_RPC_RX		32U
+#define MTK_CCCI_CH_RPC_TX		33U
+#define MTK_CCCI_CH_MD_LOG_RX		42U
+#define MTK_CCCI_CH_MD_LOG_TX		43U
+#define MTK_CCCI_CH_STATUS_RX		67U
+#define MTK_CCCI_CH_STATUS_TX		68U
+#define MTK_CCCI_CH_MIPC0_RX		214U
+#define MTK_CCCI_CH_MIPC0_TX		215U
+#define MTK_CCCI_CH_MIPC9_RX		232U
+#define MTK_CCCI_CH_MIPC9_TX		233U
+
+/* CCCI header word[2] bitfields (mtk_ccci_common.h, t7xx_port_proxy.h) */
+#define MTK_CCCI_HDR_CH_MASK		0x0000ffffU
+#define MTK_CCCI_HDR_SEQ_SHIFT		16U
+#define MTK_CCCI_HDR_SEQ_MASK		0x7fff0000U
+#define MTK_CCCI_HDR_ASSERT_BIT		0x80000000U
+
+/* Control message IDs & magic constants (mtk_ccci_common.h, ccci_modem.h) */
+#define MTK_CCCI_MSG_MD_INIT_START_BOOT	0x0U
+#define MTK_CCCI_MSG_MD_NORMAL_BOOT	0x0U
+#define MTK_CCCI_MSG_MD_EX		0x4U
+#define MTK_CCCI_MSG_DRV_VER_ERROR	0x5U
+#define MTK_CCCI_MSG_MD_EX_REC_OK	0x6U
+#define MTK_CCCI_MSG_MD_EX_PASS		0x8U
+#define MTK_CCCI_CHK_ID_HS1		0x5555ffffU
+#define MTK_CCCI_CHK_ID_MD_EX		0x45584350U	/* "EXCP" */
+#define MTK_CCCI_CHK_ID_MD_EX_REC_OK	0x45524543U	/* "EREC" */
+
+#define MTK_CCCI_MD_FEATURE_PATTERN	0x49434343U	/* "ICCC" LE */
+#define MTK_CCCI_AP_FEATURE_PATTERN	0x43434349U	/* "CCCI" LE */
+#define MTK_CCCI_FEATURE_COUNT		64U
+#define MTK_CCCI_MD_RT_RESERVED_SIZE	152U
+#define MTK_CCCI_AP_RT_RESERVED_SIZE	120U
+
+/* Share-memory constants (ccci_common_config.h, ccci_modem.h) */
+#define MTK_CCCI_SMEM_RUNTIME_AP_SIZE	0x800U
+#define MTK_CCCI_SMEM_RUNTIME_MD_SIZE	0x800U
+#define MTK_CCCI_SMEM_RUNTIME_TOTAL_SZ	0x1000U
+#define MTK_CCCI_EE_SMEM_TOTAL_SIZE	0x10000U
+#define MTK_CCCI_MD_BANK4_NC_BASE	0x40000000U
+#define MTK_CCCI_MD_BANK4_C_OFF_GEN97	0x08000000U
+#define MTK_CCCI_DEFAULT_NET_MTU	(3584U - 128U)
+
+/* Feature support masks (eccci/inc/ccci_modem.h) */
+#define MTK_CCCI_FEAT_NOT_EXIST		0U
+#define MTK_CCCI_FEAT_NOT_SUPPORT	1U
+#define MTK_CCCI_FEAT_MUST_SUPPORT	2U
+#define MTK_CCCI_FEAT_OPTIONAL_SUPPORT	3U
+#define MTK_CCCI_FEAT_BACKWARD_COMPAT	4U
+
+/* Share memory support modes (eccci/inc/ccci_modem.h) */
+#define MTK_CCCI_SHM_EXTERNAL_MODEM	0U
+#define MTK_CCCI_SHM_INTERNAL_MODEM	1U
+#define MTK_CCCI_SHM_MULTI_MD_MPU	2U
+
+/* Handshake packet wire sizes */
+#define MTK_CCCI_HDR_SIZE		16U
+#define MTK_CCCI_MD_QUERY_SIZE		224U
+#define MTK_CCCI_HS1_LEGACY_SIZE	16U
+#define MTK_CCCI_HS1_FULL_SIZE		240U
+#define MTK_CCCI_AP_QUERY_V2_SIZE	220U
+#define MTK_CCCI_HS2_V2_PKT_SIZE	236U
+#define MTK_CCCI_AP_QUERY_V2_1_SIZE	156U
+#define MTK_CCCI_HS2_V2_1_PKT_SIZE	172U
+#define MTK_CCCI_RT_FEAT_HDR_SIZE	8U
+
+/* FSM timeouts in milliseconds (eccci/fsm/ccci_fsm_internal.h) */
+#define MTK_CCCI_EVENT_POLL_MS		20U
+#define MTK_CCCI_BOOT_TIMEOUT_MS	30000U
+#define MTK_CCCI_EX_CCIF_TIMEOUT_MS	10000U
+#define MTK_CCCI_EX_REC_OK_TIMEOUT_MS	10000U
+#define MTK_CCCI_EX_PASS_TIMEOUT_MS	10000U
+#define MTK_CCCI_EE_DONE_TIMEOUT_MS	30000U
+
+/* Runtime feature IDs (eccci/inc/ccci_modem.h) */
+enum mtk_ccci_rt_feature_id {
+	MTK_CCCI_FT_BOOT_INFO = 0,
+	MTK_CCCI_FT_EXCEPTION_SMEM = 1,
+	MTK_CCCI_FT_CCIF_SMEM = 2,
+	MTK_CCCI_FT_SMART_LOGGING_SMEM = 3,
+	MTK_CCCI_FT_MD1MD3_SMEM = 4,
+	MTK_CCCI_FT_MISC_HIF_DMA_REMAP = 5,
+	MTK_CCCI_FT_MISC_RTC_32K_LESS = 6,
+	MTK_CCCI_FT_MISC_RANDOM_SEED = 7,
+	MTK_CCCI_FT_MISC_GPS_COCLOCK = 8,
+	MTK_CCCI_FT_MISC_SBP_ID = 9,
+	MTK_CCCI_FT_MISC_CCCI = 10,
+	MTK_CCCI_FT_MISC_CLIB_TIME = 11,
+	MTK_CCCI_FT_MISC_C2K = 12,
+	MTK_CCCI_FT_MD_IMAGE_START_MEM = 13,
+	MTK_CCCI_FT_CCISM_SMEM = 14,
+	MTK_CCCI_FT_CCB_SMEM = 15,
+	MTK_CCCI_FT_DHL_RAW_SMEM = 16,
+	MTK_CCCI_FT_DT_NETD_SMEM = 17,
+	MTK_CCCI_FT_DT_USB_SMEM = 18,
+	MTK_CCCI_FT_EE_AFTER_EPOF = 19,
+	MTK_CCCI_FT_AP_CCMNI_MTU = 20,
+	MTK_CCCI_FT_MISC_CUSTOMER_VAL = 21,
+	MTK_CCCI_FT_FAST_HEADER = 22,
+	MTK_CCCI_FT_MISC_C2K_MEID = 24,
+	MTK_CCCI_FT_LWA_SMEM = 25,
+	MTK_CCCI_FT_AUDIO_RAW_SMEM = 26,
+	MTK_CCCI_FT_MULTI_MD_MPU = 27,
+	MTK_CCCI_FT_CCISM_SMEM_EXP = 28,
+	MTK_CCCI_FT_MD_PHY_CAPTURE = 29,
+	MTK_CCCI_FT_MD_CONSYS_SMEM = 30,
+	MTK_CCCI_FT_MD_USIP_SMEM = 31,
+	MTK_CCCI_FT_MD_MTEE_SMEM_EN = 32,
+	MTK_CCCI_FT_MD_POS_SMEM = 33,
+	MTK_CCCI_FT_UDC_RAW_SMEM = 34,
+	MTK_CCCI_FT_MD_WIFI_PROXY_SMEM = 35,
+	MTK_CCCI_FT_NVRAM_CACHE_SMEM = 36,
+	MTK_CCCI_FT_SECURITY_SMEM = 37,
+	MTK_CCCI_FT_MD_MEM_AP_VIEW_INF = 38,
+	MTK_CCCI_FT_AMMS_DRDI_COPY = 45,
+	MTK_CCCI_FT_MD_DATA_SMEM_INF = 49,
+	MTK_CCCI_FT_MAX = 50,
+};
+
+/* SMEM user IDs (mtk_ccci_common.h, verified in stock ccci_md_all.ko) */
+enum mtk_ccci_smem_user_id {
+	MTK_SMEM_USER_RAW_DBM = 0,
+	MTK_SMEM_USER_CCB_DHL = 1,
+	MTK_SMEM_USER_CCB_MD_MONITOR = 2,
+	MTK_SMEM_USER_CCB_META = 3,
+	MTK_SMEM_USER_RAW_CCB_CTRL = 4,
+	MTK_SMEM_USER_RAW_DHL = 5,
+	MTK_SMEM_USER_RAW_MDM = 6,
+	MTK_SMEM_USER_RAW_NETD = 7,
+	MTK_SMEM_USER_RAW_USB = 8,
+	MTK_SMEM_USER_RAW_AUDIO = 9,
+	MTK_SMEM_USER_RAW_DFD = 10,
+	MTK_SMEM_USER_RAW_LWA = 11,
+	MTK_SMEM_USER_RAW_MDCCCI_DBG = 12,
+	MTK_SMEM_USER_RAW_MDSS_DBG = 13,
+	MTK_SMEM_USER_RAW_RUNTIME_DATA = 14,
+	MTK_SMEM_USER_RAW_FORCE_ASSERT = 15,
+	MTK_SMEM_USER_CCISM_SCP = 16,
+	MTK_SMEM_USER_RAW_MD2MD = 17,
+	MTK_SMEM_USER_RAW_RESERVED = 18,
+	MTK_SMEM_USER_CCISM_MCU = 19,
+	MTK_SMEM_USER_CCISM_MCU_EXP = 20,
+	MTK_SMEM_USER_SMART_LOGGING = 21,
+	MTK_SMEM_USER_RAW_MD_CONSYS = 22,
+	MTK_SMEM_USER_RAW_PHY_CAP = 23,
+	MTK_SMEM_USER_RAW_USIP = 24,
+	MTK_SMEM_USER_RESV_0 = 25,
+	MTK_SMEM_USER_ALIGN_PADDING = 26,
+	MTK_SMEM_USER_RAW_UDC_DATA = 27,
+	MTK_SMEM_USER_RAW_UDC_DESCTAB = 28,
+	MTK_SMEM_USER_RAW_AMMS_POS = 29,
+	MTK_SMEM_USER_RAW_ALIGN_PADDING = 30,
+	MTK_SMEM_USER_MD_WIFI_PROXY = 31,
+	MTK_SMEM_USER_MD_NVRAM_CACHE = 32,
+	MTK_SMEM_USER_LOW_POWER = 33,
+	MTK_SMEM_USER_SECURITY_SMEM = 34,
+	MTK_SMEM_USER_SAP_EX_DBG = 35,
+	MTK_SMEM_USER_SAP_DFD_DBG = 36,
+	MTK_SMEM_USER_32K_LOW_POWER = 37,
+	MTK_SMEM_USER_USB_DATA = 38,
+	MTK_SMEM_USER_MD_CDMR = 39,
+	MTK_SMEM_USER_RESERVED = 40,
+	MTK_SMEM_USER_MD_DRDI = 41,
+	MTK_SMEM_USER_MD_DATA = 42,
+	MTK_SMEM_USER_MAX = 43,
+};
+
+struct mtk_ccci_feat_cap {
+	u8 support_mask;
+	u8 version;
+};
+
+struct mtk_ccci_hs1_info {
+	u32 data0;
+	u16 channel;
+	u16 seq_num;
+	bool assert_bit;
+	bool has_feature_query;
+	struct mtk_ccci_feat_cap features[MTK_CCCI_FEATURE_COUNT];
+};
+
+struct mtk_ccci_smem_desc {
+	u32 md_view_phy;
+	u32 size;
+};
+
+struct mtk_ccci_hs2_cfg {
+	u32 md_gen;
+	u32 booting_start_id;
+	u32 boot_attributes;
+	u32 ccmni_mtu;
+	u32 sbp_code;
+	u32 wm_id;
+	u32 random_seed;
+	u64 unix_sec;
+	u32 tz_min;
+	u32 dst_time;
+	u32 c2k_flags;
+	u32 mtee_enabled;
+	u32 sib_size;
+	u32 md_img_md_phy;
+	u32 md_img_size;
+
+	/* AP-view & MD-view memory ranges for MD_MEM_AP_VIEW_INF and SRAM */
+	u64 bank0_ap_phy;
+	u32 bank0_size;
+	u64 bank4_nc_ap_phy;
+	u32 bank4_nc_md_phy;
+	u32 bank4_nc_size;
+	u64 bank4_c_ap_phy;
+	u32 bank4_c_md_phy;
+	u32 bank4_c_size;
+
+	struct mtk_ccci_feat_cap ap_features[MTK_CCCI_FEATURE_COUNT];
+	struct mtk_ccci_smem_desc smem[MTK_SMEM_USER_MAX];
+};
+
+struct mtk_ccci_hs2_result {
+	u32 sram_len;
+	u32 smem_len;
+	bool multi_md_mpu_support;
+	u64 announced_smem_mask;
+	u8 feature_count;
+};
+
+struct mtk_ccci_hs3_info {
+	u32 data0;
+	u16 channel;
+	u16 seq_num;
+	bool assert_bit;
+	u32 boot_ready_id;
+};
+
+enum mtk_ccci_ctrl_msg_kind {
+	MTK_CCCI_CTRL_INVALID = 0,
+	MTK_CCCI_CTRL_HS1,
+	MTK_CCCI_CTRL_HS3_READY,
+	MTK_CCCI_CTRL_MD_EX,
+	MTK_CCCI_CTRL_MD_EX_REC_OK,
+	MTK_CCCI_CTRL_MD_EX_PASS,
+	MTK_CCCI_CTRL_DRV_VER_ERROR,
+	MTK_CCCI_CTRL_UNKNOWN,
+};
+
+enum mtk_ccci_hs_state {
+	MTK_CCCI_HS_GATED = 0,
+	MTK_CCCI_HS_WAIT_HS1,
+	MTK_CCCI_HS_WAIT_HS2_TX,
+	MTK_CCCI_HS_WAIT_HS3,
+	MTK_CCCI_HS_READY,
+	MTK_CCCI_HS_EXCEPTION,
+	MTK_CCCI_HS_STOPPING,
+};
+
+enum mtk_ccci_hs_event {
+	MTK_CCCI_FSM_EV_START = 1,
+	MTK_CCCI_FSM_EV_HS1,
+	MTK_CCCI_FSM_EV_HS2_SENT,
+	MTK_CCCI_FSM_EV_FS_IN,
+	MTK_CCCI_FSM_EV_FS_OUT,
+	MTK_CCCI_FSM_EV_HS3,
+	MTK_CCCI_FSM_EV_MD_EX,
+	MTK_CCCI_FSM_EV_MD_EX_REC_OK,
+	MTK_CCCI_FSM_EV_MD_EX_PASS,
+	MTK_CCCI_FSM_EV_WDT,
+	MTK_CCCI_FSM_EV_STOP,
+};
+
+enum mtk_ccci_hs_fail_reason {
+	MTK_CCCI_FAIL_NONE = 0,
+	MTK_CCCI_FAIL_HS1_TIMEOUT,
+	MTK_CCCI_FAIL_HS2_TIMEOUT,
+	MTK_CCCI_FAIL_WDT,
+	MTK_CCCI_FAIL_EE,
+	MTK_CCCI_FAIL_EX_REC_OK_TIMEOUT,
+	MTK_CCCI_FAIL_EX_PASS_TIMEOUT,
+	MTK_CCCI_FAIL_INVALID_TRANSITION,
+};
+
+struct mtk_ccci_hs_fsm {
+	enum mtk_ccci_hs_state state;
+	enum mtk_ccci_hs_fail_reason fail_reason;
+	u64 boot_deadline_ms;
+	u64 ex_deadline_ms;
+	u32 boot_timeout_ms;
+	u32 ex_rec_ok_timeout_ms;
+	u32 ex_pass_timeout_ms;
+	bool fs_ongoing;
+	bool hs1_seen;
+	bool hs2_sent;
+	bool hs3_seen;
+	bool ex_rec_ok_seen;
+	bool ex_pass_seen;
+};
+
+int mtk_ccci_parse_hs1(const void *buf, size_t len, struct mtk_ccci_hs1_info *out);
+void mtk_ccci_hs2_cfg_init_gen97(struct mtk_ccci_hs2_cfg *cfg);
+int mtk_ccci_build_hs2(const struct mtk_ccci_hs1_info *hs1,
+		       const struct mtk_ccci_hs2_cfg *cfg,
+		       void *sram_buf, size_t sram_cap,
+		       void *smem_buf, size_t smem_cap,
+		       struct mtk_ccci_hs2_result *res);
+int mtk_ccci_check_hs3(const void *buf, size_t len, struct mtk_ccci_hs3_info *out);
+enum mtk_ccci_ctrl_msg_kind mtk_ccci_classify_ctrl_msg(const void *buf, size_t len);
+
+void mtk_ccci_hs_fsm_init(struct mtk_ccci_hs_fsm *fsm);
+int mtk_ccci_hs_fsm_step(struct mtk_ccci_hs_fsm *fsm,
+			 enum mtk_ccci_hs_event ev, u64 now_ms);
+int mtk_ccci_hs_fsm_tick(struct mtk_ccci_hs_fsm *fsm, u64 now_ms);
+
+#endif /* __MTK_CCCI_HS_H__ */

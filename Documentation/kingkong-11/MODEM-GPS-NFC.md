@@ -401,3 +401,122 @@ Checked `drivers/net/wwan/` in this tree (`v7.3.8`) and `linux-next` (`drivers/n
     2. Build the full module set (`WMT_GPS_SUPPORT=1 BUILD_WLAN=1`), stage to `/lib/modules/$(uname -r)/updates/`, run `depmod -a`, and reboot cleanly (or swap from USB console).
     3. Load default-safe first: `insmod mtk_gnss_stp_probe.ko` (`power_on=0`), verify `dmesg` confirms no hardware action, then `rmmod mtk_gnss_stp_probe`.
     4. Run bounded probe: `insmod mtk_gnss_stp_probe.ko power_on=1 wait_ms=2000`, record `dmesg` `GPS_TASK_INDX rx_bytes=... head_hex=[...]` and `wlan0`/`hci0` health, then `rmmod mtk_gnss_stp_probe`.
+
+---
+
+## CCCI handshake HS1–HS3 and WWAN control ports (MT6855 / Gen97, issue #96)
+
+**Status:** Documented from MiCode `beryl-u-oss` (`drivers/misc/mediatek/eccci/`) and stock KingKong 11 DLKM modules (`/mnt/stockref-dlkm/lib/modules/{ccci_ccif,ccci_md_all}.ko`) plus upstream `drivers/net/wwan/`; pure host-side helpers and unit tests implemented in `drivers/soc/mediatek/mtk-ccci-hs.[ch]` and `Documentation/kingkong-11/tests/test_mtk_ccci_hs.py`. **No live MD1 release or hardware test** is part of this change.
+
+Evidence tags used below:
+- **Measured** — verified directly in KingKong 11 stock `.ko` disassembly/tables or on-device SMEM dumps (#90/#94).
+- **Inferred** — derived from MiCode `beryl-u-oss` (same MT6855 / Gen97 SoC family) where binary symbols/sizes match KingKong 11 stock modules.
+- **Unknown** — cannot be determined without a live MD1 boot capture on KingKong 11.
+
+### 1. HS1, HS2, HS3 wire sequence (CCIF channel, SRAM offsets, `ccci_header`)
+
+MiCode `eccci` uses two `CCCI_FSM_EVENT` IDs (`CCCI_EVENT_HS1`, `CCCI_EVENT_HS2`) across three actual wire transfers: HS1 (`MD->AP` in CCIF SRAM), HS2 (`AP->MD` runtime-data TLV in SMEM + trigger descriptor in CCIF SRAM), and HS3 (`MD->AP` `MD_NORMAL_BOOT` ready packet in CCIF normal ring queue 0).
+
+| Step | Dir | CCIF ch | Transport / SRAM offset | `ccci_header` fields (`<data0, data1, word2, reserved>`) | Status & citations |
+|---|---|---|---|---|---|
+| Pre-HS1 (`NBRT`) | AP→MD | `—` | CCIF SRAM `+0x1f4` (`0x102602f4`) | Magic `0x7274626e` (`"nbrt"`), MD version check | **Measured** (#94, `mtk-md1-boot.c`); `md_cd_send_runtime_data_v2` |
+| **HS1** | MD→AP | `D2H_SRAM` (`15`) | CCIF SRAM `+0x000..+0x0ef` (`dl_header` `16 B` at `+0x000` + `md_query_ap_feature` `224 B` at `+0x010`, total `240 B = 0xf0`; legacy `16 B` also handled) | `data[0]` = MD dbg/ver (`u32`), `data[1] = 0x0` (`MD_INIT_START_BOOT`), `word2[15:0] = 0` (`CCCI_CONTROL_RX`), `word2[30:16] = seq`, `word2[31] = assert`, `reserved = 0x5555ffff` (`MD_INIT_CHK_ID`) | **Measured** (`ccci_ccif.ko`: `md_ccif_sram_rx_work` `@0x8bd0`, `0xf0 B`); **Inferred** (`ccif_hif_reg.h:73`, `ccci_hif_ccif.h:48-53`, `ccci_hif_ccif.c:628-675`, `mtk_ccci_common.h:77-84,351`, `ccci_fsm.c:385-400,1003-1007`) |
+| **HS2** | AP→MD | `H2D_SRAM` (`15`) | TLV stream written to DRAM SMEM `SMEM_USER_RAW_RUNTIME_DATA` (`0x0e`, `0..0x7ff`); CCIF SRAM `+0x0f0` (`up_header` `16 B`) + `+0x100` (`ap_query_md_feature_v2_1` `156 B`, total `0xac = 172 B`, or `v2` `220 B`, total `0xec = 236 B`) | `data[0] = 0x0`, `data[1] = pkt_sz` (`0xac` or `0xec`), `word2 = 0x1` (`CCCI_CONTROL_TX`, seq `0`), `reserved = 0x5555ffff` (`MD_INIT_CHK_ID`) | **Measured** (`ccci_ccif.ko`: `ccif_hif_fill_rt_header` `@0xb4b4`; `ccci_md_all.ko`: `md_cd_send_runtime_data_v2` `@0xa8f0` sends `0xac B`); **Inferred** (`ccif_hif_reg.h:53`, `ccci_hif_ccif.c:1164,2154-2180`, `modem_sys1.c:799-846`, `ccci_fsm.c:410`) |
+| **HS3** | MD→AP | `D2H_RINGQ0` (`0`) | SMEM `SMEM_USER_CCISM_MCU` (`0x13`) RX ring queue 0 (`80 KiB` RX / `128 KiB` TX for Q0) | `data[0]` = MD payload, `data[1] = 0x0` (`MD_NORMAL_BOOT`), `word2[15:0] = 0` (`CCCI_CONTROL_RX`), `reserved != 0x5555ffff` (`boot_ready_id`) | **Measured** (`ccci_md_all.ko`: `ccci_fsm_recv_control_packet` `@0x25c3c`; `ccci_ccif.ko`: `rx_queue_buffer_size_up_95` `@0x3284`); **Inferred** (`ccif_hif_reg.h:74`, `ccci_hif_ccif.c:186-207,1341,1699,1781`, `mtk_ccci_common.h:352`, `ccci_fsm.c:414-419,1003-1009`) |
+
+`ccci_header` bitfields in word2 (`mtk_ccci_common.h:77-84`, `ccci_hif_ccif.c:658,2171`): bits `[15:0]` = logical CCCI channel, `[30:16]` = sequence number (`seq_num`), `[31]` = `assert_bit`. Upstream `t7xx` uses identical bitfields (`drivers/net/wwan/t7xx/t7xx_port_proxy.h:49-61`), though PCIe `t7xx` uses distinct control IDs `0/1/2` (`t7xx_port_proxy.h:70-72`) instead of SoC CCIF's `data[1]=0` + `reserved=0x5555ffff` discriminator.
+
+### 2. HS1 `md_query_ap_feature` and HS2 SRAM + SMEM runtime-data layout
+
+#### HS1 payload (`struct md_query_ap_feature`, `ccci_modem.h:245-250`, `224 B` at SRAM `+0x010`)
+- `+0x00..+0x03`: `head_pattern` = `0x49434343` (`MD_FEATURE_QUERY_PATTERN`, ASCII `"CCCI"` in LE bytes, `ccci_modem.h:240`).
+- `+0x04..+0x43`: `feature_set[64]`, 1 byte per feature ID `0..63`: bits `[3:0]` = `support_mask` (`0` = `NOT_EXIST`, `1` = `NOT_SUPPORT`, `2` = `MUST_SUPPORT`, `3` = `OPTIONAL_SUPPORT`, `4` = `BACKWARD_COMPAT`), bits `[7:4]` = `version` (`ccci_modem.h:157-166`).
+- `+0x44..+0x47`: `tail_pattern` = `0x49434343`.
+- `+0x48..+0xdf`: `reserved[152]` (`CCCI_MD_RUNTIME_RESERVED_SIZE`, `ccci_modem.h:243`).
+
+#### HS2 SRAM descriptor (`struct ap_query_md_feature_v2_1`, `ccci_modem.h:266-280`, `156 B` at SRAM `+0x100`)
+Selected whenever `FT_MULTI_MD_MPU` (`27`) is negotiated (`md->multi_md_mpu_support != 0`, **Measured** in stock `ccci_md_all.ko` `md_cd_send_runtime_data_v2` `@0xa8f0`, **Inferred** from `modem_sys1.c:765-798,812-825`):
+- `+0x00`: `head_pattern` = `0x43434349` (`AP_FEATURE_QUERY_PATTERN`, `ccci_modem.h:241`).
+- `+0x04..+0x43`: `feature_set[64]`; `feature_set[1]` = `0x10` (`support_mask=0, version=1`, indicating Bank4 dual non-cacheable+cacheable MPU format, `modem_sys1.c:791-796`).
+- `+0x44`: `share_memory_support` = `2` (`MULTI_MD_MPU_SUPPORT`, `ccci_modem.h:299`, `modem_sys1.c:774`; legacy `v2` uses `1` `INTERNAL_MODEM`).
+- `+0x48..+0x57`: `ap_runtime_data_addr` (`SMEM(0x0e).md_view_phy`), `ap_runtime_data_size` (`0x800`), `md_runtime_data_addr` (`+0x800`), `md_runtime_data_size` (`0x800`) (`ccci_common_config.h`, `modem_sys1.c:775-779`).
+- `+0x58..+0x67`: `noncached_mpu_start_addr`, `noncached_mpu_total_size`, `cached_mpu_start_addr`, `cached_mpu_total_size` (`modem_sys1.c:780-787`).
+- `+0x68..+0x97`: `reserve_addr[12]` (`0`), `+0x98`: `tail_pattern` = `0x43434349`. (Legacy `ap_query_md_feature` v2 is `220 B` with only `set_md_mpu_start_addr/total_size` at `+0x58..+0x5f` and `tail_pattern` at `+0x60`, `ccci_modem.h:252-264`.)
+
+#### HS2 SMEM TLV table (`SMEM_USER_RAW_RUNTIME_DATA = 14`, AP half `0x000..0x7ff`)
+Built by `ccci_md_prepare_runtime_data()` (`ccci_modem.c:1691-2180`) using `config_ap_side_feature()` (`ccci_modem.c:1373-1569`) before `md_cd_send_runtime_data_v2()` rings `H2D_SRAM`. Every feature ID `0..63` writes an `8 B` header `struct ccci_runtime_feature { u8 feature_id; u8 support_info; u8 reserved[2]; __le32 data_len; }` (`ccci_modem.h:356-362`). Payloads are appended only when the negotiated `support_mask == CCCI_FEATURE_MUST_SUPPORT (2)`:
+
+| Feature ID (`ccci_modem.h`) | Announced `SMEM_USER_ID` (`mtk_ccci_common.h:523-574`) | TLV payload | KK11 SMEM layout status (#90 / `ccci_md_all.ko`) |
+|---|---|---|---|
+| `0` (`BOOT_INFO`) | `—` | `16 B`: `{ch=0, booting_start_id, boot_attributes, 0}` (`ccci_modem.c:1802`) | **Inferred** (actual `booting_start_id` value is **Unknown**) |
+| `1` (`EXCEPTION_SHARE_MEMORY`) | `12` (`RAW_MDCCCI_DBG`, `0x10000 B` total `CCCI_EE_SMEM_TOTAL_SIZE`) | `8 B`: `{md_phy, 0x10000}` (`ccci_modem.c:1821`) | **Measured** (NC #1 `0x000000`, `ccci_md_all.ko` `md1_6297_noncacheable_fat`) |
+| `2` (`CCIF_SHARE_MEMORY`) | `19` (`CCISM_MCU`, `721 KiB = 0xb4400`) | `8 B`: `{md_phy, size}` (`ccci_modem.c:1831`, `ccci_hif_ccif.c:1709-1820`) | **Measured** (NC #11 `0xb4400`) |
+| `14` (`CCISM_SHARE_MEMORY`) | `16` (`CCISM_SCP`) | `8 B`: `{md_phy, size}` (`ccci_modem.c:1838`) | **Measured** (`NOT_SUPPORT` on AP for `md_gen=6297`, `ccci_modem.c:1505`) |
+| `15` (`CCB_SHARE_MEMORY`) | `1..3` (`CCB_DHL/MD_MONITOR/META`) + `4` (`RAW_CCB_CTRL`) | `16 B`: `{ctrl_phy, ctrl_sz, cache_phy, sum_cache_sz}` (`ccci_modem.c:1845`) | **Measured** (NC #7 + C #1..3, `ccci_md_all.ko` `md1_6297_cacheable`) |
+| `16` (`DHL_RAW_SHARE_MEMORY`) | `5` (`RAW_DHL`) | `8 B`: `{md_phy, size}` (`ccci_modem.c:1884`) | **Measured** (C #4 `md1_6297_cacheable`) |
+| `17` (`DT_NETD_SHARE_MEMORY`) | `7` (`RAW_NETD`) | `8 B`: `{md_phy, size}` (`ccci_modem.c:1916`) | **Measured** (NC #8 `md1_6297_noncacheable_fat`) |
+| `18` (`DT_USB_SHARE_MEMORY`) | `8` (`RAW_USB`) | `8 B`: `{md_phy, size}` (`ccci_modem.c:1923`) | **Measured** (NC #9 `md1_6297_noncacheable_fat`) |
+| `25` (`LWA_SHARE_MEMORY`) | `11` (`RAW_LWA`) | `8 B`: `{md_phy, size}` (`ccci_modem.c:1891`) | **Inferred** (`ccci_modem.c:1525`) |
+| `26` (`AUDIO_RAW_SHARE_MEMORY`) | `9` (`RAW_AUDIO`) | `8 B`: `{md_phy, size}` (`ccci_modem.c:2059`) | **Measured** (NC #10 `md1_6297_noncacheable_fat`) |
+| `27` (`MULTI_MD_MPU`) | `—` | `0 B` header only (`ccci_modem.c:1908`) | **Measured** (`md_cd_send_runtime_data_v2` takes v2.1 path) |
+| `28` (`CCISM_SHARE_MEMORY_EXP`) | `20` (`CCISM_MCU_EXP`, `121 KiB = 0x1e400`) | `8 B`: `{md_phy, size}` (`ccci_modem.c:2066`) | **Measured** (NC #12 `0x1e400`) |
+| `30` (`MD_CONSYS_SHARE_MEMORY`) | `22` (`RAW_MD_CONSYS`) | `8 B`: `{md_phy, size}` (`ccci_modem.c:2118`) | **Measured** (NC `md1_6297_noncacheable_fat`) |
+| `31` (`MD_USIP_SHARE_MEMORY`) | `24` (`RAW_USIP`) | `8 B`: `{md_phy, size}` (`ccci_modem.c:2125`) | **Measured** (C #5 `md1_6297_cacheable`) |
+| `35` (`MD_WIFI_PROXY_SHARE_MEMORY`) | `31` (`MD_WIFI_PROXY`) | `8 B`: `{md_phy, size}` (`ccci_modem.c:2146`) | **Inferred** (`OPTIONAL_SUPPORT`, `ccci_modem.c:1545`) |
+| `36` (`NVRAM_CACHE_SHARE_MEMORY`) | `32` (`MD_NVRAM_CACHE`) | `8 B`: `{md_phy, size}` (`ccci_modem.c:2153`) | **Measured** (`md1_6297_noncacheable_fat`) |
+| `38` (`MD_MEM_AP_VIEW_INF`) | `—` | `48 B`: Bank0 + Bank4 NC + Bank4 C `{md_phy, sz, ap_phy_lo, ap_phy_hi}` (`ccci_modem.c:2160`) | **Inferred** (`OPTIONAL_SUPPORT`) |
+| `45` (`AMMS_DRDI_COPY`) | `41` (`MD_DRDI`) | `8 B`: `{md_phy, size}` (`ccci_modem.c:2175`) | **Measured** (`md1_6297_noncacheable_fat`) |
+| `5..13, 19..22, 29, 32..34, 37, 49` | `14` (`RAW_RUNTIME_DATA`) via SRAM; `23, 29, 34` disabled for 6297 | `4/8/16 B` misc config (`MTU`, `random_seed`, `sbp_id`, `clib_time`, `fast_header=1`, etc.) | **Inferred** (`ccci_modem.c:1945-2170`); `sbp_id`, `wm_id`, `sib_size` on KK11 are **Unknown** until LK/ATAG read |
+
+Note: the exact runtime subset of `feature_set[64]` requested by KingKong 11's `md1rom` in HS1 is **Unknown** until a live MD1 boot capture reads SRAM `+0x000..+0x0ef`.
+
+### 3. FSM states, `CCCI_FSM_EVENT` names, and timeouts
+
+From `eccci/fsm/ccci_fsm_internal.h:34-73,155-160` and `eccci/fsm/ccci_fsm.c:222-310,324-465,517-568,789-795,952-963,1003-1015` (**Inferred** from MiCode; matched in stock `ccci_md_all.ko` `ccci_fsm_recv_control_packet`):
+
+- **FSM states** (`ccci_fsm_internal.h:34-41`, external `MD_STATE` in `mtk_ccci_common.h:443-452`): `CCCI_FSM_GATED (1)` -> `CCCI_FSM_STARTING (2)` (broadcasts `BOOT_WAITING_FOR_HS1`, then `BOOT_WAITING_FOR_HS2` on HS1) -> `CCCI_FSM_READY (3)` -> `CCCI_FSM_STOPPING (4)` -> `CCCI_FSM_GATED`; any fault transitions to `CCCI_FSM_EXCEPTION (5)`.
+  In the pure host helpers (`drivers/soc/mediatek/mtk-ccci-hs.h:296-304`), `CCCI_FSM_STARTING` is split explicitly into `MTK_CCCI_HS_WAIT_HS1`, `MTK_CCCI_HS_WAIT_HS2_TX`, and `MTK_CCCI_HS_WAIT_HS3`.
+- **FSM events & commands** (`ccci_fsm_internal.h:43-64`):
+  - `CCCI_FSM_COMMAND`: `CCCI_COMMAND_START (1)`, `CCCI_COMMAND_STOP (2)`, `CCCI_COMMAND_WDT (3)`, `CCCI_COMMAND_EE (4)`, `CCCI_COMMAND_MD_HANG (5)`.
+  - `CCCI_FSM_EVENT`: `CCCI_EVENT_HS1 (1)`, `CCCI_EVENT_FS_IN (2)`, `CCCI_EVENT_FS_OUT (3)`, `CCCI_EVENT_HS2 (4)` (wire HS3!), `CCCI_EVENT_CCIF_EX_HS_DONE (5)`, `CCCI_EVENT_MD_EX (6)`, `CCCI_EVENT_MD_EX_REC_OK (7)`, `CCCI_EVENT_MD_EX_PASS (8)`.
+- **Transitions**:
+  1. `CCCI_COMMAND_START`: `GATED` -> `BOOT_WAITING_FOR_HS1` (`ccci_fsm.c:374`).
+  2. `D2H_SRAM` (`ch=15`) + `MD_INIT_START_BOOT` (`data[1]=0`, `reserved=0x5555ffff`) -> `CCCI_EVENT_HS1` -> `BOOT_WAITING_FOR_HS2`, prepare SMEM TLV table, write HS2 SRAM packet, ring `H2D_SRAM` (`ccci_fsm.c:385-413`).
+  3. `CCCI_EVENT_FS_IN` / `CCCI_EVENT_FS_OUT` during modem NVRAM/FS RPCs: sets/clears `fs_ongoing` and resets `count = 0` (`boot_deadline` paused/re-armed, `ccci_fsm.c:430-433,789-795`).
+  4. `D2H_RINGQ0` (`ch=0`) + `MD_NORMAL_BOOT` (`data[1]=0`, `reserved != 0x5555ffff`) -> `CCCI_EVENT_HS2` -> `CCCI_FSM_READY` (`ccci_fsm.c:414-420`). Duplicate HS3 in `READY` is ignored (`ccci_fsm.c:123` + `mtk-ccci-hs.c:783`).
+  5. `MD_EX` (`0x4`), `MD_EX_REC_OK` (`0x6`), `MD_EX_PASS` (`0x8`), `CCCI_DRV_VER_ERROR` (`0x5`), or `WDT` -> `CCCI_FSM_EXCEPTION`.
+- **Timeouts** (`ccci_fsm_internal.h:155-160`, `ccci_fsm_poller.c:8-10`):
+  - `EVENT_POLL_INTEVAL` = `20 ms`
+  - `BOOT_TIMEOUT` = `30000 ms` (covers HS1 if `hs1_got==0` -> `EXCEPTION_HS1_TIMEOUT`, and HS2/HS3 if `hs1_got==1` -> `EXCEPTION_HS2_TIMEOUT`, paused while `fs_ongoing`)
+  - `MD_EX_CCIF_TIMEOUT` = `10000 ms`, `MD_EX_REC_OK_TIMEOUT` = `10000 ms`, `MD_EX_PASS_TIMEOUT` = `10000 ms`, `EE_DONE_TIMEOUT` = `30 s`
+  - Steady-state poller (`ccci_fsm_poller.c`): `POLLING_INTERVAL_TIME = 15000 ms`, `POLLING_TIMEOUT = 15 s`, `FORCE_ASSERT_TIMEOUT = 15000 ms`.
+
+### 4. WWAN control-port design (`drivers/net/wwan/`)
+
+Upstream mainline provides the `wwan` subsystem (`include/linux/wwan.h:29-108`, `drivers/net/wwan/wwan_core.c:317-360,623-680`) to expose standardized `/dev/wwan%d<type>%d` control character devices via `wwan_create_port(struct device *parent, enum wwan_port_type type, const struct wwan_port_ops *ops, struct wwan_port_caps *caps, void *drvdata)`, avoiding legacy Android char devices (`/dev/ttyC*`, `/dev/ttyCMIPC*`).
+
+| Upstream WWAN / Kernel port | CCCI TX / RX channel (`ccci_core.h`) | Stock `md1_ccci_ports` (`port_cfg.c` & `ccci_md_all.ko`) | CCIF queue (Q) | Role & citations |
+|---|---|---|---|---|
+| `/dev/wwan0at0` (`WWAN_PORT_AT`) | `CCCI_UART2_TX` (`12`) / `CCCI_UART2_RX` (`10`) | `ttyC0` (`DATA_AT_CMD_Q = Q5`, `char_port_ops`, **Measured**) | TX/RX Q5 | Primary AT command channel (`ccci_core.h:320-323`, `port_cfg.c:367`, `t7xx_port_proxy.c:57-66`) |
+| `/dev/wwan0mipc0` (`WWAN_PORT_MIPC`) | `CCCI_MIPC0_CHANNEL_TX` (`215`) / `CCCI_MIPC0_CHANNEL_RX` (`214`) | `ttyCMIPC0` (`Q5`, `char_port_ops`, **Measured**; `ttyCMIPC1..9` on `216..233` also in table) | TX/RX Q5 | MediaTek MIPC binary modem control (`ccci_core.h:504-523`, `port_cfg.c:484-523`, `t7xx_port_proxy.c:115-122`, `wwan_core.c:349`) |
+| *(in-kernel)* | `CCCI_CONTROL_TX/RX` (`1/0`) | `ccci_ctrl` (`Q0`, `ctl_port_ops`) | TX/RX Q0 | HS1–HS3 & exception control FSM (`port_cfg.c:552`) |
+| *(in-kernel)* | `CCCI_SYSTEM_TX/RX` (`3/2`), `CCCI_STATUS_TX/RX` (`68/67`) | `ccci_sys`, `ccci_poll` (`Q0`) | TX/RX Q0 | System messages (`FORCE_STOP`, battery/thermal) & heartbeat poller (`port_cfg.c:550-555`) |
+| *(in-kernel or misc helper)* | `CCCI_FS_TX/RX` (`15/14`), `CCCI_RPC_TX/RX` (`33/32`) | `ccci_fs` (`Q4`), `ccci_rpc` (`Q1`) | Q4 / Q1 | NVRAM/FS & kernel RPCs required during boot (`port_cfg.c:370,418`) |
+
+Design points and **Unknowns**:
+- **Parent device & transport wiring:** When the runtime CCIF transport driver is added later, pass the MD1 platform `struct device *` (not yet mainline) to `wwan_create_port()`, register `wwan_port_ops` (`.start`, `.stop`, `.tx`, `.tx_blocking`, `.needed_headroom` = `16 B` `ccci_header`), and push demuxed Q5 RX buffers (`CCCI_UART2_RX`, `CCCI_MIPC0_CHANNEL_RX`) via `wwan_port_rx()`, gating TX with `wwan_port_txoff()` / `wwan_port_txon()` when Q5 rings fill/drain (`include/linux/wwan.h:64-130`, `t7xx_port_wwan.c:163-235`). Wait until FSM reaches `CCCI_FSM_READY` before calling `wwan_create_port()` so userspace never sends AT/MIPC before HS3 completes.
+- **No MBIM control port on SoC CCIF:** Stock `md1_ccci_ports` defines `AT` (`ttyC0`), `MIPC0..9` (`ttyCMIPC0..9`), `FS`, `RPC`, `MDLOG`, `SYS`, `CTRL`, `POLL`, and `CCMNI` network interfaces (`ccci_dpmaif.ko` + `ccmni.ko`), with **no** MBIM channel (unlike PCIe `t7xx`). `CONFIG_WWAN` is currently `# CONFIG_WWAN is not set` in `arch/arm64/configs/omnipha_mt6855_defconfig` and must be enabled (`=m`/`=y`) when wiring live WWAN ports.
+- **Required userspace components:**
+  1. **ModemManager plugin (required):** Upstream ModemManager's `mtk-t7xx` / `generic` plugins match PCIe/USB/MBIM modems; an MTK Gen97 SoC plugin (matching `wwan` platform parent + `/dev/wwan0at0` AT port, optionally `/dev/wwan0mipc0` MIPC) is needed for SIM/registration/call/SMS orchestration.
+  2. **`ccci_fsd` / NVRAM responder (critical boot dependency):** During MD1 boot (`HS2 -> HS3`), MD uses `CCCI_FS` (`14/15` Q4) to read NVRAM/calibration files (`FS_IN`/`FS_OUT`). Whether KingKong 11 MD1 completes HS3 without an active `ccci_fs` responder or stalls indefinitely on NVRAM read is **Unknown** (must be measured live alongside the exact filenames requested by MD1).
+  3. **GSM 07.10 MUX (`n_gsm`, conditional):** `CCCI_UART2_RX` is labeled `/* MUX */` (`ccci_core.h:320`) and stock Android runs `gsm0710muxd` over `/dev/ttyC0`. Whether KingKong 11 MD1 accepts raw un-muxed AT commands on `CCCI_UART2` initially or mandates `AT+CMUX` / binary header framing on channel `10/12` is **Unknown**.
+  4. **Control-message vs AT-first / MIPC framing:** Whether MD1 requires MIPC `ccci_mipc_srv` startup messages or allows ModemManager to manage radio state via AT alone is **Unknown**. Also **Unknown** is the cause of the `2026-12-17 16:55:49` reboot during the earlier live MD1 run (#94), which remains gated behind `allow_md1_release=0`.
+
+### 5. Host-side helpers and verification scope (#96)
+
+- `drivers/soc/mediatek/mtk-ccci-hs.h` & `drivers/soc/mediatek/mtk-ccci-hs.c` (Kconfig `CONFIG_MTK_CCCI_HS`, `depends on MTK_MD1_BOOT`, `default n`): pure, hardware-free HS1 parser (`mtk_ccci_parse_hs1`), Gen97 HS2 config & SRAM/SMEM builder (`mtk_ccci_hs2_cfg_init_gen97`, `mtk_ccci_build_hs2`), HS3 & control packet classifier (`mtk_ccci_check_hs3`, `mtk_ccci_classify_ctrl_msg`), and handshake/exception FSM (`mtk_ccci_hs_fsm_init`, `mtk_ccci_hs_fsm_step`, `mtk_ccci_hs_fsm_tick`).
+- `Documentation/kingkong-11/tests/test_mtk_ccci_hs.py`: compiles `mtk-ccci-hs.c` cleanly with `-Wall -Wextra -Werror` using `<linux/*.h>` host shims and tests all HS1/HS2/HS3 paths, SMEM TLV encoding, feature negotiation errors, control classification, and FSM state/timeout transitions against synthetic fixtures only.
+- **What a later live test needs (after #94 reboot investigation and owner go):**
+  1. Do not flip `allow_md1_release=1` until the `2026-12-17 16:55:49` reboot cause is understood and gated safely.
+  2. Read LK ATAG `nc_smem_layout` + `c_smem_layout` (`mtk-ccci-probe`) and map the exact `17 NC + 5 C` `SMEM_USER_*` regions into `struct mtk_ccci_hs2_cfg`.
+  3. On `D2H_SRAM` (`AP_RCHNUM` `BIT(15)`), read `240 B` from CCIF SRAM `+0x000`, pass to `mtk_ccci_parse_hs1()`, record the live `md_query_ap_feature.feature_set[64]` bitmap, build HS2 in `SMEM_USER_RAW_RUNTIME_DATA` + CCIF SRAM `+0x0f0/+0x100`, ring `H2D_SRAM` (`BIT(15)`), and monitor `CCCI_FS` (`14/15`) and `D2H_RINGQ0` (`ch=0`) for `MTK_CCCI_CTRL_HS3_READY`.

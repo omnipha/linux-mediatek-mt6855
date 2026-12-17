@@ -17,3 +17,4 @@ obj-$(CONFIG_MTK_MT6855_CUBOT_KINGKONG_11_STOCK_OVERLAY) += \
 obj-$(CONFIG_MTK_CCCI_PROBE) += mtk-ccci-probe.o
 obj-$(CONFIG_MTK_GNSS_STP_PROBE) += mtk_gnss_stp_probe.o
 obj-$(CONFIG_MTK_MD1_BOOT) += mtk-md1-boot.o
+obj-$(CONFIG_MTK_CCCI_HS) += mtk-ccci-hs.o

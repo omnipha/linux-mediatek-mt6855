@@ -152,4 +152,14 @@ config MTK_MD1_BOOT
 	  Guarded by module parameter allow_md1_release=1 (default 0) after
 	  the interrupted 2026-12-17 run and unexpected reboot.
 
+config MTK_CCCI_HS
+	tristate "MediaTek MT6855 CCCI HS1-HS3 handshake helpers"
+	depends on MTK_MD1_BOOT
+	default n
+	help
+	  Pure, hardware-free helpers for parsing CCIF HS1 runtime queries,
+	  building HS2 AP runtime data and feature requests, checking HS3
+	  control messages, and driving the CCCI boot/exception handshake FSM
+	  with explicit timeouts.
+
 endmenu
