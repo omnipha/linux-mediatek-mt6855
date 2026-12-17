@@ -14,6 +14,8 @@
 #include <linux/bits.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
+#include <linux/gpio/consumer.h>
+#include <linux/gpio/driver.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/interrupt.h>
@@ -148,7 +150,9 @@ MODULE_PARM_DESC(allow_md1_release,
 #define MD1_BOOTING_META_BOOT_ID	1U
 #define MD1_BOOTING_FACTORY_BOOT_ID	4U
 #define MD1_BOOT_ATTR_PHONE		(1U << 1)
-#define MD1_HS_MAX_CTRL_MSGS		16U
+#define MD1_HS_MAX_CTRL_MSGS		64U
+#define MD1_RPC_MAX_POLL_PKTS		32U
+#define MD1_RPC_TRNG_SMC_ID		0xc200026aU
 
 struct mtk_md1_smem_entry_info {
 	u64 ap_phy;
@@ -239,6 +243,21 @@ struct mtk_md1_hs_ctx {
 	bool hs2_built;
 	bool hs2_sent;
 	bool hs3_verified;
+	u32 rpc_handled_cnt;
+	u32 last_rpc_op;
+	bool fs_req_observed;
+	bool rpc_unhandled;
+};
+
+struct mtk_md1_rpc_env {
+	void *priv;
+	int (*lookup_gpio_num)(void *priv, const char *name, size_t len,
+			       u32 *md_val);
+	int (*get_gpio_val)(void *priv, u32 gpio_num, int *val_out);
+	int (*lookup_eint_attr)(void *priv, const char *name, size_t len,
+				u32 type, int *val_out);
+	int (*query_dtsi_u32)(void *priv, const char *name, u32 *val_out);
+	int (*get_trng_u32)(void *priv, u32 *rnd_out);
 };
 
 struct mtk_md1_ccif_ops {
@@ -251,6 +270,7 @@ struct mtk_md1_ccif_ops {
 	int (*send_hs2)(void *priv, const struct mtk_md1_lk_layout *layout,
 			const void *sram_pkt, size_t sram_len,
 			const void *smem_tlv, size_t smem_len);
+	int (*poll_rpc)(void *priv, u32 *handled_out, bool *fs_seen_out);
 	int (*wait_ctrl_msg)(void *priv, void *buf, size_t cap, size_t *out_len,
 			     u32 timeout_ms);
 };
@@ -293,6 +313,12 @@ struct mtk_md1_boot {
 	u32 wdt_irq_cnt;
 	u32 last_rchnum;
 	u32 ccism_q0_rx_cursor;
+	u16 rpc_tx_seq;
+	u32 rpc_handled_cnt;
+	bool fs_observed;
+	bool fs_logged;
+	u8 rpc_req_buf[MTK_CCCI_RPC_MAX_BUF_SIZE];
+	u8 rpc_reply_buf[MTK_CCCI_RPC_MAX_BUF_SIZE];
 	u8 hs1_buf[MTK_CCCI_HS1_FULL_SIZE];
 	bool hs1_captured;
 };
@@ -1253,6 +1279,21 @@ static int mtk_md1_run_hs_sequence(struct mtk_md1_hs_ctx *hs,
 		u64 deadline;
 		u32 rem_ms;
 
+		if (ops->poll_rpc) {
+			u32 rpc_cnt = 0;
+			bool fs_seen = false;
+
+			ret = ops->poll_rpc(ops->priv, &rpc_cnt, &fs_seen);
+			hs->rpc_handled_cnt += rpc_cnt;
+			if (fs_seen)
+				hs->fs_req_observed = true;
+			if (ret) {
+				if (ret == -EOPNOTSUPP)
+					hs->rpc_unhandled = true;
+				return ret;
+			}
+		}
+
 		now_ms = ops->now_ms(ops->priv);
 		tick_ret = mtk_ccci_hs_fsm_tick(&hs->fsm, now_ms);
 		if (tick_ret)
@@ -1274,6 +1315,8 @@ static int mtk_md1_run_hs_sequence(struct mtk_md1_hs_ctx *hs,
 					 sizeof(hs->ctrl_buf), &ctrl_len,
 					 rem_ms);
 		now_ms = ops->now_ms(ops->priv);
+		if (ret == -EAGAIN)
+			continue;
 		if (ret == -ETIMEDOUT) {
 			tick_ret = mtk_ccci_hs_fsm_tick(&hs->fsm, now_ms);
 			return tick_ret ? tick_ret : -ETIMEDOUT;
@@ -1292,6 +1335,235 @@ static int mtk_md1_run_hs_sequence(struct mtk_md1_hs_ctx *hs,
 	}
 
 	return -ETIMEDOUT;
+}
+
+static int mtk_md1_dispatch_rpc_req(const struct mtk_ccci_rpc_req *req,
+				    const struct mtk_md1_rpc_env *env,
+				    u16 *tx_seq_io, bool assert_bit,
+				    void *reply_buf, size_t reply_cap,
+				    size_t *reply_len_out,
+				    bool *redact_val_out)
+{
+	struct mtk_ccci_rpc_arg out_args[MTK_CCCI_RPC_MAX_ARG_NUM];
+	u8 words[3][4];
+	u8 dtsi_out[MTK_CCCI_RPC_DTSI_OUT_SIZE];
+	u32 out_n = 0;
+	int ret;
+
+	if (redact_val_out)
+		*redact_val_out = false;
+
+	if (!req || !tx_seq_io || !reply_buf || !reply_len_out)
+		return -EINVAL;
+
+	memset(out_args, 0, sizeof(out_args));
+	memset(words, 0, sizeof(words));
+
+	/*
+	 * Bounded kernel-space CCCI_RPC responder derived strictly from
+	 * eccci/port/port_rpc.c:602-1191 and eccci/port/port_rpc.h:11-227.
+	 * Unimplemented/userspace opcodes return -EOPNOTSUPP rather than guessing.
+	 */
+	switch (req->op_id) {
+	case MTK_CCCI_RPC_OP_GET_TDD_EINT_NUM:
+	case MTK_CCCI_RPC_OP_GET_GPIO_NUM: {
+		u32 res_val = (u32)MTK_CCCI_RPC_FS_FUNC_FAIL;
+
+		if (req->para_num < 2U ||
+		    req->para_num > MTK_CCCI_RPC_MAX_ARG_NUM ||
+		    req->args[0].len < 1U) {
+			res_val = (u32)MTK_CCCI_RPC_FS_PARAM_ERROR;
+		} else if (req->op_id == MTK_CCCI_RPC_OP_GET_GPIO_NUM &&
+			   env && env->lookup_gpio_num) {
+			u32 gpio_md_val = 0;
+
+			if (env->lookup_gpio_num(env->priv,
+						 (const char *)req->args[0].data,
+						 req->args[0].len,
+						 &gpio_md_val) == 0)
+				res_val = gpio_md_val;
+		}
+		put_unaligned_le32(res_val, words[0]);
+		out_args[0].len = 4U;
+		out_args[0].data = words[0];
+		out_args[1].len = 4U;
+		out_args[1].data = words[0];
+		out_n = 2U;
+		break;
+	}
+	case MTK_CCCI_RPC_OP_GET_EMI_CLK_TYPE: {
+		u32 res_val = (req->para_num == 0U) ?
+			(u32)MTK_CCCI_RPC_FS_FUNC_FAIL :
+			(u32)MTK_CCCI_RPC_FS_PARAM_ERROR;
+
+		put_unaligned_le32(res_val, words[0]);
+		out_args[0].len = 4U;
+		out_args[0].data = words[0];
+		out_args[1].len = 4U;
+		out_args[1].data = words[0];
+		out_args[2].len = 4U;
+		out_args[2].data = words[0];
+		out_n = 3U;
+		break;
+	}
+	case MTK_CCCI_RPC_OP_GET_EINT_ATTR: {
+		int rc = MTK_CCCI_RPC_FS_PARAM_ERROR;
+		int attr_val = 0;
+
+		if (req->para_num >= 3U &&
+		    req->para_num <= MTK_CCCI_RPC_MAX_ARG_NUM &&
+		    req->args[0].len >= 1U && req->args[2].len >= 4U) {
+			u32 qtype = get_unaligned_le32(req->args[2].data);
+
+			if (env && env->lookup_eint_attr)
+				rc = env->lookup_eint_attr(
+					env->priv,
+					(const char *)req->args[0].data,
+					req->args[0].len, qtype, &attr_val);
+			else
+				rc = MTK_CCCI_ERR_SIM_EINT_QUERY_STRING;
+		}
+		if (rc == 0) {
+			put_unaligned_le32(0U, words[0]);
+			put_unaligned_le32((u32)attr_val, words[1]);
+			out_args[0].len = 4U;
+			out_args[0].data = words[0];
+			out_args[1].len = 4U;
+			out_args[1].data = words[1];
+		} else {
+			put_unaligned_le32((u32)rc, words[0]);
+			out_args[0].len = 4U;
+			out_args[0].data = words[0];
+			out_args[1].len = 4U;
+			out_args[1].data = words[0];
+		}
+		out_n = 2U;
+		break;
+	}
+	case MTK_CCCI_RPC_OP_GET_GPIO_VAL: {
+		int gpio_val = MTK_CCCI_RPC_FS_PARAM_ERROR;
+
+		if (req->para_num == 1U && req->args[0].len >= 4U) {
+			u32 gpio_num = get_unaligned_le32(req->args[0].data);
+
+			if (env && env->get_gpio_val) {
+				int val = 0;
+
+				if (env->get_gpio_val(env->priv, gpio_num,
+						      &val) == 0)
+					gpio_val = val;
+				else
+					gpio_val = MTK_CCCI_RPC_FS_FUNC_FAIL;
+			} else {
+				gpio_val = MTK_CCCI_RPC_FS_FUNC_FAIL;
+			}
+		}
+		put_unaligned_le32((u32)gpio_val, words[0]);
+		out_args[0].len = 4U;
+		out_args[0].data = words[0];
+		out_args[1].len = 4U;
+		out_args[1].data = words[0];
+		out_n = 2U;
+		break;
+	}
+	case MTK_CCCI_RPC_OP_CCCI_LHIF_MAP: {
+		u32 status = (req->para_num == 1U) ? 0U :
+			(u32)MTK_CCCI_RPC_FS_PARAM_ERROR;
+
+		put_unaligned_le32(status, words[0]);
+		out_args[0].len = 4U;
+		out_args[0].data = words[0];
+		out_args[1].len = 4U;
+		out_args[1].data = words[0];
+		out_n = 2U;
+		break;
+	}
+	case MTK_CCCI_RPC_OP_DTSI_QUERY: {
+		if (req->para_num != 1U ||
+		    req->args[0].len != MTK_CCCI_RPC_DTSI_IN_SIZE) {
+			put_unaligned_le32((u32)MTK_CCCI_RPC_FS_PARAM_ERROR,
+					   words[0]);
+			out_args[0].len = 4U;
+			out_args[0].data = words[0];
+			out_args[1].len = 4U;
+			out_args[1].data = words[0];
+		} else {
+			u8 req_type = req->args[0].data[0];
+			char prop_name[65];
+
+			memset(dtsi_out, 0x0f, sizeof(dtsi_out));
+			memcpy(prop_name, req->args[0].data + 2U, 64U);
+			prop_name[64] = '\0';
+			if (req_type == MTK_CCCI_RPC_DTSI_REQ_PROP &&
+			    env && env->query_dtsi_u32) {
+				u32 val = 0;
+
+				if (env->query_dtsi_u32(env->priv, prop_name,
+							&val) == 0)
+					put_unaligned_le32(val, dtsi_out);
+			}
+			put_unaligned_le32(0U, words[0]);
+			out_args[0].len = 4U;
+			out_args[0].data = words[0];
+			out_args[1].len = MTK_CCCI_RPC_DTSI_OUT_SIZE;
+			out_args[1].data = dtsi_out;
+		}
+		out_n = 2U;
+		break;
+	}
+	case MTK_CCCI_RPC_OP_TRNG: {
+		if (req->para_num != 1U) {
+			put_unaligned_le32((u32)MTK_CCCI_RPC_FS_PARAM_ERROR,
+					   words[0]);
+			out_args[0].len = 4U;
+			out_args[0].data = words[0];
+			out_args[1].len = 4U;
+			out_args[1].data = words[0];
+		} else {
+			u32 rnd = 0;
+
+			if (!env || !env->get_trng_u32 ||
+			    env->get_trng_u32(env->priv, &rnd) != 0)
+				return -EIO;
+			if (redact_val_out)
+				*redact_val_out = true;
+			put_unaligned_le32(0U, words[0]);
+			put_unaligned_le32(rnd, words[1]);
+			out_args[0].len = 4U;
+			out_args[0].data = words[0];
+			out_args[1].len = 4U;
+			out_args[1].data = words[1];
+		}
+		out_n = 2U;
+		break;
+	}
+	case MTK_CCCI_RPC_OP_QUERY_CARD_TYPE: {
+		u32 i;
+
+		out_n = req->para_num;
+		for (i = 0; i < out_n && i < MTK_CCCI_RPC_MAX_ARG_NUM; i++)
+			out_args[i] = req->args[i];
+		break;
+	}
+	case MTK_CCCI_RPC_OP_IT:
+		put_unaligned_le32(1U, words[0]);
+		put_unaligned_le32(0xA5A5U, words[1]);
+		out_args[0].len = 4U;
+		out_args[0].data = words[0];
+		out_args[1].len = 4U;
+		out_args[1].data = words[1];
+		out_n = 2U;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	ret = mtk_ccci_rpc_build_reply(req, *tx_seq_io, assert_bit,
+				       out_args, out_n,
+				       reply_buf, reply_cap, reply_len_out);
+	if (ret == 0)
+		*tx_seq_io = (u16)((*tx_seq_io + 1U) & 0x7fffU);
+	return ret;
 }
 /* END_HOST_TESTABLE_HS_INTEGRATION_FUNCS */
 
@@ -1953,6 +2225,47 @@ static void mtk_md1_log_nonzero_words(struct device *dev, const char *label,
 		 n > 3 ? offs[3] : 0U, n > 3 ? vals[3] : 0U);
 }
 
+static void mtk_md1_log_queue_rx_head(struct mtk_md1_boot *ctx, const char *label,
+				      u32 q, const void *q_va, u32 span)
+{
+	u8 pkt[256];
+	size_t pkt_len = 0;
+	u32 cursor = MTK_CCCI_RB_CURSOR_INIT;
+	u32 ch;
+	int dq;
+
+	dq = mtk_ccci_q0_ringbuf_dequeue_ro(q_va, span, &cursor,
+					    pkt, sizeof(pkt), &pkt_len);
+	if (dq != 0) {
+		dev_info(ctx->dev, "%s Q%u rx_head dequeue rc=%d len=%zu\n",
+			 label, q, dq, pkt_len);
+		return;
+	}
+
+	ch = get_unaligned_le32(pkt + 0x08) & MTK_CCCI_HDR_CH_MASK;
+	dev_info(ctx->dev,
+		 "%s Q%u rx_head (len=%zu): %08x %08x %08x %08x\n",
+		 label, q, pkt_len,
+		 get_unaligned_le32(pkt + 0x00),
+		 get_unaligned_le32(pkt + 0x04),
+		 get_unaligned_le32(pkt + 0x08),
+		 get_unaligned_le32(pkt + 0x0c));
+	if (ch == MTK_CCCI_CH_RPC_RX && pkt_len >= MTK_CCCI_RPC_HDR_SIZE) {
+		struct mtk_ccci_rpc_req rpc;
+
+		if (mtk_ccci_rpc_parse_req(pkt, pkt_len, &rpc) == 0)
+			dev_info(ctx->dev,
+				 "%s Q%u RPC op=0x%04x para_num=%u arg0_len=%u arg1_len=%u arg2_len=%u\n",
+				 label, q, rpc.op_id, rpc.para_num,
+				 rpc.para_num > 0 ? rpc.args[0].len : 0U,
+				 rpc.para_num > 1 ? rpc.args[1].len : 0U,
+				 rpc.para_num > 2 ? rpc.args[2].len : 0U);
+	} else if (ch == MTK_CCCI_CH_FS_RX && pkt_len >= 20U) {
+		dev_info(ctx->dev, "%s Q%u FS fs_op=0x%08x\n",
+			 label, q, get_unaligned_le32(pkt + 0x10));
+	}
+}
+
 static void mtk_md1_inspect_ccism_queues_ro(struct mtk_md1_boot *ctx,
 					    enum mtk_ccci_smem_user_id uid,
 					    const char *label)
@@ -1991,29 +2304,10 @@ static void mtk_md1_inspect_ccism_queues_ro(struct mtk_md1_boot *ctx,
 				 label, q, off, rc, info.rx_read, info.rx_write,
 				 info.rx_len, info.tx_read, info.tx_write,
 				 info.tx_len);
-			if (rc == 0 && info.rx_read != info.rx_write) {
-				u8 pkt[256];
-				size_t pkt_len = 0;
-				u32 cursor = MTK_CCCI_RB_CURSOR_INIT;
-				int dq;
-
-				dq = mtk_ccci_q0_ringbuf_dequeue_ro(
-					(const u8 *)va + off, span, &cursor,
-					pkt, sizeof(pkt), &pkt_len);
-				if (dq == 0) {
-					dev_info(ctx->dev,
-						 "%s Q%u rx_head (len=%zu): %08x %08x %08x %08x\n",
-						 label, q, pkt_len,
-						 get_unaligned_le32(pkt + 0x00),
-						 get_unaligned_le32(pkt + 0x04),
-						 get_unaligned_le32(pkt + 0x08),
-						 get_unaligned_le32(pkt + 0x0c));
-				} else {
-					dev_info(ctx->dev,
-						 "%s Q%u rx_head dequeue rc=%d len=%zu\n",
-						 label, q, dq, pkt_len);
-				}
-			}
+			if (rc == 0 && info.rx_read != info.rx_write)
+				mtk_md1_log_queue_rx_head(ctx, label, q,
+							  (const u8 *)va + off,
+							  span);
 		}
 	}
 
@@ -2077,13 +2371,406 @@ static void mtk_md1_dump_ee_and_queues(struct mtk_md1_boot *ctx, const char *tag
 					"CCISM_EXP_0x14");
 }
 
+static void mtk_md1_copy_sanitized_ascii(char *dst, size_t dst_sz,
+					   const u8 *src, size_t src_len)
+{
+	size_t i;
+
+	if (!dst || dst_sz == 0)
+		return;
+
+	for (i = 0; i + 1 < dst_sz && i < src_len; i++) {
+		u8 ch = src[i];
+
+		if (ch == 0)
+			break;
+		dst[i] = (ch >= 0x20U && ch <= 0x7eU) ? (char)ch : '.';
+	}
+	dst[i] = '\0';
+}
+
+static int mtk_md1_rpc_lookup_gpio_num(void *priv, const char *name,
+				       size_t len, u32 *md_val)
+{
+	char key[128];
+	const char *mapped;
+	struct device_node *node;
+	struct of_phandle_args args;
+	int ret;
+
+	(void)priv;
+	if (!name || !md_val || len == 0 || len >= sizeof(key))
+		return -EINVAL;
+
+	memcpy(key, name, len);
+	key[len] = '\0';
+	mapped = mtk_ccci_rpc_map_gpio_name(key, strlen(key));
+
+	node = of_find_compatible_node(NULL, NULL,
+				       "mediatek,gpio_usage_mapping");
+	if (!node)
+		return -ENODEV;
+
+	ret = of_parse_phandle_with_fixed_args(node, mapped ? mapped : key,
+						 2, 0, &args);
+	if (ret == 0) {
+		*md_val = args.args[0];
+		of_node_put(args.np);
+	}
+	of_node_put(node);
+	return ret;
+}
+
+static int mtk_md1_rpc_get_gpio_val(void *priv, u32 gpio_num, int *val_out)
+{
+	struct device_node *pinctrl_np;
+	struct gpio_device *gdev;
+	struct gpio_desc *desc;
+	int val;
+
+	(void)priv;
+	if (!val_out)
+		return -EINVAL;
+
+	pinctrl_np = of_find_compatible_node(NULL, NULL,
+					     "mediatek,mt6855-pinctrl");
+	if (!pinctrl_np)
+		return -ENODEV;
+
+	gdev = gpio_device_find_by_fwnode(of_fwnode_handle(pinctrl_np));
+	of_node_put(pinctrl_np);
+	if (!gdev)
+		return -ENODEV;
+
+	desc = gpio_device_get_desc(gdev, gpio_num);
+	if (IS_ERR(desc)) {
+		gpio_device_put(gdev);
+		return PTR_ERR(desc);
+	}
+
+	val = gpiod_get_raw_value_cansleep(desc);
+	gpio_device_put(gdev);
+	if (val < 0)
+		return val;
+
+	*val_out = val;
+	return 0;
+}
+
+static int mtk_md1_rpc_lookup_eint_attr(void *priv, const char *name,
+					size_t len, u32 type, int *val_out)
+{
+	static const char *const eint_names[] = {
+		"MD1_SIM1_HOT_PLUG_EINT",
+		"MD1_SIM2_HOT_PLUG_EINT",
+		"MD1_SIM3_HOT_PLUG_EINT",
+		"MD1_SIM4_HOT_PLUG_EINT",
+	};
+	struct mtk_ccci_rpc_sim_eint_attr attr;
+	struct device_node *node = NULL;
+	char key[64];
+	size_t i, n;
+
+	(void)priv;
+	if (!name || !val_out)
+		return MTK_CCCI_ERR_SIM_EINT_NULL_PTR;
+	if (type >= MTK_CCCI_SIM_EINT_MAX)
+		return MTK_CCCI_ERR_SIM_EINT_QUERY_TYPE;
+
+	n = len < sizeof(key) ? len : sizeof(key) - 1U;
+	memcpy(key, name, n);
+	key[n] = '\0';
+
+	for (i = 0; i < ARRAY_SIZE(eint_names); i++) {
+		if (strcmp(key, eint_names[i]) == 0) {
+			node = of_find_node_by_name(NULL, eint_names[i]);
+			break;
+		}
+	}
+	if (!node) {
+		*val_out = MTK_CCCI_ERR_SIM_EINT_QUERY_STRING;
+		return MTK_CCCI_ERR_SIM_EINT_QUERY_STRING;
+	}
+
+	memset(&attr, 0, sizeof(attr));
+	if (of_property_read_u32_index(node, "interrupts", 0,
+				       &attr.irq_num) == 0 &&
+	    of_property_read_u32_index(node, "interrupts", 1,
+				       &attr.irq_flags) == 0)
+		attr.has_irq = true;
+	if (of_property_read_u32_index(node, "debounce", 1,
+				       &attr.debounce_us) == 0)
+		attr.has_debounce = true;
+	if (of_property_read_u32_index(node, "sockettype", 1,
+				       &attr.sockettype) == 0)
+		attr.has_sockettype = true;
+	if (of_property_read_u32_index(node, "dedicated", 1,
+				       &attr.dedicated) == 0)
+		attr.has_dedicated = true;
+	if (of_property_read_u32_index(node, "src_pin", 1,
+				       &attr.src_pin) == 0)
+		attr.has_src_pin = true;
+	of_node_put(node);
+
+	return mtk_ccci_rpc_eint_attr_val(&attr, type, val_out);
+}
+
+static int mtk_md1_rpc_query_dtsi_u32(void *priv, const char *name,
+				      u32 *val_out)
+{
+	struct device_node *node;
+	int ret;
+
+	(void)priv;
+	if (!name || !val_out)
+		return -EINVAL;
+
+	node = of_find_compatible_node(NULL, NULL, "mediatek,md_attr_node");
+	if (!node)
+		return -ENODEV;
+
+	ret = of_property_read_u32(node, name, val_out);
+	of_node_put(node);
+	return ret;
+}
+
+static int mtk_md1_rpc_get_trng_u32(void *priv, u32 *rnd_out)
+{
+	struct arm_smccc_res res;
+
+	(void)priv;
+	if (!rnd_out)
+		return -EINVAL;
+
+	arm_smccc_smc(MD1_RPC_TRNG_SMC_ID, MTK_CCCI_RPC_TRNG_MAGIC,
+		      0, 0, 0, 0, 0, 0, &res);
+	*rnd_out = (u32)res.a0;
+	return 0;
+}
+
+static int mtk_md1_ccif_send_q1(struct mtk_md1_boot *ctx)
+{
+	u32 busy_val;
+	int ret;
+
+	if (!allow_md1_release)
+		return -EPERM;
+
+	ret = readl_poll_timeout(ctx->ap_ccif + CCIF_BUSY, busy_val,
+				 !(busy_val & BIT(MTK_CCIF_H2D_RINGQ1)),
+				 10, 10000);
+	if (ret)
+		return ret;
+
+	writel(BIT(MTK_CCIF_H2D_RINGQ1), ctx->ap_ccif + CCIF_BUSY);
+	wmb(); /* Publish Q1 TX ring write before ringing H2D_RINGQ1 */
+	writel(MTK_CCIF_H2D_RINGQ1, ctx->ap_ccif + CCIF_TCHNUM);
+	return 0;
+}
+
+static void mtk_md1_peek_q4_fs_ro(struct mtk_md1_boot *ctx, void *smem_va,
+				  size_t smem_size, bool *fs_seen_out)
+{
+	struct mtk_ccci_ringbuf_info info;
+	u32 q4_off = 0, q4_rx = 0, q4_tx = 0, q4_span;
+	u8 pkt[64];
+	size_t pkt_len = 0;
+	u32 cursor = MTK_CCCI_RB_CURSOR_INIT;
+
+	if (mtk_ccci_ccism_queue_geom_gen97(MTK_CCCI_FS_Q_IDX, false,
+					    &q4_off, &q4_rx, &q4_tx))
+		return;
+	q4_span = MTK_CCCI_RINGBUF_CTL_LEN + q4_rx + q4_tx;
+	if (q4_off > smem_size || q4_span > smem_size - q4_off)
+		return;
+
+	if (mtk_ccci_q0_ringbuf_inspect((const u8 *)smem_va + q4_off,
+					q4_span, &info) != 0)
+		return;
+	if (info.rx_read == info.rx_write)
+		return;
+
+	ctx->fs_observed = true;
+	if (fs_seen_out)
+		*fs_seen_out = true;
+
+	if (ctx->fs_logged)
+		return;
+
+	if (mtk_ccci_q0_ringbuf_dequeue_ro((const u8 *)smem_va + q4_off,
+					   q4_span, &cursor,
+					   pkt, sizeof(pkt), &pkt_len) == 0 &&
+	    pkt_len >= MTK_CCCI_HDR_SIZE) {
+		u32 word2 = get_unaligned_le32(pkt + 0x08);
+		u32 fs_op = pkt_len >= 20U ? get_unaligned_le32(pkt + 0x10) : 0U;
+
+		dev_info(ctx->dev,
+			 "CCISM Q4 (CCCI_FS_RX) observed: len=%zu ch=%u seq=%u assert=%d fs_op=0x%08x\n",
+			 pkt_len, word2 & MTK_CCCI_HDR_CH_MASK,
+			 (word2 & MTK_CCCI_HDR_SEQ_MASK) >>
+			 MTK_CCCI_HDR_SEQ_SHIFT,
+			 !!(word2 & MTK_CCCI_HDR_ASSERT_BIT), fs_op);
+	} else {
+		dev_info(ctx->dev,
+			 "CCISM Q4 (CCCI_FS_RX) non-empty: rx=(r=%u w=%u len=0x%x)\n",
+			 info.rx_read, info.rx_write, info.rx_len);
+	}
+	ctx->fs_logged = true;
+}
+
+static int mtk_md1_ccif_poll_rpc(void *priv, u32 *handled_out,
+				 bool *fs_seen_out)
+{
+	struct mtk_md1_boot *ctx = priv;
+	const struct mtk_md1_smem_entry_info *ccism_smem;
+	const struct mtk_md1_rpc_env rpc_env = {
+		.priv = ctx,
+		.lookup_gpio_num = mtk_md1_rpc_lookup_gpio_num,
+		.get_gpio_val = mtk_md1_rpc_get_gpio_val,
+		.lookup_eint_attr = mtk_md1_rpc_lookup_eint_attr,
+		.query_dtsi_u32 = mtk_md1_rpc_query_dtsi_u32,
+		.get_trng_u32 = mtk_md1_rpc_get_trng_u32,
+	};
+	void *smem_va;
+	u32 q1_off = 0, q1_rx = 0, q1_tx = 0, q1_span;
+	u32 i, handled = 0;
+	int rc = 0;
+
+	if (handled_out)
+		*handled_out = 0;
+	if (fs_seen_out)
+		*fs_seen_out = false;
+
+	if (!allow_md1_release)
+		return -EPERM;
+
+	ccism_smem = &ctx->lk_layout.nc_smem[MTK_SMEM_USER_CCISM_MCU];
+	if (!ccism_smem->valid || !ccism_smem->ap_phy ||
+	    ccism_smem->size < MTK_CCIF_GEN97_SMEM_TOTAL_SIZE)
+		return -ENODATA;
+
+	if (mtk_ccci_ccism_queue_geom_gen97(MTK_CCCI_RPC_Q_IDX, false,
+					    &q1_off, &q1_rx, &q1_tx))
+		return -EINVAL;
+	q1_span = MTK_CCCI_RINGBUF_CTL_LEN + q1_rx + q1_tx;
+	if (q1_off > ccism_smem->size || q1_span > ccism_smem->size - q1_off)
+		return -EINVAL;
+
+	smem_va = memremap((resource_size_t)ccism_smem->ap_phy,
+			   ccism_smem->size, MEMREMAP_WC);
+	if (!smem_va)
+		return -ENOMEM;
+
+	rmb(); /* Observe latest MD1 writes in Q1 and Q4 before reading */
+	for (i = 0; i < MD1_RPC_MAX_POLL_PKTS; i++) {
+		struct mtk_ccci_rpc_req req;
+		size_t req_len = 0, reply_len = 0;
+		bool redact_val = false;
+		bool assert_bit;
+		char arg_name[65];
+
+		rc = mtk_ccci_ringbuf_dequeue_rx((u8 *)smem_va + q1_off,
+						 q1_span, ctx->rpc_req_buf,
+						 sizeof(ctx->rpc_req_buf),
+						 &req_len);
+		if (rc == -EAGAIN) {
+			rc = 0;
+			break;
+		}
+		if (rc) {
+			dev_warn(ctx->dev, "Q1 RPC RX dequeue err=%d\n", rc);
+			break;
+		}
+
+		rc = mtk_ccci_rpc_parse_req(ctx->rpc_req_buf, req_len, &req);
+		if (rc) {
+			dev_warn(ctx->dev,
+				 "Q1 RPC RX parse err=%d len=%zu\n",
+				 rc, req_len);
+			break;
+		}
+
+		ctx->hs_ctx.last_rpc_op = req.op_id;
+		arg_name[0] = '\0';
+		if ((req.op_id == MTK_CCCI_RPC_OP_GET_TDD_EINT_NUM ||
+		     req.op_id == MTK_CCCI_RPC_OP_GET_GPIO_NUM ||
+		     req.op_id == MTK_CCCI_RPC_OP_GET_EINT_ATTR ||
+		     req.op_id == MTK_CCCI_RPC_OP_QUERY_AP_SYS_PROP) &&
+		    req.para_num > 0 && req.args[0].len > 0) {
+			mtk_md1_copy_sanitized_ascii(arg_name, sizeof(arg_name),
+						     req.args[0].data,
+						     req.args[0].len);
+		} else if (req.op_id == MTK_CCCI_RPC_OP_DTSI_QUERY &&
+			   req.para_num == 1 &&
+			   req.args[0].len == MTK_CCCI_RPC_DTSI_IN_SIZE) {
+			mtk_md1_copy_sanitized_ascii(arg_name, sizeof(arg_name),
+						     req.args[0].data + 2U,
+						     64U);
+		}
+
+		dev_info(ctx->dev,
+			 "Q1 RPC RX: len=%zu seq=%u assert=%d rsv=%u op=0x%04x para=%u lens=(%u,%u,%u) name=%s\n",
+			 req_len, req.seq_num, req.assert_bit, req.reserved,
+			 req.op_id, req.para_num,
+			 req.para_num > 0 ? req.args[0].len : 0U,
+			 req.para_num > 1 ? req.args[1].len : 0U,
+			 req.para_num > 2 ? req.args[2].len : 0U,
+			 arg_name[0] ? arg_name : "-");
+
+		assert_bit = (ctx->hs_ctx.fsm.state == MTK_CCCI_HS_WAIT_HS3);
+		rc = mtk_md1_dispatch_rpc_req(&req, &rpc_env,
+					      &ctx->rpc_tx_seq, assert_bit,
+					      ctx->rpc_reply_buf,
+					      sizeof(ctx->rpc_reply_buf),
+					      &reply_len, &redact_val);
+		if (rc) {
+			dev_warn(ctx->dev,
+				 "Q1 RPC op=0x%04x unsupported/err (%d); stopping without guessing\n",
+				 req.op_id, rc);
+			break;
+		}
+
+		rc = mtk_ccci_ringbuf_enqueue_tx((u8 *)smem_va + q1_off,
+						 q1_span, ctx->rpc_reply_buf,
+						 reply_len);
+		if (rc) {
+			dev_err(ctx->dev, "Q1 RPC TX ring enqueue err=%d\n", rc);
+			break;
+		}
+		wmb(); /* Ensure Q1 TX ringbuf payload & write ptr land first */
+
+		rc = mtk_md1_ccif_send_q1(ctx);
+		if (rc) {
+			dev_err(ctx->dev, "Q1 CCIF H2D_RINGQ1 trigger err=%d\n",
+				rc);
+			break;
+		}
+
+		handled++;
+		ctx->rpc_handled_cnt++;
+		dev_info(ctx->dev,
+			 "Q1 RPC TX: op=0x%04x reply_len=%zu next_seq=%u val=%s\n",
+			 req.op_id, reply_len, ctx->rpc_tx_seq,
+			 redact_val ? "<redacted>" : "ok");
+	}
+
+	mtk_md1_peek_q4_fs_ro(ctx, smem_va, ccism_smem->size, fs_seen_out);
+	memunmap(smem_va);
+
+	if (handled_out)
+		*handled_out = handled;
+	return rc;
+}
+
 static int mtk_md1_ccif_wait_ctrl_msg(void *priv, void *buf, size_t cap,
 				      size_t *out_len, u32 timeout_ms)
 {
 	struct mtk_md1_boot *ctx = priv;
 	const struct mtk_md1_smem_entry_info *ccism_smem;
 	unsigned long deadline;
-	void *q0_va;
+	void *smem_va;
+	u32 q1_off = 0, q1_rx = 0, q1_tx = 0, q1_span;
+	u32 q4_off = 0, q4_rx = 0, q4_tx = 0, q4_span;
 	int rc = -ETIMEDOUT;
 
 	if (!allow_md1_release)
@@ -2095,17 +2782,25 @@ static int mtk_md1_ccif_wait_ctrl_msg(void *priv, void *buf, size_t cap,
 	*out_len = 0;
 	ccism_smem = &ctx->lk_layout.nc_smem[MTK_SMEM_USER_CCISM_MCU];
 	if (!ccism_smem->valid || !ccism_smem->ap_phy ||
-	    ccism_smem->size < MTK_CCIF_GEN97_Q0_TOTAL_SIZE)
+	    ccism_smem->size < MTK_CCIF_GEN97_SMEM_TOTAL_SIZE)
 		return -ENODATA;
 
-	q0_va = memremap((resource_size_t)ccism_smem->ap_phy,
-			 MTK_CCIF_GEN97_Q0_TOTAL_SIZE, MEMREMAP_WC);
-	if (!q0_va)
+	if (mtk_ccci_ccism_queue_geom_gen97(MTK_CCCI_RPC_Q_IDX, false,
+					    &q1_off, &q1_rx, &q1_tx) ||
+	    mtk_ccci_ccism_queue_geom_gen97(MTK_CCCI_FS_Q_IDX, false,
+					    &q4_off, &q4_rx, &q4_tx))
+		return -EINVAL;
+	q1_span = MTK_CCCI_RINGBUF_CTL_LEN + q1_rx + q1_tx;
+	q4_span = MTK_CCCI_RINGBUF_CTL_LEN + q4_rx + q4_tx;
+
+	smem_va = memremap((resource_size_t)ccism_smem->ap_phy,
+			   ccism_smem->size, MEMREMAP_WC);
+	if (!smem_va)
 		return -ENOMEM;
 
 	deadline = jiffies + msecs_to_jiffies(timeout_ms);
 	for (;;) {
-		struct mtk_ccci_ringbuf_info rb_info;
+		struct mtk_ccci_ringbuf_info rb_info, q1_info, q4_info;
 		u32 seen_irq0 = 0, seen_irq1 = 0;
 		u32 rchnum;
 		unsigned long step;
@@ -2120,14 +2815,14 @@ static int mtk_md1_ccif_wait_ctrl_msg(void *priv, void *buf, size_t cap,
 			dev_warn(ctx->dev,
 				 "CCIF exception channel raised while waiting Q0 (rchnum=0x%08x q0_hdr=0x%08x 0x%08x)\n",
 				 rchnum,
-				 get_unaligned_le32((const u8 *)q0_va + 0x00),
-				 get_unaligned_le32((const u8 *)q0_va + 0x04));
+				 get_unaligned_le32((const u8 *)smem_va + 0x00),
+				 get_unaligned_le32((const u8 *)smem_va + 0x04));
 			rc = -EPROTO;
 			break;
 		}
 
-		rmb(); /* Observe latest SMEM writes from MD1 before inspecting Q0 */
-		rc = mtk_ccci_q0_ringbuf_inspect(q0_va,
+		rmb(); /* Observe latest SMEM writes from MD1 before inspecting rings */
+		rc = mtk_ccci_q0_ringbuf_inspect(smem_va,
 						 MTK_CCIF_GEN97_Q0_TOTAL_SIZE,
 						 &rb_info);
 		if (rc == 0) {
@@ -2137,10 +2832,25 @@ static int mtk_md1_ccif_wait_ctrl_msg(void *priv, void *buf, size_t cap,
 				break;
 			}
 			rc = mtk_ccci_q0_ringbuf_dequeue_ro(
-				q0_va, MTK_CCIF_GEN97_Q0_TOTAL_SIZE,
+				smem_va, MTK_CCIF_GEN97_Q0_TOTAL_SIZE,
 				&ctx->ccism_q0_rx_cursor, buf, cap, out_len);
 			if (rc != -EAGAIN)
 				break;
+		}
+
+		if (mtk_ccci_ringbuf_inspect_q((const u8 *)smem_va + q1_off,
+					       q1_span, &q1_info) == 0 &&
+		    q1_info.rx_read != q1_info.rx_write) {
+			rc = -EAGAIN;
+			break;
+		}
+
+		if (!ctx->fs_logged &&
+		    mtk_ccci_ringbuf_inspect_q((const u8 *)smem_va + q4_off,
+					       q4_span, &q4_info) == 0 &&
+		    q4_info.rx_read != q4_info.rx_write) {
+			rc = -EAGAIN;
+			break;
 		}
 
 		if (timeout_ms == 0 || time_after_eq(jiffies, deadline)) {
@@ -2160,14 +2870,14 @@ static int mtk_md1_ccif_wait_ctrl_msg(void *priv, void *buf, size_t cap,
 				   step);
 	}
 
-	if (rc && rc != -ETIMEDOUT)
+	if (rc && rc != -ETIMEDOUT && rc != -EAGAIN)
 		dev_warn(ctx->dev,
 			 "CCISM Q0 (0x13) read-only dequeue rc=%d cursor=0x%x irq0=%u irq1=%u wdt=%u\n",
 			 rc, ctx->ccism_q0_rx_cursor,
 			 READ_ONCE(ctx->irq0_cnt), READ_ONCE(ctx->irq1_cnt),
 			 READ_ONCE(ctx->wdt_irq_cnt));
 
-	memunmap(q0_va);
+	memunmap(smem_va);
 	return rc;
 }
 
@@ -2181,6 +2891,7 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 		.now_ms = mtk_md1_ccif_now_ms,
 		.wait_hs1 = mtk_md1_ccif_wait_hs1,
 		.send_hs2 = mtk_md1_ccif_send_hs2,
+		.poll_rpc = mtk_md1_ccif_poll_rpc,
 		.wait_ctrl_msg = mtk_md1_ccif_wait_ctrl_msg,
 	};
 	unsigned long flags;
@@ -2193,6 +2904,10 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 		return -EPERM;
 
 	ctx->ccism_q0_rx_cursor = MTK_CCCI_RB_CURSOR_INIT;
+	ctx->rpc_tx_seq = 0;
+	ctx->rpc_handled_cnt = 0;
+	ctx->fs_observed = false;
+	ctx->fs_logged = false;
 
 	/* md_cd_let_md_go: BL31 writes 1 to MD boot_slave 0x20000024 */
 	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCCI_SMC_OP_MD1_CTRL,
@@ -2243,11 +2958,13 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 		 sram[8], sram[9], sram[10], sram[11],
 		 sram[12], sram[13], sram[14], sram[15]);
 	dev_info(ctx->dev,
-		 "HS1 match=%d parsed=%d (data0=0x%08x seq=%u feat_q=%d) hs2_sent=%d (sram=%u smem=%u) hs3=%d\n",
+		 "HS1 match=%d parsed=%d (data0=0x%08x seq=%u feat_q=%d) hs2_sent=%d (sram=%u smem=%u) hs3=%d rpc=%u last_rpc=0x%04x rpc_unhandled=%d fs_seen=%d\n",
 		 got_hs1, ctx->hs_ctx.hs1_parsed, sram[0],
 		 ctx->hs_ctx.hs1.seq_num, ctx->hs_ctx.hs1.has_feature_query,
 		 ctx->hs_ctx.hs2_sent, ctx->hs_ctx.hs2_res.sram_len,
-		 ctx->hs_ctx.hs2_res.smem_len, ctx->hs_ctx.hs3_verified);
+		 ctx->hs_ctx.hs2_res.smem_len, ctx->hs_ctx.hs3_verified,
+		 ctx->hs_ctx.rpc_handled_cnt, ctx->hs_ctx.last_rpc_op,
+		 ctx->hs_ctx.rpc_unhandled, ctx->hs_ctx.fs_req_observed);
 
 	if (hs_rc == 0) {
 		dev_info(ctx->dev,
@@ -2286,18 +3003,6 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 			hs_rc, ctx->hs_ctx.fsm.state,
 			ctx->hs_ctx.fsm.fail_reason);
 		return hs_rc;
-	}
-
-	if (hs_rc == 0) {
-		dev_info(ctx->dev,
-			 "HS3 verified: data0=0x%08x ch=%u seq=%u assert=%d boot_ready_id=0x%08x\n",
-			 ctx->hs_ctx.hs3.data0, ctx->hs_ctx.hs3.channel,
-			 ctx->hs_ctx.hs3.seq_num, ctx->hs_ctx.hs3.assert_bit,
-			 ctx->hs_ctx.hs3.boot_ready_id);
-		if (rchnum & ~CCIF_HS1_CH_BIT)
-			mtk_md1_dump_ee_and_queues(ctx, "post-hs3");
-	} else {
-		mtk_md1_dump_ee_and_queues(ctx, "hs-fail");
 	}
 
 	if (!got_hs1) {

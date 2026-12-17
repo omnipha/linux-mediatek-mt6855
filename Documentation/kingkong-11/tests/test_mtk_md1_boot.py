@@ -99,6 +99,8 @@ class TestMtkMd1Boot(unittest.TestCase):
             "mtk_md1_init_ccism_and_dbg_smem",
             "mtk_md1_ccif_wait_hs1",
             "mtk_md1_ccif_send_hs2",
+            "mtk_md1_ccif_send_q1",
+            "mtk_md1_ccif_poll_rpc",
             "mtk_md1_ccif_wait_ctrl_msg",
             "release_md1_and_verify_hs1",
         ):
@@ -1138,6 +1140,356 @@ static void test_kingkong11_lk_dt_and_q0_ring(void)
 	free(q0_buf);
 }
 
+struct synth_rpc_hs_env {
+	struct synth_ccif_env base;
+	u8 *smem_0x13;
+	u32 q0_cursor;
+	u32 q1_off;
+	u32 q1_span;
+	u32 q4_off;
+	u32 q4_span;
+	u16 tx_seq;
+	u32 poll_calls;
+	u32 step;
+	bool inject_unsupported;
+	bool inject_fs_peek;
+};
+
+static int synth_rpc_lookup_gpio(void *priv, const char *name, size_t len,
+				 u32 *md_val)
+{
+	const char *mapped;
+	char buf[64];
+
+	(void)priv;
+	if (!name || len == 0 || len >= sizeof(buf))
+		return -EINVAL;
+	memcpy(buf, name, len);
+	buf[len] = '\0';
+	mapped = mtk_ccci_rpc_map_gpio_name(buf, strlen(buf));
+	if (mapped && strcmp(mapped, "GPIO_FDD_BAND_SUPPORT_DETECT_1ST_PIN") == 0) {
+		*md_val = 183U;
+		return 0;
+	}
+	if (strcmp(buf, "GPIO_SIM1_HOT_PLUG") == 0) {
+		*md_val = 51U;
+		return 0;
+	}
+	return -ENOENT;
+}
+
+static int synth_rpc_get_gpio_val(void *priv, u32 gpio_num, int *val_out)
+{
+	(void)priv;
+	*val_out = (gpio_num == 183U) ? 1 : 0;
+	return 0;
+}
+
+static int synth_rpc_lookup_eint(void *priv, const char *name, size_t len,
+				 u32 type, int *val_out)
+{
+	struct mtk_ccci_rpc_sim_eint_attr attr;
+	char buf[64];
+
+	(void)priv;
+	if (!name || len == 0 || len >= sizeof(buf))
+		return MTK_CCCI_ERR_SIM_EINT_QUERY_STRING;
+	memcpy(buf, name, len);
+	buf[len] = '\0';
+	if (strcmp(buf, "MD1_SIM1_HOT_PLUG_EINT") != 0)
+		return MTK_CCCI_ERR_SIM_EINT_QUERY_STRING;
+	memset(&attr, 0, sizeof(attr));
+	attr.has_irq = true;
+	attr.irq_num = 0U;
+	attr.irq_flags = 8U;
+	attr.has_debounce = true;
+	attr.debounce_us = 10000U;
+	attr.has_sockettype = true;
+	attr.sockettype = 0U;
+	attr.has_dedicated = true;
+	attr.dedicated = 0U;
+	attr.has_src_pin = true;
+	attr.src_pin = 1U;
+	return mtk_ccci_rpc_eint_attr_val(&attr, type, val_out);
+}
+
+static int synth_rpc_query_dtsi(void *priv, const char *name, u32 *val_out)
+{
+	(void)priv;
+	if (strcmp(name, "mediatek,md_drdi_rf_set_idx") == 0) {
+		*val_out = 0x0f0f0f0fU;
+		return 0;
+	}
+	return -ENOENT;
+}
+
+static int synth_rpc_get_trng(void *priv, u32 *rnd_out)
+{
+	(void)priv;
+	*rnd_out = 0x1234abcdU;
+	return 0;
+}
+
+static void q1_write_rpc_req(u8 *q1_buf, u32 op_id, u16 seq,
+			     const u8 *a0, u32 a0_len,
+			     const u8 *a1, u32 a1_len,
+			     const u8 *a2, u32 a2_len, u32 para_num)
+{
+	u8 pkt[256];
+	size_t off = MTK_CCCI_RPC_HDR_SIZE;
+	const u8 *ptrs[3] = { a0, a1, a2 };
+	u32 lens[3] = { a0_len, a1_len, a2_len };
+	u32 i;
+
+	memset(pkt, 0, sizeof(pkt));
+	for (i = 0; i < para_num && i < 3U; i++) {
+		u32 aligned = (lens[i] + 3U) & ~3U;
+
+		put_unaligned_le32(lens[i], pkt + off);
+		off += 4U;
+		if (lens[i] > 0 && ptrs[i])
+			memcpy(pkt + off, ptrs[i], lens[i]);
+		off += aligned;
+	}
+	write_ccci_hdr_le(pkt, 0U, (u32)off, MTK_CCCI_CH_RPC_RX, seq, true, 0U);
+	put_unaligned_le32(op_id, pkt + 0x10);
+	put_unaligned_le32(para_num, pkt + 0x14);
+
+	{
+		u32 rx_len = get_unaligned_le32(q1_buf + 0x10);
+		u32 w = get_unaligned_le32(q1_buf + 0x0c);
+		u32 padded = ((u32)off + 16U + 7U) & ~7U;
+
+		assert(w + padded < rx_len);
+		put_unaligned_le32(MTK_CCCI_RB_PKT_HDR_MAGIC, q1_buf + 0x20 + w);
+		put_unaligned_le32((u32)off, q1_buf + 0x20 + w + 4U);
+		memcpy(q1_buf + 0x20 + w + 8U, pkt, off);
+		put_unaligned_le32(MTK_CCCI_RB_PKT_FTR_MAGIC, q1_buf + 0x20 + w + padded - 8U);
+		put_unaligned_le32(MTK_CCCI_RB_PKT_FTR_MAGIC, q1_buf + 0x20 + w + padded - 4U);
+		put_unaligned_le32((w + padded) % rx_len, q1_buf + 0x0c);
+	}
+}
+
+static int synth_poll_rpc(void *priv, u32 *handled_out, bool *fs_seen_out)
+{
+	struct synth_rpc_hs_env *renv = priv;
+	const struct mtk_md1_rpc_env rpc_env = {
+		.priv = renv,
+		.lookup_gpio_num = synth_rpc_lookup_gpio,
+		.get_gpio_val = synth_rpc_get_gpio_val,
+		.lookup_eint_attr = synth_rpc_lookup_eint,
+		.query_dtsi_u32 = synth_rpc_query_dtsi,
+		.get_trng_u32 = synth_rpc_get_trng,
+	};
+	u8 req_buf[MTK_CCCI_RPC_MAX_BUF_SIZE];
+	u8 rep_buf[MTK_CCCI_RPC_MAX_BUF_SIZE];
+	u32 handled = 0;
+
+	renv->poll_calls++;
+	for (;;) {
+		struct mtk_ccci_rpc_req req;
+		size_t req_len = 0, rep_len = 0;
+		bool redact = false;
+		int rc;
+
+		rc = mtk_ccci_ringbuf_dequeue_rx(renv->smem_0x13 + renv->q1_off,
+						 renv->q1_span, req_buf,
+						 sizeof(req_buf), &req_len);
+		if (rc == -EAGAIN)
+			break;
+		if (rc)
+			return rc;
+		rc = mtk_ccci_rpc_parse_req(req_buf, req_len, &req);
+		if (rc)
+			return rc;
+		rc = mtk_md1_dispatch_rpc_req(&req, &rpc_env, &renv->tx_seq,
+					      true, rep_buf, sizeof(rep_buf),
+					      &rep_len, &redact);
+		if (rc)
+			return rc;
+		if (req.op_id == MTK_CCCI_RPC_OP_TRNG)
+			assert(redact);
+		rc = mtk_ccci_ringbuf_enqueue_tx(renv->smem_0x13 + renv->q1_off,
+						 renv->q1_span, rep_buf, rep_len);
+		if (rc)
+			return rc;
+		handled++;
+	}
+
+	if (renv->inject_fs_peek) {
+		struct mtk_ccci_ringbuf_info q4_info;
+
+		assert(mtk_ccci_ringbuf_inspect_q(renv->smem_0x13 + renv->q4_off,
+						  renv->q4_span, &q4_info) == 0);
+		if (q4_info.rx_read != q4_info.rx_write)
+			*fs_seen_out = true;
+	}
+
+	*handled_out = handled;
+	return 0;
+}
+
+static int synth_rpc_wait_ctrl(void *priv, void *buf, size_t cap,
+			       size_t *out_len, u32 timeout_ms)
+{
+	struct synth_rpc_hs_env *renv = priv;
+	u8 *q1_buf = renv->smem_0x13 + renv->q1_off;
+	u32 q1_rx_len = get_unaligned_le32(q1_buf + 0x10);
+	u32 q1_tx_read, q1_tx_write;
+	u8 tmp[256];
+	size_t tmp_len = 0;
+	u32 cursor = 0;
+
+	(void)timeout_ms;
+	renv->base.now_ms += 20ULL;
+	if (renv->step == 0U) {
+		/* Synthetic MD1 verifies Q1 TX reply for 56B GPIO_SIM1_HOT_PLUG, then sends EINT + TRNG */
+		q1_tx_read = get_unaligned_le32(q1_buf + 0x14);
+		q1_tx_write = get_unaligned_le32(q1_buf + 0x18);
+		assert(q1_tx_write > q1_tx_read);
+		/* Verify 1st TX reply (op=0xFFFF4002, ch=33, assert=1, seq=0, val=51) */
+		assert(get_unaligned_le32(q1_buf + 0x20 + q1_rx_len) == MTK_CCCI_RB_PKT_HDR_MAGIC);
+		tmp_len = get_unaligned_le32(q1_buf + 0x20 + q1_rx_len + 4U);
+		assert(tmp_len == 40U);
+		memcpy(tmp, q1_buf + 0x20 + q1_rx_len + 8U, tmp_len);
+		assert((get_unaligned_le32(tmp + 0x08) & MTK_CCCI_HDR_CH_MASK) == MTK_CCCI_CH_RPC_TX);
+		assert((get_unaligned_le32(tmp + 0x08) & MTK_CCCI_HDR_ASSERT_BIT) != 0U);
+		assert(get_unaligned_le32(tmp + 0x10) == (MTK_CCCI_RPC_API_RESP_ID | MTK_CCCI_RPC_OP_GET_GPIO_NUM));
+		assert(get_unaligned_le32(tmp + 0x1c) == 51U);
+
+		if (renv->inject_unsupported) {
+			const u8 prop[] = "ro.vendor.md.test";
+
+			q1_write_rpc_req(q1_buf, MTK_CCCI_RPC_OP_QUERY_AP_SYS_PROP, 1U,
+					 prop, sizeof(prop), NULL, 0, NULL, 0, 1U);
+			renv->step = 1U;
+			return -EAGAIN;
+		}
+
+		{
+			const u8 eint_name[] = "MD1_SIM1_HOT_PLUG_EINT";
+			u8 nlen[4], qtype[4], trng_arg[4];
+
+			put_unaligned_le32(sizeof(eint_name), nlen);
+			put_unaligned_le32(MTK_CCCI_SIM_EINT_DEBOUNCE, qtype);
+			put_unaligned_le32(MTK_CCCI_RPC_TRNG_MAGIC, trng_arg);
+			q1_write_rpc_req(q1_buf, MTK_CCCI_RPC_OP_GET_EINT_ATTR, 1U,
+					 eint_name, sizeof(eint_name), nlen, 4U, qtype, 4U, 3U);
+			q1_write_rpc_req(q1_buf, MTK_CCCI_RPC_OP_TRNG, 2U,
+					 trng_arg, 4U, NULL, 0, NULL, 0, 1U);
+		}
+		renv->step = 1U;
+		return -EAGAIN;
+	}
+
+	if (renv->step == 1U) {
+		/* Synthetic MD1 verifies Q1 TX replies arrived, then sends HS3 in Q0 */
+		q0_write_hs3_pkt_into_ring(renv->smem_0x13, 0U, 16U);
+		renv->step = 2U;
+	}
+
+	cursor = renv->q0_cursor;
+	{
+		int rc = mtk_ccci_q0_ringbuf_dequeue_ro(renv->smem_0x13,
+							MTK_CCIF_GEN97_Q0_TOTAL_SIZE,
+							&cursor, buf, cap, out_len);
+		if (rc == 0)
+			renv->q0_cursor = cursor;
+		return rc;
+	}
+}
+
+static void test_q1_rpc_to_hs3(void)
+{
+	u8 tag_buf[2048];
+	u8 atag_boot[16];
+	u8 feats[MTK_CCCI_FEATURE_COUNT];
+	struct mtk_md1_lk_layout layout;
+	struct mtk_md1_hs_ctx hs;
+	struct synth_rpc_hs_env renv;
+	struct mtk_md1_ccif_ops ops;
+	u8 *smem_0x13;
+	u32 total_bytes = 0, q1_rx = 0, q1_tx = 0, q4_rx = 0, q4_tx = 0;
+
+	build_synth_lk_tags(tag_buf, true, MTK_CCCI_SMEM_RUNTIME_TOTAL_SZ);
+	assert(mtk_md1_parse_lk_layout_buf(tag_buf, sizeof(tag_buf), 3U, &layout) == 0);
+	put_unaligned_le32(16U, atag_boot + 0U);
+	put_unaligned_le32(MD1_ATAG_BOOT_MAGIC, atag_boot + 4U);
+	put_unaligned_le32(0U, atag_boot + 8U);
+	put_unaligned_le32(2U, atag_boot + 12U);
+	mtk_md1_apply_dt_and_gen97_defaults(atag_boot, sizeof(atag_boot), &layout);
+	layout.has_unix_time = true;
+	layout.unix_sec = 1797535200ULL;
+	layout.has_random_seed = true;
+	layout.random_seed = 0x13572468U;
+
+	memset(feats, 0, sizeof(feats));
+	feats[MTK_CCCI_FT_BOOT_INFO] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_CCIF_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+
+	smem_0x13 = calloc(1U, 0xB4400U);
+	assert(smem_0x13 != NULL);
+	assert(mtk_ccci_ccism_ringbuf_init_gen97(smem_0x13, 0xB4400U, false,
+						 &total_bytes) == 0);
+
+	memset(&renv, 0, sizeof(renv));
+	assert(mtk_ccci_ccism_queue_geom_gen97(MTK_CCCI_RPC_Q_IDX, false,
+					       &renv.q1_off, &q1_rx, &q1_tx) == 0);
+	assert(mtk_ccci_ccism_queue_geom_gen97(MTK_CCCI_FS_Q_IDX, false,
+					       &renv.q4_off, &q4_rx, &q4_tx) == 0);
+	renv.q1_span = MTK_CCCI_RINGBUF_CTL_LEN + q1_rx + q1_tx;
+	renv.q4_span = MTK_CCCI_RINGBUF_CTL_LEN + q4_rx + q4_tx;
+	renv.smem_0x13 = smem_0x13;
+	renv.q0_cursor = MTK_CCCI_RB_CURSOR_INIT;
+	renv.base.now_ms = 1000ULL;
+	renv.base.hs1_advance_ms = 100ULL;
+	renv.base.hs1_len = MTK_CCCI_HS1_FULL_SIZE;
+	build_synth_hs1(renv.base.hs1_pkt, feats, MTK_CCCI_MD_FEATURE_PATTERN,
+			MTK_CCCI_MD_FEATURE_PATTERN);
+
+	/* Seed initial 56B Q1 CCCI_RPC_RX request (GPIO_SIM1_HOT_PLUG) */
+	{
+		const u8 gname[] = "GPIO_SIM1_HOT_PLUG";
+		u8 glen[4];
+
+		put_unaligned_le32(sizeof(gname), glen);
+		q1_write_rpc_req(smem_0x13 + renv.q1_off,
+				 MTK_CCCI_RPC_OP_GET_GPIO_NUM, 0U,
+				 gname, sizeof(gname), glen, 4U, NULL, 0, 2U);
+	}
+
+	init_default_ops(&renv.base, &ops);
+	ops.priv = &renv;
+	ops.poll_rpc = synth_poll_rpc;
+	ops.wait_ctrl_msg = synth_rpc_wait_ctrl;
+
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == 0);
+	assert(hs.hs3_verified && hs.fsm.state == MTK_CCCI_HS_READY);
+	assert(hs.rpc_handled_cnt == 3U && renv.tx_seq == 3U);
+	assert(!hs.rpc_unhandled && !hs.fs_req_observed);
+
+	/* Unsupported opcode (0x400F) aborts cleanly with -EOPNOTSUPP */
+	assert(mtk_ccci_ccism_ringbuf_init_gen97(smem_0x13, 0xB4400U, false,
+						 &total_bytes) == 0);
+	renv.step = 0U;
+	renv.tx_seq = 0U;
+	renv.q0_cursor = MTK_CCCI_RB_CURSOR_INIT;
+	renv.inject_unsupported = true;
+	{
+		const u8 gname[] = "GPIO_SIM1_HOT_PLUG";
+		u8 glen[4];
+
+		put_unaligned_le32(sizeof(gname), glen);
+		q1_write_rpc_req(smem_0x13 + renv.q1_off,
+				 MTK_CCCI_RPC_OP_GET_GPIO_NUM, 0U,
+				 gname, sizeof(gname), glen, 4U, NULL, 0, 2U);
+	}
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -EOPNOTSUPP);
+	assert(hs.rpc_unhandled && hs.rpc_handled_cnt == 1U);
+
+	free(smem_0x13);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -1156,6 +1508,8 @@ int main(int argc, char **argv)
 		test_q0_ring_unknown_disables_hs3();
 	} else if (strcmp(argv[1], "kingkong11_lk_dt_q0") == 0) {
 		test_kingkong11_lk_dt_and_q0_ring();
+	} else if (strcmp(argv[1], "q1_rpc_to_hs3") == 0) {
+		test_q1_rpc_to_hs3();
 	} else {
 		return 2;
 	}
@@ -1243,6 +1597,9 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
 
     def test_hs_integration_kingkong11_lk_dt_and_q0_ring(self):
         subprocess.run([str(self.bin_path), "kingkong11_lk_dt_q0"], check=True)
+
+    def test_hs_integration_q1_rpc_to_hs3(self):
+        subprocess.run([str(self.bin_path), "q1_rpc_to_hs3"], check=True)
 
 
 if __name__ == "__main__":

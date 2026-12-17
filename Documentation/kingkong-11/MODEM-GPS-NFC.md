@@ -596,6 +596,15 @@ Design points and **Unknowns**:
   - **HS3 timeout (`-110` at `fsm=5`, `boot1=0x53320000`, `rchnum=0x00008002`):** MD1 raised `BIT(1)` (`Q1`) and queued a `56 B` packet in `CCISM_0x13 Q1` (`off=0x34028`, `rx=(r=0 w=72 len=0x14000)`): `rx_head (len=56): 00000000 00000038 80000020 00000000` (`channel=32=CCCI_RPC_RX`, `ccci_core.h:342`). Teardown and reverse `rmmod` exited `0`.
 - **Exact next measurement (`#96` remains OPEN):** Decode the full Q1 `CCCI_RPC_RX` (`ch=32`) payload beyond the 16 B `ccci_header` and implement the boot-time `CCCI_RPC` responder (`CCCI_RPC_TX` ch=33 on Q1, plus `CCCI_FS` Q4 if requested) before running one live `allow_md1_release=1` cycle to reach `MTK_CCCI_CTRL_HS3_READY`.
 
+### 10. Bounded Q1 `CCCI_RPC` Responder & Live Q1→Q4 (`CCCI_FS_RX`) Measurement (`2026-12-18`)
+
+- **GPL-derived Q1 responder (`MiCode/Xiaomi_Kernel_OpenSource` `beryl-u-oss` `68abb843`):** Implemented AP Q1 (`0x34028`, `rx=80 KiB`, `tx=40 KiB`) ring dequeue/enqueue (`eccci/hif/ccci_hif_ccif.c:186-207,1131-1155,1465-1532,1653-1820`, `ccci_ringbuf.c:133-395`) and `CCCI_RPC` (`ch=32->33`) request/reply codecs (`eccci/port/port_rpc.h:11-227`, `port_rpc.c:49-378,588-1315`) in `mtk-ccci-hs.[ch]`, plus live DT/GPIO/SIM-EINT/TRNG callbacks (unverified/userspace ops fail with `-EOPNOTSUPP`; TRNG outputs redacted) and read-only Q4 (`CCCI_FS_RX`, `ch=14`) peek in `mtk-md1-boot.c`.
+- **Host validation (`7.3.8-gbaaaa3604772`):** `checkpatch.pl` `0 errors, 0 warnings`; full suite `101/101` passed (`17.825 s`); `mtk-ccci-hs.ko` (`8d4bad2f...fbf33`) and `mtk-md1-boot.ko` (`3daea6d2...7f50ba`) built with `LLVM=1 W=1` (`0` compiler warnings, matching `vermagic`).
+- **Measured live outcome (ONE cycle, `2026-12-18 00:33:37..00:33:42`, `boot_id=09d16dfd-b654-479d-89b9-769a9bc49c02`):**
+  - HS1 (`feat_q=1`) + HS2 (`"HS20"`, `ex=0`) accepted; **all 26 `Q1` `CCCI_RPC_RX` (`ch=32`, `seq=0..25`, `assert=1`) requests decoded and answered on `Q1` (`ch=33`) (`rpc=26`, `rpc_unhandled=0`)**: 8 `op=0x4002` (`GPIO_SIM{1,2}_{HOT_PLUG,SIO,SCLK,SRST}`) and 18 `op=0x4005` (`MD1_SIM{1..4}_HOT_PLUG_EINT` and `MD1_PMIC{1,2}_EINT` x3 each).
+  - MD1 then raised `H2D_RINGQ4` (`irq=(28,0)`, `rchnum=0x00008012`) and queued an `80 B` packet in `CCISM_0x13` **Q4** (`off=0x7c0a0`, `rx=(r=0 w=96 len=0x5000)`): `rx_head: 00000000 00000050 8000000e 00000000` (`ch=14 = CCCI_FS_RX`, `eccci/port/port_cfg.c:22,111,368`), `fs_op=0x00001001`, blocking HS3 (`-110` at `fsm=5`, `boot1=0x53320000`). Teardown and reverse `rmmod` exited `0`.
+- **Exact next measurement (`#96` remains OPEN):** Decode the full 80-byte Q4 `CCCI_FS_RX` (`fs_op=0x00001001`) request and add bounded `CCCI_FS` (`Q4` `ch=14->15`) handling before the next controlled live cycle to reach `MTK_CCCI_CTRL_HS3_READY`.
+
 ---
 
 ## DPMAIF v3 and CCMNI data path (MT6855 / Gen97, issue #97) · `2026-12-17`

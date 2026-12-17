@@ -1162,9 +1162,45 @@ int mtk_ccci_parse_ee_smem(const void *mdccci_dbg, size_t mdccci_len,
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_parse_ee_smem);
 
-int mtk_ccci_q0_ringbuf_dequeue_ro(const void *buf, size_t buf_len,
-				   u32 *rx_cursor_io, void *pkt_out,
-				   size_t pkt_cap, size_t *pkt_len_out)
+static void rb_write_wrap(u8 *tx_buf, u32 tx_len, u32 pos,
+			  const void *src, u32 count)
+{
+	u32 first;
+
+	if (!count)
+		return;
+
+	pos %= tx_len;
+	first = tx_len - pos;
+	if (count <= first) {
+		memcpy(tx_buf + pos, src, count);
+	} else {
+		memcpy(tx_buf + pos, src, first);
+		memcpy(tx_buf, (const u8 *)src + first, count - first);
+	}
+}
+
+static void rb_zero_wrap(u8 *tx_buf, u32 tx_len, u32 pos, u32 count)
+{
+	u32 first;
+
+	if (!count)
+		return;
+
+	pos %= tx_len;
+	first = tx_len - pos;
+	if (count <= first) {
+		memset(tx_buf + pos, 0, count);
+	} else {
+		memset(tx_buf + pos, 0, first);
+		memset(tx_buf, 0, count - first);
+	}
+}
+
+static int ringbuf_dequeue_common(const void *buf, size_t buf_len,
+				  u32 start_pos, void *pkt_out,
+				  size_t pkt_cap, size_t *pkt_len_out,
+				  u32 *next_read_out)
 {
 	struct mtk_ccci_ringbuf_info info;
 	const u8 *rx_buf;
@@ -1177,26 +1213,26 @@ int mtk_ccci_q0_ringbuf_dequeue_ro(const void *buf, size_t buf_len,
 	if (pkt_len_out)
 		*pkt_len_out = 0;
 
-	if (!buf || !rx_cursor_io || !pkt_out || !pkt_len_out)
+	if (!buf || !pkt_out || !pkt_len_out || !next_read_out)
 		return -EINVAL;
 
 	ret = mtk_ccci_q0_ringbuf_inspect(buf, buf_len, &info);
 	if (ret)
 		return ret;
 
-	if (*rx_cursor_io == MTK_CCCI_RB_CURSOR_INIT) {
+	if (start_pos == MTK_CCCI_RB_CURSOR_INIT) {
 		read_pos = info.rx_read;
 	} else {
-		if (*rx_cursor_io >= info.rx_len)
+		if (start_pos >= info.rx_len)
 			return -EINVAL;
-		read_pos = *rx_cursor_io;
+		read_pos = start_pos;
 	}
 
 	avail = (info.rx_write >= read_pos) ?
 		(info.rx_write - read_pos) :
 		(info.rx_len - read_pos + info.rx_write);
 	if (!avail) {
-		*rx_cursor_io = read_pos;
+		*next_read_out = read_pos;
 		return -EAGAIN;
 	}
 	if (avail < MTK_CCCI_RB_PKT_HDR_LEN)
@@ -1234,10 +1270,346 @@ int mtk_ccci_q0_ringbuf_dequeue_ro(const void *buf, size_t buf_len,
 	payload_pos = (read_pos + MTK_CCCI_RB_PKT_HDR_LEN) % info.rx_len;
 	rb_copy_wrap(rx_buf, info.rx_len, payload_pos, pkt_out, pkt_len);
 	*pkt_len_out = pkt_len;
-	*rx_cursor_io = (read_pos + padded_len) % info.rx_len;
+	*next_read_out = (read_pos + padded_len) % info.rx_len;
 	return 0;
 }
+
+int mtk_ccci_q0_ringbuf_dequeue_ro(const void *buf, size_t buf_len,
+				   u32 *rx_cursor_io, void *pkt_out,
+				   size_t pkt_cap, size_t *pkt_len_out)
+{
+	u32 next_read = 0;
+	int ret;
+
+	if (!rx_cursor_io)
+		return -EINVAL;
+
+	ret = ringbuf_dequeue_common(buf, buf_len, *rx_cursor_io, pkt_out,
+				     pkt_cap, pkt_len_out, &next_read);
+	if (ret == 0 || ret == -EAGAIN)
+		*rx_cursor_io = next_read;
+	return ret;
+}
 EXPORT_SYMBOL_GPL(mtk_ccci_q0_ringbuf_dequeue_ro);
+
+int mtk_ccci_ringbuf_dequeue_rx(void *buf, size_t buf_len, void *pkt_out,
+				size_t pkt_cap, size_t *pkt_len_out)
+{
+	u32 next_read = 0;
+	int ret;
+
+	ret = ringbuf_dequeue_common(buf, buf_len, MTK_CCCI_RB_CURSOR_INIT,
+				     pkt_out, pkt_cap, pkt_len_out, &next_read);
+	if (ret == 0) {
+		/* Matches ccci_ringbuf_move_rpointer() (ccci_ringbuf.c:375-395) */
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		put_le32_at(buf, 0x08, next_read);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	}
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_ringbuf_dequeue_rx);
+
+int mtk_ccci_ringbuf_enqueue_tx(void *buf, size_t buf_len, const void *pkt,
+				size_t pkt_len)
+{
+	struct mtk_ccci_ringbuf_info info;
+	u8 hdr_raw[MTK_CCCI_RB_PKT_HDR_LEN];
+	u8 ftr_raw[MTK_CCCI_RB_PKT_FTR_LEN];
+	u8 *tx_buf;
+	u32 aligned_data_len, need, avail, w;
+	int ret;
+
+	if (!buf || !pkt)
+		return -EINVAL;
+
+	ret = mtk_ccci_ringbuf_inspect_q(buf, buf_len, &info);
+	if (ret)
+		return ret;
+
+	if (info.tx_len < MTK_CCCI_RB_PKT_HDR_LEN + MTK_CCCI_RB_PKT_MIN_LEN +
+			  MTK_CCCI_RB_PKT_FTR_LEN)
+		return -EBADMSG;
+
+	if (pkt_len < MTK_CCCI_RB_PKT_MIN_LEN ||
+	    pkt_len > info.tx_len - (MTK_CCCI_RB_PKT_HDR_LEN +
+				     MTK_CCCI_RB_PKT_FTR_LEN))
+		return -EINVAL;
+
+	/* Matches ccci_ringbuf_writeable()/write() (ccci_ringbuf.c:176-266) */
+	aligned_data_len = ((u32)pkt_len + 7U) & ~7U;
+	need = MTK_CCCI_RB_PKT_HDR_LEN + aligned_data_len +
+	       MTK_CCCI_RB_PKT_FTR_LEN;
+	if (info.tx_read == info.tx_write)
+		avail = info.tx_len - 1U;
+	else if (info.tx_read < info.tx_write)
+		avail = info.tx_len - info.tx_write - 1U + info.tx_read;
+	else
+		avail = info.tx_read - info.tx_write - 1U;
+
+	if (need >= avail)
+		return -ENOSPC;
+
+	tx_buf = (u8 *)buf + MTK_CCCI_RB_HDR_SIZE +
+		 MTK_CCCI_RB_CTRL_STRUCT_SIZE + info.rx_len;
+
+	put_le32_at(hdr_raw, 0, MTK_CCCI_RB_PKT_HDR_MAGIC);
+	put_le32_at(hdr_raw, 4, (u32)pkt_len);
+	put_le32_at(ftr_raw, 0, MTK_CCCI_RB_PKT_FTR_MAGIC);
+	put_le32_at(ftr_raw, 4, MTK_CCCI_RB_PKT_FTR_MAGIC);
+
+	w = info.tx_write;
+	rb_write_wrap(tx_buf, info.tx_len, w, hdr_raw, sizeof(hdr_raw));
+	w = (w + MTK_CCCI_RB_PKT_HDR_LEN) % info.tx_len;
+	rb_write_wrap(tx_buf, info.tx_len, w, pkt, (u32)pkt_len);
+	if (aligned_data_len > (u32)pkt_len)
+		rb_zero_wrap(tx_buf, info.tx_len,
+			     (w + (u32)pkt_len) % info.tx_len,
+			     aligned_data_len - (u32)pkt_len);
+	w = (w + aligned_data_len) % info.tx_len;
+	rb_write_wrap(tx_buf, info.tx_len, w, ftr_raw, sizeof(ftr_raw));
+	w = (w + MTK_CCCI_RB_PKT_FTR_LEN) % info.tx_len;
+
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	put_le32_at(buf, 0x18, w);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_ringbuf_enqueue_tx);
+
+int mtk_ccci_rpc_parse_req(const void *buf, size_t len,
+			   struct mtk_ccci_rpc_req *out)
+{
+	const u8 *p = buf;
+	size_t off;
+	u32 data0, data1, reserved, op_id, para_num, i;
+	u16 ch, seq;
+	bool assert_bit;
+
+	if (!buf || !out)
+		return -EINVAL;
+
+	if (len < MTK_CCCI_RPC_HDR_SIZE || len > MTK_CCCI_RPC_MAX_BUF_SIZE)
+		return -EINVAL;
+
+	read_ccci_hdr(buf, &data0, &data1, &ch, &seq, &assert_bit, &reserved);
+	if (ch != MTK_CCCI_CH_RPC_RX || reserved > MTK_CCCI_RPC_REQ_BUF_NUM)
+		return -EPROTO;
+
+	op_id = get_unaligned_le32(p + 0x10);
+	para_num = get_unaligned_le32(p + 0x14);
+	if (para_num > MTK_CCCI_RPC_MAX_ARG_NUM)
+		return -EPROTO;
+
+	memset(out, 0, sizeof(*out));
+	out->data0 = data0;
+	out->data1 = data1;
+	out->channel = ch;
+	out->seq_num = seq;
+	out->assert_bit = assert_bit;
+	out->reserved = reserved;
+	out->op_id = op_id;
+	out->para_num = para_num;
+
+	off = MTK_CCCI_RPC_HDR_SIZE;
+	for (i = 0; i < para_num; i++) {
+		u32 arg_len, aligned_len;
+
+		if (len - off < 4U)
+			return -EPROTO;
+		arg_len = get_unaligned_le32(p + off);
+		off += 4U;
+
+		if (arg_len >= len || arg_len > len - off)
+			return -EPROTO;
+		aligned_len = (arg_len + 3U) & ~3U;
+		if (aligned_len > len - off)
+			return -EPROTO;
+
+		out->args[i].len = arg_len;
+		out->args[i].data = p + off;
+		off += aligned_len;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_rpc_parse_req);
+
+int mtk_ccci_rpc_build_reply(const struct mtk_ccci_rpc_req *req,
+			     u16 tx_seq, bool assert_bit,
+			     const struct mtk_ccci_rpc_arg *out_args,
+			     u32 out_para_num,
+			     void *reply_buf, size_t reply_cap,
+			     size_t *reply_len_out)
+{
+	u8 *dst = reply_buf;
+	size_t off;
+	u32 i;
+
+	if (reply_len_out)
+		*reply_len_out = 0;
+
+	if (!req || !reply_buf || !reply_len_out)
+		return -EINVAL;
+	if (out_para_num > MTK_CCCI_RPC_MAX_ARG_NUM)
+		return -EINVAL;
+	if (out_para_num > 0 && !out_args)
+		return -EINVAL;
+
+	off = MTK_CCCI_RPC_HDR_SIZE;
+	for (i = 0; i < out_para_num; i++) {
+		u32 arg_len = out_args[i].len;
+		u32 aligned_len;
+
+		if (arg_len > MTK_CCCI_RPC_MAX_BUF_SIZE)
+			return -ENOSPC;
+		if (arg_len > 0 && !out_args[i].data)
+			return -EINVAL;
+		aligned_len = (arg_len + 3U) & ~3U;
+		if (off + 4U + aligned_len > MTK_CCCI_RPC_MAX_BUF_SIZE)
+			return -ENOSPC;
+		if (off + 4U + aligned_len > reply_cap)
+			return -ENOSPC;
+		off += 4U + aligned_len;
+	}
+
+	if (off > reply_cap)
+		return -ENOSPC;
+
+	write_ccci_hdr(dst, req->data0, (u32)off, MTK_CCCI_CH_RPC_TX,
+		       tx_seq, assert_bit, req->reserved);
+	put_le32_at(dst, 0x10, req->op_id | MTK_CCCI_RPC_API_RESP_ID);
+	put_le32_at(dst, 0x14, out_para_num);
+
+	off = MTK_CCCI_RPC_HDR_SIZE;
+	for (i = 0; i < out_para_num; i++) {
+		u32 arg_len = out_args[i].len;
+		u32 aligned_len = (arg_len + 3U) & ~3U;
+
+		put_le32_at(dst, off, arg_len);
+		off += 4U;
+		if (arg_len > 0)
+			memcpy(dst + off, out_args[i].data, arg_len);
+		if (aligned_len > arg_len)
+			memset(dst + off + arg_len, 0, aligned_len - arg_len);
+		off += aligned_len;
+	}
+
+	*reply_len_out = off;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_rpc_build_reply);
+
+const char *mtk_ccci_rpc_map_gpio_name(const char *md_name, size_t len)
+{
+	/* Matches gpio_mapping_table[] in eccci/port/port_rpc.c:49-72 */
+	static const struct {
+		const char *md_name;
+		const char *dts_name;
+	} map[] = {
+		{ "GPIO_FDD_Band_Support_Detection_1",
+		  "GPIO_FDD_BAND_SUPPORT_DETECT_1ST_PIN" },
+		{ "GPIO_FDD_Band_Support_Detection_2",
+		  "GPIO_FDD_BAND_SUPPORT_DETECT_2ND_PIN" },
+		{ "GPIO_FDD_Band_Support_Detection_3",
+		  "GPIO_FDD_BAND_SUPPORT_DETECT_3RD_PIN" },
+		{ "GPIO_FDD_Band_Support_Detection_4",
+		  "GPIO_FDD_BAND_SUPPORT_DETECT_4TH_PIN" },
+		{ "GPIO_FDD_Band_Support_Detection_5",
+		  "GPIO_FDD_BAND_SUPPORT_DETECT_5TH_PIN" },
+		{ "GPIO_FDD_Band_Support_Detection_6",
+		  "GPIO_FDD_BAND_SUPPORT_DETECT_6TH_PIN" },
+		{ "GPIO_FDD_Band_Support_Detection_7",
+		  "GPIO_FDD_BAND_SUPPORT_DETECT_7TH_PIN" },
+		{ "GPIO_FDD_Band_Support_Detection_8",
+		  "GPIO_FDD_BAND_SUPPORT_DETECT_8TH_PIN" },
+		{ "GPIO_FDD_Band_Support_Detection_9",
+		  "GPIO_FDD_BAND_SUPPORT_DETECT_9TH_PIN" },
+		{ "GPIO_FDD_Band_Support_Detection_A",
+		  "GPIO_FDD_BAND_SUPPORT_DETECT_ATH_PIN" },
+		{ "GPIO_RF_PWREN_RST_PIN",
+		  "GPIO_RF_PWREN_RST_PIN" },
+		{ NULL, NULL },
+	};
+	size_t i, n;
+
+	if (!md_name || len == 0)
+		return NULL;
+
+	for (n = 0; n < len && md_name[n] != '\0'; n++)
+		;
+	if (n == 0)
+		return NULL;
+
+	for (i = 0; map[i].md_name; i++) {
+		if (strncmp(md_name, map[i].md_name, n) == 0 &&
+		    map[i].md_name[n] == '\0')
+			return map[i].dts_name;
+	}
+
+	return NULL;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_rpc_map_gpio_name);
+
+int mtk_ccci_rpc_eint_attr_val(const struct mtk_ccci_rpc_sim_eint_attr *attr,
+			       u32 query_type, int *val_out)
+{
+	int val = MTK_CCCI_ERR_SIM_EINT_QUERY_TYPE;
+
+	if (!attr || !val_out)
+		return MTK_CCCI_ERR_SIM_EINT_NULL_PTR;
+
+	if (query_type >= MTK_CCCI_SIM_EINT_MAX)
+		return MTK_CCCI_ERR_SIM_EINT_QUERY_TYPE;
+
+	/* Mirrors get_eint_attr_val() in eccci/port/port_rpc.c:223-285 */
+	switch (query_type) {
+	case MTK_CCCI_SIM_EINT_NUM:
+		if (attr->has_irq)
+			val = (int)attr->irq_num;
+		break;
+	case MTK_CCCI_SIM_EINT_DEBOUNCE:
+		if (attr->has_debounce)
+			val = (int)(attr->debounce_us / 1000U);
+		break;
+	case MTK_CCCI_SIM_EINT_POLA:
+		if (attr->has_irq) {
+			if (attr->irq_flags == 1U || attr->irq_flags == 2U ||
+			    attr->irq_flags == 4U || attr->irq_flags == 8U)
+				val = (attr->irq_flags & 0x5U) ? 1 : 0;
+			else
+				val = -1;
+		}
+		break;
+	case MTK_CCCI_SIM_EINT_SENS:
+		if (attr->has_irq) {
+			if (attr->irq_flags == 1U || attr->irq_flags == 2U ||
+			    attr->irq_flags == 4U || attr->irq_flags == 8U)
+				val = (attr->irq_flags & 0x3U) ? 1 : 0;
+			else
+				val = -1;
+		}
+		break;
+	case MTK_CCCI_SIM_EINT_SOCKE:
+		if (attr->has_sockettype)
+			val = (int)attr->sockettype;
+		break;
+	case MTK_CCCI_SIM_EINT_DEDICATEDEN:
+		if (attr->has_dedicated)
+			val = (int)attr->dedicated;
+		break;
+	case MTK_CCCI_SIM_EINT_SRCPIN:
+		if (attr->has_src_pin)
+			val = (int)attr->src_pin;
+		break;
+	default:
+		return MTK_CCCI_ERR_SIM_EINT_QUERY_TYPE;
+	}
+
+	*val_out = val;
+	return val >= 0 ? 0 : MTK_CCCI_ERR_SIM_EINT_QUERY_STRING;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_rpc_eint_attr_val);
 
 MODULE_AUTHOR("Omnipha");
 MODULE_DESCRIPTION("Pure MT6855 Gen97 CCCI HS1-HS3 handshake helpers");

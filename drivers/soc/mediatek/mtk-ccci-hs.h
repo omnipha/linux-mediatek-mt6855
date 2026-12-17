@@ -19,6 +19,8 @@
 #define MTK_CCIF_CH_NUM			24U
 #define MTK_CCIF_H2D_RINGQ0		0U
 #define MTK_CCIF_D2H_RINGQ0		0U
+#define MTK_CCIF_H2D_RINGQ1		1U
+#define MTK_CCIF_D2H_RINGQ1		1U
 #define MTK_CCIF_H2D_SRAM		15U
 #define MTK_CCIF_D2H_SRAM		15U
 #define MTK_CCIF_D2H_EX_INIT		16U
@@ -441,11 +443,118 @@ int mtk_ccci_ringbuf_inspect_q(const void *buf, size_t len,
 int mtk_ccci_q0_ringbuf_dequeue_ro(const void *buf, size_t buf_len,
 				   u32 *rx_cursor_io, void *pkt_out,
 				   size_t pkt_cap, size_t *pkt_len_out);
+int mtk_ccci_ringbuf_dequeue_rx(void *buf, size_t buf_len, void *pkt_out,
+				size_t pkt_cap, size_t *pkt_len_out);
+int mtk_ccci_ringbuf_enqueue_tx(void *buf, size_t buf_len, const void *pkt,
+				size_t pkt_len);
 int mtk_ccci_parse_ee_smem(const void *mdccci_dbg, size_t mdccci_len,
 			   const void *mdss_dbg, size_t mdss_len,
 			   struct mtk_ccci_ee_dbg_info *out);
 int mtk_ccci_check_hs3(const void *buf, size_t len, struct mtk_ccci_hs3_info *out);
 enum mtk_ccci_ctrl_msg_kind mtk_ccci_classify_ctrl_msg(const void *buf, size_t len);
+
+/*
+ * CCCI_RPC wire protocol constants and helpers (eccci/port/port_rpc.h:11-227,
+ * eccci/port/port_rpc.c:49-349,1198-1315; Q1 mapped via port_cfg.c:416-420).
+ */
+#define MTK_CCCI_RPC_Q_IDX		1U
+#define MTK_CCCI_FS_Q_IDX		4U
+#define MTK_CCCI_RPC_API_RESP_ID	0xFFFF0000U
+#define MTK_CCCI_RPC_REQ_BUF_NUM	2U
+#define MTK_CCCI_RPC_MAX_ARG_NUM	6U
+#define MTK_CCCI_RPC_MAX_BUF_SIZE	2048U
+#define MTK_CCCI_RPC_HDR_SIZE		24U
+#define MTK_CCCI_RPC_DTSI_IN_SIZE	66U
+#define MTK_CCCI_RPC_DTSI_OUT_SIZE	68U
+#define MTK_CCCI_RPC_DTSI_REQ_PROP	1U
+#define MTK_CCCI_RPC_TRNG_MAGIC		0x74726e67U
+
+#define MTK_CCCI_RPC_OP_GET_TDD_EINT_NUM	0x4001U
+#define MTK_CCCI_RPC_OP_GET_GPIO_NUM		0x4002U
+#define MTK_CCCI_RPC_OP_GET_ADC_NUM		0x4003U
+#define MTK_CCCI_RPC_OP_GET_EMI_CLK_TYPE	0x4004U
+#define MTK_CCCI_RPC_OP_GET_EINT_ATTR		0x4005U
+#define MTK_CCCI_RPC_OP_GET_GPIO_VAL		0x4006U
+#define MTK_CCCI_RPC_OP_GET_ADC_VAL		0x4007U
+#define MTK_CCCI_RPC_OP_GET_RF_CLK_BUF		0x4008U
+#define MTK_CCCI_RPC_OP_GET_GPIO_ADC		0x4009U
+#define MTK_CCCI_RPC_OP_USIM2NFC		0x400AU
+#define MTK_CCCI_RPC_OP_DSP_EMI_MPU		0x400BU
+#define MTK_CCCI_RPC_OP_CCCI_LHIF_MAP		0x400DU
+#define MTK_CCCI_RPC_OP_DTSI_QUERY		0x400EU
+#define MTK_CCCI_RPC_OP_QUERY_AP_SYS_PROP	0x400FU
+#define MTK_CCCI_RPC_OP_SAR_TABLE_IDX		0x4010U
+#define MTK_CCCI_RPC_OP_EFUSE_BLOWING		0x4011U
+#define MTK_CCCI_RPC_OP_TRNG			0x4012U
+#define MTK_CCCI_RPC_OP_QUERY_CARD_TYPE		0x4013U
+#define MTK_CCCI_RPC_OP_AMMS_DRDI_CTRL		0x4014U
+#define MTK_CCCI_RPC_OP_SAVE_MD_CAPID		0x4015U
+#define MTK_CCCI_RPC_OP_IT			0x4321U
+
+#define MTK_CCCI_RPC_FS_NO_ERROR		0
+#define MTK_CCCI_RPC_FS_NO_OP			(-1)
+#define MTK_CCCI_RPC_FS_PARAM_ERROR		(-2)
+#define MTK_CCCI_RPC_FS_NO_FEATURE		(-3)
+#define MTK_CCCI_RPC_FS_NO_MATCH		(-4)
+#define MTK_CCCI_RPC_FS_FUNC_FAIL		(-5)
+#define MTK_CCCI_RPC_FS_ERROR_RESERVED		(-6)
+#define MTK_CCCI_RPC_FS_MEM_OVERFLOW		(-7)
+
+#define MTK_CCCI_SIM_EINT_NUM			0U
+#define MTK_CCCI_SIM_EINT_DEBOUNCE		1U
+#define MTK_CCCI_SIM_EINT_POLA			2U
+#define MTK_CCCI_SIM_EINT_SENS			3U
+#define MTK_CCCI_SIM_EINT_SOCKE			4U
+#define MTK_CCCI_SIM_EINT_DEDICATEDEN		5U
+#define MTK_CCCI_SIM_EINT_SRCPIN		6U
+#define MTK_CCCI_SIM_EINT_MAX			7U
+
+#define MTK_CCCI_ERR_SIM_EINT_NULL_PTR		(-13)
+#define MTK_CCCI_ERR_SIM_EINT_QUERY_TYPE	(-12)
+#define MTK_CCCI_ERR_SIM_EINT_QUERY_STRING	(-11)
+
+struct mtk_ccci_rpc_arg {
+	u32 len;
+	const u8 *data;
+};
+
+struct mtk_ccci_rpc_req {
+	u32 data0;
+	u32 data1;
+	u16 channel;
+	u16 seq_num;
+	bool assert_bit;
+	u32 reserved;
+	u32 op_id;
+	u32 para_num;
+	struct mtk_ccci_rpc_arg args[MTK_CCCI_RPC_MAX_ARG_NUM];
+};
+
+struct mtk_ccci_rpc_sim_eint_attr {
+	bool has_irq;
+	u32 irq_num;
+	u32 irq_flags;
+	bool has_debounce;
+	u32 debounce_us;
+	bool has_sockettype;
+	u32 sockettype;
+	bool has_dedicated;
+	u32 dedicated;
+	bool has_src_pin;
+	u32 src_pin;
+};
+
+int mtk_ccci_rpc_parse_req(const void *buf, size_t len,
+			   struct mtk_ccci_rpc_req *out);
+int mtk_ccci_rpc_build_reply(const struct mtk_ccci_rpc_req *req,
+			     u16 tx_seq, bool assert_bit,
+			     const struct mtk_ccci_rpc_arg *out_args,
+			     u32 out_para_num,
+			     void *reply_buf, size_t reply_cap,
+			     size_t *reply_len_out);
+const char *mtk_ccci_rpc_map_gpio_name(const char *md_name, size_t len);
+int mtk_ccci_rpc_eint_attr_val(const struct mtk_ccci_rpc_sim_eint_attr *attr,
+			       u32 query_type, int *val_out);
 
 void mtk_ccci_hs_fsm_init(struct mtk_ccci_hs_fsm *fsm);
 int mtk_ccci_hs_fsm_step(struct mtk_ccci_hs_fsm *fsm,

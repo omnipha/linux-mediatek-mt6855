@@ -32,6 +32,8 @@ DEFCONFIG = REPO_ROOT / "arch/arm64/configs/omnipha_mt6855_defconfig"
 
 CH_CONTROL_RX = 0
 CH_CONTROL_TX = 1
+CH_RPC_RX = 32
+CH_RPC_TX = 33
 
 MSG_MD_INIT_START_BOOT = 0
 MSG_MD_NORMAL_BOOT = 0
@@ -278,6 +280,43 @@ class HsFsm(ctypes.Structure):
     ]
 
 
+class RpcArg(ctypes.Structure):
+    _fields_ = [
+        ("len", ctypes.c_uint32),
+        ("data", ctypes.POINTER(ctypes.c_uint8)),
+    ]
+
+
+class RpcReq(ctypes.Structure):
+    _fields_ = [
+        ("data0", ctypes.c_uint32),
+        ("data1", ctypes.c_uint32),
+        ("channel", ctypes.c_uint16),
+        ("seq_num", ctypes.c_uint16),
+        ("assert_bit", ctypes.c_bool),
+        ("reserved", ctypes.c_uint32),
+        ("op_id", ctypes.c_uint32),
+        ("para_num", ctypes.c_uint32),
+        ("args", RpcArg * 6),
+    ]
+
+
+class SimEintAttr(ctypes.Structure):
+    _fields_ = [
+        ("has_irq", ctypes.c_bool),
+        ("irq_num", ctypes.c_uint32),
+        ("irq_flags", ctypes.c_uint32),
+        ("has_debounce", ctypes.c_bool),
+        ("debounce_us", ctypes.c_uint32),
+        ("has_sockettype", ctypes.c_bool),
+        ("sockettype", ctypes.c_uint32),
+        ("has_dedicated", ctypes.c_bool),
+        ("dedicated", ctypes.c_uint32),
+        ("has_src_pin", ctypes.c_bool),
+        ("src_pin", ctypes.c_uint32),
+    ]
+
+
 def _find_compiler() -> str | None:
     for cc in ("clang", "gcc"):
         path = shutil.which(cc)
@@ -508,6 +547,52 @@ def _compile_hs_library(tmpdir: Path) -> ctypes.CDLL:
         ctypes.POINTER(EeDbgInfo),
     ]
     lib.mtk_ccci_parse_ee_smem.restype = ctypes.c_int
+
+    lib.mtk_ccci_ringbuf_dequeue_rx.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.mtk_ccci_ringbuf_dequeue_rx.restype = ctypes.c_int
+
+    lib.mtk_ccci_ringbuf_enqueue_tx.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    lib.mtk_ccci_ringbuf_enqueue_tx.restype = ctypes.c_int
+
+    lib.mtk_ccci_rpc_parse_req.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(RpcReq),
+    ]
+    lib.mtk_ccci_rpc_parse_req.restype = ctypes.c_int
+
+    lib.mtk_ccci_rpc_build_reply.argtypes = [
+        ctypes.POINTER(RpcReq),
+        ctypes.c_uint16,
+        ctypes.c_bool,
+        ctypes.POINTER(RpcArg),
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.mtk_ccci_rpc_build_reply.restype = ctypes.c_int
+
+    lib.mtk_ccci_rpc_map_gpio_name.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+    lib.mtk_ccci_rpc_map_gpio_name.restype = ctypes.c_char_p
+
+    lib.mtk_ccci_rpc_eint_attr_val.argtypes = [
+        ctypes.POINTER(SimEintAttr),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.mtk_ccci_rpc_eint_attr_val.restype = ctypes.c_int
     return lib
 
 
@@ -1356,6 +1441,153 @@ class TestMtkCcciHs(unittest.TestCase):
         )
         self.assertFalse(ee.has_ex_overview_v5)
         self.assertEqual(ee.mdss_nonzero_words, 1)
+
+    def test_ringbuf_dequeue_rx_and_enqueue_tx_wrap(self) -> None:
+        rx_len = 64
+        tx_len = 64
+        rb = self._build_ringbuf(rx_len, tx_len)
+        start_rx = 52  # wraps across rx_len=64
+        p1 = make_ccci_hdr(0, 56, CH_RPC_RX, 0, True, 0) + b"\x02\x40\x00\x00\x01\x00\x00\x00" + b"\x04\x00\x00\x00test"
+        w1 = self._ring_write_pkt(rb, rx_len, start_rx, p1)
+        struct.pack_into("<2I", rb, 0x08, start_rx, w1)
+        raw = (ctypes.c_uint8 * len(rb)).from_buffer(rb)
+
+        out = (ctypes.c_uint8 * 128)()
+        pkt_len = ctypes.c_size_t(0)
+        self.assertEqual(
+            self.lib.mtk_ccci_ringbuf_dequeue_rx(raw, len(rb), out, len(out), ctypes.byref(pkt_len)),
+            0,
+        )
+        self.assertEqual(pkt_len.value, len(p1))
+        self.assertEqual(bytes(out[: pkt_len.value]), p1)
+        info = RingbufInfo()
+        self.assertEqual(self.lib.mtk_ccci_ringbuf_inspect_q(raw, len(rb), ctypes.byref(info)), 0)
+        self.assertEqual(info.rx_read, w1)
+        self.assertEqual(info.rx_write, w1)
+        self.assertEqual(
+            self.lib.mtk_ccci_ringbuf_dequeue_rx(raw, len(rb), out, len(out), ctypes.byref(pkt_len)),
+            -errno.EAGAIN,
+        )
+
+        # TX wrap-around with 20B payload (padded to 24B + 16B hdr/ftr = 40B)
+        tx_start = 48
+        struct.pack_into("<2I", rb, 0x14, tx_start, tx_start)
+        tx_pkt1 = make_ccci_hdr(0, 20, CH_RPC_TX, 0, True, 0) + b"\xAA\xBB\xCC\xDD"
+        c_tx1 = (ctypes.c_uint8 * len(tx_pkt1)).from_buffer_copy(tx_pkt1)
+        self.assertEqual(self.lib.mtk_ccci_ringbuf_enqueue_tx(raw, len(rb), c_tx1, len(tx_pkt1)), 0)
+        self.assertEqual(self.lib.mtk_ccci_ringbuf_inspect_q(raw, len(rb), ctypes.byref(info)), 0)
+        self.assertEqual(info.tx_write, (tx_start + 40) % tx_len)
+
+        # Verify TX framing bytes in tx_buffer (at 0x20 + rx_len)
+        tx_base = 0x20 + rx_len
+        rec = bytearray()
+        for i in range(40):
+            rec.append(rb[tx_base + ((tx_start + i) % tx_len)])
+        self.assertEqual(struct.unpack_from("<II", rec, 0), (RB_PKT_HDR_MAGIC, 20))
+        self.assertEqual(bytes(rec[8:28]), tx_pkt1)
+        self.assertEqual(bytes(rec[28:32]), b"\x00\x00\x00\x00")
+        self.assertEqual(struct.unpack_from("<II", rec, 32), (RB_PKT_FTR_MAGIC, RB_PKT_FTR_MAGIC))
+
+        # Second 20B TX requires 40B, but only 23B free -> -ENOSPC
+        self.assertEqual(
+            self.lib.mtk_ccci_ringbuf_enqueue_tx(raw, len(rb), c_tx1, len(tx_pkt1)),
+            -errno.ENOSPC,
+        )
+        # Error boundaries
+        self.assertEqual(self.lib.mtk_ccci_ringbuf_enqueue_tx(raw, len(rb), c_tx1, 15), -errno.EINVAL)
+        self.assertEqual(self.lib.mtk_ccci_ringbuf_enqueue_tx(None, len(rb), c_tx1, 20), -errno.EINVAL)
+
+    def test_rpc_parse_build_gpio_map_and_eint_attr(self) -> None:
+        # 56B CCCI_RPC_RX request (ch=32, op=0x4002, para_num=2, arg0=18B+pad=20B, arg1=4B)
+        name_bytes = b"GPIO_SIM1_HOT_PLUG\x00"  # 19B -> align4 = 20B
+        req_payload = (
+            struct.pack("<II", 0x4002, 2)
+            + struct.pack("<I", len(name_bytes))
+            + name_bytes
+            + b"\x00"
+            + struct.pack("<II", 4, len(name_bytes))
+        )
+        req_pkt = make_ccci_hdr(0, 56, CH_RPC_RX, 0, True, 0) + req_payload
+        self.assertEqual(len(req_pkt), 56)
+
+        req = RpcReq()
+        c_req = (ctypes.c_uint8 * len(req_pkt)).from_buffer_copy(req_pkt)
+        self.assertEqual(self.lib.mtk_ccci_rpc_parse_req(c_req, len(req_pkt), ctypes.byref(req)), 0)
+        self.assertEqual((req.channel, req.seq_num, req.assert_bit, req.reserved), (CH_RPC_RX, 0, True, 0))
+        self.assertEqual((req.op_id, req.para_num), (0x4002, 2))
+        self.assertEqual((req.args[0].len, req.args[1].len), (19, 4))
+        self.assertEqual(bytes(req.args[0].data[:19]), name_bytes)
+
+        # Build reply (ch=33, op=0xFFFF4002, para_num=2, two 4B words = 40B total)
+        w0 = (ctypes.c_uint8 * 4)(*struct.pack("<I", 51))
+        out_args = (RpcArg * 2)(RpcArg(4, w0), RpcArg(4, w0))
+        rep_buf = (ctypes.c_uint8 * 128)()
+        rep_len = ctypes.c_size_t(0)
+        self.assertEqual(
+            self.lib.mtk_ccci_rpc_build_reply(
+                ctypes.byref(req), 7, True, out_args, 2, rep_buf, len(rep_buf), ctypes.byref(rep_len)
+            ),
+            0,
+        )
+        self.assertEqual(rep_len.value, 40)
+        rep = bytes(rep_buf[: rep_len.value])
+        d0, d1, w2, rsv, op, pnum, l0, v0, l1, v1 = struct.unpack("<IIIIIIIIII", rep)
+        self.assertEqual((d0, d1, w2, rsv), (0, 40, CH_RPC_TX | (7 << 16) | 0x80000000, 0))
+        self.assertEqual((op, pnum, l0, v0, l1, v1), (0xFFFF4002, 2, 4, 51, 4, 51))
+
+        # Validation failures
+        bad_ch = make_ccci_hdr(0, 24, CH_RPC_TX, 0, True, 0) + struct.pack("<II", 0x4002, 0)
+        self.assertEqual(
+            self.lib.mtk_ccci_rpc_parse_req((ctypes.c_uint8 * len(bad_ch)).from_buffer_copy(bad_ch), len(bad_ch), ctypes.byref(req)),
+            -errno.EPROTO,
+        )
+        bad_pnum = make_ccci_hdr(0, 24, CH_RPC_RX, 0, True, 0) + struct.pack("<II", 0x4002, 7)
+        self.assertEqual(
+            self.lib.mtk_ccci_rpc_parse_req((ctypes.c_uint8 * len(bad_pnum)).from_buffer_copy(bad_pnum), len(bad_pnum), ctypes.byref(req)),
+            -errno.EPROTO,
+        )
+        bad_rsv = make_ccci_hdr(0, 24, CH_RPC_RX, 0, True, 3) + struct.pack("<II", 0x4002, 0)
+        self.assertEqual(
+            self.lib.mtk_ccci_rpc_parse_req((ctypes.c_uint8 * len(bad_rsv)).from_buffer_copy(bad_rsv), len(bad_rsv), ctypes.byref(req)),
+            -errno.EPROTO,
+        )
+
+        # GPIO mapping (both non-NUL and NUL-included length)
+        self.assertEqual(
+            self.lib.mtk_ccci_rpc_map_gpio_name(b"GPIO_FDD_Band_Support_Detection_1", 33),
+            b"GPIO_FDD_BAND_SUPPORT_DETECT_1ST_PIN",
+        )
+        self.assertEqual(
+            self.lib.mtk_ccci_rpc_map_gpio_name(b"GPIO_FDD_Band_Support_Detection_1\x00", 34),
+            b"GPIO_FDD_BAND_SUPPORT_DETECT_1ST_PIN",
+        )
+        self.assertIsNone(self.lib.mtk_ccci_rpc_map_gpio_name(b"GPIO_SIM1_HOT_PLUG", 18))
+
+        # SIM EINT attributes (matching KingKong 11 MD1_SIM1_HOT_PLUG_EINT)
+        attr = SimEintAttr(
+            has_irq=True, irq_num=0, irq_flags=8,
+            has_debounce=True, debounce_us=10000,
+            has_sockettype=True, sockettype=0,
+            has_dedicated=True, dedicated=0,
+            has_src_pin=True, src_pin=1,
+        )
+        val = ctypes.c_int(0)
+        expected_eint = [(0, 0), (1, 10), (2, 0), (3, 0), (4, 0), (5, 0), (6, 1)]
+        for qtype, exp_v in expected_eint:
+            self.assertEqual(self.lib.mtk_ccci_rpc_eint_attr_val(ctypes.byref(attr), qtype, ctypes.byref(val)), 0)
+            self.assertEqual(val.value, exp_v)
+        # Edge rising (1) -> pola=1, sens=1; level high (4) -> pola=1, sens=0
+        attr.irq_flags = 1
+        self.assertEqual(self.lib.mtk_ccci_rpc_eint_attr_val(ctypes.byref(attr), 2, ctypes.byref(val)), 0)
+        self.assertEqual(val.value, 1)
+        self.assertEqual(self.lib.mtk_ccci_rpc_eint_attr_val(ctypes.byref(attr), 3, ctypes.byref(val)), 0)
+        self.assertEqual(val.value, 1)
+        attr.irq_flags = 4
+        self.assertEqual(self.lib.mtk_ccci_rpc_eint_attr_val(ctypes.byref(attr), 2, ctypes.byref(val)), 0)
+        self.assertEqual(val.value, 1)
+        self.assertEqual(self.lib.mtk_ccci_rpc_eint_attr_val(ctypes.byref(attr), 3, ctypes.byref(val)), 0)
+        self.assertEqual(val.value, 0)
+        self.assertEqual(self.lib.mtk_ccci_rpc_eint_attr_val(ctypes.byref(attr), 7, ctypes.byref(val)), -12)
 
 
 if __name__ == "__main__":
