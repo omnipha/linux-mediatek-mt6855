@@ -232,6 +232,34 @@ class RingbufInfo(ctypes.Structure):
     ]
 
 
+class EeDbgInfo(ctypes.Structure):
+    _fields_ = [
+        ("mdccci_seqerr", ctypes.c_uint32),
+        ("mdccci_nonzero_words", ctypes.c_uint32),
+        ("mdccci_head", ctypes.c_uint32 * 4),
+        ("mdss_nonzero_words", ctypes.c_uint32),
+        ("mdss_head", ctypes.c_uint32 * 4),
+        ("has_ex_overview_v5", ctypes.c_bool),
+        ("overview_verno", ctypes.c_uint32),
+        ("core_num", ctypes.c_uint32),
+        ("ex_type", ctypes.c_uint16),
+        ("maincontent_type", ctypes.c_uint8),
+        ("elm_status", ctypes.c_uint8),
+        ("system_info1", ctypes.c_uint8),
+        ("system_info2", ctypes.c_uint8),
+        ("core_name", ctypes.c_char * 12),
+        ("code1", ctypes.c_uint32),
+        ("code2", ctypes.c_uint32),
+        ("code3", ctypes.c_uint32),
+        ("error_pc", ctypes.c_uint32),
+        ("error_lr", ctypes.c_uint32),
+        ("error_addr", ctypes.c_uint32),
+        ("line_num", ctypes.c_uint32),
+        ("offender", ctypes.c_char * 9),
+        ("file_name", ctypes.c_char * 64),
+    ]
+
+
 class HsFsm(ctypes.Structure):
     _fields_ = [
         ("state", ctypes.c_int),
@@ -322,6 +350,12 @@ typedef uint32_t __le32;
 #define _SHIM_LINUX_UNALIGNED_H
 #include <stdint.h>
 #include <string.h>
+static inline uint16_t get_unaligned_le16(const void *p)
+{
+    uint16_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
 static inline uint32_t get_unaligned_le32(const void *p)
 {
     uint32_t v;
@@ -432,6 +466,48 @@ def _compile_hs_library(tmpdir: Path) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_size_t),
     ]
     lib.mtk_ccci_q0_ringbuf_dequeue_ro.restype = ctypes.c_int
+
+    lib.mtk_ccci_ringbuf_create.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.mtk_ccci_ringbuf_create.restype = ctypes.c_int
+
+    lib.mtk_ccci_ccism_queue_geom_gen97.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_bool,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.mtk_ccci_ccism_queue_geom_gen97.restype = ctypes.c_int
+
+    lib.mtk_ccci_ccism_ringbuf_init_gen97.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_bool,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.mtk_ccci_ccism_ringbuf_init_gen97.restype = ctypes.c_int
+
+    lib.mtk_ccci_ringbuf_inspect_q.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(RingbufInfo),
+    ]
+    lib.mtk_ccci_ringbuf_inspect_q.restype = ctypes.c_int
+
+    lib.mtk_ccci_parse_ee_smem.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(EeDbgInfo),
+    ]
+    lib.mtk_ccci_parse_ee_smem.restype = ctypes.c_int
     return lib
 
 
@@ -1096,6 +1172,190 @@ class TestMtkCcciHs(unittest.TestCase):
             ),
             -errno.EBADMSG,
         )
+
+    def test_ccism_ringbuf_init_gen97_normal_and_exp(self) -> None:
+        # Normal SMEM_USER_CCISM_MCU (0x13): 0xb4400 B total, 16 queues = 0xb4280 B
+        smem_norm = (ctypes.c_uint8 * 0xB4400)(*([0xFF] * 0xB4400))
+        total = ctypes.c_uint32(0)
+        rc = self.lib.mtk_ccci_ccism_ringbuf_init_gen97(
+            smem_norm, len(smem_norm), False, ctypes.byref(total)
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(total.value, 0xB4280)
+
+        exp_rx = [80, 80, 40, 80, 20, 20, 64, 0, 8, 0, 0, 0, 0, 0, 0, 0]
+        exp_tx = [128, 40, 8, 40, 20, 20, 64, 0, 8, 0, 0, 0, 0, 0, 0, 0]
+        off = ctypes.c_uint32(0)
+        rx_sz = ctypes.c_uint32(0)
+        tx_sz = ctypes.c_uint32(0)
+        info = RingbufInfo()
+        for q in range(16):
+            self.assertEqual(
+                self.lib.mtk_ccci_ccism_queue_geom_gen97(
+                    q, False, ctypes.byref(off), ctypes.byref(rx_sz), ctypes.byref(tx_sz)
+                ),
+                0,
+            )
+            self.assertEqual(rx_sz.value, exp_rx[q] * 1024)
+            self.assertEqual(tx_sz.value, exp_tx[q] * 1024)
+            span = 40 + rx_sz.value + tx_sz.value
+            q_ptr = ctypes.c_void_p(ctypes.addressof(smem_norm) + off.value)
+            self.assertEqual(
+                self.lib.mtk_ccci_ringbuf_inspect_q(q_ptr, span, ctypes.byref(info)),
+                0,
+            )
+            self.assertEqual(info.rx_len, rx_sz.value)
+            self.assertEqual(info.tx_len, tx_sz.value)
+            self.assertEqual((info.rx_read, info.rx_write, info.tx_read, info.tx_write), (0, 0, 0, 0))
+            self.assertEqual(info.total_bytes, span)
+
+        # Q0 passes q0_ringbuf_inspect and empty dequeue_ro -> -EAGAIN
+        self.assertEqual(
+            self.lib.mtk_ccci_q0_ringbuf_inspect(smem_norm, GEN97_Q0_TOTAL_SIZE, ctypes.byref(info)),
+            0,
+        )
+        out = (ctypes.c_uint8 * 64)()
+        pkt_len = ctypes.c_size_t(0)
+        cursor = ctypes.c_uint32(RB_CURSOR_INIT)
+        self.assertEqual(
+            self.lib.mtk_ccci_q0_ringbuf_dequeue_ro(
+                smem_norm, GEN97_Q0_TOTAL_SIZE, ctypes.byref(cursor), out, len(out), ctypes.byref(pkt_len)
+            ),
+            -errno.EAGAIN,
+        )
+        # Tail slack (0xb4280..0xb4400) zeroed
+        self.assertEqual(bytes(smem_norm[0xB4280:0xB4400]), b"\x00" * (0xB4400 - 0xB4280))
+
+        # Exception SMEM_USER_CCISM_MCU_EXP (0x14): 0x1e400 B total, 16 queues = 0x1e280 B
+        smem_exp = (ctypes.c_uint8 * 0x1E400)(*([0xAA] * 0x1E400))
+        self.assertEqual(
+            self.lib.mtk_ccci_ccism_ringbuf_init_gen97(
+                smem_exp, len(smem_exp), True, ctypes.byref(total)
+            ),
+            0,
+        )
+        self.assertEqual(total.value, 0x1E280)
+        exp_q_sizes = [12, 32, 8, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        for q in range(16):
+            self.assertEqual(
+                self.lib.mtk_ccci_ccism_queue_geom_gen97(
+                    q, True, ctypes.byref(off), ctypes.byref(rx_sz), ctypes.byref(tx_sz)
+                ),
+                0,
+            )
+            self.assertEqual(rx_sz.value, exp_q_sizes[q] * 1024)
+            self.assertEqual(tx_sz.value, exp_q_sizes[q] * 1024)
+            span = 40 + rx_sz.value + tx_sz.value
+            q_ptr = ctypes.c_void_p(ctypes.addressof(smem_exp) + off.value)
+            self.assertEqual(
+                self.lib.mtk_ccci_ringbuf_inspect_q(q_ptr, span, ctypes.byref(info)),
+                0,
+            )
+
+        # Error boundaries
+        self.assertEqual(
+            self.lib.mtk_ccci_ccism_ringbuf_init_gen97(
+                smem_norm, 0xB4280 - 1, False, ctypes.byref(total)
+            ),
+            -errno.ENOSPC,
+        )
+        self.assertEqual(
+            self.lib.mtk_ccci_ccism_ringbuf_init_gen97(
+                None, 0xB4400, False, ctypes.byref(total)
+            ),
+            -errno.EINVAL,
+        )
+        self.assertEqual(
+            self.lib.mtk_ccci_ccism_queue_geom_gen97(
+                16, False, ctypes.byref(off), ctypes.byref(rx_sz), ctypes.byref(tx_sz)
+            ),
+            -errno.EINVAL,
+        )
+
+    def test_parse_ee_smem_seqerr_and_ex_overview_v5(self) -> None:
+        dbg_0c = bytearray(0x800)
+        struct.pack_into("<I", dbg_0c, 0x00, 0x11223344)
+        struct.pack_into("<I", dbg_0c, 0x34, 0x00000001)  # CCCI_SMEM_OFFSET_SEQERR
+
+        # 1. ASSERT exception record in SMEM_USER_RAW_MDSS_DBG (0x0d)
+        dbg_0d = bytearray(0x3800)
+        struct.pack_into("<II", dbg_0d, 0x000, 0xAB000005, 2)
+        dbg_0d[0x008 : 0x008 + 7] = b"MD_CORE"
+        dbg_0d[0x008 + 12 : 0x008 + 12 + 6] = b"L1CORE"
+        dbg_0d[0x008 + 12 + 11] = 1  # is_offender
+        struct.pack_into("<HBBBBBB", dbg_0d, 0x098, 0x50, 0, 0, 0xDE, 3, 1, 0)
+        dbg_0d[0x0A0 : 0x0A0 + 18] = b"synth/modem/assert"
+        struct.pack_into("<IIIII", dbg_0d, 0x1A0, 4242, 0x11, 0x22, 0x33, 0x90001234)
+
+        ee = EeDbgInfo()
+        rc = self.lib.mtk_ccci_parse_ee_smem(
+            (ctypes.c_uint8 * len(dbg_0c)).from_buffer(dbg_0c),
+            len(dbg_0c),
+            (ctypes.c_uint8 * len(dbg_0d)).from_buffer(dbg_0d),
+            len(dbg_0d),
+            ctypes.byref(ee),
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(ee.mdccci_seqerr, 1)
+        self.assertEqual(ee.mdccci_nonzero_words, 2)
+        self.assertEqual(ee.mdccci_head[0], 0x11223344)
+        self.assertTrue(ee.has_ex_overview_v5)
+        self.assertEqual(ee.overview_verno, 0xAB000005)
+        self.assertEqual(ee.core_num, 2)
+        self.assertEqual(ee.core_name, b"L1CORE")
+        self.assertEqual(ee.ex_type, 0x50)
+        self.assertEqual(ee.maincontent_type, 0)
+        self.assertEqual(ee.elm_status, 0xDE)
+        self.assertEqual((ee.system_info1, ee.system_info2), (3, 1))
+        self.assertEqual(ee.line_num, 4242)
+        self.assertEqual((ee.code1, ee.code2, ee.code3), (0x11, 0x22, 0x33))
+        self.assertEqual(ee.error_lr, 0x90001234)
+        self.assertEqual(ee.file_name, b"synth/modem/assert")
+
+        # 2. FATAL exception record with offender + filename
+        dbg_fatal = bytearray(0x3800)
+        struct.pack_into("<II", dbg_fatal, 0x000, 0xAB000005, 1)
+        dbg_fatal[0x008 : 0x008 + 5] = b"PCORE"
+        struct.pack_into("<HBBBBBB", dbg_fatal, 0x098, 0x31, 0, 1, 0xFF, 0, 0, 0)
+        struct.pack_into("<III", dbg_fatal, 0x0A0, 0x3104, 0xDEAD0001, 0xDEAD0002)
+        dbg_fatal[0x0AC : 0x0AC + 6] = b"CCCI\x01T"  # test non-printable sanitization
+        dbg_fatal[0x0B5] = 1  # is_filename_supported
+        struct.pack_into("<III", dbg_fatal, 0x0C4, 0x12340010, 0x12340020, 0x40039000)
+        dbg_fatal[0x0D4 : 0x0D4 + 10] = b"fatal_f.c\x00"
+
+        self.assertEqual(
+            self.lib.mtk_ccci_parse_ee_smem(
+                None,
+                0,
+                (ctypes.c_uint8 * len(dbg_fatal)).from_buffer(dbg_fatal),
+                len(dbg_fatal),
+                ctypes.byref(ee),
+            ),
+            0,
+        )
+        self.assertTrue(ee.has_ex_overview_v5)
+        self.assertEqual(ee.ex_type, 0x31)
+        self.assertEqual(ee.maincontent_type, 1)
+        self.assertEqual((ee.code1, ee.code2, ee.code3), (0x3104, 0xDEAD0001, 0xDEAD0002))
+        self.assertEqual(ee.offender, b"CCCI.T")
+        self.assertEqual((ee.error_pc, ee.error_lr, ee.error_addr), (0x12340010, 0x12340020, 0x40039000))
+        self.assertEqual(ee.file_name, b"fatal_f.c")
+
+        # 3. Non-overview raw data falls back cleanly
+        raw_only = bytearray(0x3800)
+        struct.pack_into("<I", raw_only, 0x10, 0xCAFEBABE)
+        self.assertEqual(
+            self.lib.mtk_ccci_parse_ee_smem(
+                None,
+                0,
+                (ctypes.c_uint8 * len(raw_only)).from_buffer(raw_only),
+                len(raw_only),
+                ctypes.byref(ee),
+            ),
+            0,
+        )
+        self.assertFalse(ee.has_ex_overview_v5)
+        self.assertEqual(ee.mdss_nonzero_words, 1)
 
 
 if __name__ == "__main__":

@@ -234,6 +234,7 @@ struct mtk_md1_hs_ctx {
 	size_t hs1_len;
 	u8 hs2_sram_pkt[MTK_CCCI_HS2_V2_PKT_SIZE];
 	u8 hs2_smem_buf[MTK_CCCI_SMEM_RUNTIME_AP_SIZE];
+	u8 ctrl_buf[MTK_CCCI_CTRL_BUF_SIZE];
 	bool hs1_parsed;
 	bool hs2_built;
 	bool hs2_sent;
@@ -244,6 +245,7 @@ struct mtk_md1_ccif_ops {
 	void *priv;
 	u32 boot_timeout_ms;
 	u64 (*now_ms)(void *priv);
+	int (*init_ccism)(void *priv, const struct mtk_md1_lk_layout *layout);
 	int (*wait_hs1)(void *priv, void *buf, size_t cap, size_t *out_len,
 			u32 timeout_ms);
 	int (*send_hs2)(void *priv, const struct mtk_md1_lk_layout *layout,
@@ -1186,6 +1188,12 @@ static int mtk_md1_run_hs_sequence(struct mtk_md1_hs_ctx *hs,
 	if (ret)
 		return ret;
 
+	if (ops->init_ccism) {
+		ret = ops->init_ccism(ops->priv, layout);
+		if (ret)
+			return ret;
+	}
+
 	ret = ops->wait_hs1(ops->priv, hs->hs1_buf, sizeof(hs->hs1_buf),
 			    &hs->hs1_len, hs->fsm.boot_timeout_ms);
 	now_ms = ops->now_ms(ops->priv);
@@ -1241,7 +1249,6 @@ static int mtk_md1_run_hs_sequence(struct mtk_md1_hs_ctx *hs,
 	}
 
 	for (msg_idx = 0; msg_idx < MD1_HS_MAX_CTRL_MSGS; msg_idx++) {
-		u8 ctrl_buf[MTK_CCCI_HDR_SIZE];
 		size_t ctrl_len = 0;
 		u64 deadline;
 		u32 rem_ms;
@@ -1263,8 +1270,9 @@ static int mtk_md1_run_hs_sequence(struct mtk_md1_hs_ctx *hs,
 			hs->fsm.boot_timeout_ms :
 			(deadline > now_ms ? (u32)(deadline - now_ms) : 0U);
 
-		ret = ops->wait_ctrl_msg(ops->priv, ctrl_buf, sizeof(ctrl_buf),
-					 &ctrl_len, rem_ms);
+		ret = ops->wait_ctrl_msg(ops->priv, hs->ctrl_buf,
+					 sizeof(hs->ctrl_buf), &ctrl_len,
+					 rem_ms);
 		now_ms = ops->now_ms(ops->priv);
 		if (ret == -ETIMEDOUT) {
 			tick_ret = mtk_ccci_hs_fsm_tick(&hs->fsm, now_ms);
@@ -1273,7 +1281,7 @@ static int mtk_md1_run_hs_sequence(struct mtk_md1_hs_ctx *hs,
 		if (ret)
 			return ret;
 
-		ret = mtk_md1_handle_ctrl_msg(hs, ctrl_buf, ctrl_len, now_ms);
+		ret = mtk_md1_handle_ctrl_msg(hs, hs->ctrl_buf, ctrl_len, now_ms);
 		if (ret)
 			return ret;
 		if (hs->fsm.state == MTK_CCCI_HS_READY)
@@ -1809,6 +1817,266 @@ static u32 mtk_md1_read_irq_snapshot(struct mtk_md1_boot *ctx, u32 *irq0_out,
 	return rchnum;
 }
 
+static int mtk_md1_clear_smem_region(struct mtk_md1_boot *ctx,
+				       enum mtk_ccci_smem_user_id uid)
+{
+	const struct mtk_md1_smem_entry_info *ent = &ctx->lk_layout.nc_smem[uid];
+	void *va;
+
+	if (!ent->valid || !ent->ap_phy || !ent->size)
+		return 0;
+
+	va = memremap((resource_size_t)ent->ap_phy, ent->size, MEMREMAP_WC);
+	if (!va)
+		return -ENOMEM;
+
+	memset(va, 0, ent->size);
+	wmb(); /* Ensure zeroed SMEM region is visible before MD1 access */
+	memunmap(va);
+	return 0;
+}
+
+/*
+ * Initialize Gen97 CCISM ring buffers in SMEM_USER_CCISM_MCU (0x13, Q0..Q15)
+ * and SMEM_USER_CCISM_MCU_EXP (0x14, Q0..Q15) and clear debug/runtime SMEM
+ * regions without SMF_NCLR_FIRST before cold MD1 power-on and LET_MD_GO.
+ * Mirrors ccif_start() -> md_ccif_ring_buf_init() / md_ccif_exp_ring_buf_init()
+ * (ccci_hif_ccif.c:1653-1820,2105-2122) and clear_smem_region()
+ * (ccci_modem.c:62-77,289-319; modem_sys1.c:376).
+ */
+static int mtk_md1_init_ccism_and_dbg_smem(struct mtk_md1_boot *ctx)
+{
+	const struct mtk_md1_smem_entry_info *ccism;
+	const struct mtk_md1_smem_entry_info *ccism_exp;
+	struct mtk_ccci_ringbuf_info q0_info;
+	void *va;
+	u32 norm_bytes = 0, exp_bytes = 0;
+	int ret;
+
+	if (!allow_md1_release)
+		return -EPERM;
+
+	ccism = &ctx->lk_layout.nc_smem[MTK_SMEM_USER_CCISM_MCU];
+	if (!ccism->valid || !ccism->ap_phy ||
+	    ccism->size < MTK_CCIF_GEN97_SMEM_TOTAL_SIZE) {
+		dev_err(ctx->dev, "invalid SMEM_USER_CCISM_MCU (0x13): valid=%d phy=0x%llx sz=0x%x\n",
+			ccism->valid, (unsigned long long)ccism->ap_phy,
+			ccism->size);
+		return -ENODATA;
+	}
+
+	va = memremap((resource_size_t)ccism->ap_phy, ccism->size, MEMREMAP_WC);
+	if (!va)
+		return -ENOMEM;
+
+	ret = mtk_ccci_ccism_ringbuf_init_gen97(va, ccism->size, false,
+						&norm_bytes);
+	if (ret) {
+		memunmap(va);
+		return ret;
+	}
+	wmb(); /* Publish Q0..Q15 ring headers/footers before MD1 release */
+	ret = mtk_ccci_q0_ringbuf_inspect(va, MTK_CCIF_GEN97_Q0_TOTAL_SIZE,
+					  &q0_info);
+	memunmap(va);
+	if (ret) {
+		dev_err(ctx->dev, "Q0 ring verify after init failed (%d)\n", ret);
+		return ret;
+	}
+
+	ccism_exp = &ctx->lk_layout.nc_smem[MTK_SMEM_USER_CCISM_MCU_EXP];
+	if (!ccism_exp->valid || !ccism_exp->ap_phy ||
+	    ccism_exp->size < MTK_CCIF_GEN97_EXP_SMEM_TOTAL_SIZE) {
+		dev_err(ctx->dev, "invalid SMEM_USER_CCISM_MCU_EXP (0x14): valid=%d phy=0x%llx sz=0x%x\n",
+			ccism_exp->valid, (unsigned long long)ccism_exp->ap_phy,
+			ccism_exp->size);
+		return -ENODATA;
+	}
+
+	va = memremap((resource_size_t)ccism_exp->ap_phy, ccism_exp->size,
+		      MEMREMAP_WC);
+	if (!va)
+		return -ENOMEM;
+
+	ret = mtk_ccci_ccism_ringbuf_init_gen97(va, ccism_exp->size, true,
+						&exp_bytes);
+	if (!ret)
+		wmb(); /* Publish exp Q0..Q15 ring headers/footers */
+	memunmap(va);
+	if (ret)
+		return ret;
+
+	ret = mtk_md1_clear_smem_region(ctx, MTK_SMEM_USER_RAW_MDCCCI_DBG);
+	if (ret)
+		return ret;
+	ret = mtk_md1_clear_smem_region(ctx, MTK_SMEM_USER_RAW_MDSS_DBG);
+	if (ret)
+		return ret;
+	ret = mtk_md1_clear_smem_region(ctx, MTK_SMEM_USER_RAW_RUNTIME_DATA);
+	if (ret)
+		return ret;
+
+	dev_info(ctx->dev,
+		 "CCISM+DBG SMEM init: 0x13=%u/%u B (Q0 rx=0x%x tx=0x%x) 0x14=%u/%u B; cleared 0x0c/0x0d/0x0e\n",
+		 norm_bytes, ccism->size, q0_info.rx_len, q0_info.tx_len,
+		 exp_bytes, ccism_exp->size);
+	return 0;
+}
+
+static void mtk_md1_log_nonzero_words(struct device *dev, const char *label,
+				      const u8 *buf, size_t len)
+{
+	u32 offs[8];
+	u32 vals[8];
+	size_t i, words = len / 4U;
+	u32 n = 0;
+
+	for (i = 0; i < words && n < ARRAY_SIZE(offs); i++) {
+		u32 w = get_unaligned_le32(buf + i * 4U);
+
+		if (w != 0U) {
+			offs[n] = (u32)(i * 4U);
+			vals[n] = w;
+			n++;
+		}
+	}
+
+	if (n == 0)
+		return;
+
+	dev_info(dev,
+		 "%s nonzero[%u]: (0x%03x=0x%08x 0x%03x=0x%08x 0x%03x=0x%08x 0x%03x=0x%08x)\n",
+		 label, n,
+		 offs[0], vals[0],
+		 n > 1 ? offs[1] : 0U, n > 1 ? vals[1] : 0U,
+		 n > 2 ? offs[2] : 0U, n > 2 ? vals[2] : 0U,
+		 n > 3 ? offs[3] : 0U, n > 3 ? vals[3] : 0U);
+}
+
+static void mtk_md1_inspect_ccism_queues_ro(struct mtk_md1_boot *ctx,
+					    enum mtk_ccci_smem_user_id uid,
+					    const char *label)
+{
+	const struct mtk_md1_smem_entry_info *ent = &ctx->lk_layout.nc_smem[uid];
+	bool is_exp = (uid == MTK_SMEM_USER_CCISM_MCU_EXP);
+	void *va;
+	u32 q;
+
+	if (!ent->valid || !ent->ap_phy || !ent->size)
+		return;
+
+	va = memremap((resource_size_t)ent->ap_phy, ent->size, MEMREMAP_WC);
+	if (!va)
+		return;
+
+	rmb(); /* Observe latest MD1 writes in CCISM SMEM */
+	for (q = 0; q < MTK_CCIF_QUEUE_NUM; q++) {
+		struct mtk_ccci_ringbuf_info info;
+		u32 off = 0, rx_sz = 0, tx_sz = 0, span;
+		int rc;
+
+		if (mtk_ccci_ccism_queue_geom_gen97(q, is_exp, &off, &rx_sz,
+						    &tx_sz))
+			break;
+		span = MTK_CCCI_RINGBUF_CTL_LEN + rx_sz + tx_sz;
+		if (off > ent->size || span > ent->size - off)
+			break;
+
+		rc = mtk_ccci_ringbuf_inspect_q((const u8 *)va + off, span,
+						&info);
+		if (rc || info.rx_read != info.rx_write ||
+		    info.tx_read != info.tx_write) {
+			dev_info(ctx->dev,
+				 "%s Q%u (off=0x%x): rc=%d rx=(r=%u w=%u len=0x%x) tx=(r=%u w=%u len=0x%x)\n",
+				 label, q, off, rc, info.rx_read, info.rx_write,
+				 info.rx_len, info.tx_read, info.tx_write,
+				 info.tx_len);
+			if (rc == 0 && info.rx_read != info.rx_write) {
+				u8 pkt[256];
+				size_t pkt_len = 0;
+				u32 cursor = MTK_CCCI_RB_CURSOR_INIT;
+				int dq;
+
+				dq = mtk_ccci_q0_ringbuf_dequeue_ro(
+					(const u8 *)va + off, span, &cursor,
+					pkt, sizeof(pkt), &pkt_len);
+				if (dq == 0) {
+					dev_info(ctx->dev,
+						 "%s Q%u rx_head (len=%zu): %08x %08x %08x %08x\n",
+						 label, q, pkt_len,
+						 get_unaligned_le32(pkt + 0x00),
+						 get_unaligned_le32(pkt + 0x04),
+						 get_unaligned_le32(pkt + 0x08),
+						 get_unaligned_le32(pkt + 0x0c));
+				} else {
+					dev_info(ctx->dev,
+						 "%s Q%u rx_head dequeue rc=%d len=%zu\n",
+						 label, q, dq, pkt_len);
+				}
+			}
+		}
+	}
+
+	memunmap(va);
+}
+
+static void mtk_md1_dump_ee_and_queues(struct mtk_md1_boot *ctx, const char *tag)
+{
+	const struct mtk_md1_smem_entry_info *dbg_0c;
+	const struct mtk_md1_smem_entry_info *dbg_0d;
+	struct mtk_ccci_ee_dbg_info ee;
+	void *va_0c = NULL, *va_0d = NULL;
+
+	dbg_0c = &ctx->lk_layout.nc_smem[MTK_SMEM_USER_RAW_MDCCCI_DBG];
+	dbg_0d = &ctx->lk_layout.nc_smem[MTK_SMEM_USER_RAW_MDSS_DBG];
+
+	if (dbg_0c->valid && dbg_0c->ap_phy && dbg_0c->size)
+		va_0c = memremap((resource_size_t)dbg_0c->ap_phy, dbg_0c->size,
+				 MEMREMAP_WC);
+	if (dbg_0d->valid && dbg_0d->ap_phy && dbg_0d->size)
+		va_0d = memremap((resource_size_t)dbg_0d->ap_phy, dbg_0d->size,
+				 MEMREMAP_WC);
+
+	rmb(); /* Observe latest MD1 exception records before parsing */
+	if (mtk_ccci_parse_ee_smem(va_0c, va_0c ? dbg_0c->size : 0,
+				   va_0d, va_0d ? dbg_0d->size : 0, &ee) == 0) {
+		dev_info(ctx->dev,
+			 "EE SMEM (%s): 0x0c(seqerr=0x%08x nz=%u head=%08x %08x %08x %08x) 0x0d(nz=%u head=%08x %08x %08x %08x v5=%d)\n",
+			 tag, ee.mdccci_seqerr, ee.mdccci_nonzero_words,
+			 ee.mdccci_head[0], ee.mdccci_head[1],
+			 ee.mdccci_head[2], ee.mdccci_head[3],
+			 ee.mdss_nonzero_words, ee.mdss_head[0],
+			 ee.mdss_head[1], ee.mdss_head[2], ee.mdss_head[3],
+			 ee.has_ex_overview_v5);
+		if (va_0c && ee.mdccci_nonzero_words > 0)
+			mtk_md1_log_nonzero_words(ctx->dev, "0x0c_MDCCCI_DBG",
+						  va_0c, dbg_0c->size);
+		if (ee.has_ex_overview_v5) {
+			dev_warn(ctx->dev,
+				 "MDSS EX_OVERVIEW v5: verno=0x%08x cores=%u core=%s ex_type=0x%x class=%u elm=0x%02x sys=(%u,%u) code=(0x%08x,0x%08x,0x%08x) pc=0x%08x lr=0x%08x addr=0x%08x line=%u offender=%s file=%s\n",
+				 ee.overview_verno, ee.core_num, ee.core_name,
+				 ee.ex_type, ee.maincontent_type, ee.elm_status,
+				 ee.system_info1, ee.system_info2,
+				 ee.code1, ee.code2, ee.code3, ee.error_pc,
+				 ee.error_lr, ee.error_addr, ee.line_num,
+				 ee.offender, ee.file_name);
+		} else if (va_0d && ee.mdss_nonzero_words > 0) {
+			mtk_md1_log_nonzero_words(ctx->dev, "0x0d_MDSS_DBG",
+						  va_0d, dbg_0d->size);
+		}
+	}
+
+	if (va_0c)
+		memunmap(va_0c);
+	if (va_0d)
+		memunmap(va_0d);
+
+	mtk_md1_inspect_ccism_queues_ro(ctx, MTK_SMEM_USER_CCISM_MCU,
+					"CCISM_0x13");
+	mtk_md1_inspect_ccism_queues_ro(ctx, MTK_SMEM_USER_CCISM_MCU_EXP,
+					"CCISM_EXP_0x14");
+}
+
 static int mtk_md1_ccif_wait_ctrl_msg(void *priv, void *buf, size_t cap,
 				      size_t *out_len, u32 timeout_ms)
 {
@@ -1981,6 +2249,18 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 		 ctx->hs_ctx.hs2_sent, ctx->hs_ctx.hs2_res.sram_len,
 		 ctx->hs_ctx.hs2_res.smem_len, ctx->hs_ctx.hs3_verified);
 
+	if (hs_rc == 0) {
+		dev_info(ctx->dev,
+			 "HS3 verified: data0=0x%08x ch=%u seq=%u assert=%d boot_ready_id=0x%08x\n",
+			 ctx->hs_ctx.hs3.data0, ctx->hs_ctx.hs3.channel,
+			 ctx->hs_ctx.hs3.seq_num, ctx->hs_ctx.hs3.assert_bit,
+			 ctx->hs_ctx.hs3.boot_ready_id);
+		if (rchnum & ~CCIF_HS1_CH_BIT)
+			mtk_md1_dump_ee_and_queues(ctx, "post-hs3");
+	} else {
+		mtk_md1_dump_ee_and_queues(ctx, "hs-fail");
+	}
+
 	if (!got_hs1)
 		dev_warn(ctx->dev, "CCIF HS1 pattern not observed within %u ms (%s)\n",
 			 MD1_HS1_WAIT_MS, mtk_md1_boot_status_desc(status_cls));
@@ -2006,6 +2286,18 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 			hs_rc, ctx->hs_ctx.fsm.state,
 			ctx->hs_ctx.fsm.fail_reason);
 		return hs_rc;
+	}
+
+	if (hs_rc == 0) {
+		dev_info(ctx->dev,
+			 "HS3 verified: data0=0x%08x ch=%u seq=%u assert=%d boot_ready_id=0x%08x\n",
+			 ctx->hs_ctx.hs3.data0, ctx->hs_ctx.hs3.channel,
+			 ctx->hs_ctx.hs3.seq_num, ctx->hs_ctx.hs3.assert_bit,
+			 ctx->hs_ctx.hs3.boot_ready_id);
+		if (rchnum & ~CCIF_HS1_CH_BIT)
+			mtk_md1_dump_ee_and_queues(ctx, "post-hs3");
+	} else {
+		mtk_md1_dump_ee_and_queues(ctx, "hs-fail");
 	}
 
 	if (!got_hs1) {
@@ -2179,6 +2471,10 @@ static int mtk_md1_boot_probe(struct platform_device *pdev)
 	reset_ccif_and_write_nbrt(ctx);
 
 	ret = md_start_platform_and_power_off(ctx);
+	if (ret)
+		goto out_unmap;
+
+	ret = mtk_md1_init_ccism_and_dbg_smem(ctx);
 	if (ret)
 		goto out_unmap;
 

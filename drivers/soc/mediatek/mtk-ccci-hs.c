@@ -805,6 +805,143 @@ int mtk_ccci_hs_fsm_step(struct mtk_ccci_hs_fsm *fsm,
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_hs_fsm_step);
 
+/*
+ * Gen97 CCIF queue buffer sizes (eccci/hif/ccci_hif_ccif.c:186-207):
+ * rx_queue_buffer_size_up_95[], tx_queue_buffer_size_up_95[],
+ * rx_exp_buffer_size_up_95[], tx_exp_buffer_size_up_95[].
+ */
+static const u32 gen97_rx_q_sizes[MTK_CCIF_QUEUE_NUM] = {
+	80U * 1024U, 80U * 1024U, 40U * 1024U, 80U * 1024U,
+	20U * 1024U, 20U * 1024U, 64U * 1024U, 0U,
+	8U * 1024U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
+};
+
+static const u32 gen97_tx_q_sizes[MTK_CCIF_QUEUE_NUM] = {
+	128U * 1024U, 40U * 1024U, 8U * 1024U, 40U * 1024U,
+	20U * 1024U, 20U * 1024U, 64U * 1024U, 0U,
+	8U * 1024U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
+};
+
+static const u32 gen97_rx_exp_sizes[MTK_CCIF_QUEUE_NUM] = {
+	12U * 1024U, 32U * 1024U, 8U * 1024U, 0U,
+	0U, 0U, 8U * 1024U, 0U,
+	0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
+};
+
+static const u32 gen97_tx_exp_sizes[MTK_CCIF_QUEUE_NUM] = {
+	12U * 1024U, 32U * 1024U, 8U * 1024U, 0U,
+	0U, 0U, 8U * 1024U, 0U,
+	0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
+};
+
+int mtk_ccci_ringbuf_create(void *buf, size_t buf_cap, u32 rx_size, u32 tx_size,
+			    u32 *used_out)
+{
+	u64 buflen_64;
+	u32 buflen;
+	u8 *p = buf;
+
+	if (used_out)
+		*used_out = 0;
+
+	if (!buf)
+		return -EINVAL;
+
+	buflen_64 = (u64)MTK_CCCI_RINGBUF_CTL_LEN + rx_size + tx_size;
+	if (buflen_64 > 0x10000000ULL)
+		return -EINVAL;
+
+	buflen = (u32)buflen_64;
+	if (buf_cap < buflen)
+		return -ENOSPC;
+
+	/* Matches ccci_create_ringbuf() in eccci/hif/ccci_ringbuf.c:145-173 */
+	memset(p, 0, buflen);
+	put_le32_at(p, 0x00, MTK_CCCI_RB_HDR_MAGIC);
+	put_le32_at(p, 0x04, MTK_CCCI_RB_HDR_MAGIC);
+	put_le32_at(p, 0x08, 0U);
+	put_le32_at(p, 0x0c, 0U);
+	put_le32_at(p, 0x10, rx_size);
+	put_le32_at(p, 0x14, 0U);
+	put_le32_at(p, 0x18, 0U);
+	put_le32_at(p, 0x1c, tx_size);
+	put_le32_at(p, (size_t)buflen - 8U, MTK_CCCI_RB_FTR_MAGIC);
+	put_le32_at(p, (size_t)buflen - 4U, MTK_CCCI_RB_FTR_MAGIC);
+
+	if (used_out)
+		*used_out = buflen;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_ringbuf_create);
+
+int mtk_ccci_ccism_queue_geom_gen97(u32 qno, bool is_exp, u32 *off_out,
+				    u32 *rx_sz_out, u32 *tx_sz_out)
+{
+	const u32 *rx_tbl = is_exp ? gen97_rx_exp_sizes : gen97_rx_q_sizes;
+	const u32 *tx_tbl = is_exp ? gen97_tx_exp_sizes : gen97_tx_q_sizes;
+	u32 off = 0;
+	u32 i;
+
+	if (qno >= MTK_CCIF_QUEUE_NUM)
+		return -EINVAL;
+
+	for (i = 0; i < qno; i++)
+		off += MTK_CCCI_RINGBUF_CTL_LEN + rx_tbl[i] + tx_tbl[i];
+
+	if (off_out)
+		*off_out = off;
+	if (rx_sz_out)
+		*rx_sz_out = rx_tbl[qno];
+	if (tx_sz_out)
+		*tx_sz_out = tx_tbl[qno];
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_ccism_queue_geom_gen97);
+
+int mtk_ccci_ccism_ringbuf_init_gen97(void *smem_buf, size_t smem_cap,
+				      bool is_exp, u32 *total_bytes_out)
+{
+	const u32 *rx_tbl = is_exp ? gen97_rx_exp_sizes : gen97_rx_q_sizes;
+	const u32 *tx_tbl = is_exp ? gen97_tx_exp_sizes : gen97_tx_q_sizes;
+	const u32 expected_total = is_exp ?
+		MTK_CCIF_GEN97_EXP_SMEM_TOTAL_SIZE :
+		MTK_CCIF_GEN97_SMEM_TOTAL_SIZE;
+	u8 *p = smem_buf;
+	u32 total = 0;
+	u32 i;
+	int ret;
+
+	if (total_bytes_out)
+		*total_bytes_out = 0;
+
+	if (!smem_buf)
+		return -EINVAL;
+
+	if (smem_cap < expected_total)
+		return -ENOSPC;
+
+	/* Matches memset_io(ccism->base_ap_view_vir, 0, ccism->size) */
+	memset(p, 0, smem_cap);
+
+	for (i = 0; i < MTK_CCIF_QUEUE_NUM; i++) {
+		u32 used = 0;
+
+		ret = mtk_ccci_ringbuf_create(p + total, smem_cap - total,
+					      rx_tbl[i], tx_tbl[i], &used);
+		if (ret)
+			return ret;
+		total += used;
+	}
+
+	if (total_bytes_out)
+		*total_bytes_out = total;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_ccism_ringbuf_init_gen97);
+
 static void rb_copy_wrap(const u8 *rx_buf, u32 rx_len, u32 pos,
 			 void *dst, u32 count)
 {
@@ -823,8 +960,9 @@ static void rb_copy_wrap(const u8 *rx_buf, u32 rx_len, u32 pos,
 	}
 }
 
-int mtk_ccci_q0_ringbuf_inspect(const void *buf, size_t len,
-				struct mtk_ccci_ringbuf_info *info)
+static int ringbuf_inspect_common(const void *buf, size_t len,
+				  bool allow_zero_rx,
+				  struct mtk_ccci_ringbuf_info *info)
 {
 	const u8 *p;
 	u64 total;
@@ -849,9 +987,14 @@ int mtk_ccci_q0_ringbuf_inspect(const void *buf, size_t len,
 	info->tx_write = get_unaligned_le32(p + 0x18);
 	info->tx_len = get_unaligned_le32(p + 0x1c);
 
-	if (info->rx_len < MTK_CCCI_RB_PKT_HDR_LEN + MTK_CCCI_RB_PKT_MIN_LEN +
-			   MTK_CCCI_RB_PKT_FTR_LEN)
+	if (info->rx_len == 0) {
+		if (!allow_zero_rx)
+			return -EBADMSG;
+	} else if (info->rx_len < MTK_CCCI_RB_PKT_HDR_LEN +
+				  MTK_CCCI_RB_PKT_MIN_LEN +
+				  MTK_CCCI_RB_PKT_FTR_LEN) {
 		return -EBADMSG;
+	}
 
 	total = (u64)MTK_CCCI_RINGBUF_CTL_LEN + info->rx_len + info->tx_len;
 	if (total > 0x10000000ULL)
@@ -859,11 +1002,21 @@ int mtk_ccci_q0_ringbuf_inspect(const void *buf, size_t len,
 	if (len < total)
 		return -EPROTO;
 
-	if (info->rx_read >= info->rx_len || info->rx_write >= info->rx_len)
+	if (info->rx_len == 0) {
+		if (info->rx_read != 0 || info->rx_write != 0)
+			return -EBADMSG;
+	} else if (info->rx_read >= info->rx_len ||
+		   info->rx_write >= info->rx_len) {
 		return -EBADMSG;
-	if (info->tx_len &&
-	    (info->tx_read >= info->tx_len || info->tx_write >= info->tx_len))
+	}
+
+	if (info->tx_len == 0) {
+		if (info->tx_read != 0 || info->tx_write != 0)
+			return -EBADMSG;
+	} else if (info->tx_read >= info->tx_len ||
+		   info->tx_write >= info->tx_len) {
 		return -EBADMSG;
+	}
 
 	if (get_unaligned_le32(p + (size_t)total - 8U) != MTK_CCCI_RB_FTR_MAGIC ||
 	    get_unaligned_le32(p + (size_t)total - 4U) != MTK_CCCI_RB_FTR_MAGIC)
@@ -872,7 +1025,142 @@ int mtk_ccci_q0_ringbuf_inspect(const void *buf, size_t len,
 	info->total_bytes = (u32)total;
 	return 0;
 }
+
+int mtk_ccci_q0_ringbuf_inspect(const void *buf, size_t len,
+				struct mtk_ccci_ringbuf_info *info)
+{
+	return ringbuf_inspect_common(buf, len, false, info);
+}
 EXPORT_SYMBOL_GPL(mtk_ccci_q0_ringbuf_inspect);
+
+int mtk_ccci_ringbuf_inspect_q(const void *buf, size_t len,
+			       struct mtk_ccci_ringbuf_info *info)
+{
+	return ringbuf_inspect_common(buf, len, true, info);
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_ringbuf_inspect_q);
+
+static void copy_sanitized_cstr(char *dst, size_t dst_sz, const u8 *src,
+				size_t src_max)
+{
+	size_t i;
+
+	if (!dst || dst_sz == 0)
+		return;
+
+	for (i = 0; i + 1 < dst_sz && i < src_max; i++) {
+		u8 ch = src[i];
+
+		if (ch == 0)
+			break;
+		dst[i] = (ch >= 0x20U && ch <= 0x7eU) ? (char)ch : '.';
+	}
+	dst[i] = '\0';
+}
+
+int mtk_ccci_parse_ee_smem(const void *mdccci_dbg, size_t mdccci_len,
+			   const void *mdss_dbg, size_t mdss_len,
+			   struct mtk_ccci_ee_dbg_info *out)
+{
+	const u8 *p;
+	size_t i, words;
+
+	if (!out)
+		return -EINVAL;
+
+	memset(out, 0, sizeof(*out));
+
+	if (mdccci_dbg && mdccci_len >= 4U) {
+		p = mdccci_dbg;
+		words = mdccci_len / 4U;
+		for (i = 0; i < words; i++) {
+			u32 w = get_unaligned_le32(p + i * 4U);
+
+			if (i < 4U)
+				out->mdccci_head[i] = w;
+			if (w != 0U)
+				out->mdccci_nonzero_words++;
+		}
+		if (mdccci_len >= MTK_CCCI_SMEM_OFF_SEQERR + 4U)
+			out->mdccci_seqerr = get_unaligned_le32(p + MTK_CCCI_SMEM_OFF_SEQERR);
+	}
+
+	if (mdss_dbg && mdss_len >= 4U) {
+		u32 verno, core_num;
+
+		p = mdss_dbg;
+		words = mdss_len / 4U;
+		for (i = 0; i < words; i++) {
+			u32 w = get_unaligned_le32(p + i * 4U);
+
+			if (i < 4U)
+				out->mdss_head[i] = w;
+			if (w != 0U)
+				out->mdss_nonzero_words++;
+		}
+
+		if (mdss_len >= MTK_CCCI_EX_OVERVIEW_MIN_SZ) {
+			verno = get_unaligned_le32(p + 0x000);
+			core_num = get_unaligned_le32(p + 0x004);
+			if ((verno & MTK_CCCI_EX_OVERVIEW_VER_MASK) ==
+			    MTK_CCCI_EX_OVERVIEW_VER_TAG &&
+			    (verno & 0xFFFFU) == MTK_CCCI_EX_OVERVIEW_VER_V5 &&
+			    core_num <= MTK_CCCI_EX_CORE_TOTAL_NUM) {
+				u32 core_idx = 0;
+
+				out->has_ex_overview_v5 = true;
+				out->overview_verno = verno;
+				out->core_num = core_num;
+				for (i = 0; i < core_num; i++) {
+					if (p[0x008 + i * 12U + 11U]) {
+						core_idx = (u32)i;
+						break;
+					}
+				}
+				copy_sanitized_cstr(out->core_name,
+						    sizeof(out->core_name),
+						    p + 0x008 + core_idx * 12U,
+						    11U);
+				out->ex_type = get_unaligned_le16(p + 0x098);
+				out->maincontent_type = p[0x09b];
+				out->elm_status = p[0x09c];
+				out->system_info1 = p[0x09d];
+				out->system_info2 = p[0x09e];
+
+				if (out->maincontent_type == 0U) {
+					copy_sanitized_cstr(out->file_name,
+							    sizeof(out->file_name),
+							    p + 0x0a0, 256U);
+					out->line_num = get_unaligned_le32(p + 0x1a0);
+					out->code1 = get_unaligned_le32(p + 0x1a4);
+					out->code2 = get_unaligned_le32(p + 0x1a8);
+					out->code3 = get_unaligned_le32(p + 0x1ac);
+					out->error_lr = get_unaligned_le32(p + 0x1b0);
+				} else if (out->maincontent_type == 1U ||
+					   out->maincontent_type == 2U) {
+					out->code1 = get_unaligned_le32(p + 0x0a0);
+					out->code2 = get_unaligned_le32(p + 0x0a4);
+					out->code3 = get_unaligned_le32(p + 0x0a8);
+					if (p[0x0ac] != 0xCCU && p[0x0ac] != 0U)
+						copy_sanitized_cstr(out->offender,
+								    sizeof(out->offender),
+								    p + 0x0ac, 8U);
+					out->error_pc = get_unaligned_le32(p + 0x0c4);
+					out->error_lr = get_unaligned_le32(p + 0x0c8);
+					out->error_addr = get_unaligned_le32(p + 0x0cc);
+					if (p[0x0b5] == 1U && mdss_len > 0x0d4U)
+						copy_sanitized_cstr(out->file_name,
+								    sizeof(out->file_name),
+								    p + 0x0d4,
+								    mdss_len - 0x0d4U);
+				}
+			}
+		}
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_parse_ee_smem);
 
 int mtk_ccci_q0_ringbuf_dequeue_ro(const void *buf, size_t buf_len,
 				   u32 *rx_cursor_io, void *pkt_out,

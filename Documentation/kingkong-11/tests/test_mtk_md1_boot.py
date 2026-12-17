@@ -84,6 +84,7 @@ class TestMtkMd1Boot(unittest.TestCase):
             "request_irq",
             "reset_ccif_and_write_nbrt",
             "md_start_platform_and_power_off",
+            "mtk_md1_init_ccism_and_dbg_smem",
             "ensure_md1_power_and_clocks",
             "release_md1_and_verify_hs1",
         )
@@ -95,13 +96,19 @@ class TestMtkMd1Boot(unittest.TestCase):
             prev = pos
 
         for fn in (
+            "mtk_md1_init_ccism_and_dbg_smem",
             "mtk_md1_ccif_wait_hs1",
             "mtk_md1_ccif_send_hs2",
+            "mtk_md1_ccif_wait_ctrl_msg",
             "release_md1_and_verify_hs1",
         ):
             fn_body = src.split(f"{fn}(", 1)[1].split("\n}\n", 1)[0]
             self.assertIn("if (!allow_md1_release)", fn_body)
             self.assertIn("return -EPERM;", fn_body)
+
+        self.assertIn("mtk_md1_dump_ee_and_queues", src)
+        self.assertIn("mtk_ccci_ccism_ringbuf_init_gen97", src)
+        self.assertIn("mtk_ccci_parse_ee_smem", src)
 
     def test_c_boot_status_helpers(self):
         src = DRV.read_text()
@@ -250,6 +257,12 @@ SHIM_UNALIGNED_H = """#ifndef _SHIM_LINUX_UNALIGNED_H
 #define _SHIM_LINUX_UNALIGNED_H
 #include <stdint.h>
 #include <string.h>
+static inline uint16_t get_unaligned_le16(const void *p)
+{
+    uint16_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
 static inline uint32_t get_unaligned_le32(const void *p)
 {
     uint32_t v;
@@ -829,7 +842,21 @@ struct synth_q0_env {
 	size_t q0_len;
 	u32 cursor;
 	u8 *snapshot;
+	u32 init_ccism_calls;
+	int init_ccism_rc;
 };
+
+static int synth_init_ccism(void *priv, const struct mtk_md1_lk_layout *layout)
+{
+	struct synth_q0_env *qenv = priv;
+
+	(void)layout;
+	qenv->init_ccism_calls++;
+	if (qenv->init_ccism_rc)
+		return qenv->init_ccism_rc;
+	return mtk_ccci_ccism_ringbuf_init_gen97(qenv->q0_buf, qenv->q0_len,
+						 false, NULL);
+}
 
 static int synth_q0_wait_ctrl(void *priv, void *buf, size_t cap,
 			      size_t *out_len, u32 timeout_ms)
@@ -844,35 +871,45 @@ static int synth_q0_wait_ctrl(void *priv, void *buf, size_t cap,
 					      out_len);
 }
 
-static void q0_build_gen97_hs3_ring(u8 *q0_buf, size_t q0_len, u32 start_pos)
+static void q0_write_hs3_pkt_into_ring(u8 *q0_buf, u32 start_pos, size_t pkt_sz)
 {
-	u8 pkt[MTK_CCCI_HDR_SIZE];
-	u8 rec[32];
+	u8 pkt[128];
+	u8 rec[160];
+	u32 rec_len = (u32)((pkt_sz + 16U + 7U) & ~7U);
 	u32 end_pos;
 	u32 i;
 
+	assert(pkt_sz >= MTK_CCCI_HDR_SIZE && pkt_sz <= sizeof(pkt));
+	assert(rec_len <= sizeof(rec));
+	memset(pkt, 0x5a, pkt_sz);
+	write_ccci_hdr_le(pkt, 0x55667788U, MTK_CCCI_MSG_MD_NORMAL_BOOT,
+			  MTK_CCCI_CH_CONTROL_RX, 0U, false, 0xabcdef01U);
+	put_unaligned_le32(MTK_CCCI_RB_PKT_HDR_MAGIC, rec + 0x00);
+	put_unaligned_le32((u32)pkt_sz, rec + 0x04);
+	memcpy(rec + 0x08, pkt, pkt_sz);
+	if (rec_len > pkt_sz + 16U)
+		memset(rec + 0x08 + pkt_sz, 0, rec_len - (pkt_sz + 16U));
+	put_unaligned_le32(MTK_CCCI_RB_PKT_FTR_MAGIC, rec + rec_len - 8U);
+	put_unaligned_le32(MTK_CCCI_RB_PKT_FTR_MAGIC, rec + rec_len - 4U);
+
+	for (i = 0; i < rec_len; i++)
+		q0_buf[0x20 + ((start_pos + i) % MTK_CCIF_GEN97_Q0_RX_SIZE)] = rec[i];
+
+	put_unaligned_le32(start_pos, q0_buf + 0x08);
+	end_pos = (start_pos + rec_len) % MTK_CCIF_GEN97_Q0_RX_SIZE;
+	put_unaligned_le32(end_pos, q0_buf + 0x0c);
+}
+
+static void q0_build_gen97_hs3_ring(u8 *q0_buf, size_t q0_len, u32 start_pos)
+{
 	memset(q0_buf, 0, q0_len);
 	put_unaligned_le32(MTK_CCCI_RB_HDR_MAGIC, q0_buf + 0x00);
 	put_unaligned_le32(MTK_CCCI_RB_HDR_MAGIC, q0_buf + 0x04);
-	put_unaligned_le32(start_pos, q0_buf + 0x08);
 	put_unaligned_le32(MTK_CCIF_GEN97_Q0_RX_SIZE, q0_buf + 0x10);
 	put_unaligned_le32(MTK_CCIF_GEN97_Q0_TX_SIZE, q0_buf + 0x1c);
 	put_unaligned_le32(MTK_CCCI_RB_FTR_MAGIC, q0_buf + q0_len - 8U);
 	put_unaligned_le32(MTK_CCCI_RB_FTR_MAGIC, q0_buf + q0_len - 4U);
-
-	write_ccci_hdr_le(pkt, 0x55667788U, MTK_CCCI_MSG_MD_NORMAL_BOOT,
-			  MTK_CCCI_CH_CONTROL_RX, 0U, false, 0xabcdef01U);
-	put_unaligned_le32(MTK_CCCI_RB_PKT_HDR_MAGIC, rec + 0x00);
-	put_unaligned_le32(sizeof(pkt), rec + 0x04);
-	memcpy(rec + 0x08, pkt, sizeof(pkt));
-	put_unaligned_le32(MTK_CCCI_RB_PKT_FTR_MAGIC, rec + 0x18);
-	put_unaligned_le32(MTK_CCCI_RB_PKT_FTR_MAGIC, rec + 0x1c);
-
-	for (i = 0; i < sizeof(rec); i++)
-		q0_buf[0x20 + ((start_pos + i) % MTK_CCIF_GEN97_Q0_RX_SIZE)] = rec[i];
-
-	end_pos = (start_pos + (u32)sizeof(rec)) % MTK_CCIF_GEN97_Q0_RX_SIZE;
-	put_unaligned_le32(end_pos, q0_buf + 0x0c);
+	q0_write_hs3_pkt_into_ring(q0_buf, start_pos, MTK_CCCI_HDR_SIZE);
 }
 
 static void test_kingkong11_lk_dt_and_q0_ring(void)
@@ -1064,6 +1101,41 @@ static void test_kingkong11_lk_dt_and_q0_ring(void)
 
 	free(q0_buf);
 	free(q0_snap);
+
+	/* Full 0x13 Q0..Q15 init_ccism + >16B HS3 packet via hs->ctrl_buf */
+	layout.has_booting_start_id = true;
+	q0_buf = calloc(1U, 0xB4400U);
+	assert(q0_buf != NULL);
+	memset(&qenv, 0, sizeof(qenv));
+	qenv.base.now_ms = 2000ULL;
+	qenv.base.hs1_advance_ms = 100ULL;
+	qenv.base.hs1_len = MTK_CCCI_HS1_FULL_SIZE;
+	build_synth_hs1(qenv.base.hs1_pkt, feats, MTK_CCCI_MD_FEATURE_PATTERN,
+			MTK_CCCI_MD_FEATURE_PATTERN);
+	qenv.q0_buf = q0_buf;
+	qenv.q0_len = 0xB4400U;
+	qenv.cursor = MTK_CCCI_RB_CURSOR_INIT;
+	init_default_ops(&qenv.base, &ops);
+	ops.priv = &qenv;
+	ops.init_ccism = synth_init_ccism;
+	ops.wait_ctrl_msg = synth_q0_wait_ctrl;
+
+	/* Fail init_ccism aborts before wait_hs1 / send_hs2 */
+	qenv.init_ccism_rc = -ENODATA;
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -ENODATA);
+	assert(qenv.init_ccism_calls == 1U && qenv.base.wait_hs1_calls == 0U &&
+	       qenv.base.send_hs2_calls == 0U);
+
+	/* Successful init_ccism + 64B HS3 response in Q0 */
+	qenv.init_ccism_rc = 0;
+	qenv.init_ccism_calls = 0;
+	assert(synth_init_ccism(&qenv, &layout) == 0);
+	q0_write_hs3_pkt_into_ring(q0_buf, 0U, 64U);
+	ops.init_ccism = NULL; /* pre-initialized before release */
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == 0);
+	assert(hs.hs3_verified && hs.hs3.boot_ready_id == 0xabcdef01U);
+
+	free(q0_buf);
 }
 
 int main(int argc, char **argv)

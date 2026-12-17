@@ -345,11 +345,15 @@ struct mtk_ccci_hs_fsm {
 };
 
 /*
- * Gen97 CCIF Q0 ring buffer in SMEM_USER_CCISM_MCU (0x13, total size 0xb4400).
- * Verified in stock ccci_ccif.ko (md_ccif_ring_buf_init / ccci_create_ringbuf)
- * and MiCode eccci/hif/ccci_ringbuf.{c,h}: Q0 starts at byte offset 0 with
- * rx_size = 0x14000, tx_size = 0x20000, and total span = 0x34028.
+ * Gen97 CCIF Q0..Q15 ring buffers in SMEM_USER_CCISM_MCU (0x13, total 0xb4400)
+ * and SMEM_USER_CCISM_MCU_EXP (0x14, total 0x1e400).
+ * Verified in MiCode beryl-u-oss eccci/hif/ccci_hif_ccif.h:18 (QUEUE_NUM=16),
+ * ccci_hif_ccif.c:186-207 (rx/tx_queue_buffer_size_up_95 & exp), 1653-1820,
+ * and eccci/hif/ccci_ringbuf.{c,h}: Q0 starts at byte offset 0 with
+ * rx_size = 0x14000, tx_size = 0x20000, total Q0 span = 0x34028; Q0..Q15
+ * span 0xb4280 (normal) and 0x1e280 (exception).
  */
+#define MTK_CCIF_QUEUE_NUM		16U
 #define MTK_CCIF_GEN97_Q0_RX_SIZE	0x14000U
 #define MTK_CCIF_GEN97_Q0_TX_SIZE	0x20000U
 #define MTK_CCCI_RINGBUF_CTL_LEN	40U
@@ -367,6 +371,19 @@ struct mtk_ccci_hs_fsm {
 #define MTK_CCIF_GEN97_Q0_TOTAL_SIZE					\
 	(MTK_CCCI_RINGBUF_CTL_LEN + MTK_CCIF_GEN97_Q0_RX_SIZE +		\
 	 MTK_CCIF_GEN97_Q0_TX_SIZE)
+#define MTK_CCIF_GEN97_SMEM_TOTAL_SIZE	0xB4280U
+#define MTK_CCIF_GEN97_EXP_SMEM_TOTAL_SIZE 0x1E280U
+#define MTK_CCCI_CTRL_BUF_SIZE		2064U
+
+/* Exception SMEM offsets & Gen97 ex_overview_t v5 (ccci_common_config.h, mdee_dumper_v5.h) */
+#define MTK_CCCI_SMEM_OFF_SEQERR	0x34U
+#define MTK_CCCI_EE_OFF_CCIF_SRAM	0x3B8U
+#define MTK_CCCI_EE_SZ_CCIF_SRAM	72U
+#define MTK_CCCI_EX_OVERVIEW_VER_MASK	0xFFFF0000U
+#define MTK_CCCI_EX_OVERVIEW_VER_TAG	0xAB000000U
+#define MTK_CCCI_EX_OVERVIEW_VER_V5	5U
+#define MTK_CCCI_EX_CORE_TOTAL_NUM	12U
+#define MTK_CCCI_EX_OVERVIEW_MIN_SZ	0x1B4U
 
 struct mtk_ccci_ringbuf_info {
 	u32 rx_read;
@@ -378,6 +395,32 @@ struct mtk_ccci_ringbuf_info {
 	u32 total_bytes;
 };
 
+struct mtk_ccci_ee_dbg_info {
+	u32 mdccci_seqerr;
+	u32 mdccci_nonzero_words;
+	u32 mdccci_head[4];
+	u32 mdss_nonzero_words;
+	u32 mdss_head[4];
+	bool has_ex_overview_v5;
+	u32 overview_verno;
+	u32 core_num;
+	u16 ex_type;
+	u8 maincontent_type;
+	u8 elm_status;
+	u8 system_info1;
+	u8 system_info2;
+	char core_name[12];
+	u32 code1;
+	u32 code2;
+	u32 code3;
+	u32 error_pc;
+	u32 error_lr;
+	u32 error_addr;
+	u32 line_num;
+	char offender[9];
+	char file_name[64];
+};
+
 int mtk_ccci_parse_hs1(const void *buf, size_t len, struct mtk_ccci_hs1_info *out);
 void mtk_ccci_hs2_cfg_init_gen97(struct mtk_ccci_hs2_cfg *cfg);
 int mtk_ccci_build_hs2(const struct mtk_ccci_hs1_info *hs1,
@@ -385,11 +428,22 @@ int mtk_ccci_build_hs2(const struct mtk_ccci_hs1_info *hs1,
 		       void *sram_buf, size_t sram_cap,
 		       void *smem_buf, size_t smem_cap,
 		       struct mtk_ccci_hs2_result *res);
+int mtk_ccci_ringbuf_create(void *buf, size_t buf_cap, u32 rx_size, u32 tx_size,
+			    u32 *used_out);
+int mtk_ccci_ccism_queue_geom_gen97(u32 qno, bool is_exp, u32 *off_out,
+				    u32 *rx_sz_out, u32 *tx_sz_out);
+int mtk_ccci_ccism_ringbuf_init_gen97(void *smem_buf, size_t smem_cap,
+				      bool is_exp, u32 *total_bytes_out);
 int mtk_ccci_q0_ringbuf_inspect(const void *buf, size_t len,
 				struct mtk_ccci_ringbuf_info *info);
+int mtk_ccci_ringbuf_inspect_q(const void *buf, size_t len,
+			       struct mtk_ccci_ringbuf_info *info);
 int mtk_ccci_q0_ringbuf_dequeue_ro(const void *buf, size_t buf_len,
 				   u32 *rx_cursor_io, void *pkt_out,
 				   size_t pkt_cap, size_t *pkt_len_out);
+int mtk_ccci_parse_ee_smem(const void *mdccci_dbg, size_t mdccci_len,
+			   const void *mdss_dbg, size_t mdss_len,
+			   struct mtk_ccci_ee_dbg_info *out);
 int mtk_ccci_check_hs3(const void *buf, size_t len, struct mtk_ccci_hs3_info *out);
 enum mtk_ccci_ctrl_msg_kind mtk_ccci_classify_ctrl_msg(const void *buf, size_t len);
 
