@@ -175,6 +175,10 @@ slot is active** (or an active slot left unclosed `> 2.00 s` at capture end)
 fails as a dead window. An idle interval after all fingers are released
 (`active_slots == 0`) is excluded and does **not** fail.
 
+- **Dropped-event rule:** any `SYN_DROPPED` event during the capture is an
+  automatic FAIL and requires a retry; the `syn_dropped` count must be `0` for a
+  valid run.
+
 PASS: exit code `0`, `passed=true`, `physical_touch_proof=true`,
 `input_events >= 2000`, `all_corners_covered=true`, `two_finger_frames >= 5`,
 and `dead_window_detected=false`. Paste the printed summary and `JSON_SUMMARY`

@@ -554,6 +554,7 @@ class TouchSessionTracker:
             and self.syn_report_frames >= 1
             and self.coverage_passed()
             and self.dead_window_gap_count == 0
+            and self.syn_dropped_count == 0
         )
 
     def failure_reasons(self):
@@ -577,6 +578,8 @@ class TouchSessionTracker:
             reasons.append(
                 f"dead_window_detected (longest_mid_contact_gap_s={self.longest_mid_contact_gap_s:.4f} > {self.max_contact_gap_s:.4f})"
             )
+        if self.syn_dropped_count > 0:
+            reasons.append(f"syn_dropped_events ({self.syn_dropped_count})")
         return reasons
 
     def build_summary(self, *, device_info=None, elapsed_s=0.0, stop_reason="completed"):
@@ -688,6 +691,7 @@ class TouchSessionTracker:
                     else None
                 ),
                 "dead_window_detected": self.dead_window_gap_count > 0,
+                "syn_dropped_detected": self.syn_dropped_count > 0,
                 "dead_window_gap_count": self.dead_window_gap_count,
                 "dead_window_samples": list(self.dead_window_gaps),
                 "clock_backward_count": self.clock_backward_count,

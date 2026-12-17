@@ -140,7 +140,9 @@ class TestFrontTouchParser(unittest.TestCase):
         self.assertEqual(summary["slots"]["two_finger_frames"], 10)
         self.assertTrue(summary["coverage"]["all_corners_covered"])
         self.assertEqual(summary["coverage"]["corners_missing"], [])
+        self.assertEqual(summary["counts"]["syn_dropped"], 0)
         self.assertFalse(summary["timing"]["dead_window_detected"])
+        self.assertFalse(summary["timing"]["syn_dropped_detected"])
         self.assertAlmostEqual(summary["timing"]["longest_idle_gap_s"], 4.5, places=3)
         self.assertAlmostEqual(
             summary["timing"]["longest_quiet_gap_after_first_event_s"], 4.5, places=3
@@ -224,6 +226,21 @@ class TestFrontTouchParser(unittest.TestCase):
         tracker.feed_bytes(dropped_pkt + raw, max_events=25)
         self.assertEqual(tracker.event_count, 25)
         self.assertEqual(tracker.syn_dropped_count, 1)
+
+    def test_syn_dropped_in_valid_stream_triggers_failure(self):
+        raw, end_ts = build_valid_touch_stream(num_move_frames=550)
+        dropped_pkt = pack_event(end_ts + 0.005, ftl.EV_SYN, ftl.SYN_DROPPED, 0)
+        summary = ftl.parse_event_stream(raw + dropped_pkt, stream_end_ts=end_ts + 0.01)
+
+        self.assertFalse(summary["passed"])
+        self.assertFalse(summary["physical_touch_proof"])
+        self.assertEqual(summary["counts"]["syn_dropped"], 1)
+        self.assertTrue(summary["timing"]["syn_dropped_detected"])
+        self.assertIn("syn_dropped_events (1)", summary["failure_reasons"])
+
+        human = ftl.format_human_summary(summary)
+        self.assertIn("FAIL", human)
+        self.assertIn("syn_dropped=1", human)
 
 
 class _FakeEvdev:
@@ -475,6 +492,65 @@ class TestFrontTouchDeviceSelectionAndCLI(unittest.TestCase):
         self.assertFalse(idle_json["passed"])
         self.assertEqual(idle_json["counts"]["input_events"], 0)
         self.assertEqual(idle_json["stop_reason"], "duration_elapsed")
+
+    def test_main_mocked_live_stream_with_syn_dropped_fails(self):
+        front = self._make_icnl9922c_dev()
+        dev_map = {"/dev/input/event3": front}
+        (
+            fake_stat,
+            fake_open,
+            fake_close,
+            fake_ioctl,
+            _open_calls,
+            _closed_fds,
+            _ioctl_requests,
+        ) = self._run_with_fake_devices(dev_map)
+
+        raw, end_ts = build_valid_touch_stream(num_move_frames=550)
+        dropped_pkt = pack_event(end_ts + 0.005, ftl.EV_SYN, ftl.SYN_DROPPED, 0)
+        read_chunks = [raw + dropped_pkt, BlockingIOError()]
+
+        class _DropPoller:
+            def register(self, fd, mask):
+                self.fd = fd
+
+            def unregister(self, fd):
+                pass
+
+            def poll(self, timeout_ms):
+                return [(self.fd, ftl.select.POLLIN)]
+
+        def fake_read(_fd, _n):
+            nxt = read_chunks.pop(0) if read_chunks else BlockingIOError()
+            if isinstance(nxt, BaseException):
+                raise nxt
+            return nxt
+
+        mono_seq = iter([10.0, 10.0, 10.0, 10.06])
+        stdout_drop = io.StringIO()
+        with (
+            mock.patch.object(ftl.glob, "glob", return_value=["/dev/input/event3"]),
+            mock.patch.object(ftl.os, "stat", side_effect=fake_stat),
+            mock.patch.object(ftl.os, "open", side_effect=fake_open),
+            mock.patch.object(ftl.os, "close", side_effect=fake_close),
+            mock.patch.object(ftl.fcntl, "ioctl", side_effect=fake_ioctl),
+            mock.patch.object(ftl.select, "poll", return_value=_DropPoller()),
+            mock.patch.object(ftl.os, "read", side_effect=fake_read),
+            mock.patch.object(ftl.time, "monotonic", side_effect=lambda: next(mono_seq, 10.1)),
+            redirect_stdout(stdout_drop),
+        ):
+            rc_drop = ftl.main(
+                ["--json", "--stop-on-pass", "--duration", "0.05", "--timeout", "0.1"]
+            )
+
+        self.assertEqual(rc_drop, 1)
+        drop_json = json.loads(stdout_drop.getvalue())
+        self.assertFalse(drop_json["passed"])
+        self.assertFalse(drop_json["physical_touch_proof"])
+        self.assertEqual(drop_json["stop_reason"], "duration_elapsed")
+        self.assertEqual(drop_json["counts"]["syn_dropped"], 1)
+        self.assertTrue(drop_json["timing"]["syn_dropped_detected"])
+        self.assertIn("syn_dropped_events (1)", drop_json["failure_reasons"])
 
 
 if __name__ == "__main__":
