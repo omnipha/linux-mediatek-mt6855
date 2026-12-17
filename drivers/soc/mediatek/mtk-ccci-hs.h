@@ -344,6 +344,40 @@ struct mtk_ccci_hs_fsm {
 	bool ex_pass_seen;
 };
 
+/*
+ * Gen97 CCIF Q0 ring buffer in SMEM_USER_CCISM_MCU (0x13, total size 0xb4400).
+ * Verified in stock ccci_ccif.ko (md_ccif_ring_buf_init / ccci_create_ringbuf)
+ * and MiCode eccci/hif/ccci_ringbuf.{c,h}: Q0 starts at byte offset 0 with
+ * rx_size = 0x14000, tx_size = 0x20000, and total span = 0x34028.
+ */
+#define MTK_CCIF_GEN97_Q0_RX_SIZE	0x14000U
+#define MTK_CCIF_GEN97_Q0_TX_SIZE	0x20000U
+#define MTK_CCCI_RINGBUF_CTL_LEN	40U
+#define MTK_CCCI_RB_HDR_SIZE		8U
+#define MTK_CCCI_RB_FTR_SIZE		8U
+#define MTK_CCCI_RB_CTRL_STRUCT_SIZE	24U
+#define MTK_CCCI_RB_HDR_MAGIC		0xEE0000EEU
+#define MTK_CCCI_RB_FTR_MAGIC		0xFF0000FFU
+#define MTK_CCCI_RB_PKT_HDR_MAGIC	0xAABBAABBU
+#define MTK_CCCI_RB_PKT_FTR_MAGIC	0xCCDDEEFFU
+#define MTK_CCCI_RB_PKT_HDR_LEN		8U
+#define MTK_CCCI_RB_PKT_FTR_LEN		8U
+#define MTK_CCCI_RB_PKT_MIN_LEN		16U
+#define MTK_CCCI_RB_CURSOR_INIT		0xFFFFFFFFU
+#define MTK_CCIF_GEN97_Q0_TOTAL_SIZE					\
+	(MTK_CCCI_RINGBUF_CTL_LEN + MTK_CCIF_GEN97_Q0_RX_SIZE +		\
+	 MTK_CCIF_GEN97_Q0_TX_SIZE)
+
+struct mtk_ccci_ringbuf_info {
+	u32 rx_read;
+	u32 rx_write;
+	u32 rx_len;
+	u32 tx_read;
+	u32 tx_write;
+	u32 tx_len;
+	u32 total_bytes;
+};
+
 int mtk_ccci_parse_hs1(const void *buf, size_t len, struct mtk_ccci_hs1_info *out);
 void mtk_ccci_hs2_cfg_init_gen97(struct mtk_ccci_hs2_cfg *cfg);
 int mtk_ccci_build_hs2(const struct mtk_ccci_hs1_info *hs1,
@@ -351,6 +385,11 @@ int mtk_ccci_build_hs2(const struct mtk_ccci_hs1_info *hs1,
 		       void *sram_buf, size_t sram_cap,
 		       void *smem_buf, size_t smem_cap,
 		       struct mtk_ccci_hs2_result *res);
+int mtk_ccci_q0_ringbuf_inspect(const void *buf, size_t len,
+				struct mtk_ccci_ringbuf_info *info);
+int mtk_ccci_q0_ringbuf_dequeue_ro(const void *buf, size_t buf_len,
+				   u32 *rx_cursor_io, void *pkt_out,
+				   size_t pkt_cap, size_t *pkt_len_out);
 int mtk_ccci_check_hs3(const void *buf, size_t len, struct mtk_ccci_hs3_info *out);
 enum mtk_ccci_ctrl_msg_kind mtk_ccci_classify_ctrl_msg(const void *buf, size_t len);
 

@@ -225,6 +225,7 @@ SHIM_ERRNO_H = """#ifndef _SHIM_LINUX_ERRNO_H
 #define EPERM 1
 #define ENOENT 2
 #define EIO 5
+#define EAGAIN 11
 #define ENOMEM 12
 #define EFAULT 14
 #define EBUSY 16
@@ -816,6 +817,249 @@ static void test_q0_ring_unknown_disables_hs3(void)
 	assert(env.sent_sram_len == MTK_CCCI_HS2_V2_PKT_SIZE);
 }
 
+struct synth_q0_env {
+	struct synth_ccif_env base;
+	u8 *q0_buf;
+	size_t q0_len;
+	u32 cursor;
+	u8 *snapshot;
+};
+
+static int synth_q0_wait_ctrl(void *priv, void *buf, size_t cap,
+			      size_t *out_len, u32 timeout_ms)
+{
+	struct synth_q0_env *qenv = priv;
+
+	(void)timeout_ms;
+	qenv->base.wait_ctrl_calls++;
+	qenv->base.now_ms += 10ULL;
+	return mtk_ccci_q0_ringbuf_dequeue_ro(qenv->q0_buf, qenv->q0_len,
+					      &qenv->cursor, buf, cap,
+					      out_len);
+}
+
+static void q0_build_gen97_hs3_ring(u8 *q0_buf, size_t q0_len, u32 start_pos)
+{
+	u8 pkt[MTK_CCCI_HDR_SIZE];
+	u8 rec[32];
+	u32 end_pos;
+	u32 i;
+
+	memset(q0_buf, 0, q0_len);
+	put_unaligned_le32(MTK_CCCI_RB_HDR_MAGIC, q0_buf + 0x00);
+	put_unaligned_le32(MTK_CCCI_RB_HDR_MAGIC, q0_buf + 0x04);
+	put_unaligned_le32(start_pos, q0_buf + 0x08);
+	put_unaligned_le32(MTK_CCIF_GEN97_Q0_RX_SIZE, q0_buf + 0x10);
+	put_unaligned_le32(MTK_CCIF_GEN97_Q0_TX_SIZE, q0_buf + 0x1c);
+	put_unaligned_le32(MTK_CCCI_RB_FTR_MAGIC, q0_buf + q0_len - 8U);
+	put_unaligned_le32(MTK_CCCI_RB_FTR_MAGIC, q0_buf + q0_len - 4U);
+
+	write_ccci_hdr_le(pkt, 0x55667788U, MTK_CCCI_MSG_MD_NORMAL_BOOT,
+			  MTK_CCCI_CH_CONTROL_RX, 0U, false, 0xabcdef01U);
+	put_unaligned_le32(MTK_CCCI_RB_PKT_HDR_MAGIC, rec + 0x00);
+	put_unaligned_le32(sizeof(pkt), rec + 0x04);
+	memcpy(rec + 0x08, pkt, sizeof(pkt));
+	put_unaligned_le32(MTK_CCCI_RB_PKT_FTR_MAGIC, rec + 0x18);
+	put_unaligned_le32(MTK_CCCI_RB_PKT_FTR_MAGIC, rec + 0x1c);
+
+	for (i = 0; i < sizeof(rec); i++)
+		q0_buf[0x20 + ((start_pos + i) % MTK_CCIF_GEN97_Q0_RX_SIZE)] = rec[i];
+
+	end_pos = (start_pos + (u32)sizeof(rec)) % MTK_CCIF_GEN97_Q0_RX_SIZE;
+	put_unaligned_le32(end_pos, q0_buf + 0x0c);
+}
+
+static void test_kingkong11_lk_dt_and_q0_ring(void)
+{
+	u8 tag_buf[4096];
+	u8 feats[MTK_CCCI_FEATURE_COUNT];
+	u8 atag_boot[16];
+	struct mtk_md1_lk_layout layout;
+	struct mtk_md1_hs_ctx hs;
+	struct synth_q0_env qenv;
+	struct mtk_md1_ccif_ops ops;
+	u8 *q0_buf;
+	u8 *q0_snap;
+	u32 pos = 0, doff = 1024;
+	u32 nc_cnt = 0, c_cnt = 0;
+	u32 i;
+
+	memset(tag_buf, 0, sizeof(tag_buf));
+
+	/* Tag 0: md_bank0_base (u64) */
+	put_lk_tag(tag_buf, pos, "md_bank0_base", doff, 8U, pos + MD1_LK_TAG_HDR_BYTES);
+	{
+		u64 bank0 = 0xd0000000ULL;
+		memcpy(tag_buf + doff, &bank0, sizeof(bank0));
+	}
+	pos += MD1_LK_TAG_HDR_BYTES;
+	doff += 8U;
+
+	/* Tag 1: md1_smem_cahce_offset (stock spelling) */
+	put_lk_tag(tag_buf, pos, "md1_smem_cahce_offset", doff, 4U, pos + MD1_LK_TAG_HDR_BYTES);
+	put_unaligned_le32(0x08000000U, tag_buf + doff);
+	pos += MD1_LK_TAG_HDR_BYTES;
+	doff += 4U;
+
+	/* Tag 2: hdr_count */
+	put_lk_tag(tag_buf, pos, "hdr_count", doff, 4U, pos + MD1_LK_TAG_HDR_BYTES);
+	put_unaligned_le32(1U, tag_buf + doff);
+	pos += MD1_LK_TAG_HDR_BYTES;
+	doff += 4U;
+
+	/* Tag 3: hdr_tbl_inf (24 B _modem_info for MD_SYS1) */
+	put_lk_tag(tag_buf, pos, "hdr_tbl_inf", doff, MD1_LK_MODEM_INFO_BYTES,
+		   pos + MD1_LK_TAG_HDR_BYTES);
+	{
+		u64 bank0 = 0xd0000000ULL;
+		memcpy(tag_buf + doff + 0x00, &bank0, sizeof(bank0));
+		put_unaligned_le32(0x1d300000U, tag_buf + doff + 0x08);
+		tag_buf[doff + 0x0c] = 0U; /* md_id = 0 */
+	}
+	pos += MD1_LK_TAG_HDR_BYTES;
+	doff += MD1_LK_MODEM_INFO_BYTES;
+
+	/* Tag 4: md1_chk (CHECK_HEADER v6, image_type=14 NLWCG, md_img_size=0x01fdce9c) */
+	put_lk_tag(tag_buf, pos, "md1_chk", doff, 512U, pos + MD1_LK_TAG_HDR_BYTES);
+	memcpy(tag_buf + doff, "CHECK_HEADER", 12U);
+	put_unaligned_le32(6U, tag_buf + doff + 0x0c);
+	put_unaligned_le32(14U, tag_buf + doff + 0x14);
+	put_unaligned_le32(0x01fdce9cU, tag_buf + doff + 0xb0);
+	pos += MD1_LK_TAG_HDR_BYTES;
+	doff += 512U;
+
+	/* Tag 5: ccb_info */
+	put_lk_tag(tag_buf, pos, "ccb_info", doff, 12U, pos + MD1_LK_TAG_HDR_BYTES);
+	{
+		u64 ccb_ap = 0x8a900000ULL;
+		memcpy(tag_buf + doff, &ccb_ap, sizeof(ccb_ap));
+		put_unaligned_le32(0x02000000U, tag_buf + doff + 8U);
+	}
+	pos += MD1_LK_TAG_HDR_BYTES;
+	doff += 12U;
+
+	/* Tag 6: nc_smem_layout (omits LWA 0x0b, matches measured KingKong 11) */
+	put_smem_ent(tag_buf + doff + (nc_cnt++) * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8e010000ULL, MTK_SMEM_USER_RAW_MDCCCI_DBG, 0x800U, 1U, 0x10000U);
+	put_smem_ent(tag_buf + doff + (nc_cnt++) * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8e010800ULL, MTK_SMEM_USER_RAW_MDSS_DBG, 0x3800U, 1U, 0x10800U);
+	put_smem_ent(tag_buf + doff + (nc_cnt++) * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8e01e800ULL, MTK_SMEM_USER_RAW_RUNTIME_DATA,
+		     MTK_CCCI_SMEM_RUNTIME_TOTAL_SZ, 1U, 0x1e800U);
+	put_smem_ent(tag_buf + doff + (nc_cnt++) * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8e028000ULL, MTK_SMEM_USER_RAW_CCB_CTRL, 0x1000U, 1U, 0x28000U);
+	put_smem_ent(tag_buf + doff + (nc_cnt++) * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8e029000ULL, MTK_SMEM_USER_RAW_NETD, 0x2000U, 1U, 0x29000U);
+	put_smem_ent(tag_buf + doff + (nc_cnt++) * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8e02b000ULL, MTK_SMEM_USER_RAW_USB, 0x1000U, 1U, 0x2b000U);
+	put_smem_ent(tag_buf + doff + (nc_cnt++) * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8e02c000ULL, MTK_SMEM_USER_RAW_AUDIO, 0xd000U, 1U, 0x2c000U);
+	put_smem_ent(tag_buf + doff + (nc_cnt++) * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8e039000ULL, MTK_SMEM_USER_CCISM_MCU, 0xb4400U, 1U, 0x39000U);
+	put_smem_ent(tag_buf + doff + (nc_cnt++) * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8e0ed400ULL, MTK_SMEM_USER_CCISM_MCU_EXP, 0x1e400U, 1U, 0xed400U);
+	put_smem_ent(tag_buf + doff + (nc_cnt++) * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8e100000ULL, MTK_SMEM_USER_MD_WIFI_PROXY, 0x10000U, 1U, 0x100000U);
+	put_smem_ent(tag_buf + doff + (nc_cnt++) * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8e110000ULL, MTK_SMEM_USER_MD_DRDI, 0x10000U, 1U, 0x110000U);
+	put_lk_tag(tag_buf, pos, "nc_smem_layout", doff,
+		   nc_cnt * MD1_LK_SMEM_ENTRY_BYTES, pos + MD1_LK_TAG_HDR_BYTES);
+	pos += MD1_LK_TAG_HDR_BYTES;
+	doff += nc_cnt * MD1_LK_SMEM_ENTRY_BYTES;
+
+	/* Tag 7: c_smem_layout (measured KingKong 11 5-entry Bank4-C table) */
+	put_smem_ent(tag_buf + doff + (c_cnt++) * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8a000000ULL, MTK_SMEM_USER_RAW_MD_CONSYS, 0x180000U, 1U, 0U);
+	put_smem_ent(tag_buf + doff + (c_cnt++) * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8a180000ULL, MTK_SMEM_USER_MD_NVRAM_CACHE, 0x700000U, 1U, 0U);
+	put_smem_ent(tag_buf + doff + (c_cnt++) * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8a880000ULL, MTK_SMEM_USER_CCB_DHL, 0x80000U, 1U, 0U);
+	put_smem_ent(tag_buf + doff + (c_cnt++) * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8a900000ULL, MTK_SMEM_USER_CCB_DHL, 0x02000000U, 1U, 0U);
+	put_smem_ent(tag_buf + doff + (c_cnt++) * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8c900000ULL, MTK_SMEM_USER_RAW_USIP, 0x60000U, 1U, 0U);
+	put_lk_tag(tag_buf, pos, "c_smem_layout", doff,
+		   c_cnt * MD1_LK_SMEM_ENTRY_BYTES, doff + c_cnt * MD1_LK_SMEM_ENTRY_BYTES);
+
+	assert(mtk_md1_parse_lk_layout_buf(tag_buf, sizeof(tag_buf), 8U, &layout) == 0);
+	assert(layout.has_bank0_size && layout.bank0_size == 0x1d300000U);
+	assert(layout.has_md_img_info && layout.md_img_md_phy == 0xd0000000U &&
+	       layout.md_img_size == 0x01fdce9cU);
+	assert(layout.has_bank4_c && layout.bank4_c_ap_phy == 0x8a000000ULL &&
+	       layout.bank4_c_md_phy == 0x48000000U && layout.bank4_c_size == 0x02960000U);
+	assert(layout.c_smem[MTK_SMEM_USER_CCB_DHL].md_view_phy == 0x48900000U &&
+	       layout.c_smem[MTK_SMEM_USER_CCB_DHL].size == 0x200000U);
+	assert(layout.c_smem[MTK_SMEM_USER_RAW_DHL].md_view_phy == 0x48b00000U &&
+	       layout.c_smem[MTK_SMEM_USER_RAW_DHL].size == 0x1e00000U);
+	assert(layout.c_smem[MTK_SMEM_USER_RAW_USIP].md_view_phy == 0x4a900000U);
+	assert(!layout.has_booting_start_id && !layout.has_sbp_code && !layout.has_c2k_flags);
+
+	/* Apply /chosen/atag,boot + Gen97 [inferred] defaults */
+	put_unaligned_le32(16U, atag_boot + 0U);
+	put_unaligned_le32(MD1_ATAG_BOOT_MAGIC, atag_boot + 4U);
+	put_unaligned_le32(0U, atag_boot + 8U);  /* bootmode=0 */
+	put_unaligned_le32(2U, atag_boot + 12U); /* boottype=2 */
+	mtk_md1_apply_dt_and_gen97_defaults(atag_boot, sizeof(atag_boot), &layout);
+	layout.has_unix_time = true;
+	layout.unix_sec = 1797535200ULL;
+	layout.has_random_seed = true;
+	layout.random_seed = 0x13572468U;
+
+	assert(layout.has_booting_start_id && layout.booting_start_id == 0U &&
+	       layout.boot_attributes == 2U);
+	assert(layout.has_sbp_code && layout.sbp_code == 0U && layout.wm_id == 0x7dU);
+	assert(layout.has_c2k_flags && layout.c2k_flags == 0x4U);
+	assert(layout.has_mtee_enabled && layout.mtee_enabled == 0U);
+
+	/* Exact KingKong 11 live HS1 feature profile */
+	memset(feats, 0, sizeof(feats));
+	feats[0] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	for (i = 1U; i <= 40U; i++)
+		feats[i] = MTK_CCCI_FEAT_OPTIONAL_SUPPORT;
+	feats[41] = MTK_CCCI_FEAT_NOT_SUPPORT;
+	feats[42] = MTK_CCCI_FEAT_OPTIONAL_SUPPORT;
+	feats[43] = MTK_CCCI_FEAT_OPTIONAL_SUPPORT;
+
+	q0_buf = calloc(1U, MTK_CCIF_GEN97_Q0_TOTAL_SIZE);
+	q0_snap = calloc(1U, MTK_CCIF_GEN97_Q0_TOTAL_SIZE);
+	assert(q0_buf && q0_snap);
+	q0_build_gen97_hs3_ring(q0_buf, MTK_CCIF_GEN97_Q0_TOTAL_SIZE,
+				MTK_CCIF_GEN97_Q0_RX_SIZE - 16U);
+	memcpy(q0_snap, q0_buf, MTK_CCIF_GEN97_Q0_TOTAL_SIZE);
+
+	memset(&qenv, 0, sizeof(qenv));
+	qenv.base.now_ms = 1000ULL;
+	qenv.base.hs1_advance_ms = 196ULL;
+	qenv.base.hs1_len = MTK_CCCI_HS1_FULL_SIZE;
+	build_synth_hs1(qenv.base.hs1_pkt, feats, MTK_CCCI_MD_FEATURE_PATTERN,
+			MTK_CCCI_MD_FEATURE_PATTERN);
+	qenv.q0_buf = q0_buf;
+	qenv.q0_len = MTK_CCIF_GEN97_Q0_TOTAL_SIZE;
+	qenv.cursor = MTK_CCCI_RB_CURSOR_INIT;
+	init_default_ops(&qenv.base, &ops);
+	ops.priv = &qenv;
+	ops.wait_ctrl_msg = synth_q0_wait_ctrl;
+
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == 0);
+	assert(hs.hs1_parsed && hs.hs2_built && hs.hs2_sent && hs.hs3_verified);
+	assert(hs.unknowns.missing_feature_mask == 0ULL);
+	assert(hs.unknowns.missing_smem_user_mask == 0ULL);
+	assert(!hs.unknowns.missing_booting_start_id && !hs.unknowns.missing_sbp_code &&
+	       !hs.unknowns.missing_c_smem_range && !hs.unknowns.missing_bank0_size);
+	assert(hs.hs2_cfg.ap_features[MTK_CCCI_FT_LWA_SMEM].support_mask ==
+	       MTK_CCCI_FEAT_NOT_SUPPORT);
+	assert(hs.hs3.boot_ready_id == 0xabcdef01U);
+	assert(memcmp(q0_buf, q0_snap, MTK_CCIF_GEN97_Q0_TOTAL_SIZE) == 0);
+
+	/* Missing atag,boot keeps booting_start_id disabled and refuses HS2 */
+	layout.has_booting_start_id = false;
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -ENODATA);
+	assert(hs.unknowns.missing_booting_start_id);
+
+	free(q0_buf);
+	free(q0_snap);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -832,6 +1076,8 @@ int main(int argc, char **argv)
 		test_insufficient_layout_and_unknowns();
 	} else if (strcmp(argv[1], "q0_unknown") == 0) {
 		test_q0_ring_unknown_disables_hs3();
+	} else if (strcmp(argv[1], "kingkong11_lk_dt_q0") == 0) {
+		test_kingkong11_lk_dt_and_q0_ring();
 	} else {
 		return 2;
 	}
@@ -916,6 +1162,9 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
 
     def test_hs_integration_q0_ring_unknown_disables_hs3(self):
         subprocess.run([str(self.bin_path), "q0_unknown"], check=True)
+
+    def test_hs_integration_kingkong11_lk_dt_and_q0_ring(self):
+        subprocess.run([str(self.bin_path), "kingkong11_lk_dt_q0"], check=True)
 
 
 if __name__ == "__main__":

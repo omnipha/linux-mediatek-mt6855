@@ -805,6 +805,152 @@ int mtk_ccci_hs_fsm_step(struct mtk_ccci_hs_fsm *fsm,
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_hs_fsm_step);
 
+static void rb_copy_wrap(const u8 *rx_buf, u32 rx_len, u32 pos,
+			 void *dst, u32 count)
+{
+	u32 first;
+
+	if (!count)
+		return;
+
+	pos %= rx_len;
+	first = rx_len - pos;
+	if (count <= first) {
+		memcpy(dst, rx_buf + pos, count);
+	} else {
+		memcpy(dst, rx_buf + pos, first);
+		memcpy((u8 *)dst + first, rx_buf, count - first);
+	}
+}
+
+int mtk_ccci_q0_ringbuf_inspect(const void *buf, size_t len,
+				struct mtk_ccci_ringbuf_info *info)
+{
+	const u8 *p;
+	u64 total;
+
+	if (!buf || !info)
+		return -EINVAL;
+
+	memset(info, 0, sizeof(*info));
+
+	if (len < MTK_CCCI_RINGBUF_CTL_LEN)
+		return -EPROTO;
+
+	p = buf;
+	if (get_unaligned_le32(p + 0x00) != MTK_CCCI_RB_HDR_MAGIC ||
+	    get_unaligned_le32(p + 0x04) != MTK_CCCI_RB_HDR_MAGIC)
+		return -EBADMSG;
+
+	info->rx_read = get_unaligned_le32(p + 0x08);
+	info->rx_write = get_unaligned_le32(p + 0x0c);
+	info->rx_len = get_unaligned_le32(p + 0x10);
+	info->tx_read = get_unaligned_le32(p + 0x14);
+	info->tx_write = get_unaligned_le32(p + 0x18);
+	info->tx_len = get_unaligned_le32(p + 0x1c);
+
+	if (info->rx_len < MTK_CCCI_RB_PKT_HDR_LEN + MTK_CCCI_RB_PKT_MIN_LEN +
+			   MTK_CCCI_RB_PKT_FTR_LEN)
+		return -EBADMSG;
+
+	total = (u64)MTK_CCCI_RINGBUF_CTL_LEN + info->rx_len + info->tx_len;
+	if (total > 0x10000000ULL)
+		return -EBADMSG;
+	if (len < total)
+		return -EPROTO;
+
+	if (info->rx_read >= info->rx_len || info->rx_write >= info->rx_len)
+		return -EBADMSG;
+	if (info->tx_len &&
+	    (info->tx_read >= info->tx_len || info->tx_write >= info->tx_len))
+		return -EBADMSG;
+
+	if (get_unaligned_le32(p + (size_t)total - 8U) != MTK_CCCI_RB_FTR_MAGIC ||
+	    get_unaligned_le32(p + (size_t)total - 4U) != MTK_CCCI_RB_FTR_MAGIC)
+		return -EBADMSG;
+
+	info->total_bytes = (u32)total;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_q0_ringbuf_inspect);
+
+int mtk_ccci_q0_ringbuf_dequeue_ro(const void *buf, size_t buf_len,
+				   u32 *rx_cursor_io, void *pkt_out,
+				   size_t pkt_cap, size_t *pkt_len_out)
+{
+	struct mtk_ccci_ringbuf_info info;
+	const u8 *rx_buf;
+	u8 hdr_raw[MTK_CCCI_RB_PKT_HDR_LEN];
+	u8 ftr_raw[MTK_CCCI_RB_PKT_FTR_LEN];
+	u32 read_pos, avail, hdr_magic, pkt_len, padded_len;
+	u32 payload_pos, ftr_pos;
+	int ret;
+
+	if (pkt_len_out)
+		*pkt_len_out = 0;
+
+	if (!buf || !rx_cursor_io || !pkt_out || !pkt_len_out)
+		return -EINVAL;
+
+	ret = mtk_ccci_q0_ringbuf_inspect(buf, buf_len, &info);
+	if (ret)
+		return ret;
+
+	if (*rx_cursor_io == MTK_CCCI_RB_CURSOR_INIT) {
+		read_pos = info.rx_read;
+	} else {
+		if (*rx_cursor_io >= info.rx_len)
+			return -EINVAL;
+		read_pos = *rx_cursor_io;
+	}
+
+	avail = (info.rx_write >= read_pos) ?
+		(info.rx_write - read_pos) :
+		(info.rx_len - read_pos + info.rx_write);
+	if (!avail) {
+		*rx_cursor_io = read_pos;
+		return -EAGAIN;
+	}
+	if (avail < MTK_CCCI_RB_PKT_HDR_LEN)
+		return -EPROTO;
+
+	rx_buf = (const u8 *)buf + MTK_CCCI_RB_HDR_SIZE +
+		 MTK_CCCI_RB_CTRL_STRUCT_SIZE;
+	rb_copy_wrap(rx_buf, info.rx_len, read_pos, hdr_raw, sizeof(hdr_raw));
+	hdr_magic = get_unaligned_le32(hdr_raw);
+	pkt_len = get_unaligned_le32(hdr_raw + 4U);
+	if (hdr_magic != MTK_CCCI_RB_PKT_HDR_MAGIC)
+		return -EBADMSG;
+
+	if (pkt_len < MTK_CCCI_RB_PKT_MIN_LEN ||
+	    pkt_len > info.rx_len - (MTK_CCCI_RB_PKT_HDR_LEN +
+				     MTK_CCCI_RB_PKT_FTR_LEN))
+		return -EBADMSG;
+
+	padded_len = (pkt_len + MTK_CCCI_RB_PKT_HDR_LEN +
+		      MTK_CCCI_RB_PKT_FTR_LEN + 7U) & ~7U;
+	if (padded_len > avail || padded_len >= info.rx_len)
+		return -EPROTO;
+
+	ftr_pos = (read_pos + padded_len - MTK_CCCI_RB_PKT_FTR_LEN) % info.rx_len;
+	rb_copy_wrap(rx_buf, info.rx_len, ftr_pos, ftr_raw, sizeof(ftr_raw));
+	if (get_unaligned_le32(ftr_raw) != MTK_CCCI_RB_PKT_FTR_MAGIC ||
+	    get_unaligned_le32(ftr_raw + 4U) != MTK_CCCI_RB_PKT_FTR_MAGIC)
+		return -EBADMSG;
+
+	if ((size_t)pkt_len > pkt_cap) {
+		*pkt_len_out = pkt_len;
+		return -ENOSPC;
+	}
+
+	payload_pos = (read_pos + MTK_CCCI_RB_PKT_HDR_LEN) % info.rx_len;
+	rb_copy_wrap(rx_buf, info.rx_len, payload_pos, pkt_out, pkt_len);
+	*pkt_len_out = pkt_len;
+	*rx_cursor_io = (read_pos + padded_len) % info.rx_len;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_q0_ringbuf_dequeue_ro);
+
 MODULE_AUTHOR("Omnipha");
 MODULE_DESCRIPTION("Pure MT6855 Gen97 CCCI HS1-HS3 handshake helpers");
 MODULE_LICENSE("GPL");

@@ -1577,6 +1577,21 @@ Rule: only measured results land here, with model, kernel version, commit and da
   - `md_cd_power_off` -> `md_cd_power_on` -> `md_cd_let_md_go` unblocked MD1 cold boot and produced CCIF HS1 (`BIT(15)`, `0x5555ffff`, `MD_FEATURE_PATTERN`) in ~196 ms.
   - HS2 was cleanly gated by `mtk_md1_prepare_hs2_cfg()` (`drivers/soc/mediatek/mtk-md1-boot.c:530-782`) because `mtk_md1_parse_lk_layout_buf()` does not yet extract `c_smem_layout` / `bank4_c` span, `md_bank0_size`, `md_img_info`, `booting_start_id`, `sbp_code`, `c2k_flags`, or `mtee_enabled` from the LK `ccci,modem_info_v2` tags / DT. Next step is parsing those LK tags and DT fields to clear `-ENODATA` and enable HS2 TX + HS3 Q0 ring dequeue.
 
+## 2026-12-17 · `#96` Reset Correlation, LK/DT HS2 Fields & Read-Only Q0 Dequeue (Host-Only)
+
+- **Scope:** Host-only analysis, code, host test suite, and out-of-tree `LLVM=1 W=1` build check (zero live module load, zero `allow_md1_release=1`, zero `/dev/mem`, zero MMIO/SMC access; `#96` remains **OPEN**).
+- **Reset correlation verdict (`16:55:49` and `21:35:01` resets):**
+  - `[Measured]` Watchdog state across boots `-5..0` (`nonrst2=0x40002000`, `bootstatus=0x0`, `ddr_rsv=1`, `BIT(27)` clear) plus `pstore` creation (`console-ramoops-0`, `dmesg-ramoops-0`, `109196 B` at `16:56:04` and `109160 B` at `21:36:29` under `panic=10 oops=panic ramoops.max_reason=2`, both later overwritten by `21:37` `#81 camsv` crashes) prove both resets were AP kernel panics/oopses, not silent PMIC cutoffs or TOPRGU HW WDT bites; overwritten stack traces remain `[Unknown]`.
+  - `[Measured]` `Boot -3` ran clean `mtk-md1-boot` teardown (`MTCMOS OFF`, `flight_mode(1)`, `rmmod` at `21:24:50`) with `10 min 11 s` idle before Nautilus/display unblank (`21:34:58..59`) -> `21:35:01` reset (`[Inferred]` unlikely caused directly by gated MD1; exact fault `[Unknown]`). `Boot -4` left MD1 MTCMOS ON after `rmmod` and saw a root `/dev/mem` read to `0x20150000` `19 s` before `16:54:54` (`[Unknown]` trigger).
+  - `[Measured]` BL31 `flight_mode(1)` (`0xd124..0xd170`) and stock `ccci_md_all.ko` / MiCode `eccci` (`MD_WDT`/`EE`) never call `panic()`/`BUG()`/TOPRGU reset. Teardown hardening behind `allow_md1_release`: `mtk-md1-boot.c` now claims `MD_WDT` (`SPI 111`, `disable_irq_nosync` ISR), clears `IRQCHIP_STATE_PENDING`, and ACKs pending `AP_CCIF` `CCIF_RCHNUM` in `md1_power_off_hw()`.
+- **HS2 fields & Q0 dequeue implementation (`drivers/soc/mediatek/mtk-{ccci-hs.[ch],md1-boot.c}`):**
+  - Extended `mtk_md1_parse_lk_layout_buf()` + `mtk_md1_apply_dt_and_gen97_defaults()` from LK tags (`md_bank0_base`, `md1_smem_cahce_offset`, `hdr_count`, `hdr_tbl_inf`, `md1_chk`, `md1img`, `c_smem_layout`, `md1_bank4_cache_layout`, `ccb_info`, `mtee_support`, `md1_sib_info`), live `/chosen/atag,boot`, and `[inferred]` Gen97 defaults (`sbp_code=0`, `wm_id=0x7d` from `md_img_capability_map[14]`, `c2k_flags=0x4`, `mtee_enabled=0` if tag absent, `boot_attributes=0x2`, `FT_LWA_SMEM=NOT_SUPPORT` when `0x0b` absent).
+  - Added strictly read-only bounds-checked `mtk_ccci_q0_ringbuf_inspect()` / `mtk_ccci_q0_ringbuf_dequeue_ro()` (`SMEM_USER_CCISM_MCU` `0x13` Q0 span `0x34028 = 40 + 0x14000 + 0x20000`) and wired `.wait_ctrl_msg = mtk_md1_ccif_wait_ctrl_msg` in `mtk-md1-boot.c`.
+- **Host verification (post-edit):**
+  - `python3 -m unittest discover -s Documentation/kingkong-11/tests -v`: `96` tests run, `96` passed (`0` failures, `0` errors; includes synthetic Q0 wrap/empty/malformed/truncated tests and full KingKong 11 LK+DT+HS1+HS2+Q0 HS3 integration).
+  - `LLVM=1 W=1` Kbuild (`CONFIG_LOCALVERSION="-gbaaaa3604772"`, `CONFIG_LOCALVERSION_AUTO=n`, `LOCALVERSION=`): `mtk-ccci-hs.o` and `mtk-md1-boot.o` compiled with `0` warnings; `modinfo` `vermagic = 7.3.8-gbaaaa3604772 SMP preempt mod_unload aarch64`; `checkpatch.pl` reported `0` errors, `0` warnings.
+- **Next single live attempt gate (awaiting owner go):** Boot clean state, single `insmod allow_md1_release=1` + `rmmod`, inspect `dmesg` for HS2 TX and `SMEM_USER_CCISM_MCU` (`0x13`) Q0 state (verify whether LK pre-initialized Q0 header `0xEE0000EE` or AP `md_ccif_ring_buf_init()` write init is required for HS3).
+
 
 
 

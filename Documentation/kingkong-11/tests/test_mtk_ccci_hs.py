@@ -52,6 +52,14 @@ HS2_V2_1_PKT_SIZE = 172
 SMEM_RUNTIME_AP_SIZE = 0x800
 SMEM_RUNTIME_MD_SIZE = 0x800
 SMEM_RUNTIME_TOTAL_SZ = 0x1000
+GEN97_Q0_RX_SIZE = 0x14000
+GEN97_Q0_TX_SIZE = 0x20000
+GEN97_Q0_TOTAL_SIZE = 40 + GEN97_Q0_RX_SIZE + GEN97_Q0_TX_SIZE
+RB_HDR_MAGIC = 0xEE0000EE
+RB_FTR_MAGIC = 0xFF0000FF
+RB_PKT_HDR_MAGIC = 0xAABBAABB
+RB_PKT_FTR_MAGIC = 0xCCDDEEFF
+RB_CURSOR_INIT = 0xFFFFFFFF
 
 FEAT_NOT_EXIST = 0
 FEAT_NOT_SUPPORT = 1
@@ -209,6 +217,18 @@ class Hs3Info(ctypes.Structure):
         ("seq_num", ctypes.c_uint16),
         ("assert_bit", ctypes.c_bool),
         ("boot_ready_id", ctypes.c_uint32),
+    ]
+
+
+class RingbufInfo(ctypes.Structure):
+    _fields_ = [
+        ("rx_read", ctypes.c_uint32),
+        ("rx_write", ctypes.c_uint32),
+        ("rx_len", ctypes.c_uint32),
+        ("tx_read", ctypes.c_uint32),
+        ("tx_write", ctypes.c_uint32),
+        ("tx_len", ctypes.c_uint32),
+        ("total_bytes", ctypes.c_uint32),
     ]
 
 
@@ -395,6 +415,23 @@ def _compile_hs_library(tmpdir: Path) -> ctypes.CDLL:
 
     lib.mtk_ccci_hs_fsm_tick.argtypes = [ctypes.POINTER(HsFsm), ctypes.c_uint64]
     lib.mtk_ccci_hs_fsm_tick.restype = ctypes.c_int
+
+    lib.mtk_ccci_q0_ringbuf_inspect.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(RingbufInfo),
+    ]
+    lib.mtk_ccci_q0_ringbuf_inspect.restype = ctypes.c_int
+
+    lib.mtk_ccci_q0_ringbuf_dequeue_ro.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.mtk_ccci_q0_ringbuf_dequeue_ro.restype = ctypes.c_int
     return lib
 
 
@@ -851,6 +888,214 @@ class TestMtkCcciHs(unittest.TestCase):
         self.assertEqual(fsm.state, STATE_STOPPING)
         self.assertEqual(self.lib.mtk_ccci_hs_fsm_step(ctypes.byref(fsm), EV_STOP, 2200), 0)
         self.assertEqual(fsm.state, STATE_GATED)
+
+    @staticmethod
+    def _build_ringbuf(
+        rx_len: int,
+        tx_len: int,
+        rx_read: int = 0,
+        rx_write: int = 0,
+        tx_read: int = 0,
+        tx_write: int = 0,
+    ) -> bytearray:
+        total = 40 + rx_len + tx_len
+        buf = bytearray(total)
+        struct.pack_into(
+            "<8I",
+            buf,
+            0,
+            RB_HDR_MAGIC,
+            RB_HDR_MAGIC,
+            rx_read,
+            rx_write,
+            rx_len,
+            tx_read,
+            tx_write,
+            tx_len,
+        )
+        struct.pack_into("<2I", buf, total - 8, RB_FTR_MAGIC, RB_FTR_MAGIC)
+        return buf
+
+    @staticmethod
+    def _ring_write_pkt(buf: bytearray, rx_len: int, write_pos: int, payload: bytes) -> int:
+        pkt_rec = bytearray()
+        pkt_rec.extend(struct.pack("<2I", RB_PKT_HDR_MAGIC, len(payload)))
+        pkt_rec.extend(payload)
+        pad = (8 - ((8 + len(payload) + 8) & 7)) & 7
+        pkt_rec.extend(b"\x00" * pad)
+        pkt_rec.extend(struct.pack("<2I", RB_PKT_FTR_MAGIC, RB_PKT_FTR_MAGIC))
+        rx_base = 0x20
+        for i, b in enumerate(pkt_rec):
+            buf[rx_base + ((write_pos + i) % rx_len)] = b
+        return (write_pos + len(pkt_rec)) % rx_len
+
+    def test_q0_ringbuf_ro_wrap_empty_malformed_truncated(self):
+        info = RingbufInfo()
+        out = (ctypes.c_uint8 * 128)()
+        pkt_len = ctypes.c_size_t(0)
+        cursor = ctypes.c_uint32(RB_CURSOR_INIT)
+
+        # 1. Gen97 Q0 ringbuf wrap-around + sequential read-only dequeue
+        rb = self._build_ringbuf(GEN97_Q0_RX_SIZE, GEN97_Q0_TX_SIZE)
+        start = GEN97_Q0_RX_SIZE - 12  # header itself wraps across rx_len
+        p1 = struct.pack("<4I", 0x11223344, MSG_MD_NORMAL_BOOT, CH_CONTROL_RX | (2 << 16), 0x12345678)
+        w1 = self._ring_write_pkt(rb, GEN97_Q0_RX_SIZE, start, p1)
+        p2 = bytes(range(20))  # requires 4-byte 8B padding (8+20+8=36 -> 40)
+        w2 = self._ring_write_pkt(rb, GEN97_Q0_RX_SIZE, w1, p2)
+        struct.pack_into("<2I", rb, 0x08, start, w2)
+        snapshot = bytes(rb)
+        raw = (ctypes.c_uint8 * len(rb)).from_buffer(rb)
+
+        self.assertEqual(self.lib.mtk_ccci_q0_ringbuf_inspect(raw, len(rb), ctypes.byref(info)), 0)
+        self.assertEqual(info.rx_len, GEN97_Q0_RX_SIZE)
+        self.assertEqual(info.tx_len, GEN97_Q0_TX_SIZE)
+        self.assertEqual(info.total_bytes, GEN97_Q0_TOTAL_SIZE)
+
+        self.assertEqual(
+            self.lib.mtk_ccci_q0_ringbuf_dequeue_ro(
+                raw, len(rb), ctypes.byref(cursor), out, len(out), ctypes.byref(pkt_len)
+            ),
+            0,
+        )
+        self.assertEqual(pkt_len.value, len(p1))
+        self.assertEqual(bytes(out[: pkt_len.value]), p1)
+        self.assertEqual(cursor.value, w1)
+        hs3 = Hs3Info()
+        self.assertEqual(self.lib.mtk_ccci_check_hs3(out, pkt_len.value, ctypes.byref(hs3)), 0)
+        self.assertEqual(hs3.boot_ready_id, 0x12345678)
+
+        # Second packet (unaligned payload length = 20 -> aligned record = 40)
+        self.assertEqual(
+            self.lib.mtk_ccci_q0_ringbuf_dequeue_ro(
+                raw, len(rb), ctypes.byref(cursor), out, len(out), ctypes.byref(pkt_len)
+            ),
+            0,
+        )
+        self.assertEqual(pkt_len.value, len(p2))
+        self.assertEqual(bytes(out[: pkt_len.value]), p2)
+        self.assertEqual(cursor.value, w2)
+        # Strictly read-only: backing SMEM buffer is untouched!
+        self.assertEqual(bytes(rb), snapshot)
+
+        # 2. Empty after draining -> -EAGAIN
+        self.assertEqual(
+            self.lib.mtk_ccci_q0_ringbuf_dequeue_ro(
+                raw, len(rb), ctypes.byref(cursor), out, len(out), ctypes.byref(pkt_len)
+            ),
+            -errno.EAGAIN,
+        )
+        self.assertEqual(cursor.value, w2)
+
+        # Fresh empty ring
+        empty_rb = self._build_ringbuf(64, 64, 8, 8, 0, 0)
+        empty_raw = (ctypes.c_uint8 * len(empty_rb)).from_buffer(empty_rb)
+        cursor.value = RB_CURSOR_INIT
+        self.assertEqual(
+            self.lib.mtk_ccci_q0_ringbuf_dequeue_ro(
+                empty_raw, len(empty_rb), ctypes.byref(cursor), out, len(out), ctypes.byref(pkt_len)
+            ),
+            -errno.EAGAIN,
+        )
+
+        # 3. Output buffer too small -> -ENOSPC without advancing cursor
+        small_rb = self._build_ringbuf(128, 64)
+        w = self._ring_write_pkt(small_rb, 128, 0, p2)
+        struct.pack_into("<I", small_rb, 0x0c, w)
+        small_raw = (ctypes.c_uint8 * len(small_rb)).from_buffer(small_rb)
+        cursor.value = 0
+        self.assertEqual(
+            self.lib.mtk_ccci_q0_ringbuf_dequeue_ro(
+                small_raw, len(small_rb), ctypes.byref(cursor), out, 8, ctypes.byref(pkt_len)
+            ),
+            -errno.ENOSPC,
+        )
+        self.assertEqual(pkt_len.value, 20)
+        self.assertEqual(cursor.value, 0)
+
+        # 4. Truncated ring buffer / truncated packet -> -EPROTO
+        self.assertEqual(self.lib.mtk_ccci_q0_ringbuf_inspect(small_raw, 39, ctypes.byref(info)), -errno.EPROTO)
+        self.assertEqual(
+            self.lib.mtk_ccci_q0_ringbuf_inspect(small_raw, len(small_rb) - 1, ctypes.byref(info)),
+            -errno.EPROTO,
+        )
+        trunc_hdr = self._build_ringbuf(128, 64, 0, 4, 0, 0)
+        trunc_hdr_raw = (ctypes.c_uint8 * len(trunc_hdr)).from_buffer(trunc_hdr)
+        cursor.value = RB_CURSOR_INIT
+        self.assertEqual(
+            self.lib.mtk_ccci_q0_ringbuf_dequeue_ro(
+                trunc_hdr_raw, len(trunc_hdr), ctypes.byref(cursor), out, len(out), ctypes.byref(pkt_len)
+            ),
+            -errno.EPROTO,
+        )
+        trunc_pkt = self._build_ringbuf(128, 64, 0, w - 8, 0, 0)
+        trunc_pkt[0x20 : 0x20 + w - 8] = small_rb[0x20 : 0x20 + w - 8]
+        trunc_pkt_raw = (ctypes.c_uint8 * len(trunc_pkt)).from_buffer(trunc_pkt)
+        self.assertEqual(
+            self.lib.mtk_ccci_q0_ringbuf_dequeue_ro(
+                trunc_pkt_raw, len(trunc_pkt), ctypes.byref(cursor), out, len(out), ctypes.byref(pkt_len)
+            ),
+            -errno.EPROTO,
+        )
+
+        # 5. Malformed header/footer/packet magic/indices -> -EBADMSG
+        bad_hdr = bytearray(small_rb)
+        bad_hdr[0] = 0
+        self.assertEqual(
+            self.lib.mtk_ccci_q0_ringbuf_inspect((ctypes.c_uint8 * len(bad_hdr)).from_buffer(bad_hdr), len(bad_hdr), ctypes.byref(info)),
+            -errno.EBADMSG,
+        )
+        bad_ftr = bytearray(small_rb)
+        bad_ftr[-1] = 0
+        self.assertEqual(
+            self.lib.mtk_ccci_q0_ringbuf_inspect((ctypes.c_uint8 * len(bad_ftr)).from_buffer(bad_ftr), len(bad_ftr), ctypes.byref(info)),
+            -errno.EBADMSG,
+        )
+        bad_idx = bytearray(small_rb)
+        struct.pack_into("<I", bad_idx, 0x0c, 128)
+        self.assertEqual(
+            self.lib.mtk_ccci_q0_ringbuf_inspect((ctypes.c_uint8 * len(bad_idx)).from_buffer(bad_idx), len(bad_idx), ctypes.byref(info)),
+            -errno.EBADMSG,
+        )
+        bad_pkt_hdr = bytearray(small_rb)
+        struct.pack_into("<I", bad_pkt_hdr, 0x20, 0xDEADBEEF)
+        cursor.value = 0
+        self.assertEqual(
+            self.lib.mtk_ccci_q0_ringbuf_dequeue_ro(
+                (ctypes.c_uint8 * len(bad_pkt_hdr)).from_buffer(bad_pkt_hdr),
+                len(bad_pkt_hdr),
+                ctypes.byref(cursor),
+                out,
+                len(out),
+                ctypes.byref(pkt_len),
+            ),
+            -errno.EBADMSG,
+        )
+        bad_pkt_len = bytearray(small_rb)
+        struct.pack_into("<I", bad_pkt_len, 0x24, 12)  # < 16 min
+        self.assertEqual(
+            self.lib.mtk_ccci_q0_ringbuf_dequeue_ro(
+                (ctypes.c_uint8 * len(bad_pkt_len)).from_buffer(bad_pkt_len),
+                len(bad_pkt_len),
+                ctypes.byref(cursor),
+                out,
+                len(out),
+                ctypes.byref(pkt_len),
+            ),
+            -errno.EBADMSG,
+        )
+        bad_pkt_ftr = bytearray(small_rb)
+        struct.pack_into("<I", bad_pkt_ftr, 0x20 + w - 4, 0x11111111)
+        self.assertEqual(
+            self.lib.mtk_ccci_q0_ringbuf_dequeue_ro(
+                (ctypes.c_uint8 * len(bad_pkt_ftr)).from_buffer(bad_pkt_ftr),
+                len(bad_pkt_ftr),
+                ctypes.byref(cursor),
+                out,
+                len(out),
+                ctypes.byref(pkt_len),
+            ),
+            -errno.EBADMSG,
+        )
 
 
 if __name__ == "__main__":
