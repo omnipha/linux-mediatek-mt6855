@@ -1620,6 +1620,28 @@ Rule: only measured results land here, with model, kernel version, commit and da
 - **Exact next measurement (`#96` remains OPEN):**
   - Initialize `SMEM_USER_CCISM_MCU` (`0x13`) Q0..Q7 ring buffer headers (`md_ccif_ring_buf_init()` with `0xEE0000EE`/`0xFF0000FF`) before `LET_MD_GO`/`HS2`, and add read-only `SMEM_USER_RAW_MDCCCI_DBG` (`0x0c`) exception-record logging on `D2H_EX_INIT`, then run one controlled `allow_md1_release=1` cycle to verify whether MD1 completes HS3 (`MTK_CCCI_CTRL_HS3_READY`) or requests `CCCI_FS` (`14/15` Q4).
 
+## 2026-12-17 · `#96` CCISM Q0..Q15 Initialization, EE/Debug SMEM Logging & Live HS1–HS3 Measurement (`87c6039f7`)
+
+- **GPL reference citations & prior-note corrections (`MiCode/Xiaomi_Kernel_OpenSource`, branch `beryl-u-oss`, commit `68abb8434dd5635733d04d015fa36fc6a6286fc0`):**
+  - **Queue count (`Q0..Q15` vs earlier `Q0..Q7` note):** `eccci/hif/ccci_hif_ccif.h:18` defines `QUEUE_NUM = 16` (`Q0..Q15`). `eccci/hif/ccci_hif_ccif.c:186-207,1653-1820` (`md_ccif_ring_buf_init()`, `md_ccif_exp_ring_buf_init()`) zeroes and initializes all 16 queues in both `SMEM_USER_CCISM_MCU` (`0x13`, `0xb4280 = 737,920 B <= 0xb4400`, including `Q8` `8K/8K`) and `SMEM_USER_CCISM_MCU_EXP` (`0x14`, `0x1e280 = 123,520 B <= 0x1e400`, `Q0..Q2, Q6` active) with `40 B` `ccci_ringbuf` headers/footers (`ccci_ringbuf.c:133-174`). Where the previous `#96` note wrote `Q0..Q7`, the GPL source wins.
+  - **Exception/debug SMEM (`0x0d` vs `0x0c`):** `0x0c` (`SMEM_USER_RAW_MDCCCI_DBG`, `2 KiB`) holds `CCCI_SMEM_OFFSET_SEQERR` (`+0x34`, `ccci_common_config.h:29`, `modem_sys1.c:174-175`) and CCCI debug markers (`"CCCIEDBG"`), whereas structured `struct ex_overview_t` v5 (`(verno & 0xFFFF0000) == 0xAB000000`, `(verno & 0xFFFF) == 5`) is written to `0x0d` (`SMEM_USER_RAW_MDSS_DBG`, `14 KiB`, `mdee_dumper_v5.c:417,688-740`, `mdee_dumper_v5.h:85-100`). Neither `0x0c` nor `0x0d` (nor `0x0e`) sets `SMF_NCLR_FIRST` (`ccci_modem.c:62-77,289-319`), so all three are cleared before MD1 release.
+- **Host build & test verification (`87c6039f7`):**
+  - Host suite `python3 -B -m unittest discover -s Documentation/kingkong-11/tests -t . -v`: `98/98` passed (`17.394 s`); `./scripts/checkpatch.pl` 0 errors / 0 warnings on `mtk-ccci-hs.[ch]` and `mtk-md1-boot.c`.
+  - Built modules in `out-mod` from `/proc/config.gz` (`olddefconfig`, `LLVM=1 W=1 -j2`, `CONFIG_LOCALVERSION="-gbaaaa3604772"`, `CONFIG_LOCALVERSION_AUTO=n`, `LOCALVERSION=`, `0` compiler warnings, `vermagic=7.3.8-gbaaaa3604772 SMP preempt mod_unload aarch64`):
+    - `out-mod/drivers/soc/mediatek/mtk-ccci-hs.ko` (SHA-256 `e98669013e7530c522c9aab453f439f149edb8c0de577573777a1048e021352e`)
+    - `out-mod/drivers/soc/mediatek/mtk-md1-boot.ko` (SHA-256 `e14cfc6cc70581ee15f46aa337ded1a7e64b600461762532c585acd6527d3245`)
+- **Measured live cycle (`2026-12-17 23:58:18..23:58:23`, Cubot KingKong 11, `7.3.8-gbaaaa3604772`, `boot_id=09d16dfd-b654-479d-89b9-769a9bc49c02`, `uptime -s=2026-12-17 21:38:26`):**
+  - `insmod mtk-ccci-hs.ko` `exit 0`; `insmod mtk-md1-boot.ko allow_md1_release=1` `exit 0` (`probe` returned `-110` `-ETIMEDOUT` after `5,010,071 usecs`).
+  - Pre-release SMEM setup: `CCISM+DBG SMEM init: 0x13=737920/738304 B (Q0 rx=0x14000 tx=0x20000) 0x14=123520/123904 B; cleared 0x0c/0x0d/0x0e`.
+  - Release & HS1/HS2: `SMC LET_MD_GO: a0=0x0 status0=0x0 status1=0x0 slave=0x1`; `HS1 match=1 parsed=1 (data0=0xffffffff seq=0 feat_q=1) hs2_sent=1 (sram=172 smem=848) hs3=0`.
+  - Post-release state (`hs_rc=-110 fsm=5 fail=2`): `boot0=0x5443000c`, `boot1=0x53320000`, `irq=(2,0)`, `wdt_irq=0`, `rchnum=0x00008002` (`BIT(15) | BIT(1)`), **`ex=0`**.
+  - Debug SMEM dumps (proving HS2 acceptance without modem crash):
+    - `0x0c_MDCCCI_DBG`: `seqerr=0x00000000`, `nz=11`, `0x000=0x49434343` (`"CCCI"`), `0x004=0x47424445` (`"EDBG"`), `0x008=0x70000007`, `0x02c=0x40020004`.
+    - `0x0d_MDSS_DBG`: `nz=108`, `v5=0` (no exception overview), `0x284c=0x48533230` (`"HS20"`), `0x2850=0x0001c4bf`, `0x2854=0x00000008`, `0x2858=0x0001c4bf`.
+  - Blocking packet in `SMEM_USER_CCISM_MCU` (`0x13`) **Q1** (`off=0x34028`): `rc=0 rx=(r=0 w=72 len=0x14000) tx=(r=0 w=0 len=0xa000)`, `rx_head (len=56): 00000000 00000038 80000020 00000000` (`ccci_header.channel = 0x0020 = 32 = CCCI_RPC_RX` per `ccci_core.h:342`, mapped to CCIF Q1; `w=72` accounts for the 56 B packet plus ringbuf wrapper/footer).
+  - Reverse unload (`rmmod mtk_md1_boot`, `rmmod mtk_ccci_hs`) exited `0`; `lsmod` and `/proc/interrupts` clean; `boot_id` and `uptime -s` unchanged.
+- **Verdict & exact next measurement (`#96` remains OPEN):** MD1 no longer faults with `D2H_EX_INIT` on HS2; it accepts HS2 (`"HS20"`, `ex=0`) and blocks HS3 waiting for AP to service the 56-byte `CCCI_RPC_RX` (`ch=32`) request in `CCISM_0x13` Q1 (`CCCI_RPC_TX` `ch=33` reply). Note that `mtk_md1_dump_ee_and_queues()` currently prints only the 16-byte `ccci_header`; next step is decoding the Q1 `CCCI_RPC_RX` payload (`op_id` + args) and implementing the boot-time `CCCI_RPC` responder (`Q1` `ch=32->33`, plus `CCCI_FS` `Q4` `ch=14->15` if requested) before running one controlled `allow_md1_release=1` cycle to reach `MTK_CCCI_CTRL_HS3_READY`.
+
 
 
 

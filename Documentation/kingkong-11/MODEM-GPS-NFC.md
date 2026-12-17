@@ -585,6 +585,17 @@ Design points and **Unknowns**:
 - **Defect fixed (not re-run in this package):** Updated `mtk_md1_ccif_wait_ctrl_msg()` in `drivers/soc/mediatek/mtk-md1-boot.c` to wake and abort immediately (`-EPROTO`, logging `rchnum` and `q0_hdr`) via `mtk_md1_read_irq_snapshot()` when `CCIF_EX_CH_MASK` is raised on `irq1`, and logged `(sram=%u smem=%u)` in `release_md1_and_verify_hs1()`.
 - **Exact next measurement:** Implement AP-side `md_ccif_ring_buf_init()` write setup for `SMEM_USER_CCISM_MCU` (`0x13`) Q0..Q7 before `LET_MD_GO`/`HS2` plus read-only `SMEM_USER_RAW_MDCCCI_DBG` (`0x0c`) dump on `D2H_EX_INIT`, then run one controlled `allow_md1_release=1` cycle to measure HS3 completion (`MTK_CCCI_CTRL_HS3_READY`) vs `CCCI_FS` (`14/15` Q4) activity.
 
+### 9. CCISM `Q0..Q15` Ring Init, Debug SMEM Dump & Live Q1 `CCCI_RPC_RX` Measurement (`87c6039f7`, `2026-12-17`)
+
+- **GPL reference corrections over §8 (`MiCode/Xiaomi_Kernel_OpenSource` `beryl-u-oss` `68abb843`):**
+  - `ccci_hif_ccif.h:18` defines `QUEUE_NUM = 16` (`Q0..Q15`, not `Q0..Q7`); `ccci_hif_ccif.c:186-207,1653-1820` initializes all 16 queues in both `0x13` (`SMEM_USER_CCISM_MCU`, `0xb4280 = 737,920 B <= 0xb4400`, incl. `Q8` `8K/8K`) and `0x14` (`SMEM_USER_CCISM_MCU_EXP`, `0x1e280 = 123,520 B <= 0x1e400`, `Q0..Q2, Q6`).
+  - `0x0c` (`SMEM_USER_RAW_MDCCCI_DBG`) carries `CCCI_SMEM_OFFSET_SEQERR` (`+0x34`, `ccci_common_config.h:29`, `modem_sys1.c:174-175`) and raw CCCI debug breadcrumbs (`"CCCIEDBG"`), whereas `struct ex_overview_t` v5 (`mdee_dumper_v5.c:417,688-740`, `mdee_dumper_v5.h:85-100`) lives in `0x0d` (`SMEM_USER_RAW_MDSS_DBG`). All three (`0x0c`, `0x0d`, `0x0e`) lack `SMF_NCLR_FIRST` (`ccci_modem.c:62-77,289-319`) and are cleared before release.
+- **Measured live outcome (`7.3.8-gbaaaa3604772`, `boot_id=09d16dfd-b654-479d-89b9-769a9bc49c02`, `23:58:18..23:58:23`):**
+  - Initialized `0x13` (`737920/738304 B`) and `0x14` (`123520/123904 B`) `Q0..Q15`, cleared `0x0c`/`0x0d`/`0x0e`, completed HS1 (`feat_q=1`) and HS2 (`sram=172`, `smem=848`).
+  - **No modem exception (`ex=0`, `wdt_irq=0`, `irq=(2,0)`):** `0x0c` logged `"CCCIEDBG"` (`seqerr=0`, `nz=11`) and `0x0d` logged `"HS20"` at `+0x284c` (`nz=108`, `v5=0`), proving MD1 accepted HS2.
+  - **HS3 timeout (`-110` at `fsm=5`, `boot1=0x53320000`, `rchnum=0x00008002`):** MD1 raised `BIT(1)` (`Q1`) and queued a `56 B` packet in `CCISM_0x13 Q1` (`off=0x34028`, `rx=(r=0 w=72 len=0x14000)`): `rx_head (len=56): 00000000 00000038 80000020 00000000` (`channel=32=CCCI_RPC_RX`, `ccci_core.h:342`). Teardown and reverse `rmmod` exited `0`.
+- **Exact next measurement (`#96` remains OPEN):** Decode the full Q1 `CCCI_RPC_RX` (`ch=32`) payload beyond the 16 B `ccci_header` and implement the boot-time `CCCI_RPC` responder (`CCCI_RPC_TX` ch=33 on Q1, plus `CCCI_FS` Q4 if requested) before running one live `allow_md1_release=1` cycle to reach `MTK_CCCI_CTRL_HS3_READY`.
+
 ---
 
 ## DPMAIF v3 and CCMNI data path (MT6855 / Gen97, issue #97) · `2026-12-17`
