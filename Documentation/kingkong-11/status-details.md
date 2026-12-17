@@ -1516,3 +1516,28 @@ Rule: only measured results land here, with model, kernel version, commit and da
   - Three root causes identified for the > 5 min post-DA2 hang: (1) default `-b auto` picks `nusb-0.2.7` (`io/read.rs:254` does not cancel pending URBs on timeout), combined with `protocol.rs:192` swallowing `Error::Timeout` in `check_lifetime` and unbounded wait loops in `read_next_flow_header` (`protocol.rs:151`) / `process_progress_report` (`protocol.rs:552`); (2) root `/tmp/mt6855-console-cap.sh` opened `/dev/ttyACM0` every 1 s indiscriminately, racing with `0e8d:2000` `cdc_acm`; (3) watcher invoked `antumbra` without `-b libusb`, `-v --usb-log`, or `timeout`.
   - Added guarded single-attempt `flash-kingkong11.sh` using `timeout 90 antumbra -b libusb -v --usb-log` (synchronous `rusb` with `libusb_cancel_transfer` + full `antumbra.log`/`da.log` diagnostics) and `SHA256SUMS` verification.
 - Bootloader unlocked 2026-12-12 (`fastbootd` `unlocked=yes`); full 66-partition backup with SHA-256 sums exists.
+
+## 2026-12-17 · `#96` Controlled Live HS1–HS3 Attempt
+
+- **Pre-load recovery snapshot (saved prior to `insmod`):**
+  - `git rev-parse HEAD`: `9062af5daae44cea98b96bcfcf9d95ddb7a06f95`
+  - `git status -sb`: `## main...origin/main`
+  - `git stash list`:
+    - `stash@{0}: On main: issue94-md1-boot-wip-pre-reboot-20261217`
+    - `stash@{1}: On main: issue69-kunit-wip-pre-reboot-20261216`
+    - `stash@{2}: On main: issue76-kconfig-stall-recovery`
+  - Running kernel: `7.3.8-gbaaaa3604772 #1 SMP PREEMPT Fri Dec 11 14:40:00 UTC 2026 aarch64`
+  - `boot_id` (`/proc/sys/kernel/random/boot_id`): `facd8851-e6b6-4bf0-a6fa-a59887891c46`
+  - `uptime -s`: `2026-12-17 16:55:49`
+  - Rollback boot image: `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` confirmed present (`67,108,864 B`, `2026-12-16 00:31`)
+  - Pre-built modules (`vermagic=7.3.8-gbaaaa3604772+ SMP preempt mod_unload aarch64`):
+    - `out/drivers/soc/mediatek/mtk-ccci-hs.ko` (`178,192 B`, SHA-256 `5aa86139a9223ee348d7fe7f637a68cc6092039e74503e185f59a8b636a2011b`)
+    - `out/drivers/soc/mediatek/mtk-md1-boot.ko` (`408,304 B`, SHA-256 `db05ecb9c6652e6f7c17dadc5ea4d42baee93ea545d66b1b0c996d2c0c0c5d76`)
+- **Measured blocked outcome (no rebuild, no second `insmod`, zero hardware access):**
+  - `modprobe --dump-modversions out/drivers/soc/mediatek/mtk-ccci-hs.ko` returned `No data available` (`exit 1`; `out/.config` has `# CONFIG_MODVERSIONS is not set`).
+  - Running kernel (`uname -r`) and loaded modules (verified on `/lib/modules/7.3.8-gbaaaa3604772/kernel/drivers/iommu/mtk_iommu.ko`) require `vermagic: 7.3.8-gbaaaa3604772 SMP preempt mod_unload aarch64`, whereas `out/include/generated/utsrelease.h` and both `out/drivers/soc/mediatek/mtk-{ccci-hs,md1-boot}.ko` have `7.3.8-gbaaaa3604772+` (trailing `+`).
+  - Single load attempt `sudo /usr/sbin/insmod out/drivers/soc/mediatek/mtk-ccci-hs.ko` failed with `Invalid module format` (`exit 1`), logging `[15699.914567] mtk_ccci_hs: version magic '7.3.8-gbaaaa3604772+ SMP preempt mod_unload aarch64' should be '7.3.8-gbaaaa3604772 SMP preempt mod_unload aarch64'`.
+  - `mtk-md1-boot.ko` was not loaded (`set -e` aborted on `mtk-ccci-hs.ko` rejection); `lsmod` confirms neither module is loaded; zero MD1/CCIF registers, clocks, regulators, or SMCs were touched; `boot_id` and uptime remain unchanged; all 3 stashes remain untouched.
+  - **Inferred:** `scripts/setlocalversion` appended `+` to `UTS_RELEASE` during the `21:11`/`21:14` build (untracked `drivers/soc/mediatek/mtk-md1-boot.*` files from `16:50` were present in the source tree). Unblocked next step requires rebuilding both modules cleanly with `UTS_RELEASE=7.3.8-gbaaaa3604772` (no `+`) and `CONFIG_MTK_CCCI_HS` / `CONFIG_MTK_MD1_BOOT` matching the running kernel.
+
+
