@@ -68,13 +68,27 @@ static void missing_sym_trap(void) {
     _exit(127);
 }
 
+static int is_interposable_alloc(int (*cmp_fn)(const char *, const char *), const char *name) {
+    return cmp_fn(name, "malloc") == 0 ||
+           cmp_fn(name, "calloc") == 0 ||
+           cmp_fn(name, "realloc") == 0 ||
+           cmp_fn(name, "free") == 0 ||
+           cmp_fn(name, "aligned_alloc") == 0 ||
+           cmp_fn(name, "mallinfo") == 0;
+}
+
 __attribute__((constructor(101)))
 static void init_bionic_libc_shim(void) {
+    void *h_main = dlopen(NULL, RTLD_LAZY | RTLD_NOLOAD);
+    if (!h_main) h_main = dlopen(NULL, RTLD_LAZY);
     void *h_libc = dlopen("libc.so.6", RTLD_LAZY | RTLD_NOLOAD);
     if (!h_libc) h_libc = dlopen("libc.so.6", RTLD_LAZY | RTLD_GLOBAL);
     void *h_libm = dlopen("libm.so.6", RTLD_LAZY | RTLD_GLOBAL);
     void *h_libgcc = dlopen("libgcc_s.so.1", RTLD_LAZY | RTLD_GLOBAL);
     void *libs[3] = { h_libc, h_libm, h_libgcc };
+    int (*real_strcmp)(const char *, const char *) = dlsym(h_libc, "strcmp");
+    Dl_info self_info;
+    int have_self = dladdr((void *)init_bionic_libc_shim, &self_info);
 
     FILE **p_stdin = (FILE **)dlsym(h_libc, "stdin");
     FILE **p_stdout = (FILE **)dlsym(h_libc, "stdout");
@@ -127,7 +141,25 @@ static void init_bionic_libc_shim(void) {
     real_abort = dlsym(h_libc, "abort");
 
     for (int i = 0; i < BIONIC_LIBC_TRAMP_COUNT; i++) {
-        void *p = dlsym(libs[bionic_libc_tramp_desc[i].lib], bionic_libc_tramp_desc[i].name);
+        void *p = NULL;
+        /*
+         * Honor process-wide allocator interposition (e.g. Chromium
+         * PartitionAlloc, jemalloc, ASan) so allocations made by glibc
+         * internals (strdup/vasprintf/realpath) and Bionic blobs share one heap.
+         */
+        if (bionic_libc_tramp_desc[i].lib == 0 && real_strcmp && h_main &&
+            is_interposable_alloc(real_strcmp, bionic_libc_tramp_desc[i].name)) {
+            void *gp = dlsym(h_main, bionic_libc_tramp_desc[i].name);
+            if (gp) {
+                Dl_info sym_info;
+                if (have_self && dladdr(gp, &sym_info) &&
+                    sym_info.dli_fbase != self_info.dli_fbase) {
+                    p = gp;
+                }
+            }
+        }
+        if (!p)
+            p = dlsym(libs[bionic_libc_tramp_desc[i].lib], bionic_libc_tramp_desc[i].name);
         if (!p && bionic_libc_tramp_desc[i].lib == 0)
             p = dlsym(h_libm, bionic_libc_tramp_desc[i].name);
         if (!p) {
