@@ -181,7 +181,86 @@ and `dead_window_detected=false`. Paste the printed summary and `JSON_SUMMARY`
 into issue `#76`. FAIL: exit code `1` (or `2` on missing device); paste the
 output and `dmesg | grep -iE 'icnl9922c|spi3'` into `#76`.
 
-## 7. Hardening observations worth capturing in evidence
+## 7. #79 — host-attached USB gadget, ttyGS0 getty, and usb0 SSH (~2 min)
+
+Documentation and synthetic/unattached tests alone are **not** physical proof
+that host-attached USB gadget SSH and `ttyGS0` getty work (`#79` stays open
+until a physical USB host is attached and all live checks below pass).
+
+Start from an untethered USB-C state (`UDC` = `not attached`) over **WLAN SSH**
+(`ssh root@kingkong11`). First record a pre-attach read-only baseline, then
+start the bounded read-only observer (`usb_host_attach_logger.py`, Python
+stdlib only; reads `/sys/class/udc/*/state`, `/sys/class/net/usb0/operstate`,
+`systemctl show serial-getty@ttyGS0.service`, `/proc/<MainPID>/{comm,cmdline}`,
+and `lslocks --json` with `O_RDONLY` / read-only queries; never writes sysfs,
+changes USB role, restarts services, opens or locks `/dev/console`, or attempts
+SSH itself):
+
+```sh
+# 1. Pre-attach read-only snapshot (over WLAN SSH, USB-C unplugged):
+cat /sys/class/udc/*/state                                  # expect "not attached"
+cat /sys/class/net/usb0/operstate                           # expect "down"
+systemctl show serial-getty@ttyGS0.service \
+  -p ActiveState -p SubState -p MainPID -p NRestarts --no-pager
+ps -p "$(systemctl show -p MainPID --value serial-getty@ttyGS0.service)" -o pid,ppid,comm,args
+lslocks -o COMMAND,PID,TYPE,MODE,M,PATH,BLOCKER | grep -E 'COMMAND|/dev/console'
+
+# 2. Start the bounded read-only observer BEFORE plugging in the USB host:
+python3 -B Documentation/kingkong-11/tests/usb_host_attach_logger.py \
+  --duration 30 --interval 1 --timeout 45 --require-transition --progress
+```
+
+While the observer runs (`30 s`, or add `--stop-on-pass` to exit as soon as
+the host-attached transition completes):
+
+1. Physically attach a USB host (PC/laptop) to the phone's USB-C port with a
+   data-capable USB cable within the first `5–10 s`.
+2. Wait for the observer to record `udc=configured`, `usb0=up`, and
+   `serial-getty@ttyGS0.service` transitioning from `waiting_helper`
+   (`kingkong-11-ttygs0-getty`) to `configured_agetty` (`agetty ... ttyGS0`).
+3. Once attached, run the read-only post-attach checks on the phone and test
+   `usb0` CDC-ECM SSH from the **attached USB host** (the observer never
+   attempts SSH itself):
+
+```sh
+# 3. Post-attach read-only verification on the phone (WLAN SSH):
+cat /sys/class/udc/*/state                                  # expect "configured"
+cat /sys/class/net/usb0/operstate                           # expect "up"
+ip -br addr show usb0                                       # expect UP 172.16.42.1/24
+systemctl show serial-getty@ttyGS0.service \
+  -p ActiveState -p SubState -p MainPID -p NRestarts --no-pager
+ps -p "$(systemctl show -p MainPID --value serial-getty@ttyGS0.service)" -o pid,ppid,comm,args
+lslocks -o COMMAND,PID,TYPE,MODE,M,PATH,BLOCKER | grep -E 'COMMAND|/dev/console'
+cat /proc/1/wchan                                           # expect non-lock wait (e.g. 0 / ep_poll), NOT locks_lock_inode_wait
+
+# 4. From the attached USB host (verify usb0 CDC-ECM SSH works):
+ip -br addr show                                            # host USB Ethernet interface on 172.16.42.x/24
+ssh -o ConnectTimeout=5 <user>@172.16.42.1 'uname -a; ip -br addr show usb0; ps -eo pid,comm,args | grep -E "ttyGS0|agetty" | grep -v grep'
+```
+
+Exact PASS/FAIL criteria:
+
+- **PASS:** observer exits `0` with `passed=true`, `physical_host_proof=true`,
+  `host_attachment_observed=true`, `udc_configured_observed=true`,
+  `usb0_up_while_configured=true`, `service_configured_agetty_observed=true`,
+  `service_transition_observed=true` (`waiting_helper` → `configured_agetty`),
+  and `no_pid1_console_flock_blocked=true`; post-attach snapshots show UDC
+  `configured`, `usb0` `up` (`172.16.42.1/24`), `serial-getty@ttyGS0.service`
+  running `agetty` on `ttyGS0` (`NRestarts=0`), `lslocks` has `0` `/dev/console`
+  locks blocked in PID 1; and `ssh <user>@172.16.42.1` over `usb0` CDC-ECM
+  succeeds from the USB host. Paste the observer summary, `JSON_SUMMARY`,
+  pre/post-attach outputs, and host `usb0` SSH output into issue `#79`.
+- **FAIL:** observer exits `1` (or `2` on sysfs/`systemctl`/`lslocks` error) —
+  `udc_configured_observed=false` (no host attachment observed), `usb0` fails to
+  reach `up`, `serial-getty@ttyGS0.service` stays stuck in
+  `kingkong-11-ttygs0-getty` or fails/restarts, `lslocks` shows a `/dev/console`
+  `FLOCK` involving PID 1 (`BLOCKER=...`), or host-side `ssh <user>@172.16.42.1`
+  fails. Paste the observer output, `JSON_SUMMARY`,
+  `systemctl status serial-getty@ttyGS0.service --no-pager`, `lslocks`,
+  `ip addr show usb0`, and `dmesg | grep -iE 'musb|gadget|ecm|acm|ttyGS0|tcpm'`
+  into issue `#79`.
+
+## 8. Hardening observations worth capturing in evidence
 
 - SH5001: on `7.3.8-gcde57271e2cb`, direct reads across a 256-LSB byte
   boundary can tear (`#73`; convergent-read fix merged on `main`, pending the
