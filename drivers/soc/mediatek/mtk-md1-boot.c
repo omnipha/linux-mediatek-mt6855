@@ -1792,6 +1792,23 @@ static int mtk_md1_ccif_send_hs2(void *priv,
 	return 0;
 }
 
+static u32 mtk_md1_read_irq_snapshot(struct mtk_md1_boot *ctx, u32 *irq0_out,
+				     u32 *irq1_out)
+{
+	unsigned long flags;
+	u32 rchnum;
+
+	spin_lock_irqsave(&ctx->lock, flags);
+	rchnum = ctx->last_rchnum;
+	if (irq0_out)
+		*irq0_out = ctx->irq0_cnt;
+	if (irq1_out)
+		*irq1_out = ctx->irq1_cnt;
+	spin_unlock_irqrestore(&ctx->lock, flags);
+
+	return rchnum;
+}
+
 static int mtk_md1_ccif_wait_ctrl_msg(void *priv, void *buf, size_t cap,
 				      size_t *out_len, u32 timeout_ms)
 {
@@ -1821,11 +1838,23 @@ static int mtk_md1_ccif_wait_ctrl_msg(void *priv, void *buf, size_t cap,
 	deadline = jiffies + msecs_to_jiffies(timeout_ms);
 	for (;;) {
 		struct mtk_ccci_ringbuf_info rb_info;
-		u32 seen_irq0 = READ_ONCE(ctx->irq0_cnt);
+		u32 seen_irq0 = 0, seen_irq1 = 0;
+		u32 rchnum;
 		unsigned long step;
 
 		if (READ_ONCE(ctx->wdt_irq_cnt) > 0) {
 			rc = -EIO;
+			break;
+		}
+
+		rchnum = mtk_md1_read_irq_snapshot(ctx, &seen_irq0, &seen_irq1);
+		if (rchnum & CCIF_EX_CH_MASK) {
+			dev_warn(ctx->dev,
+				 "CCIF exception channel raised while waiting Q0 (rchnum=0x%08x q0_hdr=0x%08x 0x%08x)\n",
+				 rchnum,
+				 get_unaligned_le32((const u8 *)q0_va + 0x00),
+				 get_unaligned_le32((const u8 *)q0_va + 0x04));
+			rc = -EPROTO;
 			break;
 		}
 
@@ -1855,16 +1884,20 @@ static int mtk_md1_ccif_wait_ctrl_msg(void *priv, void *buf, size_t cap,
 		step = min_t(unsigned long, deadline - jiffies,
 			     msecs_to_jiffies(50U));
 		wait_event_timeout(ctx->hs1_wq,
+				   mtk_md1_read_irq_snapshot(ctx, NULL, NULL) &
+				   CCIF_EX_CH_MASK ||
 				   READ_ONCE(ctx->irq0_cnt) != seen_irq0 ||
+				   READ_ONCE(ctx->irq1_cnt) != seen_irq1 ||
 				   READ_ONCE(ctx->wdt_irq_cnt) > 0,
 				   step);
 	}
 
 	if (rc && rc != -ETIMEDOUT)
 		dev_warn(ctx->dev,
-			 "CCISM Q0 (0x13) read-only dequeue rc=%d cursor=0x%x irq0=%u wdt=%u\n",
+			 "CCISM Q0 (0x13) read-only dequeue rc=%d cursor=0x%x irq0=%u irq1=%u wdt=%u\n",
 			 rc, ctx->ccism_q0_rx_cursor,
-			 READ_ONCE(ctx->irq0_cnt), READ_ONCE(ctx->wdt_irq_cnt));
+			 READ_ONCE(ctx->irq0_cnt), READ_ONCE(ctx->irq1_cnt),
+			 READ_ONCE(ctx->wdt_irq_cnt));
 
 	memunmap(q0_va);
 	return rc;
@@ -1942,10 +1975,11 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 		 sram[8], sram[9], sram[10], sram[11],
 		 sram[12], sram[13], sram[14], sram[15]);
 	dev_info(ctx->dev,
-		 "HS1 match=%d parsed=%d (data0=0x%08x seq=%u feat_q=%d) hs2_sent=%d hs3=%d\n",
+		 "HS1 match=%d parsed=%d (data0=0x%08x seq=%u feat_q=%d) hs2_sent=%d (sram=%u smem=%u) hs3=%d\n",
 		 got_hs1, ctx->hs_ctx.hs1_parsed, sram[0],
 		 ctx->hs_ctx.hs1.seq_num, ctx->hs_ctx.hs1.has_feature_query,
-		 ctx->hs_ctx.hs2_sent, ctx->hs_ctx.hs3_verified);
+		 ctx->hs_ctx.hs2_sent, ctx->hs_ctx.hs2_res.sram_len,
+		 ctx->hs_ctx.hs2_res.smem_len, ctx->hs_ctx.hs3_verified);
 
 	if (!got_hs1)
 		dev_warn(ctx->dev, "CCIF HS1 pattern not observed within %u ms (%s)\n",

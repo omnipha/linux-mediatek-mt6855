@@ -576,6 +576,15 @@ Design points and **Unknowns**:
   1. Clean post-reboot state free of `#81` `camsv` crash taint; single `allow_md1_release=1` `insmod` + `rmmod` cycle with rollback image preserved and pre-load `boot_id`/journal checkpoint saved.
   2. Observe `dmesg` `LK+DT layout:` + HS2 TX confirmation + Q0 `0x13` dequeue result (`[Inferred]`/`[Unknown]` whether LK pre-initialized Q0 header `0xEE0000EE` in `0x13`, or whether AP `md_ccif_ring_buf_init()` write setup before `LET_MD_GO` / HS2 is required before MD1 emits HS3).
 
+### 8. Controlled Live Retry (`7652b1504`, `2026-12-17`) & `wait_ctrl_msg` Exception Fix
+
+- **Measured live outcome (`7.3.8-gbaaaa3604772`, `boot_id=09d16dfd-b654-479d-89b9-769a9bc49c02`, `23:36:55..23:37:00`):**
+  - `LK+DT layout:` populated all required HS2 fields (`bank0=(1,0xd0000000,0x1d300000)`, `bank4_c=(1,0x8a000000->0x48000000,0x2960000)`, `md_img=(1,0xd0000000,0x1fdce9c)`, `boot_id=(1,0x0,attr=0x2)`, `sbp=(1,0x0,wm=0x7d)`, `c2k=(1,0x4)`, `mtee=(1,0)`).
+  - **HS1** arrived and parsed (`HS1 match=1 parsed=1`, `data0=0xffffffff seq=0 feat_q=1`, `"ICCC"` header); **HS2** built and sent (`hs2_sent=1`).
+  - **HS3** did not complete (`hs3=0`, `hs_rc=-74` `-EBADMSG`, `probe` returned `-74` after `5,012,623 usecs`): `CCISM Q0 (0x13) read-only dequeue rc=-74 cursor=0xffffffff irq0=1 wdt=0` proved LK does **not** pre-initialize `0x13` Q0 (`0xEE0000EE`), and MD1 fired `MTK_CCIF_D2H_EX_INIT` (`irq=(1,1)`, `rchnum=0x00018000` `BIT(15) | BIT(16)`, `ex=1`). Clean teardown (`MTCMOS OFF`, `flight_mode(1)`, `rmmod` exit `0`).
+- **Defect fixed (not re-run in this package):** Updated `mtk_md1_ccif_wait_ctrl_msg()` in `drivers/soc/mediatek/mtk-md1-boot.c` to wake and abort immediately (`-EPROTO`, logging `rchnum` and `q0_hdr`) via `mtk_md1_read_irq_snapshot()` when `CCIF_EX_CH_MASK` is raised on `irq1`, and logged `(sram=%u smem=%u)` in `release_md1_and_verify_hs1()`.
+- **Exact next measurement:** Implement AP-side `md_ccif_ring_buf_init()` write setup for `SMEM_USER_CCISM_MCU` (`0x13`) Q0..Q7 before `LET_MD_GO`/`HS2` plus read-only `SMEM_USER_RAW_MDCCCI_DBG` (`0x0c`) dump on `D2H_EX_INIT`, then run one controlled `allow_md1_release=1` cycle to measure HS3 completion (`MTK_CCCI_CTRL_HS3_READY`) vs `CCCI_FS` (`14/15` Q4) activity.
+
 ---
 
 ## DPMAIF v3 and CCMNI data path (MT6855 / Gen97, issue #97) · `2026-12-17`

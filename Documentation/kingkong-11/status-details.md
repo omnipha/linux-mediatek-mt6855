@@ -1592,6 +1592,34 @@ Rule: only measured results land here, with model, kernel version, commit and da
   - `LLVM=1 W=1` Kbuild (`CONFIG_LOCALVERSION="-gbaaaa3604772"`, `CONFIG_LOCALVERSION_AUTO=n`, `LOCALVERSION=`): `mtk-ccci-hs.o` and `mtk-md1-boot.o` compiled with `0` warnings; `modinfo` `vermagic = 7.3.8-gbaaaa3604772 SMP preempt mod_unload aarch64`; `checkpatch.pl` reported `0` errors, `0` warnings.
 - **Next single live attempt gate (awaiting owner go):** Boot clean state, single `insmod allow_md1_release=1` + `rmmod`, inspect `dmesg` for HS2 TX and `SMEM_USER_CCISM_MCU` (`0x13`) Q0 state (verify whether LK pre-initialized Q0 header `0xEE0000EE` or AP `md_ccif_ring_buf_init()` write init is required for HS3).
 
+## 2026-12-17 · `#96` Controlled Live HS1–HS3 Retry (`7652b1504`) & `wait_ctrl_msg` Defect Fix
+
+- **Pre-load recovery snapshot (saved prior to `insmod`):**
+  - `git rev-parse HEAD`: `7652b15047f4fe4ce7273fe9f1857ce99f289e7b`
+  - `git status -sb`: `## main...origin/main`
+  - `git stash list`: 3 stashes preserved (`stash@{0..2}`)
+  - Running kernel (`uname -r`): `7.3.8-gbaaaa3604772 #1 SMP PREEMPT Fri Dec 11 14:40:00 UTC 2026 aarch64`
+  - `boot_id`: `09d16dfd-b654-479d-89b9-769a9bc49c02`, `uptime -s`: `2026-12-17 21:38:26`
+  - Rebuilt modules in `out-mod` from `/proc/config.gz` (`CONFIG_LOCALVERSION="-gbaaaa3604772"`, `CONFIG_LOCALVERSION_AUTO=n`, `LOCALVERSION=`, `CONFIG_MTK_CCCI_HS=m`, `CONFIG_MTK_MD1_BOOT=m`, `LLVM=1 W=1 -j2`, `vermagic=7.3.8-gbaaaa3604772 SMP preempt mod_unload aarch64`):
+    - `out-mod/drivers/soc/mediatek/mtk-ccci-hs.ko` (`186,736 B`, SHA-256 `4e9d8a0f515794ac8f7c9bec00850de892efa5bed5667b8111b044af31776c40`)
+    - `out-mod/drivers/soc/mediatek/mtk-md1-boot.ko` (`433,536 B`, SHA-256 `5d02342b1c52b5e7b389bd7c860fb6f3329bf9cca7f6c33f63da5cc8c3fc63fd`)
+  - Pre-load host tests: `96/96` OK (`17.173 s`).
+- **Measured live outcome (single load/unload cycle at `23:36:55..23:37:00`, `7652b1504`):**
+  - **Load:** `insmod mtk-ccci-hs.ko` `exit 0`; `insmod mtk-md1-boot.ko allow_md1_release=1` `exit 0` (`mtk-md1-boot` probe returned `-74` `-EBADMSG` after `5,012,623 usecs`).
+  - **LK+DT layout:** `bank0=(1,0xd0000000,0x1d300000)`, `bank4_c=(1,0x8a000000->0x48000000,0x2960000)`, `md_img=(1,0xd0000000,0x1fdce9c)`, `boot_id=(1,0x0,attr=0x2)`, `sbp=(1,0x0,wm=0x7d)`, `c2k=(1,0x4)`, `mtee=(1,0)`.
+  - **Power/release:** `md_vmodem` / `md_vsram` `enabled=1 uV=825000`, `ccif_reset done: +0x2f4..+0x2fc = 0x7274626e 0x40010800 0x00003800`, `SMC BROM_PASS(0 iters): a0=0x0`, pre-off `status0=0x5443000c status1=0x53320000`, cold MTCMOS OFF -> `flight_mode(1)` -> `md_power_o1` -> `flight_mode(0)` -> MTCMOS ON (`con=0x4000000d sta=0xda01103f`) -> `SMC LET_MD_GO: a0=0x0 slave=0x1`.
+  - **HS1:** **Completed** (`HS1 match=1 parsed=1 (data0=0xffffffff seq=0 feat_q=1)`), `AP_CCIF0 SRAM[0..7]: ffffffff 00000000 00000000 5555ffff 49434343 03030302 03030303 03030303`, `SRAM[8..15]: 03030303 ... 03030103`.
+  - **HS2:** **Sent** (`hs2_sent=1`).
+  - **HS3:** **Not completed** (`hs3=0`, `hs_rc=-74` `-EBADMSG`, `fsm=3` `MTK_CCCI_HS_WAIT_HS3`, `fail=0`):
+    - `CCISM Q0 (0x13) read-only dequeue rc=-74 cursor=0xffffffff irq0=1 wdt=0` — settles that LK did **not** pre-initialize `SMEM_USER_CCISM_MCU` (`0x13`) Q0 ring header `0xEE0000EE`.
+    - MD1 fired `irq1` with `MTK_CCIF_D2H_EX_INIT` (`irq=(1,1)`, `rchnum=0x00018000` `BIT(15) | BIT(16)`, `ex=1`) while `boot0=0x5443000c`, `boot1=0x53320000`.
+  - **Teardown & unload:** `md1_power_off_hw` powered MD1 MTCMOS OFF (`con=0x00000008 sta=0xda01103e`) and `flight_mode(1)`; `rmmod mtk_md1_boot` + `rmmod mtk_ccci_hs` exited `0`; `lsmod` and `/proc/interrupts` show zero leftover modules/CCIF/WDT IRQs; `boot_id` and `uptime -s` unchanged.
+- **Code defect found & fixed (not re-run in this package):**
+  - `mtk_md1_ccif_wait_ctrl_msg()` in `drivers/soc/mediatek/mtk-md1-boot.c` polled only `irq0_cnt`/`wdt_irq_cnt` and ignored `irq1_cnt` / `CCIF_EX_CH_MASK` (`BIT(16)` `D2H_EX_INIT` / `BIT(21)` `AP_MD_SEQ_ERROR`), stalling `5,012 ms` until timeout on `-EBADMSG` despite `ex=1`, and `release_md1_and_verify_hs1()` omitted `hs2_res.sram_len`/`smem_len` when `hs_rc != 0`.
+  - Fixed `mtk_md1_ccif_wait_ctrl_msg()` to wake and abort immediately (`-EPROTO`, logging `rchnum` and `q0_hdr` words) via `mtk_md1_read_irq_snapshot()` when `CCIF_EX_CH_MASK` is raised, and updated `release_md1_and_verify_hs1()` to log `(sram=%u smem=%u)` on `hs2_sent`.
+- **Exact next measurement (`#96` remains OPEN):**
+  - Initialize `SMEM_USER_CCISM_MCU` (`0x13`) Q0..Q7 ring buffer headers (`md_ccif_ring_buf_init()` with `0xEE0000EE`/`0xFF0000FF`) before `LET_MD_GO`/`HS2`, and add read-only `SMEM_USER_RAW_MDCCCI_DBG` (`0x0c`) exception-record logging on `D2H_EX_INIT`, then run one controlled `allow_md1_release=1` cycle to verify whether MD1 completes HS3 (`MTK_CCCI_CTRL_HS3_READY`) or requests `CCCI_FS` (`14/15` Q4).
+
 
 
 

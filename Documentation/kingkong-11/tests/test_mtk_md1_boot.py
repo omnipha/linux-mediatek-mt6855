@@ -184,6 +184,12 @@ int main(void) {{
         rel_body = src.split("static int release_md1_and_verify_hs1(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("if (hs_rc) {", rel_body)
         self.assertIn("return hs_rc;", rel_body)
+        self.assertIn("hs2_sent=%d (sram=%u smem=%u) hs3=%d", rel_body)
+
+        wait_body = src.split("static int mtk_md1_ccif_wait_ctrl_msg(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("CCIF_EX_CH_MASK", wait_body)
+        self.assertIn("irq1_cnt", wait_body)
+        self.assertIn("return rc;", wait_body)
 
         probe_body = src.split("static int mtk_md1_boot_probe(", 1)[1].split("\n}\n", 1)[0]
         after_rel = probe_body.split("ret = release_md1_and_verify_hs1(ctx);", 1)[1]
