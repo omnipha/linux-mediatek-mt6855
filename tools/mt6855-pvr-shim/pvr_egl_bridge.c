@@ -498,6 +498,15 @@ const char *eglQueryDeviceStringEXT(void *device, EGLint name) {
     return NULL;
 }
 
+EGLBoolean eglQueryDeviceAttribEXT(void *device, EGLint attribute, EGLAttrib *value) {
+    ensure_egl_loaded();
+    (void)attribute;
+    /* Render-node sentinel has no DRM master FD or integer device attributes. */
+    if (device != (void *)&g_pvr_egl_device_sentinel || !value)
+        return EGL_FALSE;
+    return EGL_FALSE;
+}
+
 EGLBoolean eglQueryDisplayAttribEXT(EGLDisplay dpy, EGLint attribute, EGLAttrib *value) {
     ensure_egl_loaded();
     if (!dpy || !value) return EGL_FALSE;
@@ -1737,6 +1746,8 @@ __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char *procname)
         return (__eglMustCastToProperFunctionPointerType)wsi_eglSwapBuffersWithDamage;
     if (strcmp(procname, "eglQueryDevicesEXT") == 0)
         return (__eglMustCastToProperFunctionPointerType)eglQueryDevicesEXT;
+    if (strcmp(procname, "eglQueryDeviceAttribEXT") == 0)
+        return (__eglMustCastToProperFunctionPointerType)eglQueryDeviceAttribEXT;
     if (strcmp(procname, "eglQueryDeviceStringEXT") == 0)
         return (__eglMustCastToProperFunctionPointerType)eglQueryDeviceStringEXT;
     if (strcmp(procname, "eglQueryDisplayAttribEXT") == 0 ||
