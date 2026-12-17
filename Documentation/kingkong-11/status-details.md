@@ -1540,4 +1540,43 @@ Rule: only measured results land here, with model, kernel version, commit and da
   - `mtk-md1-boot.ko` was not loaded (`set -e` aborted on `mtk-ccci-hs.ko` rejection); `lsmod` confirms neither module is loaded; zero MD1/CCIF registers, clocks, regulators, or SMCs were touched; `boot_id` and uptime remain unchanged; all 3 stashes remain untouched.
   - **Inferred:** `scripts/setlocalversion` appended `+` to `UTS_RELEASE` during the `21:11`/`21:14` build (untracked `drivers/soc/mediatek/mtk-md1-boot.*` files from `16:50` were present in the source tree). Unblocked next step requires rebuilding both modules cleanly with `UTS_RELEASE=7.3.8-gbaaaa3604772` (no `+`) and `CONFIG_MTK_CCCI_HS` / `CONFIG_MTK_MD1_BOOT` matching the running kernel.
 
+## 2026-12-17 · `#96` Rebuilt Vermagic Match & Single Live HS1–HS3 Load
+
+- **Pre-load recovery snapshot (saved prior to `insmod`):**
+  - `git rev-parse HEAD`: `086468b0c1b98137f416ac79993a9aa2c7a3e0c6`
+  - `git status -sb`: `## main...origin/main`
+  - `git stash list`:
+    - `stash@{0}: On main: issue94-md1-boot-wip-pre-reboot-20261217`
+    - `stash@{1}: On main: issue69-kunit-wip-pre-reboot-20261216`
+    - `stash@{2}: On main: issue76-kconfig-stall-recovery`
+  - Running kernel (`uname -r`): `7.3.8-gbaaaa3604772`
+  - `boot_id` (`/proc/sys/kernel/random/boot_id`): `facd8851-e6b6-4bf0-a6fa-a59887891c46`
+  - `uptime -s`: `2026-12-17 16:55:49`
+  - Rollback boot image: `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` confirmed present (`67,108,864 B`, `2026-12-16 00:31:47 +0100`)
+  - Rebuilt modules in `out-mod` (initialized from `/proc/config.gz` with `CONFIG_LOCALVERSION="-gbaaaa3604772"`, `CONFIG_LOCALVERSION_AUTO=n`, `LOCALVERSION=`, `CONFIG_MTK_CCCI_HS=m`, `CONFIG_MTK_MD1_BOOT=m`; `vermagic=7.3.8-gbaaaa3604772 SMP preempt mod_unload aarch64`):
+    - `out-mod/drivers/soc/mediatek/mtk-ccci-hs.ko` (`178,192 B`, SHA-256 `131b85bea60adb8e79d67471d112e379c8adc45f7f93b7794cecc80d39eb2a05`)
+    - `out-mod/drivers/soc/mediatek/mtk-md1-boot.ko` (`409,528 B`, SHA-256 `1395bcce7d023a5249dd8b5f597040140dfb0b4d597bc08834dd18b47107d75c`)
+- **Measured live outcome (single load/unload pair, `086468b0c`):**
+  - **Module load & probe return:**
+    - `sudo /usr/sbin/insmod out-mod/drivers/soc/mediatek/mtk-ccci-hs.ko`: `exit 0`.
+    - `sudo /usr/sbin/insmod out-mod/drivers/soc/mediatek/mtk-md1-boot.ko allow_md1_release=1`: `init_module` returned `0` (`206653 usecs`), `mtk_md1_boot_probe` returned `-61` (`-ENODATA`) after `205303 usecs`.
+  - **Pre-release & power sequence:**
+    - Regulators: `md_vmodem: enabled=1 uV=825000`, `md_vsram: enabled=1 uV=825000`.
+    - `infracfg_ao` CCIF gates: `cg1_sta=0x00000000->0x00000000`, `cg3_sta=0x00000000->0x00000000`.
+    - `ccif_reset done: +0x2f4..+0x2fc = 0x7274626e 0x40010800 0x00003800`.
+    - `SMC BROM_PASS(0 iters): a0=0x0 a1=0x1 a2=0x1 a3=0x1`, `SMC BROM_RAW: a0=0x1 a1=0x1 a2=0x1 a3=0x1`.
+    - Pre-off boot status: `status0=0x5443000c`, `status1=0x53320000`.
+    - Cold power cycle: MTCMOS OFF (`con=0x00000008 sta=0xda01103e`), `flight_mode(1)` (`a0=0x0`), `md_power_o1` (`cfg=0x00000001 srclken_o1_con=0x003f7820`), `flight_mode(0)` (`a0=0x0`), MTCMOS ON (`con=0x4000000d sta=0xda01103f prot2=0xfbfb41b8 prot3=0xff8c1038`), `SMC LET_MD_GO: a0=0x0 status0=0x0 status1=0x0 slave=0x1`.
+  - **Post-release boot status words:** `boot0=0x5443000c` (`exp=0x5443000c`, `expected post-BROM status (HS1 stage)`), `boot1=0x53320000`.
+  - **HS1 state:** **Arrived** (`irq=(1,0)`, `rchnum=0x00008000` `BIT(15)`, `ex=0`, `HS1 match=1 parsed=1 (data0=0xffffffff seq=0 feat_q=1)` at `16132.564791`, ~196 ms after `LET_MD_GO`).
+    - Raw first 16 bytes of CCIF SRAM header (`AP_CCIF0 SRAM[0..3]` LE32): `ffffffff 00000000 00000000 5555ffff` (bytes: `ff ff ff ff 00 00 00 00 00 00 00 00 ff ff 55 55`).
+  - **HS2 state:** **Refused (`hs_rc=-61`, `-ENODATA`)**, `hs2_sent=0`. Missing/unknown runtime fields logged: `feat_mask=0x51ca01b201` (bits `0, 9, 12, 13, 15, 16, 25, 27, 30, 31, 32, 36, 38`), `smem_mask=0x101400822` (bits `1, 5, 11, 22, 24, 32`), `boot_id_unk=1`, `sbp_unk=1`, `sib_unk=0`, `c_smem_unk=1`, `bank0_unk=1`.
+  - **HS3 state:** **Not reached** (`hs3=0`, FSM `state=2` `MTK_CCCI_HS_WAIT_HS2_TX`, `fail=0`).
+  - **Teardown & unload:** `md1_power_off_hw` powered MD1 MTCMOS OFF (`con=0x00000008 sta=0xda01103e`), `flight_mode(1)` (`a0=0x0`), `unmap_all_resources` freed CCIF IRQs and unmapped MMIO; `sudo /usr/sbin/rmmod mtk-md1-boot && sudo /usr/sbin/rmmod mtk-ccci-hs` succeeded (`exit 0`); `lsmod` and `/proc/interrupts` show no loaded modules or leftover CCIF IRQs; `boot_id` (`facd8851-e6b6-4bf0-a6fa-a59887891c46`) and `uptime -s` (`2026-12-17 16:55:49`) remain unchanged; all 3 stashes untouched.
+- **Inferred:**
+  - `md_cd_power_off` -> `md_cd_power_on` -> `md_cd_let_md_go` unblocked MD1 cold boot and produced CCIF HS1 (`BIT(15)`, `0x5555ffff`, `MD_FEATURE_PATTERN`) in ~196 ms.
+  - HS2 was cleanly gated by `mtk_md1_prepare_hs2_cfg()` (`drivers/soc/mediatek/mtk-md1-boot.c:530-782`) because `mtk_md1_parse_lk_layout_buf()` does not yet extract `c_smem_layout` / `bank4_c` span, `md_bank0_size`, `md_img_info`, `booting_start_id`, `sbp_code`, `c2k_flags`, or `mtee_enabled` from the LK `ccci,modem_info_v2` tags / DT. Next step is parsing those LK tags and DT fields to clear `-ENODATA` and enable HS2 TX + HS3 Q0 ring dequeue.
+
+
+
 
