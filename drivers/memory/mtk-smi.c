@@ -169,8 +169,9 @@ mtk_smi_larb_bind(struct device *dev, struct device *master, void *data)
 	for (i = 0; i < MTK_LARB_NR_MAX; i++) {
 		if (dev == larb_mmu[i].dev) {
 			larb->larbid = i;
-			larb->mmu = &larb_mmu[i].mmu;
 			larb->bank = larb_mmu[i].bank;
+			/* Publish larbid and bank before mmu is observed. */
+			smp_store_release(&larb->mmu, &larb_mmu[i].mmu);
 			return 0;
 		}
 	}
@@ -701,6 +702,20 @@ static int __maybe_unused mtk_smi_larb_resume(struct device *dev)
 	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
 	const struct mtk_smi_larb_gen *larb_gen = larb->larb_gen;
 	int ret;
+
+	/*
+	 * mtk_iommu_probe() calls iommu_device_register() (which runs
+	 * bus_iommu_probe() -> mtk_iommu_probe_device() and creates
+	 * DL_FLAG_PM_RUNTIME supplier links from IOMMU consumers to the larb)
+	 * before component_master_add_with_match() binds the larb component.
+	 * If a consumer probes in that window (e.g. mt6855-camsv), the driver
+	 * core's pm_runtime_get_suppliers() resumes the larb before
+	 * mtk_smi_larb_bind() populates larb->mmu, larb->larbid, and
+	 * larb->bank. Defer resume until component bind completes so
+	 * config_port() cannot dereference a NULL larb->mmu.
+	 */
+	if (!smp_load_acquire(&larb->mmu))
+		return -EPROBE_DEFER;
 
 	ret = clk_bulk_prepare_enable(larb->smi.clk_num, larb->smi.clks);
 	if (ret)
