@@ -1,16 +1,22 @@
 #!/usr/bin/python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Regression tests for the mtk_smi_larb_resume() larb->mmu NULL-dereference fix (#81).
+"""Regression tests for the mtk_smi_larb_resume() / bind ordering fix (#81).
 
-1. Static source check on drivers/memory/mtk-smi.c verifying that
-   mtk_smi_larb_resume() explains the component-bind vs. runtime-PM supplier
-   ordering race and checks larb->mmu before enabling clocks or calling
-   config_port().
+1. Static source check on drivers/memory/mtk-smi.c verifying that:
+   - mtk_smi_larb_resume() enables clocks and sleep-control wakeup, records
+     config_pending when larb->mmu is NULL without returning an error or calling
+     config_port(), and cleans up clocks if config_port() fails;
+   - mtk_smi_larb_bind() and mtk_smi_larb_unbind() explicitly manage
+     larb->mmu ownership and bind-while-active configures ports once.
 2. Host-side userspace C harness that extracts the real structs and functions
-   (mtk_smi_larb_bind, mtk_smi_larb_config_port_gen2_general,
-   mtk_smi_larb_resume) from drivers/memory/mtk-smi.c, compiles them with
-   minimal shims, and executes pre-bind (larb->mmu == NULL) and post-bind
-   resume scenarios.
+   (mtk_smi_larb_bind, mtk_smi_larb_unbind,
+   mtk_smi_larb_config_port_gen2_general, mtk_smi_larb_resume,
+   mtk_smi_larb_suspend) from drivers/memory/mtk-smi.c, compiles them with
+   minimal shims, and proves all three states:
+   - unbound resume performs no MMU dereference and enables clocks/sleep-ctrl;
+   - bind-while-active configures ports once;
+   - later normal resume configures ports once (plus bind-while-suspended and
+     error-path clock cleanup / bind rollback).
 
 NOTE: Host-side verification only; not silicon boot/camera proof.
 """
@@ -75,46 +81,76 @@ class TestMtkSmiLarbResumeGuard(unittest.TestCase):
     def setUpClass(cls):
         cls.src = MTK_SMI_C.read_text(encoding="utf-8")
 
-    def test_static_resume_checks_larb_mmu_before_clks_and_config_port(self):
+    def test_static_resume_handles_unbound_mmu_with_pending_flag(self):
         resume_fn = _extract_c_block(
             self.src,
             r"static\s+int\s+(?:__maybe_unused\s+)?mtk_smi_larb_resume\s*\([^)]*\)",
         )
-        mmu_check = re.search(r"if\s*\(\s*!.*larb->mmu", resume_fn)
         clk_call = re.search(r"\bclk_bulk_prepare_enable\s*\(", resume_fn)
+        slp_call = re.search(r"\bmtk_smi_larb_sleep_ctrl_disable\s*\(", resume_fn)
+        mmu_check = re.search(r"if\s*\(\s*!.*larb->mmu", resume_fn)
+        pending_set = re.search(r"larb->config_pending\s*=\s*true", resume_fn)
         cfg_call = re.search(r"\blarb_gen->config_port\s*\(", resume_fn)
+        clk_cleanup = re.search(r"\bclk_bulk_disable_unprepare\s*\(", resume_fn)
 
-        self.assertIsNotNone(mmu_check, "mtk_smi_larb_resume() must check larb->mmu")
         self.assertIsNotNone(clk_call, "expected clk_bulk_prepare_enable() in resume")
+        self.assertIsNotNone(slp_call, "expected sleep_ctrl_disable() in resume")
+        self.assertIsNotNone(mmu_check, "mtk_smi_larb_resume() must check larb->mmu")
+        self.assertIsNotNone(pending_set, "resume must record pending MMU configuration")
         self.assertIsNotNone(cfg_call, "expected larb_gen->config_port() in resume")
+        self.assertIsNotNone(clk_cleanup, "resume must clean up clocks if config_port fails")
+
         self.assertLess(
-            mmu_check.start(),
             clk_call.start(),
-            "larb->mmu NULL check must precede clk_bulk_prepare_enable()",
+            mmu_check.start(),
+            "clk_bulk_prepare_enable() must precede larb->mmu check for supplier dependency",
+        )
+        self.assertLess(
+            slp_call.start(),
+            mmu_check.start(),
+            "sleep_ctrl_disable() must precede larb->mmu check when required",
         )
         self.assertLess(
             mmu_check.start(),
             cfg_call.start(),
             "larb->mmu NULL check must precede larb_gen->config_port()",
         )
-        self.assertIn("-EPROBE_DEFER", resume_fn)
+        self.assertNotIn(
+            "-EPROBE_DEFER",
+            resume_fn,
+            "pm_runtime_get_suppliers() ignores resume error; must not return -EPROBE_DEFER",
+        )
 
-        # Verify explanatory comment states the ordering reason.
+        # Verify explanatory comment states the ordering and ignored-return reason.
         lower = resume_fn.lower()
         self.assertIn("component", lower)
         self.assertIn("bind", lower)
-        self.assertIn("pm_runtime", lower)
+        self.assertIn("pm_runtime_get_suppliers", lower)
 
-    def test_static_bind_sets_larb_mmu_larbid_and_bank(self):
+    def test_static_bind_and_unbind_own_larb_mmu(self):
         bind_fn = _extract_c_block(
             self.src,
             r"static\s+int\s*\n?\s*mtk_smi_larb_bind\s*\([^)]*\)",
         )
+        unbind_fn = _extract_c_block(
+            self.src,
+            r"static\s+void\s*\n?\s*mtk_smi_larb_unbind\s*\([^)]*\)",
+        )
         self.assertIn("larb->larbid", bind_fn)
         self.assertIn("larb->bank", bind_fn)
-        self.assertIn("larb->mmu", bind_fn)
+        self.assertIn("smp_store_release(&larb->mmu", bind_fn)
+        self.assertIn("pm_runtime_barrier", bind_fn)
+        self.assertIn("pm_runtime_get_if_active", bind_fn)
+        self.assertIn("config_pending", bind_fn)
+        self.assertIn("config_port", bind_fn)
+        self.assertIn("pm_runtime_put", bind_fn)
 
-    def test_compiled_harness_pre_and_post_bind_resume(self):
+        self.assertIn("smp_store_release(&larb->mmu, NULL)", unbind_fn)
+        self.assertIn("larb->bank = NULL", unbind_fn)
+        self.assertIn("larb->larbid = 0", unbind_fn)
+        self.assertIn("larb->config_pending = false", unbind_fn)
+
+    def test_compiled_harness_unbound_bind_active_and_later_resume(self):
         cc = _find_compiler()
         if not cc:
             self.fail("neither clang nor gcc is available on host PATH")
@@ -140,11 +176,19 @@ class TestMtkSmiLarbResumeGuard(unittest.TestCase):
                 ),
                 _extract_c_block(
                     self.src,
+                    r"static\s+void\s*\n?\s*mtk_smi_larb_unbind\s*\([^)]*\)",
+                ),
+                _extract_c_block(
+                    self.src,
                     r"static\s+int\s+mtk_smi_larb_config_port_gen2_general\s*\([^)]*\)",
                 ),
                 _extract_c_block(
                     self.src,
                     r"static\s+int\s+(?:__maybe_unused\s+)?mtk_smi_larb_resume\s*\([^)]*\)",
+                ),
+                _extract_c_block(
+                    self.src,
+                    r"static\s+int\s+(?:__maybe_unused\s+)?mtk_smi_larb_suspend\s*\([^)]*\)",
                 ),
             ]
         )
@@ -161,7 +205,6 @@ typedef uint8_t u8;
 
 #define __iomem
 #define __maybe_unused __attribute__((unused))
-#define EPROBE_DEFER 517
 #define ENODEV 19
 #define EINVAL 22
 #define MTK_LARB_NR_MAX 32
@@ -179,8 +222,31 @@ typedef uint8_t u8;
 \tfor ((bit) = 0; (bit) < (int)(size); (bit)++) \\
 \t\tif ((((const volatile unsigned long *)(addr))[(bit) / 64] >> ((bit) % 64)) & 1UL)
 
+struct mutex {
+\tint locked;
+};
+
+static inline void mutex_init(struct mutex *m)
+{
+\tm->locked = 0;
+}
+
+static inline void mutex_lock(struct mutex *m)
+{
+\tassert(!m->locked);
+\tm->locked = 1;
+}
+
+static inline void mutex_unlock(struct mutex *m)
+{
+\tassert(m->locked == 1);
+\tm->locked = 0;
+}
+
 struct device {
 \tvoid *driver_data;
+\tbool rpm_active;
+\tint usage_count;
 };
 
 static inline void *dev_get_drvdata(const struct device *dev)
@@ -218,7 +284,14 @@ struct mtk_smi_larb_iommu {
 };
 
 static int g_clk_enable_calls;
+static int g_clk_disable_calls;
+static int g_sleep_ctrl_enable_calls;
+static int g_sleep_ctrl_disable_calls;
 static int g_config_port_wrapper_calls;
+static int g_pm_barrier_calls;
+static int g_pm_get_if_active_calls;
+static int g_pm_put_calls;
+static int g_fail_config_port;
 
 static int clk_bulk_prepare_enable(int num, struct clk_bulk_data *clks)
 {
@@ -226,6 +299,13 @@ static int clk_bulk_prepare_enable(int num, struct clk_bulk_data *clks)
 \t(void)clks;
 \tg_clk_enable_calls++;
 \treturn 0;
+}
+
+static void clk_bulk_disable_unprepare(int num, struct clk_bulk_data *clks)
+{
+\t(void)num;
+\t(void)clks;
+\tg_clk_disable_calls++;
 }
 
 static inline u32 readl_relaxed(const void __iomem *addr)
@@ -244,18 +324,76 @@ static inline void writel(u32 val, void __iomem *addr)
 }
 
 struct mtk_smi_larb;
+static int mtk_smi_larb_sleep_ctrl_enable(struct mtk_smi_larb *larb)
+{
+\t(void)larb;
+\tg_sleep_ctrl_enable_calls++;
+\treturn 0;
+}
+
 static void mtk_smi_larb_sleep_ctrl_disable(struct mtk_smi_larb *larb)
 {
 \t(void)larb;
+\tg_sleep_ctrl_disable_calls++;
+}
+
+static void pm_runtime_barrier(struct device *dev)
+{
+\t(void)dev;
+\tg_pm_barrier_calls++;
+}
+
+static int pm_runtime_get_if_active(struct device *dev)
+{
+\tg_pm_get_if_active_calls++;
+\tif (!dev->rpm_active)
+\t\treturn 0;
+\tdev->usage_count++;
+\treturn 1;
+}
+
+static int pm_runtime_put(struct device *dev)
+{
+\tg_pm_put_calls++;
+\tassert(dev->usage_count > 0);
+\tdev->usage_count--;
+\treturn 0;
 }
 
 /* --- Extracted from drivers/memory/mtk-smi.c --- */
 """ + extracted + """
 /* --- End extracted --- */
 
+static int sim_pm_runtime_get_sync(struct device *dev)
+{
+\tdev->usage_count++;
+\tif (!dev->rpm_active) {
+\t\tint ret = mtk_smi_larb_resume(dev);
+\t\tif (ret == 0)
+\t\t\tdev->rpm_active = true;
+\t\treturn ret;
+\t}
+\treturn 1;
+}
+
+static int sim_pm_runtime_put_sync(struct device *dev)
+{
+\tassert(dev->usage_count > 0);
+\tdev->usage_count--;
+\tif (dev->usage_count == 0 && dev->rpm_active) {
+\t\tint ret = mtk_smi_larb_suspend(dev);
+\t\tif (ret == 0)
+\t\t\tdev->rpm_active = false;
+\t\treturn ret;
+\t}
+\treturn 0;
+}
+
 static int config_port_wrapper(struct device *dev)
 {
 \tg_config_port_wrapper_calls++;
+\tif (g_fail_config_port)
+\t\treturn g_fail_config_port;
 \treturn mtk_smi_larb_config_port_gen2_general(dev);
 }
 
@@ -267,6 +405,7 @@ int main(void)
 \tstruct device iommu_dev = {0};
 \tstruct mtk_smi_larb_gen larb_gen = {
 \t\t.config_port = config_port_wrapper,
+\t\t.flags_general = MTK_SMI_FLAG_SLEEP_CTL,
 \t};
 \tstruct mtk_smi_larb larb = {
 \t\t.smi = { .dev = &larb13_dev, .clk_num = 2 },
@@ -276,27 +415,39 @@ int main(void)
 \tstruct mtk_smi_larb_iommu larb_mmu[MTK_LARB_NR_MAX];
 \tint ret;
 
+\tmutex_init(&larb.lock);
 \tmemset(larb_mmu, 0, sizeof(larb_mmu));
 \tlarb13_dev.driver_data = &larb;
 
-\t/* 1. Pre-bind resume: larb->mmu is NULL (matches mt6855_camsv race). */
+\t/*
+\t * 1. Unbound resume: larb->mmu is NULL (matches mt6855_camsv race).
+\t *    Clocks and sleep-ctrl wakeup must still be enabled, config_pending
+\t *    is recorded, and config_port() is NOT called (no NULL dereference).
+\t */
 \tassert(larb.mmu == NULL);
-\tret = mtk_smi_larb_resume(&larb13_dev);
-\tassert(ret == -EPROBE_DEFER);
-\tassert(g_clk_enable_calls == 0);
+\tret = sim_pm_runtime_get_sync(&larb13_dev);
+\tassert(ret == 0);
+\tassert(larb13_dev.rpm_active == true);
+\tassert(g_clk_enable_calls == 1);
+\tassert(g_clk_disable_calls == 0);
+\tassert(g_sleep_ctrl_disable_calls == 1);
 \tassert(g_config_port_wrapper_calls == 0);
+\tassert(larb.config_pending == true);
+\tassert(larb.lock.locked == 0);
 
-\t/* 2. Failed bind for unmatched device leaves larb->mmu NULL and safe. */
+\t/* Failed unmatched bind leaves larb->mmu NULL and pending intact. */
 \tlarb_mmu[13].dev = &other_dev;
 \tret = mtk_smi_larb_bind(&larb13_dev, &iommu_dev, larb_mmu);
 \tassert(ret == -ENODEV);
 \tassert(larb.mmu == NULL);
-\tret = mtk_smi_larb_resume(&larb13_dev);
-\tassert(ret == -EPROBE_DEFER);
-\tassert(g_clk_enable_calls == 0);
+\tassert(larb.config_pending == true);
 \tassert(g_config_port_wrapper_calls == 0);
+\tassert(larb.lock.locked == 0);
 
-\t/* 3. Post-bind resume: mtk_smi_larb_bind() populates larbid/bank/mmu. */
+\t/*
+\t * 2. Bind-while-active: publishes larb->mmu, detects active runtime PM
+\t *    with config_pending, and configures ports exactly once.
+\t */
 \tlarb_mmu[13].dev = &larb13_dev;
 \tlarb_mmu[13].mmu = (unsigned int)(BIT(1) | BIT(3));
 \tlarb_mmu[13].bank[1] = 2;
@@ -306,16 +457,97 @@ int main(void)
 \tassert(larb.larbid == 13);
 \tassert(larb.mmu == &larb_mmu[13].mmu);
 \tassert(larb.bank == larb_mmu[13].bank);
-
-\tret = mtk_smi_larb_resume(&larb13_dev);
-\tassert(ret == 0);
+\tassert(larb.config_pending == false);
+\tassert(g_pm_barrier_calls == 1);
+\tassert(g_pm_get_if_active_calls == 1);
+\tassert(g_pm_put_calls == 1);
 \tassert(g_clk_enable_calls == 1);
 \tassert(g_config_port_wrapper_calls == 1);
 \tassert(readl_relaxed(mmio + SMI_LARB_NONSEC_CON(1)) == (F_MMU_EN | BANK_SEL(2)));
 \tassert(readl_relaxed(mmio + SMI_LARB_NONSEC_CON(3)) == (F_MMU_EN | BANK_SEL(1)));
 \tassert(readl_relaxed(mmio + SMI_LARB_NONSEC_CON(0)) == 0);
+\tassert(larb.lock.locked == 0);
 
-\tprintf("PASS: mtk_smi_larb_resume pre-bind=-EPROBE_DEFER post-bind=0\\n");
+\t/*
+\t * 3. Suspend and later normal resume: configures ports once after clocks
+\t *    are re-enabled (no double configuration).
+\t */
+\tret = sim_pm_runtime_put_sync(&larb13_dev);
+\tassert(ret == 0);
+\tassert(larb13_dev.rpm_active == false);
+\tassert(g_sleep_ctrl_enable_calls == 1);
+\tassert(g_clk_disable_calls == 1);
+\tmemset(mmio, 0, sizeof(mmio));
+
+\tret = sim_pm_runtime_get_sync(&larb13_dev);
+\tassert(ret == 0);
+\tassert(larb13_dev.rpm_active == true);
+\tassert(g_clk_enable_calls == 2);
+\tassert(g_sleep_ctrl_disable_calls == 2);
+\tassert(g_config_port_wrapper_calls == 2);
+\tassert(larb.config_pending == false);
+\tassert(readl_relaxed(mmio + SMI_LARB_NONSEC_CON(1)) == (F_MMU_EN | BANK_SEL(2)));
+\tassert(readl_relaxed(mmio + SMI_LARB_NONSEC_CON(3)) == (F_MMU_EN | BANK_SEL(1)));
+\tassert(larb.lock.locked == 0);
+
+\t/*
+\t * 4. Explicit unbind, bind-while-suspended, and later normal resume.
+\t */
+\tret = sim_pm_runtime_put_sync(&larb13_dev);
+\tassert(ret == 0);
+\tassert(larb13_dev.rpm_active == false);
+\tassert(g_clk_disable_calls == 2);
+
+\tmtk_smi_larb_unbind(&larb13_dev, &iommu_dev, larb_mmu);
+\tassert(larb.mmu == NULL);
+\tassert(larb.bank == NULL);
+\tassert(larb.larbid == 0);
+\tassert(larb.config_pending == false);
+\tassert(larb.lock.locked == 0);
+
+\tret = mtk_smi_larb_bind(&larb13_dev, &iommu_dev, larb_mmu);
+\tassert(ret == 0);
+\tassert(larb.mmu == &larb_mmu[13].mmu);
+\tassert(g_config_port_wrapper_calls == 2);
+
+\tmemset(mmio, 0, sizeof(mmio));
+\tret = sim_pm_runtime_get_sync(&larb13_dev);
+\tassert(ret == 0);
+\tassert(g_clk_enable_calls == 3);
+\tassert(g_config_port_wrapper_calls == 3);
+\tassert(readl_relaxed(mmio + SMI_LARB_NONSEC_CON(1)) == (F_MMU_EN | BANK_SEL(2)));
+
+\t/*
+\t * 5. Error paths: failed config_port on resume disables clocks;
+\t *    failed config_port on bind-while-active rolls back bind ownership.
+\t */
+\tret = sim_pm_runtime_put_sync(&larb13_dev);
+\tassert(ret == 0);
+\tassert(g_clk_disable_calls == 3);
+
+\tg_fail_config_port = -EINVAL;
+\tret = sim_pm_runtime_get_sync(&larb13_dev);
+\tassert(ret == -EINVAL);
+\tassert(larb13_dev.rpm_active == false);
+\tassert(g_clk_enable_calls == 4);
+\tassert(g_clk_disable_calls == 4);
+\tassert(larb.lock.locked == 0);
+
+\tg_fail_config_port = 0;
+\tmtk_smi_larb_unbind(&larb13_dev, &iommu_dev, larb_mmu);
+\tret = sim_pm_runtime_get_sync(&larb13_dev);
+\tassert(ret == 0);
+\tassert(larb.config_pending == true);
+\tg_fail_config_port = -EINVAL;
+\tret = mtk_smi_larb_bind(&larb13_dev, &iommu_dev, larb_mmu);
+\tassert(ret == -EINVAL);
+\tassert(larb.mmu == NULL);
+\tassert(larb.bank == NULL);
+\tassert(larb.larbid == 0);
+\tassert(larb.config_pending == true);
+\tassert(larb.lock.locked == 0);
+
+\tprintf("PASS: unbound_resume=0 bind_while_active=1 later_resume=1 error_cleanup=ok\\n");
 \treturn 0;
 }
 """
@@ -367,7 +599,10 @@ int main(void)
                 0,
                 f"harness failed:\nstdout={run.stdout}\nstderr={run.stderr}",
             )
-            self.assertIn("pre-bind=-EPROBE_DEFER post-bind=0", run.stdout)
+            self.assertIn(
+                "unbound_resume=0 bind_while_active=1 later_resume=1 error_cleanup=ok",
+                run.stdout,
+            )
 
 
 if __name__ == "__main__":

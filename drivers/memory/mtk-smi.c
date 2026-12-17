@@ -11,6 +11,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -157,6 +158,8 @@ struct mtk_smi_larb { /* larb: local arbiter */
 	int				larbid;
 	u32				*mmu;
 	unsigned char			*bank;
+	struct mutex			lock;
+	bool				config_pending;
 };
 
 static int
@@ -164,14 +167,37 @@ mtk_smi_larb_bind(struct device *dev, struct device *master, void *data)
 {
 	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
 	struct mtk_smi_larb_iommu *larb_mmu = data;
-	unsigned int         i;
+	unsigned int i;
+	int ret = 0;
 
 	for (i = 0; i < MTK_LARB_NR_MAX; i++) {
 		if (dev == larb_mmu[i].dev) {
+			mutex_lock(&larb->lock);
 			larb->larbid = i;
 			larb->bank = larb_mmu[i].bank;
 			/* Publish larbid and bank before mmu is observed. */
 			smp_store_release(&larb->mmu, &larb_mmu[i].mmu);
+			mutex_unlock(&larb->lock);
+
+			pm_runtime_barrier(dev);
+			if (pm_runtime_get_if_active(dev) > 0) {
+				mutex_lock(&larb->lock);
+				if (larb->config_pending) {
+					ret = larb->larb_gen->config_port(dev);
+					if (ret) {
+						/* Clear mmu before resetting larbid and bank. */
+						smp_store_release(&larb->mmu, NULL);
+						larb->bank = NULL;
+						larb->larbid = 0;
+					} else {
+						larb->config_pending = false;
+					}
+				}
+				mutex_unlock(&larb->lock);
+				pm_runtime_put(dev);
+				if (ret)
+					return ret;
+			}
 			return 0;
 		}
 	}
@@ -181,7 +207,15 @@ mtk_smi_larb_bind(struct device *dev, struct device *master, void *data)
 static void
 mtk_smi_larb_unbind(struct device *dev, struct device *master, void *data)
 {
-	/* Do nothing as the iommu is always enabled. */
+	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
+
+	mutex_lock(&larb->lock);
+	/* Clear mmu before resetting larbid and bank. */
+	smp_store_release(&larb->mmu, NULL);
+	larb->bank = NULL;
+	larb->larbid = 0;
+	larb->config_pending = false;
+	mutex_unlock(&larb->lock);
 }
 
 static const struct component_ops mtk_smi_larb_component_ops = {
@@ -657,6 +691,7 @@ static int mtk_smi_larb_probe(struct platform_device *pdev)
 	if (!larb)
 		return -ENOMEM;
 
+	mutex_init(&larb->lock);
 	larb->larb_gen = of_device_get_match_data(dev);
 	larb->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(larb->base))
@@ -703,20 +738,6 @@ static int __maybe_unused mtk_smi_larb_resume(struct device *dev)
 	const struct mtk_smi_larb_gen *larb_gen = larb->larb_gen;
 	int ret;
 
-	/*
-	 * mtk_iommu_probe() calls iommu_device_register() (which runs
-	 * bus_iommu_probe() -> mtk_iommu_probe_device() and creates
-	 * DL_FLAG_PM_RUNTIME supplier links from IOMMU consumers to the larb)
-	 * before component_master_add_with_match() binds the larb component.
-	 * If a consumer probes in that window (e.g. mt6855-camsv), the driver
-	 * core's pm_runtime_get_suppliers() resumes the larb before
-	 * mtk_smi_larb_bind() populates larb->mmu, larb->larbid, and
-	 * larb->bank. Defer resume until component bind completes so
-	 * config_port() cannot dereference a NULL larb->mmu.
-	 */
-	if (!smp_load_acquire(&larb->mmu))
-		return -EPROBE_DEFER;
-
 	ret = clk_bulk_prepare_enable(larb->smi.clk_num, larb->smi.clks);
 	if (ret)
 		return ret;
@@ -724,8 +745,39 @@ static int __maybe_unused mtk_smi_larb_resume(struct device *dev)
 	if (MTK_SMI_CAPS(larb->larb_gen->flags_general, MTK_SMI_FLAG_SLEEP_CTL))
 		mtk_smi_larb_sleep_ctrl_disable(larb);
 
+	/*
+	 * mtk_iommu_probe() calls iommu_device_register() (which runs
+	 * bus_iommu_probe() -> mtk_iommu_probe_device() and creates
+	 * DL_FLAG_PM_RUNTIME supplier links from IOMMU consumers to the larb)
+	 * before component_master_add_with_match() binds the larb component.
+	 * If a consumer probes in that window (e.g. mt6855-camsv), the driver
+	 * core's pm_runtime_get_suppliers() calls pm_runtime_get_sync() on
+	 * the larb and discards its return value, so returning an error here
+	 * neither defers the consumer nor sets power.runtime_error.
+	 *
+	 * Keep the larb clocks and sleep-control state active for the supplier
+	 * dependency, record that MMU port configuration is pending, and skip
+	 * config_port() until mtk_smi_larb_bind() publishes larb->mmu (either
+	 * immediately in bind() if runtime PM is already active, or on the
+	 * next normal resume).
+	 */
+	mutex_lock(&larb->lock);
+	/* Pair with smp_store_release() in mtk_smi_larb_bind/unbind(). */
+	if (!smp_load_acquire(&larb->mmu)) {
+		larb->config_pending = true;
+		mutex_unlock(&larb->lock);
+		return 0;
+	}
+	larb->config_pending = false;
 	/* Configure the basic setting for this larb */
-	return larb_gen->config_port(dev);
+	ret = larb_gen->config_port(dev);
+	mutex_unlock(&larb->lock);
+	if (ret) {
+		clk_bulk_disable_unprepare(larb->smi.clk_num, larb->smi.clks);
+		return ret;
+	}
+
+	return 0;
 }
 
 static int __maybe_unused mtk_smi_larb_suspend(struct device *dev)
@@ -738,6 +790,10 @@ static int __maybe_unused mtk_smi_larb_suspend(struct device *dev)
 		if (ret)
 			return ret;
 	}
+
+	mutex_lock(&larb->lock);
+	larb->config_pending = false;
+	mutex_unlock(&larb->lock);
 
 	clk_bulk_disable_unprepare(larb->smi.clk_num, larb->smi.clks);
 	return 0;
