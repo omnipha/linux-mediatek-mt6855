@@ -140,4 +140,16 @@ config MTK_GNSS_STP_PROBE
 	  it powers on GPS for a bounded window, logs any received bytes,
 	  and powers GPS off cleanly.
 
+config MTK_MD1_BOOT
+	tristate "MediaTek MT6855 MD1 power/release and CCIF HS1 bring-up"
+	depends on ARCH_MEDIATEK && ARM64
+	default n
+	help
+	  Performs the missing MD1 modem power, clock/srclken_o1, CCIF
+	  reset/nbrt handoff, and BL31 boot-slave release sequence once at
+	  probe from the state left by stock LK, claims AP_CCIF0 IRQs before
+	  release, and logs the MD1 boot status and CCIF HS1 handshake.
+	  Guarded by module parameter allow_md1_release=1 (default 0) after
+	  the interrupted 2026-12-17 run and unexpected reboot.
+
 endmenu

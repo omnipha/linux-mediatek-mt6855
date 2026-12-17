@@ -276,6 +276,23 @@ Checked `drivers/net/wwan/` in this tree (`v7.3.8`) and `linux-next` (`drivers/n
   - **Inferred:** MD1 is **not waiting in HS1** (never reached `0x54430007` or CCIF init; stock requires `md_cd_power_on()` + `md_cd_let_md_go()` `SMC 0xc2000505 w1=6`). `request_irq()` was therefore **not** added in Step 2.
   - **Step 3 needs:** read-only exposure/check of `1c001000` `MD1` MTCMOS status, kernel `md_cd_power_on()` (`mt6363_vsram_mdfe`, `md1_srcclkena`, MTCMOS) + boot-slave release (`SMC 0xc2000505 w1=6`) until `0x1020e300 == 0x54430007`, `ccci_reset_ccif_hw` `"nbrt"` SMEM `0xd` handoff at `SRAM +0x1f4..+0x1fc`, and claiming CCIF SPI `228`/`229` before unmasking IRQs.
 
+#### 4.6 Step 3 Interrupted Live Run & Recovery Guard (`2026-12-17`, `#94`)
+
+> **Recovery scope:** Preserves the interrupted `#94` driver from stash `ed447c273d3d0c1af7fedd7e964ca8f560f24715` behind a default-off runtime guard (`allow_md1_release=0`). **Another live attempt is not authorized by this recovery package; `#94` stays OPEN.**
+
+- **Measured (previous-boot kernel log & timeline before reboot):**
+  - On `2026-12-17` prior to `16:55:49`, `mtk-md1-boot.ko` ([`drivers/soc/mediatek/mtk-md1-boot.c`](../../drivers/soc/mediatek/mtk-md1-boot.c)) was inserted once on Cubot KingKong 11 (`KINGKONG_11`).
+  - It reported MD1 MTCMOS already on, performed a CCIF reset and `"nbrt"` (`0x7274626e`) SRAM handoff (`SMEM 0x0d`), and issued the BL31 boot-slave release SMC (`0xc2000505`).
+  - Post-release, it reported boot status `0x5443000c` / `0x53320000` (instead of `0x54430007`), and no CCIF HS1 pattern appeared within the timeout (`2000 ms`).
+  - The module was removed (`rmmod`). Several later root `/dev/mem` reads followed.
+  - The boot was interrupted by an unexpected reboot at `2026-12-17 16:55:49`.
+- **Inferred vs. Unknown:**
+  - **Unknown:** The cause of the `2026-12-17 16:55:49` unexpected reboot is **NOT proven** (it is unknown whether the reboot resulted from MD1 state, the earlier module sequence, the subsequent `/dev/mem` reads, or an unrelated cause), and why MD1 did not emit CCIF HS1 after reporting `0x5443000c` / `0x53320000` is unverified.
+  - **Inferred:** `0x5443000c` matches `MD_BOOT_STATUS_EXP_GEN97` in `mtk-md1-boot.c` (as opposed to Gen93 `0x54430007`), suggesting MD1 may have transitioned past its `0x00000000` pre-release state without completing AP-MD CCIF HS1 within the `2000 ms` probe window.
+- **Preserved driver & runtime safety guard:**
+  - [`drivers/soc/mediatek/mtk-md1-boot.c`](../../drivers/soc/mediatek/mtk-md1-boot.c) (`CONFIG_MTK_MD1_BOOT`, `tristate`, `default n`) and [`tests/test_mtk_md1_boot.py`](tests/test_mtk_md1_boot.py) are committed with a hard runtime guard: `mtk_md1_boot_probe()` checks `allow_md1_release` (default `0`) and immediately returns `-EPERM` before any register write, SMC, clock, regulator, or power operation unless `allow_md1_release=1` is explicitly passed.
+  - **No live module build, install, `insmod`, `/dev/mem`, or MD1 power attempt is authorized by this recovery package.**
+
 ---
 
 ## 2026-12-17 · MT6631 WMT/STP GNSS Transport & NMEA/`mnld` Research (`#91`)
