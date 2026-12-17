@@ -520,3 +520,153 @@ Design points and **Unknowns**:
   1. Do not flip `allow_md1_release=1` until the `2026-12-17 16:55:49` reboot cause is understood and gated safely.
   2. Read LK ATAG `nc_smem_layout` + `c_smem_layout` (`mtk-ccci-probe`) and map the exact `17 NC + 5 C` `SMEM_USER_*` regions into `struct mtk_ccci_hs2_cfg`.
   3. On `D2H_SRAM` (`AP_RCHNUM` `BIT(15)`), read `240 B` from CCIF SRAM `+0x000`, pass to `mtk_ccci_parse_hs1()`, record the live `md_query_ap_feature.feature_set[64]` bitmap, build HS2 in `SMEM_USER_RAW_RUNTIME_DATA` + CCIF SRAM `+0x0f0/+0x100`, ring `H2D_SRAM` (`BIT(15)`), and monitor `CCCI_FS` (`14/15`) and `D2H_RINGQ0` (`ch=0`) for `MTK_CCCI_CTRL_HS3_READY`.
+
+---
+
+## DPMAIF v3 and CCMNI data path (MT6855 / Gen97, issue #97) · `2026-12-17`
+
+> **Scope:** Host-side design, pure descriptor/ring helpers (`drivers/soc/mediatek/mtk-dpmaif-desc.[ch]`), and synthetic-fixture unit tests (`Documentation/kingkong-11/tests/test_mtk_dpmaif_desc.py`) only. **No live MD1 release, no `insmod`, no MMIO/SMC access, and no hardware test** is authorized here (prior live attempt ended before the unexplained `2026-12-17 16:55:49` reboot; `#94` and `#97` stay **OPEN**).
+
+Evidence tags used below:
+- **Measured** — verified directly in KingKong 11 stock `.ko` disassembly/strings (`/mnt/stockref-dlkm/lib/modules/{ccci_dpmaif,ccmni}.ko`), KingKong 11 DT facts (`MODEM-GPS-NFC.md:23`), or current `omnipha/linux-mediatek-mt6855` kernel source.
+- **Inferred** — derived from MiCode `beryl-u-oss` (`drivers/misc/mediatek/eccci/`, commit `68abb84`, and `beryl-mainline-linux/kernel/dts/live_mt6855_beryl.dts`) plus upstream `drivers/net/wwan/t7xx/` where stock KingKong 11 symbol names/instructions match.
+- **Unknown** — cannot be determined without a live MD1 boot + HS3 completion + data-call capture on KingKong 11.
+
+### 1. Register blocks, clocks, power, and reset dependencies
+
+- **DPMAIF v3 MMIO windows (`reg[0..3]` of `dpmaif@10014000`, `mediatek,dpmaif_ver = 3`):**
+  - `reg[0]` = **`0x10014000`** (`0x1000` B, Always-On / AO domain): `+0x000` `dpmaif_ao_ul_base`, `+0x400` `dpmaif_ao_dl_base`, `+0x800` `dpmaif_ao_md_dl_base` (**Measured** in stock `ccci_dpmaif.ko` `of_iomap(node, 0..3)` & KingKong 11 DT; **Inferred** sub-offsets from `ccci_hif_dpmaif_v3.c:4145-4154`, `dpmaif_reg_v3.h:14-16`, `live_mt6855_beryl.dts:5829`).
+  - `reg[1]` = **`0x1022d000`** (`0x1000` B, Power-Down / PD domain + PD-mapped AO SRAM shadow): `+0x000` `dpmaif_pd_ul_base`, `+0x100` `dpmaif_pd_dl_base`, `+0x200` `dpmaif_pd_rdma_base`, `+0x300` `dpmaif_pd_wdma_base`, `+0x400` `dpmaif_pd_misc_base`, `+0xc00` `dpmaif_ao_dl_sram_base`, `+0xd00` `dpmaif_ao_ul_sram_base`, `+0xe00` `dpmaif_ao_msic_sram_base` (**Inferred** from `ccci_hif_dpmaif_v3.c:4156-4174`, `dpmaif_reg_v3.h:20-27`).
+  - `reg[2]` = **`0x1022c000`** (`0x1000` B): `dpmaif_pd_md_misc_base` (`DPMAIF_PD_MD_IP_BUSY` `+0x000`, `DPMAIF_PD_MD_IP_BUSY_MASK` `+0x040`) (**Inferred** from `ccci_hif_dpmaif_v3.c:4176`, `dpmaif_reg_v3.h:18,617-620`).
+  - `reg[3]` = **`0x1022e000`** (`0x1000` B): `dpmaif_pd_sram_base` (**Inferred** from `ccci_hif_dpmaif_v3.c:4184`, `dpmaif_reg_v3.h:29`). Stock DT also lists `infra_dpmaif@1022c000..1022f000` placeholder nodes (`MODEM-GPS-NFC.md:23`; `0x1022f000` is unmapped by `ccci_dpmaif_hif_init`, `live_mt6855_beryl.dts:5790-5793`).
+- **Clocks (`ccci_hif_dpmaif_v3.c:86-91, 4135`):**
+  - Three named clocks required: `"infra-dpmaif-clk"`, `"infra-dpmaif-blk-clk"`, `"infra-dpmaif-rg-mmw-clk"` (**Measured** in stock `ccci_dpmaif.ko` strings; **Inferred** DT bindings `<&infracfg_ao 22>`, `<&infracfg_ao 12>`, `<&infracfg_ao 25>` from `live_mt6855_beryl.dts:5834-5835`).
+  - **Mainline gap (`drivers/clk/mediatek/clk-mt6855-peri.c:499-532`):** **Measured** that `clk_mt6855_infracfg_ao_probe()` currently registers only stub clock index `0` (`ifrao_therm`), so indices `12`/`22`/`25` do not exist yet in the mainline clock provider.
+- **`infracfg_ao` (`ccci-infracfg` syscon `0x10001000`), reset, and wakeup (`ccci_hif_dpmaif_v3.c:3296-3308, 3353-3372, 3671-3849`, `dpmaif_reg_v3.h:33-40`):**
+  - `dpmaif_late_init` sets `INFRA_DPMAIF_CTRL_REG` (`0xC00`) `DPMAIF_IP_BUSY_MASK` (`0x3 << 12`) and clears `BIT(13)` (`MD to AP wakeup event`).
+  - `dpmaif_start` sets `infracfg_ao + 0x0208` `BIT(15)` (bus protection/enable); `dpmaif_hw_reset` (`hw_reset_ver == 0`) clears `0x0208 BIT(15)` and toggles `INFRA_RST0/1_REG_PD` (`0x150`/`0x154` `BIT(2)`) and `INFRA_RST0/1_REG_AO` (`0x140`/`0x144` `BIT(6)`), whereas `dpmaif_hw_reset_v1` (`hw_reset_ver == 1` in `live_mt6855_beryl.dts:5840`) uses `dpmaif_reset_pd_base + 0xF50/0xF54 BIT(22)` and `infracfg_ao + 0x130/0x134 BIT(0)` (**Inferred**; exact `hw-reset-ver` property on KingKong 11 DT is **Unknown**).
+- **Power, interconnect, and DMA mask:**
+  - `dpmaif_ctrl->plat_val.md_gen` and `ccci-infracfg` are read from `mediatek,mddriver` (`ccci_hif_dpmaif_v3.c:4126-4133`); `MD1` power domain and `MD` SRAM/EMI-MPU must already be active (post-HS3).
+  - Interconnect `"icc-mdspd-bw"` is parsed for QoS/DVFS (**Measured** in `ccci_dpmaif.ko` strings; **Inferred** optional for initial low-rate bring-up).
+  - DMA mask: `DMA_BIT_MASK(36)` (`ccci_hif_dpmaif_v3.c:4085`; descriptors support up to 40-bit `32 + 8` addresses).
+  - Resume wakeup check uses `arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL=0xc2000505, MD_CLOCK_REQUEST, MD_WAKEUP_AP_SRC, WAKE_SRC_HIF_DPMAIF, ...)` (`ccci_hif_dpmaif_v3.c:4289-4291`).
+
+### 2. DL BAT / FRG BAT / PIT ring layout (`ccci_hif_dpmaif_v3.c`, `dpmaif_bat_v3.c`)
+
+- **Queue count & sizes (`ccci_hif_dpmaif_v3.h:25, 30-56`, `ccci_hif_dpmaif_v3.c:4062-4074`):**
+  - `DPMAIF_RXQ_NUM = 1` (single HW DL PIT queue `rxq[0]` + shared `bat_req` + `bat_frag`).
+  - KingKong 11 DT configures `dl_bat_entry_size = 0x2000` (`8192`, **Measured** `MODEM-GPS-NFC.md:23`; MiCode fallback is `16384`).
+  - `dl_pit_entry_size = dl_bat_entry_size * 2` (`16384` entries; `16 B` each = `256 KiB`, cacheable `kmalloc` + `dma_map_single(..., DMA_TO_DEVICE)` + `dma_sync_single_for_cpu(..., DMA_FROM_DEVICE)` because `PIT_USING_CACHE_MEM` is enabled, **Measured** `"Using cacheable PIT memory"` string in `ccci_dpmaif.ko`, **Inferred** from `ccci_config.h:29`, `ccci_hif_dpmaif_v3.c:2965-2976, 1580-1604`).
+  - `dl_bat_size = dl_bat_entry_size * 8` (`64 KiB` coherent DMA ring for both `bat_req` and `bat_frag`).
+  - Buffer sizes (`ccci_common_config.h:42-56`, `ccci_hif_dpmaif_v3.h:29-48`): with `HW_FRG_FEATURE_ENABLE`, `bat_req` skb data size = `128 * 13 = 1664 B` and `bat_frag` page-frag size = `128 * 15 = 1920 B` (`1664 + 1920 = 3584 B`); without FRG, `bat_req` = `3584 B`. `DPMAIF_HW_MTU_SIZE = 3080 B` (`3*1024 + 8`). `HW_BAT_REMAIN = 64 B`, `HW_BAT_RSVLEN = 0`, `HW_CHK_BAT_NUM = 62`, `HW_CHK_PIT_NUM = 124`, `HW_CHK_RB_PIT_NUM = 64`.
+- **BAT / PIT ring index arithmetic (`ccci_hif_dpmaif_v3.c:1113-1159`, `dpmaif_bat_v3.c:107-131`):**
+  - 3-index ring `(wr_idx, rd_idx, rel_idx)` in `[0, size - 1]`, capacity `size >= 2`, keeping one sentinel slot so `size - 1` entries are usable:
+    - Wrap: `next(idx, cnt) = (idx + cnt) % size`.
+    - `readable(size, rd, wr) = (wr >= rd) ? (wr - rd) : (size + wr - rd)`.
+    - `writeable(size, rel, wr) = (wr < rel) ? (rel - wr - 1) : (size + rel - wr - 1)` (full when `0`).
+    - `releasable(size, rel, rd) = (rel <= rd) ? (rd - rel) : (size + rd - rel)`.
+    - Empty when `wr == rd == rel`.
+  - **BAT refill (`dpmaif_bat_v3.c:433-519, 962-1010`):** initially populates `bat_size_cnt - 1` entries into `bat_req` and `bat_frag`, submits counts via `DPMAIF_PD_DL_BAT_ADD` (`BIT(31)` update, `BIT(16)` for frag), and polls HW read index in `DPMAIF_AO_DL_BAT_STA2` / `DPMAIF_AO_DL_FRGBAT_STA2`.
+  - **PIT consumption (`ccci_hif_dpmaif_v3.c:1547-1760`):** polls HW write index from `DPMAIF_AO_DL_PIT_STA3 & 0x3ffff`, processes each MSG PIT + PD PIT(s) until `c_bit == 0`, advances `pit_rd_idx`, and releases consumed PIT count in batches (every `128` or at end) via `DPMAIF_PD_DL_PIT_ADD` (`BIT(31) | (cnt & 0x3ffff)`).
+
+### 3. UL DRB ring layout (`ccci_hif_dpmaif_v3.c`, `dpmaif_drv_v3.c`)
+
+- **Queues & Gen97 8-byte DRB size (`ccci_hif_dpmaif_v3.h:26, 52-58, 243`):**
+  - `DPMAIF_TXQ_NUM = 4` (`txq[0..3]`), `DPMAIF_UL_DRB_ENTRY_SIZE = 2048` entries per queue.
+  - **Critical Gen97 v3 layout (`ccci_hif_dpmaif_v3.h:56, 243-271`):** each DRB is **`8 B` (`2` × 32-bit words)** (`DPMAIF_UL_DRB_BYTE_SIZE = 8`, `DPMAIF_UL_DRB_ENTRY_WORD = 2`), total `16 KiB` coherent DMA per TXQ (**Measured** in stock `ccci_dpmaif.ko` `drv3_dpmaif_ul_update_drb_size` `bfxil w9, w1, #2, #16` = `size_bytes / 4`).
+  - Hardware registers count UL DRBs in **4-byte words**:
+    - `DPMAIF_PD_UL_CHNL{q}_CON1` stores `drb_size_bytes / 4` = `2048 * 2 = 4096` (`dpmaif_drv_v3.c:950-963`).
+    - Doorbell `DPMAIF_ULQ_ADD_DESC_CH_n(q)` (`0xB0 + 4*q`) submits `send_cnt * 2` words (`ccci_hif_dpmaif_v3.c:2603-2604`, `dpmaif_drv_v3.c:307-340`).
+    - HW read index read from `DPMAIF_AO_UL_CH{q}_STA >> 16` is divided by `2` (`ccci_hif_dpmaif_v3.c:1905-1906`, `dpmaif_drv_v3.c:289-296`).
+  - **Packet framing (`ccci_hif_dpmaif_v3.c:2448-2582`):** every TX skb consumes `1` **MSG DRB** (`dtyp=1, c_bit=1`) followed by `1 + nr_frags` **PD DRB**s (`dtyp=0`; `c_bit=1` for all non-final segments, `c_bit=0` on the last segment). `tx_budget` starts at `2048` and triggers `TX_FULL` / `TX_IRQ` at `drb_size_cnt / 8` (`256`).
+
+### 4. Descriptor bit fields (little-endian wire format)
+
+- **DL BAT (`8 B`, `struct dpmaif_bat_t`, `ccci_hif_dpmaif_v3.h:138-142`):**
+  - Word `0` (`+0x00`): `[31:0]` `p_buffer_addr` (`dma_addr[31:0]`).
+  - Word `1` (`+0x04`): `[7:0]` `buffer_addr_ext` (`dma_addr[39:32]`), `[31:8]` `reserved`.
+- **DL Normal PD PIT (`16 B`, `struct dpmaifq_normal_pit`, `ccci_hif_dpmaif_v3.h:70-86`):**
+  - Word `0` (`+0x00`): `[0]` `packet_type` (`0=PD`), `[1]` `c_bit` (`0=last`, `1=more`), `[2]` `buffer_type` (`0=normal`, `1=frag`), `[15:3]` `buffer_id` (low 13 bits), `[31:16]` `data_len`.
+  - Word `1` (`+0x04`): `[31:0]` `p_data_addr` (`dma_addr[31:0]`).
+  - Word `2` (`+0x08`): `[31:0]` `data_addr_ext` (`[7:0]` = `dma_addr[39:32]`).
+  - Word `3` (`+0x0c`): `[7:0]` `pit_seq`, `[10:8]` `h_bid` (combined 16-bit `bid = (h_bid << 13) | buffer_id`, `ccci_hif_dpmaif_v3.c:1380`), `[15:11]` `reserved2`, `[16]` `ig`, `[18:17]` `bi_f`, `[23:19]` `header_offset`, `[29:24]` `ulq_done`, `[31:30]` `dlq_done`.
+- **DL MSG PIT (`16 B`, `struct dpmaifq_msg_pit`, `ccci_hif_dpmaif_v3.h:96-133`):**
+  - Word `0` (`+0x00`): `[0]` `packet_type` (`1=MSG`), `[1]` `c_bit`, `[3:2]` `check_sum` (`0` -> `CHECKSUM_UNNECESSARY`), `[4]` `error_bit`, `[7:5]` `src_qid`, `[11:8]` `hpc_idx`, `[15:12]` `reserved`, `[23:16]` `channel_id` (netif/CCMNI index), `[26:24]` `network_type`, `[30:27]` `reserved2`, `[31]` `dp` (drop flag).
+  - Word `1` (`+0x04`): `[15:0]` `count_l`, `[20:16]` `flow`, `[23:21]` `reserved3`, `[26:24]` `cmd`, `[31:27]` `hp_idx`.
+  - Word `2` (`+0x08`): `[2:0]` `reserved4`, `[15:3]` `vbid`, `[17:16]` `pro`, `[23:18]` `reserved5`, `[31:24]` `hash`.
+  - Word `3` (`+0x0c`): `[7:0]` `pit_seq`, `[10:8]` `h_bid`, `[15:11]` `reserved6`, `[16]` `ig`, `[19:17]` `reserved7`, `[21:20]` `mr`, `[22]` `reserved8`, `[23]` `ip` (`0=IPv4`, `1=IPv6`), `[29:24]` `ulq_done`, `[31:30]` `dlq_done`.
+- **UL DRB PD (`8 B`, Gen97 `struct dpmaif_drb_pd`, `ccci_hif_dpmaif_v3.h:245-253`):**
+  - Word `0` (`+0x00`): `[1:0]` `dtyp` (`0=PD`), `[2]` `c_bit` (`0=last`, `1=more`), `[7:3]` `reserved`, `[15:8]` `data_addr_ext` (`dma_addr[39:32]`), `[31:16]` `data_len`.
+  - Word `1` (`+0x04`): `[31:0]` `p_data_addr` (`dma_addr[31:0]`).
+- **UL DRB MSG (`8 B`, Gen97 `struct dpmaif_drb_msg`, `ccci_hif_dpmaif_v3.h:259-271`):**
+  - Word `0` (`+0x00`): `[1:0]` `dtyp` (`1=MSG`), `[2]` `c_bit` (`1`), `[15:3]` `reserved`, `[31:16]` `packet_len`.
+  - Word `1` (`+0x04`): `[15:0]` `count_l` (`0x1000` when `skb->mark & 0x80000000` else `0`), `[23:16]` `channel_id` (`ccmni_idx`), `[26:24]` `network_type` (`0`), `[27]` `r`, `[28]` `ipv4` (`1` for IPv4 `CHECKSUM_PARTIAL`), `[29]` `l4` (`1` for IPv4/IPv6 `CHECKSUM_PARTIAL`), `[31:30]` `rsv`.
+- **LHIF header (`4 B`, `struct lhif_header`, `mtk_ccci_common.h:86-93`):**
+  - `[15:0]` `pdcp_count`, `[19:16]` `flow`, `[22:20]` `f`, `[23]` `reserved`, `[28:24]` `netif`, `[31:29]` `nw_type`.
+
+### 5. Interrupt sources (`dpmaif_arch_v3.h:280-330`, `ccci_hif_dpmaif_v3.c:2644-2935, 4196`)
+
+- **GIC SPI lines (`MODEM-GPS-NFC.md:23`, `live_mt6855_beryl.dts:5830`):** `interrupts[0]` = **SPI `238`** (`0xee`, `IRQ_TYPE_LEVEL_HIGH`, claimed via `irq_of_parse_and_map(node, 0)`), `interrupts[1]` = **SPI `259`** (`0x103`, unused by `ccci_hif_dpmaif_v3.c` when `DPMAIF_RXQ_NUM == 1`; exact hardware routing of SPI 259 vs DLQ1/LRO is **Unknown**).
+- **L2 UL (`DPMAIF_PD_AP_UL_L2TISAR0` `pd_misc+0x00`, mask `ao_ul+0x80` set/clr `0x88/0x84`, `dpmaif_arch_v3.h:281-310`):**
+  - `[4:0]` `UL_INT_QDONE` (per-TXQ completion; `dpmaif_irq_tx_done` masks queue IRQ and schedules 500 µs `hrtimer` + `dpmaif_tx_done_kernel_thread`, `ccci_hif_dpmaif_v3.c:2681-2709`).
+  - `[9:5]` `UL_INT_EMPTY` (DRB empty, unmasked=masked in `AP_UL_L2INTR_En_Msk`).
+  - `[14:10]` `UL_INT_MD_NOTRDY` (MD URB/meta not ready; logged as info).
+  - `[19:15]` `UL_INT_PWR_NOTRDY` (MD auto-power-on wake; logged as info).
+  - `[24:20]` `UL_INT_LEN_ERR` (DRB length error).
+- **L2 DL (`DPMAIF_PD_AP_DL_L2TISAR0` `pd_misc+0x50`, mask `ao_ul+0x90` set/clr `0x98/0x94`, `dpmaif_arch_v3.h:312-326`):**
+  - `[0]` `DPMAIF_DL_INT_QDONE` (`dpmaif_irq_rx_done` masks DL done IRQ and schedules `dpmaif_rxq0_task` hi-tasklet -> `dpmaif_rxq0_work`, `ccci_hif_dpmaif_v3.c:2669-2679`).
+  - `[1]` `SKB_LEN_ERR`, `[2]` `BATCNT_LEN_ERR`, `[3]` `PITCNT_LEN_ERR`, `[5:4]` `DL_INT_EMPTY`, `[6]` `MTU_ERR`. (`AP_DL_L2INTR_En_Msk = BIT(0) | BIT(1) | BIT(6)`.)
+- **L1 & IP_BUSY:** `DPMAIF_AO_UL_AP_L1TIMR0` (`ao_ul+0x8c`) masks `BIT(9)|BIT(10)|BIT(15)|BIT(16)` (`dpmaif_drv_v3.c:899-900`); `DPMAIF_PD_AP_IP_BUSY` (`pd_misc+0x60`) is W1C cleared in `dpmaif_irq_cb` and `tx_done` (`dpmaif_drv_v3.c:350-355`).
+
+### 6. CCMNI to netdev mapping (`port_net.c`, `port_cfg.c`, `ccmni.ko`, `t7xx_netdev.c`)
+
+- **Stock CCMNI channel mapping (`port_net.c:37-226`, `port_cfg.c:289-355`, `ccci_core.h:330-467`):**
+  - Stock registers `21` network ports (`ccmni0..ccmni7`, `ccmni9..ccmni20`, `ccmni-lan` at index `21`; index `8` is an unused replica slot).
+  - Over DPMAIF (`MD1_NET_HIF`), `ccci_hif_dpmaif_v3.c:1284, 1489-1491` reads `msg_pit.channel_id` as the `ccmni_idx` (`0..21`) and prepends `struct lhif_header { netif = ccmni_idx }` (unlike `CLDMA` / `char` ports which use `16 B` `struct ccci_header`). On TX, `ccmni_send_pkt()` (`port_net.c:262-268`) pushes a `16 B` `ccci_header` with `data[0] = ccmni_idx`, which `dpmaif_tx_send_skb()` (`ccci_hif_dpmaif_v3.c:2507-2517`) immediately strips and encodes into `drb_msg.channel_id = ccmni_idx`.
+  - In `ccmni.ko` (**Measured** disassembly of `ccmni_rx_callback` `@0xc4c`), `ccmni_idx < 32` selects `ccmni_inst[ccmni_idx]`, sets `skb->protocol` from `skb->data[0] & 0xf0` (`0x60` -> `ETH_P_IPV6`, else `ETH_P_IP`), and delivers raw IP (`ARPHRD_NONE`, `IFF_POINTOPOINT | IFF_NOARP`).
+- **Mainline `wwan` netdev mapping (`t7xx_netdev.c:222-355`):**
+  - Instead of out-of-tree `ccmni0..20` Ethernet-headered devices, mainline uses `wwan_register_ops(dev, &ccmni_wwan_ops, ctlb, 0)`, which automatically creates **`wwan0`** (`if_id = 0`, matching `msg_pit.channel_id == 0`) with `ARPHRD_NONE`, `IFF_POINTOPOINT | IFF_NOARP`, `NETIF_F_SG | NETIF_F_HW_CSUM | NETIF_F_RXCSUM | NETIF_F_GRO`, and NAPI (`t7xx_dpmaif_napi_rx_poll`), plus additional PDN links (`if_id = 1..20`) created on demand via `rtnl` `WWAN` netlink (`ip link add wwan0.1 ...` / ModemManager).
+
+### 7. Upstream `t7xx` reuse vs Gen97 / MT6855 deltas
+
+| Component | Directly reusable from `drivers/net/wwan/t7xx/` | Gen97 / MT6855 SoC-specific (must NOT copy verbatim) |
+|---|---|---|
+| **DL BAT & PIT descriptors** | `struct dpmaif_bat`, `struct dpmaif_pit` (`t7xx_hif_dpmaif.h:60-63`, `t7xx_hif_dpmaif_rx.h:31-96`) bit layout, `h_bid` + `buffer_id`, `check_sum`, `pit_seq`, BAT/FRG/PIT state machine (`t7xx_hif_dpmaif_rx.c`) | `DPMAIF_RXQ_NUM = 1` vs `t7xx` `2`; KingKong 11 `dl_bat_entry_size = 8192`, `pit_size = 16384` (cacheable PIT in stock, coherent DMA in `t7xx`); `t7xx` uses `DPMAIF_DL_DLQPIT_*` (`+0x900`) and `HPC` (`+0x600`) whereas `ccci_hif_dpmaif_v3.c` uses `DPMAIF_PD_DL_PIT_*` (`+0x120`) and `DPMAIF_AO_DL_PIT_STA3`; `channel_id` is full 8-bit in v3 (`t7xx` masks `GENMASK(4, 0)`) |
+| **UL DRB ring & descriptors** | Ring arithmetic (`t7xx_hif_dpmaif.c:35-56`), TX kthread/workqueue pattern, TX budget `TX_FULL`/`TX_IRQ` backpressure | **8-byte (2-word) DRB vs `t7xx` 16-byte (4-word) DRB** (`t7xx_dpmaif.h:25` vs `ccci_hif_dpmaif_v3.h:243-271`), `DPMAIF_TXQ_NUM = 4` vs `5`, `data_addr_ext` in word 0 `[15:8]` (not word 2), `drb_size/4` and `send_cnt * 2` word counts in HW doorbell |
+| **MMIO, clocks, reset, IRQ** | `DPMAIF_AO_BASE` (`0x10014000`) & `DPMAIF_PD_BASE` (`0x1022d000`) internal register offsets (`t7xx_reg.h:161-236`) | Platform device (`reg[0..3]` incl. `0x1022c000` & `0x1022e000`), GIC SPI `238`, `3` `infracfg_ao` clocks + `0xC00`/`0x208`/`0x140..0x154` syscon reset, **omit** `DPMAIF_PORT_MODE_PCIE` (`BIT(30)`), `DPMAIF_PCIE_MODE_SET_VALUE` (`0x55`), and `t7xx_pcie_mac` |
+| **`wwan` netdev & NAPI** | `t7xx_netdev.c` (`wwan_register_ops`, `ARPHRD_NONE`, NAPI on dummy netdev, `NETIF_F_HW_CSUM`/`RXCSUM`/`SG`) | Remove `t7xx_pci_dev` / `pm_runtime` PCIe sleep locks; strip `ccci_header` only if `t7xx_ccmni` path keeps `ccci_header` (`needed_headroom` vs direct `channel_id` metadata) |
+
+### 8. Bring-up plan: HS3 completion to `wwan0` with IP (`2026-12-17`)
+
+#### Exact bring-up order (only after `#94` reboot root-cause & `#96` HS1–HS3 pass)
+1. **Handshake completion (`mtk-ccci-hs`, `#96`):** MD1 completes `HS1 -> HS2 -> HS3` (`MTK_CCCI_HS_READY`), with any required `CCCI_FS` (`14/15` Q4) NVRAM reads served.
+2. **Control & AT/MIPC WWAN ports (`wwan_core`):** Register `WWAN_PORT_AT` (`/dev/wwan0at0` on `CCCI_UART2` `10/12` Q5, plus `n_gsm` if `MOLY` mandates CMUX) and `WWAN_PORT_MIPC` (`/dev/wwan0mipc0` on `CCCI_MIPC0` `214/215` Q5).
+3. **DPMAIF v3 platform init:** Expose the 3 `infracfg_ao` DPMAIF gates (`12, 22, 25`) in `clk-mt6855-peri.c`, map `reg[0..3]`, claim SPI `238` (IRQ disabled), allocate cache-coherent/coherent `BAT` (`8192`), `FRG BAT` (`8192`), `PIT` (`16384`), and `4 × DRB` (`2048 × 8 B`) rings, initialize `infracfg_ao + 0x208 BIT(15)` + `0xC00`, run `drv3_dpmaif_common_hw_init()`, `intr_hw_init()`, `rx_hw_init()`, `bat_hw_init()` + `bat_start()`, `tx_hw_init()`, `hw_init_done()`, and enable SPI `238`.
+4. **Register `wwan0` netdev (`wwan_register_ops`):** Register `ccmni_wwan_ops` on the platform device so `wwan_core` creates `wwan0` (`if_id = 0`) with `ARPHRD_NONE` and NAPI RX poll (`dpmaif_rx_start` -> `napi_gro_receive`).
+5. **SIM1 check & network registration (via `/dev/wwan0at0` or MIPC):**
+   - `AT+CPIN?` -> `+CPIN: READY` (verify SIM1 detected; unlock PIN only if needed).
+   - `AT+CSQ` / `AT+CESQ` -> valid RSSI/RSRP (not `99,99`).
+   - `AT+CEREG?` / `AT+C5GREG?` -> status `1` (home) or `5` (roaming).
+6. **PDP context attach via AT (or MIPC fallback) & `wwan0` IP setup:**
+   - Configure PDP context `cid=1`: `AT+CGDCONT=1,"IP","<carrier_apn>"` (or `"IPV4V6"`), verify with `AT+CGDCONT?`.
+   - Activate PDP context: `AT+CGACT=1,1`, then query assigned address with `AT+CGPADDR=1` (and DNS via `AT+CGCONTRDP=1`).
+   - If `MOLY.NR15.R3.MP.V207` does not bind `cid=1` to `ccmni0` (`if_id=0`) automatically on `AT+CGACT=1,1`, issue the MediaTek data-call bind command (AT or MIPC over `/dev/wwan0mipc0`; exact command is **Unknown** — see below).
+   - Configure Linux `wwan0`: `ip link set wwan0 up`, `ip addr add <ip>/32 dev wwan0`, `ip route add default dev wwan0`, add DNS from `AT+CGCONTRDP=1`, and verify `ping -I wwan0 <carrier DNS> -c 3`.
+
+#### Single smallest live step (after `#94` + `#96` pass, with owner go) & pass criteria
+- **Smallest live step:** Do NOT bring up TX/RX or PDP first. Once `HS3` reaches `MTK_CCCI_HS_READY` and `clk-mt6855-peri.c` exposes the 3 DPMAIF clocks, load a read/init-only `mtk-dpmaif-probe` step that enables the clocks, maps `0x10014000`/`0x1022d000`/`0x1022c000`/`0x1022e000`, reads `DPMAIF_PD_AP_CODA_VER` (`0x1022d46c`), `L2TISAR0`/`L2TIMR0`, and `INFRA_DPMAIF_CTRL_REG` (`0x10001c00`), allocates `BAT`/`PIT`/`DRB` rings without registering `wwan0` or transmitting packets, runs `hw_init_done()`, and verifies `SPI 238` produces `0` error IRQs (`SKB_LEN_ERR`/`MTU_ERR`/`UL_LEN_ERR`) before cleanly stopping and releasing resources on `rmmod`.
+- **Pass criteria:**
+  1. `0` Oops, `0` SErrors, `0` EMI-MPU faults, and `DPMAIF_PD_AP_CODA_VER` reads non-zero/valid.
+  2. `DPMAIF_PD_DL_BAT_INIT` & `DPMAIF_PD_DL_PIT_INIT` clear `BIT(31)` (HW init handshake completes without timeout), and `AO_DL_BAT_STA2` / `AO_DL_PIT_STA3` reflect initialized ring pointers.
+  3. Zero spurious L2 error interrupts on `SPI 238` during a `2 s` idle window, and clean `rmmod` leaves the device stable.
+
+#### Explicit Unknowns for `#97`
+- **Root cause of `2026-12-17 16:55:49` reboot (`#94`)** and whether `MOLY.NR15.R3.MP.V207` reaches `HS3` without an active `ccci_fsd` NVRAM responder (`#96`).
+- **KingKong 11 DT `dpmaif@10014000` `hw-reset-ver` and `mediatek,dpmaif_cap` values** (whether LRO/2RXQ/PIT_DEG bits are set on KingKong 11 stock DT, and exact role of `SPI 259` vs `SPI 238`).
+- **PDP-to-`ccmni0` binding in `MOLY.NR15.R3.MP.V207`:** whether `AT+CGACT=1,1` alone routes `cid=1` IPv4/IPv6 traffic onto `msg_pit.channel_id = 0` (`wwan0`) or whether a vendor AT command (`AT+CGDATA="M-CCMNI",1` / `AT+EPDN`) or MIPC (`ttyCMIPC0` `/dev/wwan0mipc0`) request is mandatory.
+- **PIT register block variant on KingKong 11 `ccci_dpmaif.ko`:** whether `ccci_dpmaif_hif_init_v3` uses legacy `NRL2_DPMAIF_DL_PIT_INIT` (`pd_dl+0x20`) vs `t7xx` `DL_DLQPIT_INIT` (`0x1022d900`), and whether `header_offset` in PD PIT is non-zero (`REFINE_BAT_OFFSET_REMOVE` vs `GET_HEADER_OFFSET_FROM_PIT`).
+
+### 9. Host-side helpers & verification (`#97`)
+
+- [`drivers/soc/mediatek/mtk-dpmaif-desc.h`](../../drivers/soc/mediatek/mtk-dpmaif-desc.h) & [`drivers/soc/mediatek/mtk-dpmaif-desc.c`](../../drivers/soc/mediatek/mtk-dpmaif-desc.c) (`CONFIG_MTK_DPMAIF_DESC`, `depends on MTK_CCCI_HS`, `default n`): pure, hardware-free DL BAT/PIT & Gen97 8-byte UL DRB pack/parse helpers, LHIF header pack/parse, CCMNI-to-CCCI channel mapping, 3-pointer ring arithmetic with wrap and full/empty detection, and TX/RX checksum/length validation.
+- [`Documentation/kingkong-11/tests/test_mtk_dpmaif_desc.py`](tests/test_mtk_dpmaif_desc.py): compiles `mtk-dpmaif-desc.c` with `-Wall -Wextra -Werror` against host `<linux/*.h>` shims and tests all descriptor fields, 8-byte DRB word conversion, ring wrap & full/empty transitions, checksum/length validation, malformed inputs, and Kconfig/Makefile/purity constraints against synthetic fixtures only.

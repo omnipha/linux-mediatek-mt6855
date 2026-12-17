@@ -162,4 +162,13 @@ config MTK_CCCI_HS
 	  control messages, and driving the CCCI boot/exception handshake FSM
 	  with explicit timeouts.
 
+config MTK_DPMAIF_DESC
+	tristate "MediaTek MT6855 DPMAIF v3 descriptor and ring helpers"
+	depends on MTK_CCCI_HS
+	default n
+	help
+	  Pure, hardware-free helpers for MT6855 Gen97 DPMAIF v3 DL BAT/PIT
+	  and UL DRB descriptors, ring index wrap and full/empty arithmetic,
+	  CCMNI channel mapping, and TX/RX packet validation.
+
 endmenu
