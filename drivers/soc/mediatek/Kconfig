@@ -117,4 +117,15 @@ config MTK_MT6855_CUBOT_KINGKONG_11_STOCK_OVERLAY
 	  mblock memory nodes while enabling mainline bindings for sensors,
 	  flash/IR LEDs, microSD, vibrator, and the rugged custom key.
 
+config MTK_CCCI_PROBE
+	tristate "MediaTek MT6855 LK CCCI tag & CCIF read-only probe"
+	depends on ARCH_MEDIATEK
+	default n
+	help
+	  Read-only diagnostic driver that binds "mediatek,mddriver",
+	  validates ccci,modem_info_v2 against mblock-25-ccci_tag_mem,
+	  parses the LK CCCI tag table via read-only memremap, and logs
+	  read-only AP CCIF status/busy registers without modifying any
+	  modem, CCIF, EMI-MPU, clock, regulator, or power-domain state.
+
 endmenu

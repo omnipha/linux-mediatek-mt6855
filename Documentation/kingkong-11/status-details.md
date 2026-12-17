@@ -8,6 +8,18 @@ Rule: only measured results land here, with model, kernel version, commit and da
 
 ## Measured
 
+- **2026-12-17 `13:39Z` (`14:39 CET`), Cubot KingKong 11 (`KINGKONG_11`), `7.3.8-gbaaaa3604772` tree from `9dfed67f9`, `#90` Step 1: `mtk-ccci-probe` read-only LK CCCI tag + AP_CCIF0 driver, host tests, and live module verification (NO reboot, NO flash, NO register writes, NO IRQs, NO MD1 power changes — `#90` stays OPEN):**
+  - **Driver & build ([`drivers/soc/mediatek/mtk-ccci-probe.c`](../../drivers/soc/mediatek/mtk-ccci-probe.c), `CONFIG_MTK_CCCI_PROBE`, `tristate`, `default n`, `depends on ARCH_MEDIATEK`):**
+    - `scripts/checkpatch.pl --no-tree -f`: `0 errors, 0 warnings`.
+    - Host unit tests ([test_mtk_ccci_probe.py](tests/test_mtk_ccci_probe.py)): `5/5` passed (`0.293 s`) compiling the extracted C pure parser functions (`mtk_ccci_parse_lk_info`, `mtk_ccci_validate_tag_span`, `mtk_ccci_parse_tags`) against synthetic 27-tag fixtures, sensitive-tag exclusion checks, and malformed boundary cases.
+    - Scratch Kbuild check (`olddefconfig` + `drivers/soc/mediatek/mtk-ccci-probe.o`, `LLVM=1 W=1`) and loadable `mtk-ccci-probe.ko` against `out/` (`vermagic: 7.3.8-gbaaaa3604772 SMP preempt mod_unload aarch64`): `0` compiler warnings.
+  - **Live module test (`insmod` -> `dmesg` -> `rmmod`):**
+    - Binds `soc:mddriver` (`mediatek,mddriver`) with `rc=0` (`1497 usecs`, using a temporary no-op `pm_domain` while unbound so `platform_probe()` avoids unbound stock `/power-controller@1C001000` `-ETIMEDOUT` without touching MD1 power domains), zero kernel warnings/Oops, clean `rmmod`.
+    - `modem_info_v2`: `version=3`, `tag_num=27`, `parsed=27`, `md_enable_bitmap=0x1`, `tag_mem=0xbf6f0000+0x17c0` (inside `mblock-25`).
+    - `md_platform=MT6855_S00`, `md_build_ver=MOLY.NR15.R3.MP.V207`, `md_bank0_base=0xd0000000`, `md_mem_layout` (`480 B`, 16/20 blocks logged from `0xd0000000..0xdb3a0000`), `nc_smem_layout` (`num=17`, `680 B`, `0x8e000000..0x8e120000` matching `mblock-30`), `c_smem_layout` (`num=5`, `200 B`, `0x8a000000..0x8c960000` matching `mblock-31`, `md1_smem_cache_offset=0x8000000`, `ccb_info=0x8a900000+0x2000000`).
+    - `err_trace`: present (`1556 B`, LK `ccci_resv_named_memory` trace log).
+    - `ccif@0x10209000` (read-only): `CON=0x0`, `BUSY=0x0`, `START=0x0`, `RCHNUM=0x0`, `IRQ0_MASK=0x0`, `IRQ1_MASK=0x0`; `sram[0..7]` uninitialized (`ff7d0083 52247fdd dfdf1000 01f2bfbf ffff8028 0008ef8f e7bf3100 80b46d7f`) — no MD->AP CCIF doorbell or HS1 header queued yet ([MODEM-GPS-NFC.md §4.4](MODEM-GPS-NFC.md#44-step-1-live-measurement-2026-12-17-738-gbaaaa3604772-mtk-ccci-probe)).
+
 - **2026-12-17 `10:21Z` (`11:21 CET`), Cubot KingKong 11 (`KINGKONG_11`), `7.3.8-gbaaaa3604772` tree at `112a56337`, `#83` follow-up: enable `CONFIG_HW_RANDOM_MTK_SEC=y` in `omnipha_mt6855_defconfig` (config validation only — NO reboot, NO flash, NO module load/unload, running kernel untouched; `#83` stays OPEN):**
   - **Defconfig change ([`arch/arm64/configs/omnipha_mt6855_defconfig`](../../arch/arm64/configs/omnipha_mt6855_defconfig#L330)):** Enabled `CONFIG_HW_RANDOM_MTK_SEC=y` built-in (alphabetical order after `CONFIG_HW_RANDOM_ARM_SMCCC_TRNG=y`).
   - **Scratch Kconfig validation (outside worktree, `</dev/null`, `0` warnings):**

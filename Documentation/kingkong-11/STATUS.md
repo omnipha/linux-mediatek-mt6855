@@ -52,7 +52,7 @@ One unit, kernel `7.3.8-gbaaaa3604772` and earlier. Details in the linked docs.
 | 🟡 | USB (host) | TCPC `SNK_READY`, `port0-partner` 1.5 A, `device→host→device` verified (`#42`/`#25` closed) | Real OTG peripheral capture at next use (#88) |
 | ✅ | Bluetooth | `hci0` `UP RUNNING`, BT 5.4, BLE scan 9+ peers (#47) | |
 | 🔴 | FM radio | MT6631 block, no antenna path, no driver (#44) | #89: USB-C antenna/WMT-FM research — own engineering |
-| 🔴 | Modem, cellular | Gen97 5G, `md1img_a/b` present, SIM1 inserted; no mainline CCCI/DPMAIF/CCMNI/RIL, no `/sys/class/wwan` (#66 closed) | #90: modem loader/CCCI design — own engineering; SIM1 inserted |
+| 🔴 | Modem, cellular | Gen97 5G, `md1img_a/b` present, SIM1 inserted; `mtk-ccci-probe` Step 1 read-only LK tag (`MT6855_S00`, `MOLY.NR15.R3.MP.V207`, `0xd0000000`, NC/C SMEM `0x8e000000`/`0x8a000000`) + CCIF probe live (`rc=0`); no CCCI/DPMAIF/CCMNI/RIL yet | #90: Step 2 CCIF HS1/HS2 handshake + DPMAIF; SIM1 inserted |
 | 🔴 | GPS/GNSS | MT6631 CONNSYS, needs vendor WMT/STP + `mnld`, no `/sys/class/gnss` | #91: WMT/STP GNSS transport research — own engineering |
 | 🟡 | NFC | `slmnfc` `3-0028`, NCI 2.0 `CORE_RESET`/`CORE_INIT`/`RF_DISCOVER` `status=0x00` (#58) | Tag read when a tag is available (#92) |
 | ⚪ | IR blaster | `irtx_pwm` unused, no driver (#41) | Hardware presence unconfirmed |
