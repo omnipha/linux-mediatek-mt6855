@@ -1149,42 +1149,15 @@ static void unmask_ccif_clocks(struct mtk_md1_boot *ctx)
 		 cg3, readl(ctx->infracfg_ao + IFRAO_CG3_STA));
 }
 
-static int md_start_platform_and_power_off(struct mtk_md1_boot *ctx)
+static int md1_power_off_hw(struct mtk_md1_boot *ctx)
 {
-	struct arm_smccc_res res;
 	u32 pwr_con, pwr_sta, val;
-	int i, ret;
+	int ret;
 
-	/* md_start_platform: wait up to 100 * 20 ms for LK-stage BROM PASS */
-	for (i = 0; i < 100; i++) {
-		arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCCI_SMC_OP_MD1_CTRL,
-			      CCCI_SUB_WAIT_BROM_PASS, 0, 0, 0, 0, 0, &res);
-		if (res.a0 == 0)
-			break;
-		msleep(20);
-	}
-	dev_info(ctx->dev, "SMC BROM_PASS(%d iters): a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx\n",
-		 i, res.a0, res.a1, res.a2, res.a3);
-
-	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCCI_SMC_OP_MD1_CTRL,
-		      CCCI_SUB_GET_BROM_RAW, 0, 0, 0, 0, 0, &res);
-	dev_info(ctx->dev, "SMC BROM_RAW: a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx\n",
-		 res.a0, res.a1, res.a2, res.a3);
-
-	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCCI_SMC_OP_MD1_CTRL,
-		      CCCI_SUB_GET_BOOT_STATUS, 0, 0, 0, 0, 0, &res);
-	dev_info(ctx->dev, "boot_status(pre-off): status0=0x%08lx status1=0x%08lx\n",
-		 res.a1, res.a2);
-
-	/*
-	 * Stock LK leaves MD1 MTCMOS ON after MD_LK_BOOT_UP. MiCode
-	 * md_start_platform() calls md_cd_power_off(md, 0) so the subsequent
-	 * md_cd_power_on() + MD_KERNEL_BOOT_UP performs a clean cold boot.
-	 */
 	pwr_con = readl(ctx->scpsys + SPM_MD1_PWR_CON);
 	pwr_sta = readl(ctx->scpsys + SPM_PWR_STATUS);
 	if ((pwr_sta & SPM_PWR_STA_MD1_BIT) || (pwr_con & SPM_MD1_PWR_ACK)) {
-		dev_info(ctx->dev, "powering OFF LK-enabled MD1 MTCMOS (con=0x%08x sta=0x%08x)\n",
+		dev_info(ctx->dev, "powering OFF MD1 MTCMOS (con=0x%08x sta=0x%08x)\n",
 			 pwr_con, pwr_sta);
 		ret = md1_bus_prot_update(ctx, IFRAO_TOPAXI_PROT_SET2,
 					  IFRAO_TOPAXI_PROT_STA2,
@@ -1221,6 +1194,40 @@ static int md_start_platform_and_power_off(struct mtk_md1_boot *ctx)
 	md1_topclkgen_set(ctx, true);
 	usleep_range(1000, 2000);
 	return 0;
+}
+
+static int md_start_platform_and_power_off(struct mtk_md1_boot *ctx)
+{
+	struct arm_smccc_res res;
+	int i;
+
+	/* md_start_platform: wait up to 100 * 20 ms for LK-stage BROM PASS */
+	for (i = 0; i < 100; i++) {
+		arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCCI_SMC_OP_MD1_CTRL,
+			      CCCI_SUB_WAIT_BROM_PASS, 0, 0, 0, 0, 0, &res);
+		if (res.a0 == 0)
+			break;
+		msleep(20);
+	}
+	dev_info(ctx->dev, "SMC BROM_PASS(%d iters): a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx\n",
+		 i, res.a0, res.a1, res.a2, res.a3);
+
+	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCCI_SMC_OP_MD1_CTRL,
+		      CCCI_SUB_GET_BROM_RAW, 0, 0, 0, 0, 0, &res);
+	dev_info(ctx->dev, "SMC BROM_RAW: a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx\n",
+		 res.a0, res.a1, res.a2, res.a3);
+
+	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCCI_SMC_OP_MD1_CTRL,
+		      CCCI_SUB_GET_BOOT_STATUS, 0, 0, 0, 0, 0, &res);
+	dev_info(ctx->dev, "boot_status(pre-off): status0=0x%08lx status1=0x%08lx\n",
+		 res.a1, res.a2);
+
+	/*
+	 * Stock LK leaves MD1 MTCMOS ON after MD_LK_BOOT_UP. MiCode
+	 * md_start_platform() calls md_cd_power_off(md, 0) so the subsequent
+	 * md_cd_power_on() + MD_KERNEL_BOOT_UP performs a clean cold boot.
+	 */
+	return md1_power_off_hw(ctx);
 }
 
 static int ensure_md1_power_and_clocks(struct mtk_md1_boot *ctx)
@@ -1499,31 +1506,64 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 			 ctx->hs_ctx.hs2_res.sram_len,
 			 ctx->hs_ctx.hs2_res.smem_len);
 
+	if (hs_rc) {
+		dev_err(ctx->dev,
+			"MD1 release/handshake failed: hs_rc=%d (fsm=%d fail=%d)\n",
+			hs_rc, ctx->hs_ctx.fsm.state,
+			ctx->hs_ctx.fsm.fail_reason);
+		return hs_rc;
+	}
+
+	if (!got_hs1) {
+		dev_err(ctx->dev, "MD1 HS1 missing despite hs_rc=0\n");
+		return -ETIMEDOUT;
+	}
+
 	return 0;
 }
 
 static void unmap_all_resources(struct mtk_md1_boot *ctx)
 {
-	if (ctx->irq0 > 0)
+	if (ctx->irq0 > 0) {
 		free_irq(ctx->irq0, ctx);
-	if (ctx->irq1 > 0)
+		ctx->irq0 = 0;
+	}
+	if (ctx->irq1 > 0) {
 		free_irq(ctx->irq1, ctx);
-	if (ctx->reg_vmodem)
+		ctx->irq1 = 0;
+	}
+	if (ctx->reg_vmodem) {
 		regulator_put(ctx->reg_vmodem);
-	if (ctx->reg_vsram)
+		ctx->reg_vmodem = NULL;
+	}
+	if (ctx->reg_vsram) {
 		regulator_put(ctx->reg_vsram);
-	if (ctx->md_ccif)
+		ctx->reg_vsram = NULL;
+	}
+	if (ctx->md_ccif) {
 		iounmap(ctx->md_ccif);
-	if (ctx->ap_ccif)
+		ctx->md_ccif = NULL;
+	}
+	if (ctx->ap_ccif) {
 		iounmap(ctx->ap_ccif);
-	if (ctx->infracfg)
+		ctx->ap_ccif = NULL;
+	}
+	if (ctx->infracfg) {
 		iounmap(ctx->infracfg);
-	if (ctx->infracfg_ao)
+		ctx->infracfg = NULL;
+	}
+	if (ctx->infracfg_ao) {
 		iounmap(ctx->infracfg_ao);
-	if (ctx->topckgen)
+		ctx->infracfg_ao = NULL;
+	}
+	if (ctx->topckgen) {
 		iounmap(ctx->topckgen);
-	if (ctx->scpsys)
+		ctx->topckgen = NULL;
+	}
+	if (ctx->scpsys) {
 		iounmap(ctx->scpsys);
+		ctx->scpsys = NULL;
+	}
 }
 
 static int mtk_md1_boot_probe(struct platform_device *pdev)
@@ -1634,6 +1674,10 @@ static int mtk_md1_boot_probe(struct platform_device *pdev)
 		goto out_unmap;
 
 	ret = release_md1_and_verify_hs1(ctx);
+	if (ret) {
+		md1_power_off_hw(ctx);
+		goto out_unmap;
+	}
 	goto out_put_nodes;
 
 out_unmap:
@@ -1652,8 +1696,10 @@ static void mtk_md1_boot_remove(struct platform_device *pdev)
 {
 	struct mtk_md1_boot *ctx = platform_get_drvdata(pdev);
 
-	if (ctx)
+	if (ctx) {
+		md1_power_off_hw(ctx);
 		unmap_all_resources(ctx);
+	}
 }
 
 static struct platform_driver mtk_md1_boot_driver = {

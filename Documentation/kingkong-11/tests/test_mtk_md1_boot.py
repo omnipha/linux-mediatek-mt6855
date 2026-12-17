@@ -179,6 +179,17 @@ int main(void) {{
         addr, sz, ver, num, bm = struct.unpack("<QQIII", raw)
         self.assertEqual((addr, sz, ver, num, bm), (0xBF6F0000, 0x17C0, 3, 27, 1))
 
+    def test_release_error_propagation_and_cleanup(self):
+        src = DRV.read_text()
+        rel_body = src.split("static int release_md1_and_verify_hs1(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("if (hs_rc) {", rel_body)
+        self.assertIn("return hs_rc;", rel_body)
+
+        probe_body = src.split("static int mtk_md1_boot_probe(", 1)[1].split("\n}\n", 1)[0]
+        after_rel = probe_body.split("ret = release_md1_and_verify_hs1(ctx);", 1)[1]
+        self.assertIn("if (ret) {", after_rel.split("goto out_put_nodes;", 1)[0])
+        self.assertIn("goto out_unmap;", after_rel.split("goto out_put_nodes;", 1)[0])
+
 
 RE_INTEGRATION_TYPES = (
     r"/\* BEGIN_HOST_TESTABLE_HS_INTEGRATION \*/(.*?)"
