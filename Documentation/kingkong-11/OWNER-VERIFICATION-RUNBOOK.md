@@ -58,12 +58,12 @@ PASS: orientation follows every pose. FAIL: paste raw samples + orientation pair
 ## 2. #57 — rear touchscreen touch test (~3 min)
 
 ```sh
-grep -A5 -iE 'cst|hyn|icnl' /proc/bus/input/devices   # rear CST816x = event3, front ICNL9922C = event6
+grep -A5 -iE 'cst|hyn|icnl' /proc/bus/input/devices   # match by name; this boot: rear CST816x = event3, front ICNL9922C = event4
 evtest /dev/input/event3                             # then slide a finger on the rear glass
 ```
 
 PASS: `BTN_TOUCH` + `ABS_X`/`ABS_Y` (0..359) events while touching the rear
-glass, and the front panel (`event6`, ICNL9922C) stays silent. FAIL: paste the
+glass, and the front panel (ICNL9922C, `event4` on this boot) stays silent. FAIL: paste the
 evtest dump and note any ghost input on the front.
 
 ## 3. #35 — microSD tray eject / re-insert hot-plug (~3 min)
@@ -147,7 +147,9 @@ Exact PASS/FAIL criteria:
   continuous `Discharging` observation. Paste the printed summary,
   `JSON_SUMMARY`, and `dmesg | grep -iE 'mt6375|tcpm|battery'` into `#69`.
 
-## 6. #76 — ICNL9922C physical front-touch verification (~2 min)
+## 6. #76 — optional ICNL9922C front-touch stress test (~2 min)
+
+`#76` is resolved by the fix and the owner's real-use confirmation. Thresholds below are optional regression-stress parameters, not issue acceptance.
 
 Run the bounded read-only logger (auto-selects `Chipone ICNL9922C Touchscreen`
 with `EV_ABS` + `BTN_TOUCH` + `INPUT_PROP_DIRECT` + MT-B slots; opens

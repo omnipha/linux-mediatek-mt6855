@@ -20,10 +20,10 @@ One unit, kernel `7.3.8-gbaaaa3604772` and earlier. Details in the linked docs.
 |---|---|---|---|
 | ✅ | Boot | Mainline boots from `boot_a`; stock `vendor_boot_a`/`dtbo_a` untouched; built-in DTBO overlay binds board nodes (#48) | |
 | ✅ | Storage | UFS 3.1 256 GB, `ufshcd-mtk` `rc=0`, rootfs `ext4 rw`, logs in `expdb` | |
-| 🟡 | Storage (microSD) | UHS-I SDR104 200 MHz, `/dev/mmcblk0p1` 14.4 GiB present on current boot, `mkfs.vfat`+`mkfs.ext4`+R/W pass (`#35` closed) | Tray hot-plug — owner (#82, runbook §3) |
+| 🟡 | Storage (microSD) | UHS-I SDR104 200 MHz, `/dev/mmcblk0p1` 14.4 GiB present on current boot, `mkfs.vfat`+`mkfs.ext4`+R/W pass (`#35` closed) | Tray hot-plug at next natural removal (#82) |
 | ✅ | PMIC | MT6363/MT6369/MT6685 on `spmi-mtk`; Stage B/C CONNSYS handoff live, `0` raw-SPMI calls (#45) | |
 | ✅ | RTC | `mt6685-rtc` `/dev/rtc0`, ticking | |
-| 🔴 | Entropy | `/dev/hwrng` exists (major 10:183) but dead: `rng_available=none`, `rng_current=none`, 16-byte read returns 0 B; `CONFIG_HW_RANDOM{,_ARM_SMCCC_TRNG,_MTK}=y`; stock TF-A `arm,sec-rng` SMC `0x6a02` is not DEN 0098 (#39 closed) | #83 (blocked on TF-A) |
+| 🔴 | Entropy | `/dev/hwrng` exists (major 10:183) but dead: `rng_available=none`, `rng_current=none`, 16-byte read returns 0 B; `CONFIG_HW_RANDOM{,_ARM_SMCCC_TRNG,_MTK}=y`; stock TF-A `arm,sec-rng` SMC `0x6a02` is not DEN 0098 (#39 closed) | #83: legacy `arm,sec-rng` SMC `0x6a02` driver — own engineering |
 | ✅ | Rootfs | Debian `forky` ext4 208 GiB, `deck` `NRestarts=0` | |
 | ✅ | Agent runtime | `node v24.24.0`, cold-boot WLAN SSH, `apt`, 12 h soak healthy | |
 | 🟡 | Boot stability | `mtk_smi_larb_config_port_gen2_general` NULL deref on `mt6855_camsv` load, Oops+panic at boot `aa85e688` (2026-12-16 23:08:53); current boot `255a056b` (since 23:09:40) healthy, `0` failed units. Cause of the preceding 23:08:06 reset unproven | #81 |
@@ -35,26 +35,26 @@ One unit, kernel `7.3.8-gbaaaa3604772` and earlier. Details in the linked docs.
 | | Area | State | Open |
 |---|---|---|---|
 | ✅ | Display (front) | DRM/KMS/DSI/DSC 1080×2400 @60 Hz, PWM `0..1023`, DPMS, no `flip_done` timeouts (#60); `lcd-backlight` parented to `card0-DSI-1`, `deck` slider drives front (`805→14→799`), rear held `12/16` (#68); `kingkong11-screen-idle` versioned, `300 s` blank / `5.9 ms` wake, `event3` rebind safe, `99.99%→0.1%` CPU (#78 closed; [DISPLAY.md](DISPLAY.md)) | Optional owner visual slider check |
-| 🟡 | Display (rear tiny LCD) | ST77916 360×360 on `spi0.0` (`hxytech-spi-lcd`), `/dev/fb1` present, backlight `12/16`, `card2-SPI-1` `connected`/`enabled` (#54 closed) | Owner visual check (#84) |
-| 🟡 | GPU | IMG BXM-8-256, `pvrsrvkm_mt6855` DDK `1.15@6133110`, Vulkan 1.1.170 WSI, `keel` GLES2 on `renderD128`, `zwp_linux_dmabuf_v1` v5, live `/proc/pvr/status` OK `HWR=0` (#17, #77 closed) | Upstream Mesa Volcanic + OSDDK v3 firmware (#85) |
+| 🟡 | Display (rear tiny LCD) | ST77916 360×360 on `spi0.0` (`hxytech-spi-lcd`), `/dev/fb1` present, backlight `12/16`, `card2-SPI-1` `connected`/`enabled` (#54 closed) | Software capture + short visual OK at next look (#84) |
+| 🟡 | GPU | IMG BXM-8-256, `pvrsrvkm_mt6855` DDK `1.15@6133110`, Vulkan 1.1.170 WSI, `keel` GLES2 on `renderD128`, `zwp_linux_dmabuf_v1` v5, live `/proc/pvr/status` OK `HWR=0` (#17, #77 closed) | Open-source path only; tracked upstream (#85). Desktop GPU works |
 | ✅ | Desktop apps | 10 GNOME mobile apps + `librsvg2-common` via `apt`; post-reboot verified (`10/10` launched on `wayland-0`, [APPS.md](APPS.md)). Chromium 156 shared-profile CDP setup installed and verified before the 23:08 reset ([APPS.md](APPS.md)); no browser running on the current boot until the desktop icon is tapped | Optional Flatpak/Flathub follow-up |
-| 🟡 | Touch (front) | ICNL9922C `spi3.0` (currently `event4`), 1080×2400, 10 slots; cold boot try 1 `fw_id=0x9965 fw_ver=0x010a`, `5/5` DPMS reloads on try 1, `20/20` synthetic INT pulses, logger fails on any `SYN_DROPPED` (39/39 unit tests). Live: `read_ok=0 read_err=0` on boot `255a056b` | ≥2,000 real physical events, corners + 2-finger, no dead window (`#76`, runbook §6) |
-| 🟡 | Touch (rear) | Hynitron CST816x `6-0015` (`event3`), `ABS_X/Y` `0..359`, `WL_OUTPUT=SPI-1`, IRQ 138 = 0 (untouched) (#57 closed) | Rear-glass finger touch — owner (#86, runbook §2) |
+| ✅ | Touch (front) | ICNL9922C `spi3.0` (currently `event4`), 1080×2400, 10 slots; cold boot try 1 `fw_id=0x9965 fw_ver=0x010a`, `5/5` DPMS reloads on try 1, `20/20` synthetic INT pulses, logger fails on any `SYN_DROPPED` (39/39 unit tests). Owner confirms it works in use (#76). Idle blank on boot `255a056b` explains `irq_count=0` | Optional logger stress test only |
+| 🟡 | Touch (rear) | Hynitron CST816x `6-0015` (`event3`), `ABS_X/Y` `0..359`, `WL_OUTPUT=SPI-1`, IRQ 138 = 0 (untouched) (#57 closed) | One real rear touch/release at next use (#86) |
 | ✅ | Keys | `mtk-kpd` `event0` (volume up/down, power), `gpio-keys` `event1` (`KEY_F1`), `mt6363-keys` `event2`; owner confirms volume works (#40) | |
-| 🔴 | Fingerprint | Goodix G3S on `spi1.0`, unbound, driven by vendor TEE/TA (#37 closed) | #87 (blocked on vendor TEE/TA) |
+| 🔴 | Fingerprint | Goodix G3S on `spi1.0`, unbound, driven by vendor TEE/TA (#37 closed) | #87: TEE/TA transport and protocol research — own engineering |
 
 ## 📡 Connectivity
 
 | | Area | State | Open |
 |---|---|---|---|
 | ✅ | Wi-Fi | MT6631, auto-reconnect, RF cal pass, 638 s soak (#45) | |
-| 🟡 | USB (device/gadget) | CDC-ECM + CDC-ACM gadget SSH; `#79` post-fix unattached reboot verified on `7.3.8-gbaaaa3604772` (`boot_id 0d2bb13a-9dd5-436a-9786-a4d766e948c0`, `uptime -s 2026-12-16 15:14:13`, `41 s` reboot): `0` `/dev/console` locks, `0` `ttyGS0` `agetty` while UDC `not attached`, `0` PID 1 deadlock | Host-attached `usb0` CDC-ECM SSH & `ttyGS0` getty when UDC `configured` (unverified; #79, runbook §7) |
-| 🟡 | USB (host) | TCPC `SNK_READY`, `port0-partner` 1.5 A, `device→host→device` verified (`#42`/`#25` closed) | OTG peripheral + VBUS boost — bench hardware (#88, runbook §4) |
+| 🟡 | USB (device/gadget) | CDC-ECM + CDC-ACM gadget SSH; `#79` post-fix unattached reboot verified on `7.3.8-gbaaaa3604772` (`boot_id 0d2bb13a-9dd5-436a-9786-a4d766e948c0`, `uptime -s 2026-12-16 15:14:13`, `41 s` reboot): `0` `/dev/console` locks, `0` `ttyGS0` `agetty` while UDC `not attached`, `0` PID 1 deadlock | Host-attached `usb0` SSH/getty capture at next PC connection (#79) |
+| 🟡 | USB (host) | TCPC `SNK_READY`, `port0-partner` 1.5 A, `device→host→device` verified (`#42`/`#25` closed) | Real OTG peripheral capture at next use (#88) |
 | ✅ | Bluetooth | `hci0` `UP RUNNING`, BT 5.4, BLE scan 9+ peers (#47) | |
-| 🔴 | FM radio | MT6631 block, no antenna path, no driver (#44) | #89 (deferred, no antenna path) |
-| 🔴 | Modem, cellular | Gen97 5G, `md1img_a/b` present, SIM1 inserted; no mainline CCCI/DPMAIF/CCMNI/RIL, no `/sys/class/wwan` (#66 closed) | #90 (deferred upstream) |
-| 🔴 | GPS/GNSS | MT6631 CONNSYS, needs vendor WMT/STP + `mnld`, no `/sys/class/gnss` | #91 (deferred upstream) |
-| 🟡 | NFC | `slmnfc` `3-0028`, NCI 2.0 `CORE_RESET`/`CORE_INIT`/`RF_DISCOVER` `status=0x00` (#58) | Tag tap on bench (#92) |
+| 🔴 | FM radio | MT6631 block, no antenna path, no driver (#44) | #89: USB-C antenna/WMT-FM research — own engineering |
+| 🔴 | Modem, cellular | Gen97 5G, `md1img_a/b` present, SIM1 inserted; no mainline CCCI/DPMAIF/CCMNI/RIL, no `/sys/class/wwan` (#66 closed) | #90: modem loader/CCCI design — own engineering; SIM1 inserted |
+| 🔴 | GPS/GNSS | MT6631 CONNSYS, needs vendor WMT/STP + `mnld`, no `/sys/class/gnss` | #91: WMT/STP GNSS transport research — own engineering |
+| 🟡 | NFC | `slmnfc` `3-0028`, NCI 2.0 `CORE_RESET`/`CORE_INIT`/`RF_DISCOVER` `status=0x00` (#58) | Tag read when a tag is available (#92) |
 | ⚪ | IR blaster | `irtx_pwm` unused, no driver (#41) | Hardware presence unconfirmed |
 
 ## 🔊 Media and sensors
@@ -68,7 +68,7 @@ One unit, kernel `7.3.8-gbaaaa3604772` and earlier. Details in the linked docs.
 | ✅ | Camera ultrawide | `imx355` 8 MP `0x0355`, `3280×2464 RG10`, `rotation=270`; `libcamera 0.7.2` SoftISP `DebayerCpu` `3276×2464` + 3A + PipeWire live; `95 s` full-res `556` fr, `0` IMU SPI timeouts (`#53`, `#55`, `#59`, `#67`, `#72` closed) | Optional owner viewfinder / colour check |
 | ✅ | Flash, torch, IR LED | `sgm3140` `white:flash`, `leds-gpio` `ir:torch`, default off (#33) | |
 | ✅ | Sensors | `sh5001` IMU + `mmc5603` mag live with mount matrices, `AUTO_SR` polarity, `-524288` offset; `0` `spi2` timeouts during `190 s` full-res camera capture; `#73` compiled-in convergent-read fix verified (`44/2700 → 0/4000` sysfs + `0/2000` 200 Hz buffer across `1394` `0x0000`/`0xFFFF` crossings) (#49, #61, #63, #64, #72, #73 closed; [SENSORS.md](SENSORS.md)) | 4-pose rotation — owner (runbook §1) |
-| 🟡 | Battery, charger | `mt6375-battery` + HK2 pack NTC `27.9 °C` (`30.8 °C` earlier); `CHG_VCHG 0x37` (4.45 V), `CHG_AICR 0x32`/`0x6e` (1.3/2.8 A TCPM-synced, 0 OCP bounces); `7.3.8-gbaaaa3604772` `13:20` `99%`/`Charging` (`192 mA` taper > `150 mA` IEOC) → `13:25:04` `upower` `100%`/`fully-charged` (`4.452 V`), `13:51` live `Full`/`100 %` (`4.451 V`, `0–2 mA`, `charge_type=N/A`) (#24, #43, #62, #65, #69, #70); `i2c-5 @ 0x1a` BM ACKs (no mainline GM30); `charge_enable 1→0` holds `100 %` 40.7 s | Timed physical cable-unplug ±1 % / ≥30 s (`status=Discharging`) — owner (runbook §5) |
+| 🟡 | Battery, charger | `mt6375-battery` + HK2 pack NTC `27.9 °C` (`30.8 °C` earlier); `CHG_VCHG 0x37` (4.45 V), `CHG_AICR 0x32`/`0x6e` (1.3/2.8 A TCPM-synced, 0 OCP bounces); `7.3.8-gbaaaa3604772` `13:20` `99%`/`Charging` (`192 mA` taper > `150 mA` IEOC) → `13:25:04` `upower` `100%`/`fully-charged` (`4.452 V`), `13:51` live `Full`/`100 %` (`4.451 V`, `0–2 mA`, `charge_type=N/A`) (#24, #43, #62, #65, #69, #70); `i2c-5 @ 0x1a` BM ACKs (no mainline GM30); `charge_enable 1→0` holds `100 %` 40.7 s | One timed unplug capture at next cable disconnect (#69) |
 | ✅ | PMIC ADC | `MT6363` `iio:device1` 16/16 ch read cleanly (`0` timeouts/`-EIO`/stuck-ADC, `#74` closed; [PMIC.md](PMIC.md)): ✅ populated `sys_sns_v` (`4.468 V`), `tref_v` (`1.829 V`), `chip`/`vcore`/`vproc`/`vgpu_temp` (`1473–1490`), `cdt_v` (`484`), `in1_v` (`0.926 V` NTC); 🟡 unwired on board: `bat_adc`/`batt_temp` (on MT6375), `in2_v`–`in7_v` (~`13.5 mV` floor) | |
 | ⚪ | Camera AF / EEPROM | Idle: all NACK (rails off). `VCAMIO` only: `i2c-2 @ 0x50` ACK with data, `i2c-8 @ 0x50` ACK all `0xff`, `i2c-4 @ 0x51` / `i2c-7 @ 0x50` NACK ([CAMERA.md](CAMERA.md)). VCM AF not probed with powered rails | |
 | ⚪ | Secondary audio ICs | `aw883xx@34`, `rt5512`, `gate_ic@11`, `wl28661d`, `rt6160` NACK | |

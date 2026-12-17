@@ -8,6 +8,8 @@ Rule: only measured results land here, with model, kernel version, commit and da
 
 ## Measured
 
+- **2026-12-17 (`08:15 CET`), docs reconciliation only (no hardware change, no reboot):** `#76` front touch moved to ✅ on the SRAM-reload/DPMS/SPI-read evidence plus the owner's real-use confirmation; the `>=2000` events/60 s logger gate is an optional stress test, not acceptance. `irq_count=0` on boot `255a056b` is explained by idle blank (`lcd-backlight=0` since `23:15`). Removed owner-only framing from rows whose work is engineering (`#83`, `#85`, `#87`, `#89`-`#91`). microSD and SIM1 are inserted. Runbook input-node names corrected (front `event4`, rear `event3` on this boot).
+
 - **2026-12-17 `07:05Z` (`08:05 CET`), Cubot KingKong 11 (`KINGKONG_11`), `7.3.8-gbaaaa3604772` at `c9ea40ecc`, `#81` task 1 disassembly & pstore audit only (NO fix, NO crash reproduction, NO module load/unload, NO driver/config changes, NO build, NO reboot — `#81` stays OPEN):**
   - **Proven NULL pointer at `mtk_smi_larb_config_port_gen2_general+0x144` — `larb->mmu`:**
     - Inspected `/lib/modules/7.3.8-gbaaaa3604772/kernel/drivers/memory/mtk-smi.ko` (SHA-256 `69ce205a43041587434b88a018819529b5f6d608d80337ecf5859ea4bb5408f8`, identical to `out/drivers/memory/mtk-smi.ko`), `out/drivers/memory/mtk-smi.o` (SHA-256 `5afad5d36990b619d0a19af05323f92700c003c89cff0284ad5457cc12236bc4`), and read-only preserved pstore `/var/lib/systemd/pstore/dmesg-ramoops-0` (`ba4f51618b6c5756220c6deabd6a8663649ba7b7c47f28997904dd18d53bdb14`) / `dmesg-ramoops-1` (`5f4f7356204118cb809d771326d19914e1361fe675f64e5b76f7980037cdfbdb`).
