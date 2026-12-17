@@ -8,6 +8,15 @@ Rule: only measured results land here, with model, kernel version, commit and da
 
 ## Measured
 
+- **2026-12-17 `10:21Z` (`11:21 CET`), Cubot KingKong 11 (`KINGKONG_11`), `7.3.8-gbaaaa3604772` tree at `112a56337`, `#83` follow-up: enable `CONFIG_HW_RANDOM_MTK_SEC=y` in `omnipha_mt6855_defconfig` (config validation only — NO reboot, NO flash, NO module load/unload, running kernel untouched; `#83` stays OPEN):**
+  - **Defconfig change ([`arch/arm64/configs/omnipha_mt6855_defconfig`](../../arch/arm64/configs/omnipha_mt6855_defconfig#L330)):** Enabled `CONFIG_HW_RANDOM_MTK_SEC=y` built-in (alphabetical order after `CONFIG_HW_RANDOM_ARM_SMCCC_TRNG=y`).
+  - **Scratch Kconfig validation (outside worktree, `</dev/null`, `0` warnings):**
+    - `make O=<scratch> ARCH=arm64 omnipha_mt6855_defconfig` -> `# configuration written to .config` (`rc=0`).
+    - `make O=<scratch> ARCH=arm64 olddefconfig` -> `# No change to .config` (`rc=0`).
+    - Resulting `.config` confirms `CONFIG_HW_RANDOM_MTK_SEC=y` alongside satisfied Kconfig dependencies (`CONFIG_HW_RANDOM=y`, `CONFIG_HAVE_ARM_SMCCC=y`, `CONFIG_OF=y`, `CONFIG_ARCH_MEDIATEK=y`, defined in [`drivers/char/hw_random/Kconfig:491`](../../drivers/char/hw_random/Kconfig#L491) and [`drivers/char/hw_random/Makefile:45`](../../drivers/char/hw_random/Makefile#L45)); `git diff --stat` touched only the defconfig (`1 file changed, 1 insertion(+)`).
+    - Running kernel (`7.3.8-gbaaaa3604772`, `mtk_sec_rng` module loaded from earlier smoke test) was not modified.
+  - **Remaining `#83` acceptance (requires building/booting a new kernel image; NOT done here):** verify `mtk-sec-rng` binds automatically across a reboot (`rng_current=mtk-sec-rng` and clean `/dev/hwrng` 1 MiB read) before closing `#83`.
+
 - **2026-12-17 `10:15Z` (`11:15 CET`), Cubot KingKong 11 (`KINGKONG_11`), `7.3.8-gbaaaa3604772`, `#93` follow-up: `eglQueryDeviceAttribEXT` missing export in `pvr_egl_bridge.c` causing Chromium GPU child `exit_code=11` (NO reboot, NO flash, NO `deck.service` restart, `/opt/pvr-ddk-1.15/shim.bak-pre93` preserved — `#93` stays OPEN for Wayland GBM BO allocation):**
   - **Minimal caller & vendor `libEGL` symbol audit (`egl_probe` under `PVR_DDK_ROOT=/opt/pvr-ddk-1.15`, `LD_LIBRARY_PATH=/opt/pvr-ddk-1.15/shim/glibc-gl:/opt/pvr-ddk-1.15/shim:/opt/pvr-ddk-1.15/lib64`):**
     - Vendor `/opt/pvr-ddk-1.15/egl/libEGL_mtk.so` exports only the 45 core EGL 1.5 entry points (`eglGetError`..`eglReleaseThread`); `libIMGegl.so` `IMGeglGetProcAddress` exports `eglCreateImageKHR`, `eglDestroyImageKHR`, `eglCreateSyncKHR`, `eglDestroySyncKHR`, `eglClientWaitSyncKHR`, `eglWaitSyncKHR`, `eglGetSyncAttribKHR`, `eglDupNativeFenceFDANDROID`, `eglQueryDmaBufFormatsEXT`, `eglQueryDmaBufModifiersEXT`, `eglSetDamageRegionKHR`, `eglGetPlatformDisplayEXT`, `eglCreatePlatformWindowSurfaceEXT`, `eglCreatePlatformPixmapSurfaceEXT`, and returns `NULL` for all `EGL_EXT_device_*` (`eglQueryDevicesEXT`, `eglQueryDeviceStringEXT`, `eglQueryDeviceAttribEXT`, `eglQueryDisplayAttribEXT`), `EGL_MESA_image_dma_buf_export`, `eglSwapBuffersWithDamage*`, `EGL_KHR_stream*`, and `EGL_KHR_debug`.
