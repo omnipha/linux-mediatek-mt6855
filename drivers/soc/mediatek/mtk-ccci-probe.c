@@ -10,6 +10,7 @@
  * power transitions.
  */
 
+#include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
@@ -29,6 +30,7 @@
 #define CCCI_TAG_HDR_SIZE		0x4c	/* 64 B name + 3 x u32 */
 #define CCCI_TAG_MAX_COUNT		128
 #define CCCI_TAG_MEM_MAX_SIZE		(1024 * 1024)
+#define CCCI_SMEM_MAX_SPAN_SIZE		(128ULL * 1024 * 1024)
 
 #define CCCI_MD_MEM_BLK_SIZE		24
 #define CCCI_MD_MEM_MAX_BLKS		16
@@ -37,17 +39,38 @@
 #define CCCI_CACHE_INFO_MAX_WORDS	6
 #define CCCI_CACHE_LAYOUT_MAX_WORDS	40
 #define CCCI_CCB_INFO_MAX_WORDS		4
-#define CCCI_ERR_TRACE_SNIPPET_LEN	160
+#define CCCI_ERR_TRACE_MAX_LEN		2048
+#define CCCI_ERR_TRACE_LINE_LEN		160
 
-/* AP_CCIF0 read-only register offsets (compatible "mediatek,ccci_ccif") */
+/*
+ * Gen97 CCIF register layout (AP_CCIF0 @ 0x10209000, MD_CCIF0 @ 0x1020a000),
+ * verified from stock ccci_ccif.ko (md_cd_dump_ccif_reg, md_ccif_send,
+ * md_ccif_isr, md_cd_ccif_isr, ccif_mask_setting, ccif_hif_fill_rt_header).
+ * Offsets 0x018/0x01c are unused by ccci_ccif.ko and logged as RSV_18/RSV_1C.
+ */
 #define CCIF_CON			0x000
 #define CCIF_BUSY			0x004
 #define CCIF_START			0x008
+#define CCIF_TCHNUM			0x00c
 #define CCIF_RCHNUM			0x010
-#define CCIF_IRQ0_MASK			0x018
-#define CCIF_IRQ1_MASK			0x01c
+#define CCIF_ACK			0x014
+#define CCIF_RSV_18			0x018
+#define CCIF_RSV_1C			0x01c
+#define CCIF_IRQ_MASK			0x024	/* BIT(23) CCB wake mask */
 #define CCIF_SRAM_BASE			0x100
-#define CCIF_SRAM_PROBE_WORDS		8
+#define CCIF_SRAM_SIZE			0x200
+#define CCIF_SRAM_WORDS			(CCIF_SRAM_SIZE / 4)
+#define CCIF_HS1_SRAM_WORD		0x00	/* +0x000: MD->AP 16 B ccci_header */
+#define CCIF_HS2_SRAM_WORD		0x3c	/* +0x0f0: AP->MD 16 B rt_header */
+#define CCIF_RT_DATA_SRAM_WORD		0x40	/* +0x100: AP->MD "CCCI" payload */
+#define CCIF_NBRT_SRAM_WORD		0x7d	/* +0x1f4: "nbrt" + SMEM 0xd */
+#define CCIF_HS_MAGIC_RESERVED		0x5555ffffU
+#define CCIF_RT_DATA_MAGIC		0x43434349U	/* "CCCI" */
+#define CCIF_NBRT_MAGIC			0x7274626eU	/* "nbrt" */
+#define CCIF_TIME_SERIES_SAMPLES	3
+#define CCIF_TIME_SERIES_INTERVAL_MS	1000
+#define CCCI_SMEM_PEEK_WORDS		64
+#define CCCI_SMEM_PEEK_BYTES		(CCCI_SMEM_PEEK_WORDS * 4)
 
 struct mtk_ccci_lk_info {
 	u64 tag_mem_base;
@@ -115,7 +138,34 @@ struct mtk_ccci_parsed_tags {
 
 	bool has_err_trace;
 	u32 err_trace_size;
-	char err_trace_snippet[CCCI_ERR_TRACE_SNIPPET_LEN];
+	char err_trace_snippet[CCCI_ERR_TRACE_MAX_LEN];
+};
+
+struct mtk_ccci_sram_summary {
+	u32 total_words;
+	u32 zero_words;
+	u32 ones_words;
+	u32 other_words;
+	bool has_hs1;
+	bool has_hs2_hdr;
+	bool has_rt_magic;
+	bool has_nbrt;
+	u32 hs1[4];
+	u32 hs2[4];
+	u32 rt_magic;
+	u32 nbrt[3];
+};
+
+struct mtk_ccci_reg_snapshot {
+	u32 con;
+	u32 busy;
+	u32 start;
+	u32 tchnum;
+	u32 rchnum;
+	u32 ack;
+	u32 rsv_18;
+	u32 rsv_1c;
+	u32 irq_mask;
 };
 
 static int mtk_ccci_parse_lk_info(const u8 *prop, size_t prop_len,
@@ -133,10 +183,11 @@ static int mtk_ccci_parse_lk_info(const u8 *prop, size_t prop_len,
 	return 0;
 }
 
-static int mtk_ccci_validate_tag_span(u64 base, u64 size,
-				      u64 mblock_base, u64 mblock_size)
+static int mtk_ccci_validate_phys_span(u64 base, u64 size,
+				       u64 mblock_base, u64 mblock_size,
+				       u64 max_size)
 {
-	if (!base || !size || size > CCCI_TAG_MEM_MAX_SIZE)
+	if (!base || !size || size > max_size)
 		return -EINVAL;
 
 	if (base < mblock_base || size > mblock_size)
@@ -144,6 +195,50 @@ static int mtk_ccci_validate_tag_span(u64 base, u64 size,
 
 	if (base - mblock_base > mblock_size - size)
 		return -ERANGE;
+
+	return 0;
+}
+
+static int mtk_ccci_validate_tag_span(u64 base, u64 size,
+				      u64 mblock_base, u64 mblock_size)
+{
+	return mtk_ccci_validate_phys_span(base, size, mblock_base, mblock_size,
+					   CCCI_TAG_MEM_MAX_SIZE);
+}
+
+static int mtk_ccci_inspect_sram(const u32 *words, size_t word_count,
+				 struct mtk_ccci_sram_summary *out)
+{
+	size_t i;
+
+	if (!words || !out || word_count < CCIF_SRAM_WORDS)
+		return -EINVAL;
+
+	memset(out, 0, sizeof(*out));
+	out->total_words = (u32)word_count;
+
+	for (i = 0; i < word_count; i++) {
+		if (words[i] == 0)
+			out->zero_words++;
+		else if (words[i] == U32_MAX)
+			out->ones_words++;
+		else
+			out->other_words++;
+	}
+
+	for (i = 0; i < 4; i++) {
+		out->hs1[i] = words[CCIF_HS1_SRAM_WORD + i];
+		out->hs2[i] = words[CCIF_HS2_SRAM_WORD + i];
+	}
+	out->rt_magic = words[CCIF_RT_DATA_SRAM_WORD];
+	for (i = 0; i < 3; i++)
+		out->nbrt[i] = words[CCIF_NBRT_SRAM_WORD + i];
+
+	out->has_hs1 = (out->hs1[1] == 0 &&
+			out->hs1[3] == CCIF_HS_MAGIC_RESERVED);
+	out->has_hs2_hdr = (out->hs2[3] == CCIF_HS_MAGIC_RESERVED);
+	out->has_rt_magic = (out->rt_magic == CCIF_RT_DATA_MAGIC);
+	out->has_nbrt = (out->nbrt[0] == CCIF_NBRT_MAGIC);
 
 	return 0;
 }
@@ -456,40 +551,157 @@ static void mtk_ccci_log_parsed_tags(struct device *dev,
 			 tags->ccb_info_words[2], tags->ccb_info_words[3]);
 	}
 
-	if (tags->has_err_trace)
-		dev_warn(dev, "err_trace: present (%u bytes): %s\n",
-			 tags->err_trace_size, tags->err_trace_snippet);
-	else
+	if (tags->has_err_trace) {
+		size_t total = strlen(tags->err_trace_snippet);
+		size_t off;
+
+		dev_warn(dev, "err_trace: present (%u bytes, sanitized=%zu bytes)\n",
+			 tags->err_trace_size, total);
+		for (off = 0; off < total; off += CCCI_ERR_TRACE_LINE_LEN)
+			dev_info(dev, "  err_trace[%zu]: %.*s\n",
+				 off, CCCI_ERR_TRACE_LINE_LEN,
+				 tags->err_trace_snippet + off);
+	} else {
 		dev_info(dev, "err_trace: absent (no LK error trace)\n");
+	}
 }
 
-static void mtk_ccci_log_smem_reserved(struct device *dev, const char *path,
-				       const char *label)
+static int mtk_ccci_read_reserved_reg(struct device *dev, const char *path,
+				      const char *label,
+				      u64 *out_base, u64 *out_size)
 {
 	struct device_node *np;
 	u64 base = 0, size = 0;
+	int ret;
 
 	np = of_find_node_by_path(path);
 	if (!np) {
 		dev_info(dev, "%s: reserved-memory node absent\n", label);
+		return -ENODEV;
+	}
+
+	ret = of_property_read_reg(np, 0, &base, &size);
+	of_node_put(np);
+	if (ret) {
+		dev_info(dev, "%s: failed to read reserved-memory reg: %d\n",
+			 label, ret);
+		return ret;
+	}
+
+	dev_info(dev, "%s: reserved-memory 0x%llx+0x%llx\n",
+		 label, (unsigned long long)base,
+		 (unsigned long long)size);
+	if (out_base)
+		*out_base = base;
+	if (out_size)
+		*out_size = size;
+	return 0;
+}
+
+static void mtk_ccci_peek_smem_regions(struct device *dev,
+				       const char *label,
+				       const struct mtk_ccci_smem_region *regs,
+				       u32 count, u64 mblock_base,
+				       u64 mblock_size, unsigned long flags)
+{
+	u32 i;
+
+	if (!mblock_base || !mblock_size) {
+		dev_warn(dev, "%s: skipping read-only peek (missing mblock)\n",
+			 label);
 		return;
 	}
 
-	if (of_property_read_reg(np, 0, &base, &size) == 0)
-		dev_info(dev, "%s: reserved-memory 0x%llx+0x%llx\n",
-			 label, (unsigned long long)base,
-			 (unsigned long long)size);
-	of_node_put(np);
+	for (i = 0; i < count; i++) {
+		u64 addr = regs[i].ap_phy_addr;
+		u32 size = regs[i].words[6];
+		u32 id = regs[i].words[4];
+		size_t map_len;
+		const u8 *va;
+		u32 w[8] = { };
+		u32 nz_off[8] = { };
+		u32 nz_val[8] = { };
+		u32 nz = 0, ones = 0, words_to_chk, j, k = 0;
+		int ret;
+
+		ret = mtk_ccci_validate_phys_span(addr, size, mblock_base,
+						  mblock_size,
+						  CCCI_SMEM_MAX_SPAN_SIZE);
+		if (ret) {
+			dev_warn(dev,
+				 "%s[%u] id=0x%02x 0x%llx+0x%x outside mblock (ret=%d)\n",
+				 label, i, id, (unsigned long long)addr, size,
+				 ret);
+			continue;
+		}
+
+		map_len = min_t(size_t, size, PAGE_SIZE);
+		va = memremap((resource_size_t)addr, map_len, flags);
+		if (!va) {
+			dev_warn(dev, "%s[%u] id=0x%02x memremap failed\n",
+				 label, i, id);
+			continue;
+		}
+
+		words_to_chk = min_t(u32, map_len / 4, CCCI_SMEM_PEEK_WORDS);
+		for (j = 0; j < words_to_chk; j++) {
+			u32 val = get_unaligned_le32(va + j * 4);
+
+			if (j < ARRAY_SIZE(w))
+				w[j] = val;
+			if (val == U32_MAX) {
+				ones++;
+			} else if (val != 0) {
+				if (k < ARRAY_SIZE(nz_val)) {
+					nz_off[k] = j * 4;
+					nz_val[k] = val;
+					k++;
+				}
+				nz++;
+			}
+		}
+		memunmap((void *)va);
+
+		dev_info(dev,
+			 "%s[%u] id=0x%02x 0x%llx+0x%x (ro %u w: nz=%u fff=%u): %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			 label, i, id, (unsigned long long)addr, size,
+			 words_to_chk, nz, ones,
+			 w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+		if (nz > 0 && ones == 0) {
+			for (j = 0; j < k; j++)
+				dev_info(dev, "  %s[%u] +0x%03x: 0x%08x\n",
+					 label, i, nz_off[j], nz_val[j]);
+		}
+	}
+}
+
+static void mtk_ccci_read_ccif_regs(void __iomem *base,
+				    struct mtk_ccci_reg_snapshot *snap)
+{
+	/* Strictly read-only MMIO inspection; zero writes. */
+	snap->con = readl(base + CCIF_CON);
+	snap->busy = readl(base + CCIF_BUSY);
+	snap->start = readl(base + CCIF_START);
+	snap->tchnum = readl(base + CCIF_TCHNUM);
+	snap->rchnum = readl(base + CCIF_RCHNUM);
+	snap->ack = readl(base + CCIF_ACK);
+	snap->rsv_18 = readl(base + CCIF_RSV_18);
+	snap->rsv_1c = readl(base + CCIF_RSV_1C);
+	snap->irq_mask = readl(base + CCIF_IRQ_MASK);
 }
 
 static int mtk_ccci_probe_ccif_ro(struct device *dev)
 {
 	struct device_node *ccif_np;
-	struct resource res;
-	void __iomem *base;
-	u32 con, busy, start, rchnum, irq0_mask, irq1_mask;
-	u32 sram[CCIF_SRAM_PROBE_WORDS];
-	int i, ret;
+	struct resource ap_res, md_res;
+	void __iomem *ap_base, *md_base = NULL;
+	struct mtk_ccci_reg_snapshot ap_ts[CCIF_TIME_SERIES_SAMPLES];
+	struct mtk_ccci_reg_snapshot md_ts[CCIF_TIME_SERIES_SAMPLES];
+	u32 *sram_t0, *sram_t2;
+	u32 md_sram[8] = { };
+	struct mtk_ccci_sram_summary sum;
+	bool has_md = false, mapped_md = false, sram_changed = false;
+	int s, i, ret;
 
 	ccif_np = of_find_compatible_node(NULL, NULL, "mediatek,ccci_ccif");
 	if (!ccif_np) {
@@ -497,45 +709,114 @@ static int mtk_ccci_probe_ccif_ro(struct device *dev)
 		return -ENODEV;
 	}
 
-	ret = of_address_to_resource(ccif_np, 0, &res);
+	ret = of_address_to_resource(ccif_np, 0, &ap_res);
+	if (!ret && of_address_to_resource(ccif_np, 1, &md_res) == 0)
+		has_md = true;
 	of_node_put(ccif_np);
 	if (ret) {
 		dev_err(dev, "failed to get ccifdriver reg[0]: %d\n", ret);
 		return ret;
 	}
 
-	if (resource_size(&res) < CCIF_SRAM_BASE + CCIF_SRAM_PROBE_WORDS * 4) {
-		dev_err(dev, "ccifdriver reg[0] too small: %pa\n", &res.start);
+	if (resource_size(&ap_res) < CCIF_SRAM_BASE + CCIF_SRAM_SIZE) {
+		dev_err(dev, "ccifdriver reg[0] too small: %pa\n", &ap_res.start);
 		return -EINVAL;
 	}
 
-	base = ioremap(res.start, resource_size(&res));
-	if (!base) {
-		dev_err(dev, "ioremap failed for CCIF %pa\n", &res.start);
+	sram_t0 = kcalloc(CCIF_SRAM_WORDS, sizeof(*sram_t0), GFP_KERNEL);
+	sram_t2 = kcalloc(CCIF_SRAM_WORDS, sizeof(*sram_t2), GFP_KERNEL);
+	if (!sram_t0 || !sram_t2) {
+		kfree(sram_t0);
+		kfree(sram_t2);
 		return -ENOMEM;
 	}
 
-	/* Strictly read-only MMIO inspection; zero writes. */
-	con = readl(base + CCIF_CON);
-	busy = readl(base + CCIF_BUSY);
-	start = readl(base + CCIF_START);
-	rchnum = readl(base + CCIF_RCHNUM);
-	irq0_mask = readl(base + CCIF_IRQ0_MASK);
-	irq1_mask = readl(base + CCIF_IRQ1_MASK);
-	for (i = 0; i < CCIF_SRAM_PROBE_WORDS; i++)
-		sram[i] = readl(base + CCIF_SRAM_BASE + i * 4);
+	ap_base = ioremap(ap_res.start, resource_size(&ap_res));
+	if (!ap_base) {
+		dev_err(dev, "ioremap failed for AP_CCIF %pa\n", &ap_res.start);
+		kfree(sram_t0);
+		kfree(sram_t2);
+		return -ENOMEM;
+	}
 
-	iounmap(base);
+	if (has_md && resource_size(&md_res) >= CCIF_SRAM_BASE + 32) {
+		md_base = ioremap(md_res.start, resource_size(&md_res));
+		mapped_md = md_base != NULL;
+	}
 
+	memset(md_ts, 0, sizeof(md_ts));
+	for (s = 0; s < CCIF_TIME_SERIES_SAMPLES; s++) {
+		mtk_ccci_read_ccif_regs(ap_base, &ap_ts[s]);
+		if (mapped_md)
+			mtk_ccci_read_ccif_regs(md_base, &md_ts[s]);
+		if (s == 0) {
+			for (i = 0; i < CCIF_SRAM_WORDS; i++)
+				sram_t0[i] = readl(ap_base + CCIF_SRAM_BASE + i * 4);
+			if (mapped_md) {
+				for (i = 0; i < ARRAY_SIZE(md_sram); i++)
+					md_sram[i] = readl(md_base + CCIF_SRAM_BASE + i * 4);
+			}
+		} else if (s == CCIF_TIME_SERIES_SAMPLES - 1) {
+			for (i = 0; i < CCIF_SRAM_WORDS; i++)
+				sram_t2[i] = readl(ap_base + CCIF_SRAM_BASE + i * 4);
+		}
+		if (s + 1 < CCIF_TIME_SERIES_SAMPLES)
+			msleep(CCIF_TIME_SERIES_INTERVAL_MS);
+	}
+
+	if (mapped_md)
+		iounmap(md_base);
+	iounmap(ap_base);
+
+	for (s = 0; s < CCIF_TIME_SERIES_SAMPLES; s++) {
+		dev_info(dev,
+			 "ap_ccif0@%pa t=%ds (ro): CON=0x%08x BUSY=0x%08x START=0x%08x TCHNUM=0x%08x RCHNUM=0x%08x ACK=0x%08x MASK=0x%08x RSV18=0x%08x RSV1C=0x%08x\n",
+			 &ap_res.start, s, ap_ts[s].con, ap_ts[s].busy,
+			 ap_ts[s].start, ap_ts[s].tchnum, ap_ts[s].rchnum,
+			 ap_ts[s].ack, ap_ts[s].irq_mask,
+			 ap_ts[s].rsv_18, ap_ts[s].rsv_1c);
+		if (mapped_md) {
+			dev_info(dev,
+				 "md_ccif0@%pa t=%ds (ro): CON=0x%08x BUSY=0x%08x START=0x%08x TCHNUM=0x%08x RCHNUM=0x%08x ACK=0x%08x MASK=0x%08x\n",
+				 &md_res.start, s, md_ts[s].con, md_ts[s].busy,
+				 md_ts[s].start, md_ts[s].tchnum,
+				 md_ts[s].rchnum, md_ts[s].ack,
+				 md_ts[s].irq_mask);
+		}
+	}
+
+	for (i = 0; i < CCIF_SRAM_WORDS; i++) {
+		if (sram_t0[i] != sram_t2[i]) {
+			sram_changed = true;
+			break;
+		}
+	}
+
+	mtk_ccci_inspect_sram(sram_t0, CCIF_SRAM_WORDS, &sum);
 	dev_info(dev,
-		 "ccif@%pa (ro): CON=0x%08x BUSY=0x%08x START=0x%08x RCHNUM=0x%08x IRQ0_MASK=0x%08x IRQ1_MASK=0x%08x\n",
-		 &res.start, con, busy, start, rchnum, irq0_mask, irq1_mask);
+		 "ap_ccif0 sram (512B): zero=%u ones=%u other=%u changed_2s=%u has_hs1=%u has_hs2_hdr=%u has_rt_magic=%u has_nbrt=%u\n",
+		 sum.zero_words, sum.ones_words, sum.other_words, sram_changed,
+		 sum.has_hs1, sum.has_hs2_hdr, sum.has_rt_magic, sum.has_nbrt);
 	dev_info(dev,
-		 "ccif@%pa sram[0..7]: %08x %08x %08x %08x %08x %08x %08x %08x\n",
-		 &res.start,
-		 sram[0], sram[1], sram[2], sram[3],
-		 sram[4], sram[5], sram[6], sram[7]);
+		 "ap_ccif0 sram[0..7] (+0x000 HS1): %08x %08x %08x %08x %08x %08x %08x %08x\n",
+		 sram_t0[0], sram_t0[1], sram_t0[2], sram_t0[3],
+		 sram_t0[4], sram_t0[5], sram_t0[6], sram_t0[7]);
+	dev_info(dev,
+		 "ap_ccif0 sram[0x3c..0x43] (+0x0f0 HS2/RT): %08x %08x %08x %08x %08x %08x %08x %08x\n",
+		 sram_t0[0x3c], sram_t0[0x3d], sram_t0[0x3e], sram_t0[0x3f],
+		 sram_t0[0x40], sram_t0[0x41], sram_t0[0x42], sram_t0[0x43]);
+	dev_info(dev,
+		 "ap_ccif0 sram[0x7c..0x7f] (+0x1f0 nbrt): %08x %08x %08x %08x\n",
+		 sram_t0[0x7c], sram_t0[0x7d], sram_t0[0x7e], sram_t0[0x7f]);
+	if (mapped_md) {
+		dev_info(dev,
+			 "md_ccif0 sram[0..7]: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			 md_sram[0], md_sram[1], md_sram[2], md_sram[3],
+			 md_sram[4], md_sram[5], md_sram[6], md_sram[7]);
+	}
 
+	kfree(sram_t0);
+	kfree(sram_t2);
 	return 0;
 }
 
@@ -548,6 +829,7 @@ static int mtk_ccci_probe(struct platform_device *pdev)
 	struct mtk_ccci_lk_info lk_info;
 	struct mtk_ccci_parsed_tags *tags;
 	u64 mblock_base = 0, mblock_size = 0;
+	u64 nc_base = 0, nc_size = 0, c_base = 0, c_size = 0;
 	const void *tag_mem;
 	int ret;
 
@@ -620,14 +902,31 @@ static int mtk_ccci_probe(struct platform_device *pdev)
 	}
 
 	mtk_ccci_log_parsed_tags(dev, &lk_info, tags);
-	kfree(tags);
 
-	mtk_ccci_log_smem_reserved(dev,
-				   "/reserved-memory/mblock-30-ap_md_nc_smem",
-				   "mblock-30");
-	mtk_ccci_log_smem_reserved(dev,
-				   "/reserved-memory/mblock-31-ap_md_c_smem",
-				   "mblock-31");
+	mtk_ccci_read_reserved_reg(dev,
+				   "/reserved-memory/mblock-26-md_mem_usage",
+				   "mblock-26", NULL, NULL);
+	dev_info(dev,
+		 "md_bank0_base=0x%llx: EMI-MPU region 32 (not AP-mapped by ccci_md_all.ko; skipped to avoid EMI-MPU fault)\n",
+		 (unsigned long long)tags->md_bank0_base);
+
+	if (mtk_ccci_read_reserved_reg(dev,
+				       "/reserved-memory/mblock-30-ap_md_nc_smem",
+				       "mblock-30", &nc_base, &nc_size) == 0 &&
+	    tags->has_nc_smem_layout)
+		mtk_ccci_peek_smem_regions(dev, "nc_smem", tags->nc_smem,
+					   tags->nc_smem_count,
+					   nc_base, nc_size, MEMREMAP_WC);
+
+	if (mtk_ccci_read_reserved_reg(dev,
+				       "/reserved-memory/mblock-31-ap_md_c_smem",
+				       "mblock-31", &c_base, &c_size) == 0 &&
+	    tags->has_c_smem_layout)
+		mtk_ccci_peek_smem_regions(dev, "c_smem", tags->c_smem,
+					   tags->c_smem_count,
+					   c_base, c_size, MEMREMAP_WB);
+
+	kfree(tags);
 
 	ret = mtk_ccci_probe_ccif_ro(dev);
 	if (ret)

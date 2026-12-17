@@ -77,7 +77,7 @@ def _extract_c_block(src: str, signature_regex: str) -> str:
 def _extract_defines(src: str) -> str:
     lines = []
     for line in src.splitlines():
-        if line.startswith("#define CCCI_"):
+        if line.startswith("#define CCCI_") or line.startswith("#define CCIF_"):
             lines.append(line)
     return "\n".join(lines)
 
@@ -144,7 +144,24 @@ class ParsedTags(ctypes.Structure):
         ("ccb_info_words", ctypes.c_uint32 * 4),
         ("has_err_trace", ctypes.c_bool),
         ("err_trace_size", ctypes.c_uint32),
-        ("err_trace_snippet", ctypes.c_char * 160),
+        ("err_trace_snippet", ctypes.c_char * 2048),
+    ]
+
+
+class SramSummary(ctypes.Structure):
+    _fields_ = [
+        ("total_words", ctypes.c_uint32),
+        ("zero_words", ctypes.c_uint32),
+        ("ones_words", ctypes.c_uint32),
+        ("other_words", ctypes.c_uint32),
+        ("has_hs1", ctypes.c_bool),
+        ("has_hs2_hdr", ctypes.c_bool),
+        ("has_rt_magic", ctypes.c_bool),
+        ("has_nbrt", ctypes.c_bool),
+        ("hs1", ctypes.c_uint32 * 4),
+        ("hs2", ctypes.c_uint32 * 4),
+        ("rt_magic", ctypes.c_uint32),
+        ("nbrt", ctypes.c_uint32 * 3),
     ]
 
 
@@ -180,8 +197,11 @@ class TestMtkCcciProbe(unittest.TestCase):
             _extract_c_block(src, r"struct mtk_ccci_md_mem_blk\s*\{"),
             _extract_c_block(src, r"struct mtk_ccci_smem_region\s*\{"),
             _extract_c_block(src, r"struct mtk_ccci_parsed_tags\s*\{"),
+            _extract_c_block(src, r"struct mtk_ccci_sram_summary\s*\{"),
             _extract_c_block(src, r"static int mtk_ccci_parse_lk_info\b"),
+            _extract_c_block(src, r"static int mtk_ccci_validate_phys_span\b"),
             _extract_c_block(src, r"static int mtk_ccci_validate_tag_span\b"),
+            _extract_c_block(src, r"static int mtk_ccci_inspect_sram\b"),
             _extract_c_block(src, r"static void mtk_ccci_copy_ascii\b"),
             _extract_c_block(src, r"static void mtk_ccci_parse_u32_words\b"),
             _extract_c_block(src, r"static void mtk_ccci_parse_smem_array\b"),
@@ -190,6 +210,7 @@ class TestMtkCcciProbe(unittest.TestCase):
 
         shim_c = f"""
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -198,6 +219,8 @@ class TestMtkCcciProbe(unittest.TestCase):
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
+
+#define U32_MAX UINT32_MAX
 
 static inline u32 get_unaligned_le32(const void *p)
 {{
@@ -228,6 +251,19 @@ int test_validate_tag_span(u64 base, u64 size, u64 mblock_base, u64 mblock_size)
 \treturn mtk_ccci_validate_tag_span(base, size, mblock_base, mblock_size);
 }}
 
+int test_validate_phys_span(u64 base, u64 size, u64 mblock_base, u64 mblock_size,
+\t\t\t    u64 max_size)
+{{
+\treturn mtk_ccci_validate_phys_span(base, size, mblock_base, mblock_size,
+\t\t\t\t\t   max_size);
+}}
+
+int test_inspect_sram(const u32 *words, size_t word_count,
+\t\t      struct mtk_ccci_sram_summary *out)
+{{
+\treturn mtk_ccci_inspect_sram(words, word_count, out);
+}}
+
 int test_parse_tags(const u8 *buf, size_t buf_size, u32 expected_tag_num,
 \t\t    struct mtk_ccci_parsed_tags *out)
 {{
@@ -253,6 +289,18 @@ int test_parse_tags(const u8 *buf, size_t buf_size, u32 expected_tag_num,
             ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64
         ]
         lib.test_validate_tag_span.restype = ctypes.c_int
+
+        lib.test_validate_phys_span.argtypes = [
+            ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64
+        ]
+        lib.test_validate_phys_span.restype = ctypes.c_int
+
+        lib.test_inspect_sram.argtypes = [
+            ctypes.POINTER(ctypes.c_uint32), ctypes.c_size_t,
+            ctypes.POINTER(SramSummary)
+        ]
+        lib.test_inspect_sram.restype = ctypes.c_int
 
         lib.test_parse_tags.argtypes = [
             ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32,
@@ -436,6 +484,65 @@ int test_parse_tags(const u8 *buf, size_t buf_size, u32 expected_tag_num,
         self.assertEqual(
             self.lib.test_parse_tags(bytes(bad_off), len(bad_off), 2, ctypes.byref(out)),
             -errno.EINVAL,
+        )
+
+    def test_inspect_sram_and_smem_span(self) -> None:
+        summary = SramSummary()
+        words = (ctypes.c_uint32 * 128)()
+        # Uninitialized-like words: neither HS1 nor HS2 nor nbrt
+        for i in range(128):
+            words[i] = 0xDEADBEEF if i % 2 else 0xFFFFFFFF
+        rc = self.lib.test_inspect_sram(words, 128, ctypes.byref(summary))
+        self.assertEqual(rc, 0)
+        self.assertEqual(summary.total_words, 128)
+        self.assertEqual(summary.zero_words, 0)
+        self.assertEqual(summary.ones_words, 64)
+        self.assertEqual(summary.other_words, 64)
+        self.assertFalse(summary.has_hs1)
+        self.assertFalse(summary.has_hs2_hdr)
+        self.assertFalse(summary.has_rt_magic)
+        self.assertFalse(summary.has_nbrt)
+
+        # Synthetic HS1 + HS2 + CCCI + nbrt layout
+        for i in range(128):
+            words[i] = 0
+        words[0] = 0x00000001
+        words[1] = 0x00000000  # HS1 control msg id
+        words[2] = 0x00000040
+        words[3] = 0x5555FFFF  # HS1 reserved magic
+        words[0x3C] = 0x00000000
+        words[0x3D] = 0x000000AC
+        words[0x3E] = 0x00000000
+        words[0x3F] = 0x5555FFFF  # HS2 header magic
+        words[0x40] = 0x43434349  # "CCCI"
+        words[0x7D] = 0x7274626E  # "nbrt"
+        words[0x7E] = 0x40010800
+        words[0x7F] = 0x00003800
+        rc = self.lib.test_inspect_sram(words, 128, ctypes.byref(summary))
+        self.assertEqual(rc, 0)
+        self.assertTrue(summary.has_hs1)
+        self.assertTrue(summary.has_hs2_hdr)
+        self.assertTrue(summary.has_rt_magic)
+        self.assertTrue(summary.has_nbrt)
+
+        # Too short SRAM slice rejected
+        self.assertEqual(
+            self.lib.test_inspect_sram(words, 64, ctypes.byref(summary)),
+            -errno.EINVAL,
+        )
+
+        # SMEM span validation (e.g. inside mblock-31 0x8a000000+0x2960000)
+        self.assertEqual(
+            self.lib.test_validate_phys_span(
+                0x8A900000, 0x2000000, 0x8A000000, 0x2960000, 128 * 1024 * 1024
+            ),
+            0,
+        )
+        self.assertEqual(
+            self.lib.test_validate_phys_span(
+                0x8C900000, 0x100000, 0x8A000000, 0x2960000, 128 * 1024 * 1024
+            ),
+            -errno.ERANGE,
         )
 
 
