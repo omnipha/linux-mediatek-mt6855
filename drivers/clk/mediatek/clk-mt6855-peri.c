@@ -490,14 +490,82 @@ static struct platform_driver clk_mt6855_dispsys_drv = {
 };
 
 /*
- * Stock vendor_boot_a DTBs point lvts@10315000 at <&infracfg_ao 0>
- * (CLK_IFRAO_THERM).  LK leaves the LVTS thermal gate enabled and
- * clk_ignore_unused preserves it; expose index 0 as a fixed 26 MHz
- * stub without claiming or writing 0x10001000 MMIO so syscon users
- * and live gates remain untouched.
+ * MT6855 INFRACFG_AO (0x10001000) clocks for LVTS, CCIF, and DPMAIF (#97).
+ *
+ * Index 0 (CLK_IFRAO_THERM) remains a fixed 26 MHz stub for lvts@10315000
+ * without toggling hardware gates on probe.  The CCIF (4, 5, 6, 8, 15, 24)
+ * and DPMAIF (12, 22, 25) gate offsets/bits match MiCode beryl-u-oss
+ * drivers/clk/mediatek/clk-mt6855-bus.c and stock clk-dbg-mt6855.ko;
+ * indices match beryl DT consumers (inferred for KK11 pending stock DTB read).
+ * mtk_clk_register_gates() uses device_node_to_regmap() on the shared syscon
+ * node without claiming 0x10001000 exclusively.  Parents use "clk26m" until
+ * topckgen exposes axi_ck / dpmaif_main_ck / f26m_ck.
  */
-#define MT6855_INFRACFG_AO_STUB_NR_CLK	1
-#define MT6855_INFRACFG_AO_THERM_HZ	26000000UL
+#define MT6855_CLK_IFRAO_THERM			0
+#define MT6855_CLK_IFRAO_CCIF1_AP		4
+#define MT6855_CLK_IFRAO_CCIF1_MD		5
+#define MT6855_CLK_IFRAO_CCIF_AP		6
+#define MT6855_CLK_IFRAO_CCIF_MD		8
+#define MT6855_CLK_IFRAO_CLDMA_BCLK		12
+#define MT6855_CLK_IFRAO_CCIF5_MD		15
+#define MT6855_CLK_IFRAO_DPMAIF_MAIN		22
+#define MT6855_CLK_IFRAO_CCIF4_MD		24
+#define MT6855_CLK_IFRAO_RG_MMW_DPMAIF26M_CK	25
+#define MT6855_INFRACFG_AO_NR_CLK		26
+#define MT6855_INFRACFG_AO_THERM_HZ		26000000UL
+
+static const struct mtk_gate_regs ifrao1_cg_regs = {
+	.set_ofs = 0x88,
+	.clr_ofs = 0x8c,
+	.sta_ofs = 0x94,
+};
+
+static const struct mtk_gate_regs ifrao2_cg_regs = {
+	.set_ofs = 0xa4,
+	.clr_ofs = 0xa8,
+	.sta_ofs = 0xac,
+};
+
+static const struct mtk_gate_regs ifrao3_cg_regs = {
+	.set_ofs = 0xc0,
+	.clr_ofs = 0xc4,
+	.sta_ofs = 0xc8,
+};
+
+static const struct mtk_gate_regs ifrao4_cg_regs = {
+	.set_ofs = 0xe0,
+	.clr_ofs = 0xe4,
+	.sta_ofs = 0xe8,
+};
+
+#define GATE_IFRAO1(_id, _name, _parent, _shift)			\
+	GATE_MTK(_id, _name, _parent, &ifrao1_cg_regs, _shift,		\
+		 &mtk_clk_gate_ops_setclr)
+
+#define GATE_IFRAO2(_id, _name, _parent, _shift)			\
+	GATE_MTK(_id, _name, _parent, &ifrao2_cg_regs, _shift,		\
+		 &mtk_clk_gate_ops_setclr)
+
+#define GATE_IFRAO3(_id, _name, _parent, _shift)			\
+	GATE_MTK(_id, _name, _parent, &ifrao3_cg_regs, _shift,		\
+		 &mtk_clk_gate_ops_setclr)
+
+#define GATE_IFRAO4(_id, _name, _parent, _shift)			\
+	GATE_MTK(_id, _name, _parent, &ifrao4_cg_regs, _shift,		\
+		 &mtk_clk_gate_ops_setclr)
+
+static const struct mtk_gate ifrao_clks[] = {
+	GATE_IFRAO1(MT6855_CLK_IFRAO_CCIF1_AP, "ifrao_ccif1_ap", "clk26m", 12),
+	GATE_IFRAO1(MT6855_CLK_IFRAO_CCIF1_MD, "ifrao_ccif1_md", "clk26m", 13),
+	GATE_IFRAO1(MT6855_CLK_IFRAO_CCIF_AP, "ifrao_ccif_ap", "clk26m", 23),
+	GATE_IFRAO1(MT6855_CLK_IFRAO_CCIF_MD, "ifrao_ccif_md", "clk26m", 26),
+	GATE_IFRAO2(MT6855_CLK_IFRAO_CLDMA_BCLK, "ifrao_cldmabclk", "clk26m", 3),
+	GATE_IFRAO3(MT6855_CLK_IFRAO_CCIF5_MD, "ifrao_ccif5_md", "clk26m", 10),
+	GATE_IFRAO3(MT6855_CLK_IFRAO_DPMAIF_MAIN, "ifrao_dpmaif_main", "clk26m", 26),
+	GATE_IFRAO3(MT6855_CLK_IFRAO_CCIF4_MD, "ifrao_ccif4_md", "clk26m", 29),
+	GATE_IFRAO4(MT6855_CLK_IFRAO_RG_MMW_DPMAIF26M_CK,
+		    "ifrao_dpmaif_26m_set", "clk26m", 17),
+};
 
 static int clk_mt6855_infracfg_ao_probe(struct platform_device *pdev)
 {
@@ -506,7 +574,7 @@ static int clk_mt6855_infracfg_ao_probe(struct platform_device *pdev)
 	struct clk_hw *hw;
 	int r;
 
-	clk_data = mtk_alloc_clk_data(MT6855_INFRACFG_AO_STUB_NR_CLK);
+	clk_data = mtk_alloc_clk_data(MT6855_INFRACFG_AO_NR_CLK);
 	if (!clk_data)
 		return -ENOMEM;
 
@@ -514,21 +582,31 @@ static int clk_mt6855_infracfg_ao_probe(struct platform_device *pdev)
 					     MT6855_INFRACFG_AO_THERM_HZ);
 	if (IS_ERR(hw)) {
 		r = PTR_ERR(hw);
-		mtk_free_clk_data(clk_data);
-		return r;
+		goto err_free;
 	}
-	clk_data->hws[0] = hw;
+	clk_data->hws[MT6855_CLK_IFRAO_THERM] = hw;
+
+	r = mtk_clk_register_gates(dev, dev->of_node, ifrao_clks,
+				   ARRAY_SIZE(ifrao_clks), clk_data);
+	if (r)
+		goto err_free;
 
 	r = of_clk_add_hw_provider(dev->of_node, of_clk_hw_onecell_get,
 				   clk_data);
-	if (r) {
-		mtk_free_clk_data(clk_data);
-		return r;
-	}
+	if (r)
+		goto err_unreg_gates;
 
 	platform_set_drvdata(pdev, clk_data);
-	dev_info(dev, "registered infracfg_ao stub clock 0 (ifrao_therm 26 MHz)\n");
+	dev_info(dev,
+		 "registered infracfg_ao stub 0 (ifrao_therm) + %zu CCIF/DPMAIF gates\n",
+		 ARRAY_SIZE(ifrao_clks));
 	return 0;
+
+err_unreg_gates:
+	mtk_clk_unregister_gates(ifrao_clks, ARRAY_SIZE(ifrao_clks), clk_data);
+err_free:
+	mtk_free_clk_data(clk_data);
+	return r;
 }
 
 static void clk_mt6855_infracfg_ao_remove(struct platform_device *pdev)
@@ -536,6 +614,7 @@ static void clk_mt6855_infracfg_ao_remove(struct platform_device *pdev)
 	struct clk_hw_onecell_data *clk_data = platform_get_drvdata(pdev);
 
 	of_clk_del_provider(pdev->dev.of_node);
+	mtk_clk_unregister_gates(ifrao_clks, ARRAY_SIZE(ifrao_clks), clk_data);
 	mtk_free_clk_data(clk_data);
 }
 
