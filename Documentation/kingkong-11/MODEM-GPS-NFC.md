@@ -107,3 +107,127 @@
 - **Mainline verdict (`#44`):**
   - Upstream `v7.3.8` has **no** MT6631 FM driver; porting MediaTek's vendor WMT/STP FM character driver and co-firmware path is out of scope.
   - **Deferred upstream** — intentionally **do not** add FM DT nodes or `CONFIG_FM*` / radio Kconfig options to this tree.
+
+---
+
+## 2026-12-17 · Cellular Modem Loader & Mainline CCCI/DPMAIF Design (`#90`)
+
+> **Scope:** Read-only static analysis of `/dev/disk/by-partlabel/lk_a` (`4,194,304 B`) and `/dev/disk/by-partlabel/md1img_a` headers (`209,715,200 B`), read-only inspection of live `/sys/firmware/devicetree/base` on `7.3.8-gbaaaa3604772`, and upstream `drivers/net/wwan/` (`v7.3.8` & `linux-next`) comparison. Zero modem/CCIF/DPMAIF/PMIC writes, zero kernel/DT changes, zero private IDs or firmware payloads dumped.
+
+### 1. Static Analysis of Stock `lk_a` (`lk` Sub-Image)
+
+In `lk_a`, the `lk` MKIMG sub-image starts at file offset `0x0` with a `0x200`-byte MKIMG header (`dsize = 0xac188`, AArch64 payload at `lk_a+0x200..0xac388`, linked at virtual base `0xffff000050f00000`). Below, `lk+<off>` denotes offsets inside the `lk` payload (`lk_a` file offset = `lk+<off> + 0x200`).
+
+#### 1.1 Call Sequence (`app_load_modem` → `ccci_let_md_go`)
+
+The boot caller at `lk+0xb464` invokes **`app_load_modem(fdt, b_mode)`** at **`lk+0x1e764`** (`lk_a+0x1e964`, asserted `== NO_ERROR` at `lk+0xb5d4`):
+
+1. **Enable check (`lk+0x1e784..0x1e7b4`):** Calls DT/env setup (`lk+0x1d080`) and MD1 enable check (`lk+0x1d590`). If MD1 is disabled, logs `"[CCCI]MD not EN, power off directly"`, calls `ccci_md_power_off()` (`lk+0x69798`), and returns `0`.
+2. **Trace & tag init (`lk+0x1e790..0x1e79c`):** Calls `ccci_lk_trace_init()` (`lk+0x1f194`, `16 KiB` buffer) and `ccci_lk_tag_info_init()` (`lk+0x20e40`, allocates `64 KiB` mblock `"ccci_tag_mem"` and initializes `struct ccci_lk_info` v3).
+3. **Boot-mode branch (`lk+0x1e7a4..0x1e7b0`):** `lk+0x69d6c` tests `b_mode & 0xff`: for META (`2`) or Factory (`8`), LK calls `load_soc_modem_image_only()` (`lk+0x1e948`), skips SMEM/MPU/release, and powers off MD1.
+4. **Normal-boot image load, Bank0/1 MPU, and Bank0/1 remap (`lk+0x1e7f4` → `load_soc_modem_image_only` `lk+0x1e948`):**
+   - Allocates `"md_mem_usage"` mblock (`lk+0x1ce48`, default limit `0x20000000` = `512 MiB`) → `md_bank0_base`.
+   - Reads the sub-image table (`lk+0x85e48`): `type=1` `"md1rom"`, `type=2` `"md1dsp"`, `type=4` `"md1drdi"` from partition `"md1img"` (`md1img_a`).
+   - Loads `"md1rom"` via `load_image_by_name()` (`lk+0x1ee58` → `lk+0x60694`) to `md_bank0_base`, then calls `ccci_main_img_parsing(pa, sz, &tail)` (`lk+0x1d5b8` → `get_check_header` `lk+0x1dc5c`) to parse the `512 B` `CHECK_HEADER` v6 trailer, construct the MD memory-block list (`ccci_insert_mem_node` `lk+0x1f508`), and record `md_platform`, `md_build_time`, `md_build_ver`, `md_capability`, `md1_chk`, `md1img`, `udc_en`, `consys_size`, `nv_cache_shm_size`, and `drdi_version` tags.
+   - Loads `"md1dsp"` (`md_bank0_base + dsp_off`) and `"md1drdi"` (when enabled and `drdi_version == 3`), then calls `ccci_update_base_to_mem_tbl(md_bank0_base)` (`lk+0x1fda0`).
+   - Calls `apply_md_mpu_region_setting(tbl, num_blks)` (`lk+0x2024c`), which coalesces/flags padding blocks (`flags |= 0x10`), queries padding MPU slots (`lk+0x69a14` → region `40`), and updates `blk_id` `0..3` (plus padding blocks on region `40`), `4`/`5` (DSP RO/RW via `apply_dsp_region_mpu` `lk+0x2057c`/`0x2062c`), and `6` (DRDI via `apply_drdi_region_mpu` `lk+0x20690`) in the static MPU table (`lk+0xab6d8`).
+   - Calls **`ccci_apply_md_bank0_1_hw_remap(md_bank0_base)`** (`lk+0x209a0`), issuing **TF-A SiP SMC `0xc200040b`** via `lk+0x14c70`:
+     - `w1 = 1` (`MD_BANK0_HW_REMAP`), `x2 = lower_32_bits(md_bank0_base)`, `x3 = upper_32_bits(md_bank0_base)` → returns `BANK0_MAP0..2` (`res.a1..a3`).
+     - `w1 = 2` (`MD_BANK1_HW_REMAP`), `x2 = lower_32_bits(md_bank0_base)`, `x3 = upper_32_bits(md_bank0_base)` → returns `BANK1_MAP0..3` (`res.a0..a3`).
+   - Appends `md_mem_layout` & `md_bank0_base` tags and queues up to `32` unused/padding blocks at `lk+0xee1c8` for later `mblock_free`.
+5. **AP-MD shared memory & Bank4/SIB remap (`lk+0x1e804` → `lk+0x1b6f8`):**
+   - `smem_sib_init` (`lk+0x1b72c..0x1b858`): if `sib_size > 0`, allocates `"md1_sib_mem"`, calls `ccci_apply_md_sib_remapping()` (`lk+0x20c0c`, **SMC `0xc200040b`**, `w1 = 4`, `x2/x3 = sib_pa`), updates `blk_id = 7`.
+   - `smem_noncacheable_init` (`lk+0x1b858..0x1bdd4`): allocates `"ap_md_nc_smem"`, calls `md_smem_remapping_helper()` (`lk+0x1cd2c`) → `ccci_apply_md_bank4_remap_by_slot(ap_addr, slot)` (`lk+0x20b3c`, **SMC `0xc200040b`**, `w1 = 3`, `x2/x3 = ap_addr`, `w4 = slot`) in `32 MiB` slots (`0x40000000 + (slot << 25)`, `slot = 0..7`), updates `blk_id = 10` (NC SMEM) and `blk_id = 8` (item ID `0x16`).
+   - `smem_cacheable_init` (`lk+0x1bdd4..0x1c6a8`): allocates `"ap_md_c_smem"` and updates `blk_id = 9` (C SMEM) and `blk_id = 8` (item ID `0x16`).
+6. **EMI-MPU programming (`lk+0x1e80c` → `ccci_plat_apply_mpu_setting` `lk+0x6992c`):**
+   - Iterates the 12-entry `24 B`-stride table at `lk+0xab6d8` (`lk_a+0xab8d8`), skipping entries with `!(flags & 0x1)` or `(flags & 0x80)`:
+     - If `flags & 0x2` (padding region `40`), calls `emi_mpu_set_apc_smc(region_id, blk_id)` (`lk+0x17770`) → **SMC `0x82000415`**, `w1 = 6`, `w2 = region_id`, `w3 = entry[+0x10]`.
+     - Calls `emi_mpu_set_protection(&region_info)` (`lk+0x17888`). Because `lk+0x2bc8` hard-returns `2`, LK executes the TEE path (`lk+0x17960`): **SMC `0x82000415`**, `w1 = 0`, `x2 = start >> 12`, `x3 = end >> 12`, `w4 = region_id`. (A non-TEE fallback at `lk+0x178c8..0x179e4` writing `0x10350ef0` is unreachable dead code.)
+   - **Important:** LK does **not** pass domain access-permission bitmasks for normal regions `32..43`; **TF-A BL31 (`tee_a`) owns the per-region EMI-MPU domain permission matrix** (`0x82000415` handler).
+7. **Free padding mblocks (`lk+0x1e814..0x1e868`):** Frees recorded unused/padding slices back to AP DRAM via `mblock_free()` (`lk+0x1cfe8`).
+8. **Lock HW remap (`lk+0x1e86c` → `ccci_set_hw_locked` `lk+0x20d08`):** Issues **SMC `0xc200040b`, `w1 = 8`** (`MD_HW_REMAP_LOCKED`).
+9. **Finalize tags & FDT (`lk+0x1e870..0x1e928`):** Appends `hdr_count`, `hdr_tbl_inf`, `err_trace`, and calls `ccci_update_md_arg_info_to_dt()` (`lk+0x210e0`), writing `/soc/mddriver/ccci,modem_info_v2` (`48 B`) and `/soc/mddriver/md_attr_node` (`compatible = "mediatek,md_attr_node"`).
+10. **MD1 MTCMOS power-on (`lk+0x1e92c` → `ccci_md_power_on` `lk+0x6987c`):** Writes `0x0b160001` to `0x1c001000` (`scpsys POWERON_CONFIG_EN`), sets `BIT(14)` in `0x1c001008`, clears `bits [9:8]` (`0x300`) of `0x10000000` (`md1_clk_mod`), and calls `spm_mtcmos_ctrl_md1_enable()` (`lk+0x40fd0`, polling `0x1c001f34 & 1` on `0x1c001e00` and writing `0x200` to `0x10001c58`).
+11. **Release modem CPU (`lk+0x1e930` → `ccci_let_md_go` `lk+0x20dac`):** Issues **SMC `0xc200040b`, `w1 = 6`, `w2 = 1`** (`Trigger MD run`), logging `md_power_value`, `HW code`, and `SW_version` from `res.a0..a2`, returning `0` if `res.a0 == 0` else `-1`.
+
+#### 1.2 EMI-MPU Region Table (`lk+0xab6d8`, `12 × 24 B`) & Live Boot Evidence
+
+| Table index | `region_id` | Default `blk_id` | Default `flags` | Assigned content (from `apply_*` / `smem_*` callers) |
+|---|---|---|---|---|
+| `0` | `32` | `0` | `0x00` | MD Bank0 sub-region `0` (`md1rom` RO/code) |
+| `1` | `33` | `4` | `0x00` | `md1dsp` RO (`apply_dsp_region_mpu` `lk+0x2057c`) |
+| `2` | `34` | `5` | `0x00` | `md1dsp` RW (`apply_dsp_region_mpu` `lk+0x2062c`) |
+| `3` | `35` | `6` | `0x00` | `md1drdi` (`apply_drdi_region_mpu` `lk+0x20690`) |
+| `4` | `36` | `1` | `0x00` | MD sub-region `1` |
+| `5` | `37` | `2` | `0x00` | MD sub-region `2` |
+| `6` | `38` | `3` | `0x00` | MD sub-region `3` |
+| `7` | `39` | `7` | `0x00` | `md1_sib_mem` (`smem_sib_init` `lk+0x1b810`) |
+| `8` | `40` | `0` | `0x02` | Dynamic padding MPU region (relates `blk_id` via SMC `0x82000415` `w1=6`) |
+| `9` | `41` | `8` | `0x00` | Shared SMEM common block `0x16` (`config_smem_common_mpu`) |
+| `10` | `42` | `10` | `0x00` | `ap_md_nc_smem` (`lk+0x1bd74`) |
+| `11` | `43` | `9` | `0x00` | `ap_md_c_smem` (`lk+0x1c648`) |
+
+- **Critical live-system observation (`7.3.8-gbaaaa3604772`, read-only `/sys/firmware/devicetree/base`):** Stock `lk_a` **already runs `app_load_modem()` before jumping to mainline Linux**:
+  - `/soc/mddriver/ccci,modem_info_v2` (`48 B`) is live: `base = 0xbf6f0000`, `size = 0x17c0`, `version = 3`, `tag_num = 27`, `md_enable_bitmap = 1`, `md_low_power_addr = 0x8e01fc00`, and `/soc/mddriver` has no `status = "disabled"`.
+  - `/reserved-memory/` contains LK-injected `no-map` regions: `mblock-25-ccci_tag_mem` (`0xbf6f0000`, `64 KiB`), `mblock-26-md_mem_usage` (`0xd0000000`, `0x01fb0000`), `mblock-27-md_mem_usage` (`0xd3000000`, `0x000f0000`), `mblock-28-md_mem_usage` (`0xd4000000`, `0x073a0000`), `mblock-29-md_mem_usage` (`0xeb880000`, `0x01a80000`), `mblock-30-ap_md_nc_smem` (`0x8e000000`, `0x00120000`), `mblock-31-ap_md_c_smem` (`0x8a000000`, `0x02960000`).
+
+### 2. `md1img_a` MKIMG & `CHECK_HEADER` v6 Load Layout
+
+Read-only header parsing of `/dev/disk/by-partlabel/md1img_a` (`209,715,200 B`) shows a chained `0x200`-byte MKIMG (`magic = 0x58881688`, `ext_magic = 0x58891689`, `hdr_ver = 1`, `align = 16`) image list:
+
+- **Primary & sub-images loaded by LK:**
+  - `md1rom` at `md1img_a+0x0`: `dsize = 0x1fa3ce0` (`33,176,800 B`), `img_type = 0x1000000`, followed by `cert1md` (`0x6d9 B`) and `cert2` (`0x3d6 B`).
+  - `md1drdi` at `md1img_a+0x1fa4da0`: `dsize = 0x394a0` (`234,656 B`), followed by `cert1`/`cert2`.
+  - `md1dsp` at `md1img_a+0x1fdf2d0`: `dsize = 0x5ad1d8` (`5,951,960 B`), followed by `cert1`/`cert2`.
+  - Remaining non-boot MKIMG entries (`0x258d540..0x3c12520`, `img_list_end = 1` at `md1_file_map`): `md1_filter*` (7 variants), `md1_emfilter`, `md1_dbginfodsp`, `md1_dbginfo`, `md1_mddbmeta`, `md1_mddbmetaodb`, `md1_mddb`, `md1_mdmlayout`, `md1_file_map`.
+- **`CHECK_HEADER` v6 trailer (`md1img_a+0x1fa3ce0`, `512 B` at end of `md1rom`):**
+  - `magic = "CHECK_HEADER"`, `header_verno = 6`, `product_ver = 0x2`, `image_type = 0xe`, `platform = "MT6855_S00"`, `build_time = "2025/05/15 11:13*TK_MD*NLWCG_6855"`, `build_ver = "MOLY.NR15.R3.MP.V207"`, `hdr_size = 512`.
+  - `mem_size = 0x1d300000` (`467 MiB`), `md_img_size = 0x1fdce9c`, `dsp_off = 0x1c9e0000`, `dsp_size = 0x920000` (`9.125 MiB`), `drdi_rt_size = 0x394a0` (matches `md1drdi` `dsize`).
+  - **Bank0/Bank1 & padding split (`md_bank0_base = 0xd0000000` on live boot):**
+    - `region[0]`: `0x00000000 + 0x03000000` (`padding[1]` `0x01fb0000 + 0x01050000` freed → leaves `mblock-26` `0xd0000000 + 0x01fb0000`, holding `md1rom`).
+    - `region[1]`: `0x03000000 + 0x01000000` (`padding[2]` `0x030f0000 + 0x00f10000` freed → leaves `mblock-27` `0xd3000000 + 0x000f0000`).
+    - `region[2]`: `0x04000000 + 0x05200000` and `region[3]`: `0x09200000 + 0x14100000` (`padding[0]` `0x0b3a0000 + 0x104e0000` freed → leaves `mblock-28` `0xd4000000 + 0x073a0000` and `mblock-29` `0xeb880000 + 0x01a80000`, which includes `md1dsp` at `0x1c9e0000` = `0xec9e0000`).
+    - TF-A `MD_BANK0_HW_REMAP` (`w1=1`) maps MD `0x0000_0000..0x0FFF_FFFF` (`256 MiB`) and `MD_BANK1_HW_REMAP` (`w1=2`) maps MD `0x1000_0000..0x1FFF_FFFF` (`256 MiB`) from `md_bank0_base` (`0xd0000000`), while `MD_BANK4_HW_REMAP` (`w1=3`) maps `32 MiB` SMEM slots starting at MD `0x4000_0000` (`ap_md_nc_smem` / `ap_md_c_smem`).
+
+### 3. Upstream WWAN Comparison (`v7.3.8` & `linux-next`)
+
+Checked `drivers/net/wwan/` in this tree (`v7.3.8`) and `linux-next` (`drivers/net/wwan/`, `include/linux/wwan.h`, `drivers/soc/mediatek/`, `drivers/mailbox/`): **zero** upstream MediaTek SoC CCCI/CCIF/DPMAIF driver exists.
+
+| Upstream component | What is reusable | What is NOT reusable (MT6855 SoC gap) |
+|---|---|---|
+| **`wwan_core` (`include/linux/wwan.h`, `wwan_core.c`)** | **Directly reusable:** `wwan_create_port()` (`WWAN_PORT_AT`, `WWAN_PORT_MIPC`, `WWAN_PORT_MBIM`), `wwan_port_rx`/`txon`/`txoff`, `wwan_register_ops()` + `wwan_netdev_drvpriv()` for `wwan0..N` netdevs. | Core framework only; provides no MediaTek CCCI/CCIF/DPMAIF transport. |
+| **`drivers/net/wwan/t7xx` (`t7xx_dpmaif.c`, `t7xx_reg.h`)** | **Register map & ring logic largely reusable:** `t7xx_reg.h` uses the exact same `DPMAIF_AO_BASE` (`0x10014000`) and `DPMAIF_PD_BASE` (`0x1022d000`) offsets and BAT/FRG/PIT/DRB ring descriptors as MT6855 `dpmaif@10014000` (`mediatek,dpmaif_ver = 3`, `dl_bat_entry_size = 0x2000`). | `t7xx_dpmaif.c` hard-wires `hw_info->pcie_base`, `DPMAIF_PORT_MODE_PCIE` (`BIT(30)`), `DPMAIF_PCIE_MODE_SET_VALUE` (`0x55`), and PCIe MAC IRQ/reset/ATR helpers; MT6855 uses platform MMIO (`0x10014000`, `0x1022c000..0x1022e000`), GIC SPIs `238`/`259`, 3 `infra-dpmaif-*` clocks, and `icc-mdspd-bw`. |
+| **`t7xx_port_proxy.c`, `t7xx_port_ctrl_msg.c`, `t7xx_netdev.c`** | **Protocol & NAPI pattern reusable:** `struct ccci_header` (`16 B`), `struct ctrl_msg_header` (`CTL_ID_HS1/2/3_MSG`, `CTL_ID_PORT_ENUM`, `CTL_ID_MD_EX*`), `PORT_CH_*` channel IDs (`UART2` AT, `MIPC`, `CONTROL`), and NAPI/GRO CCMNI RX/TX flow. | `t7xx` runs control/AT over PCIe `CLDMA` + `MHCCIF` (`0x10024000`), whereas MT6855 `mdhif_type = 6` uses **SoC CCIF (`0x10209000` AP / `0x1020a000` MD, 512 B SRAM, SPI `228`/`229`) + AP-MD SMEM (`mblock-30/31`)**; no `CLDMA` is used for control on `mdhif_type = 6`. |
+| **`rpmsg_wwan_ctrl.c`** | Pattern for minimal `wwan_create_port` wrapping a messaging bus. | Requires Linux `rpmsg_device` endpoints (Qualcomm GLINK/SMD), incompatible with raw CCIF SRAM/SMEM without a custom rpmsg bridge. |
+| **Userspace (`ModemManager` `mtk` plugin)** | Existing `mm-plugin-mtk` / `mm-broadband-modem` handles `wwan` + `net` + AT ports. | `mm-plugin-mtk.c` currently matches `drivers = {"mtk_t7xx"}` + MBIM (`0x14c3`); AT-over-CCCI + `wwan_ops` IP bearer needs either `WWAN_PORT_AT` matching or a lightweight udev/bearer adaptation. |
+
+### 4. Minimal Mainline Architecture & First Testable Step
+
+#### 4.1 Stage Split
+
+1. **Pre-Linux bootloader stage (stays in `lk_a` + `tee_a`):**
+   - `md1img_a` verification and loading (`md1rom`, `md1dsp`, `md1drdi`), EMI-MPU `32..43` setup (`0x82000415`), Bank0/1/4/SIB remaps + `MD_HW_REMAP_LOCKED` (`0xc200040b`), MD1 MTCMOS power-on, and `ccci_let_md_go()`.
+   - Because `lk_a` already executes this before Linux starts and locks remaps in BL31, **Linux must not reload `md1img_a` or reprogram Bank0/1/4**; Linux must preserve `/reserved-memory/mblock-25..31-*` `no-map` reservations in its boot DTB.
+2. **Kernel side (3 clean module/driver boundaries under `drivers/net/wwan/mtk_ccci/` or `drivers/soc/mediatek/` + `drivers/net/wwan/`):**
+   - **`mtk-ccif` (mailbox/doorbell transport):** Platform driver binding `mediatek,ccci_ccif` (`0x10209000` AP CCIF, `0x1020a000` MD CCIF, `512 B` SRAM, SPI `228`/`229`, `6` clocks). Exposes channel trigger + SRAM/RX ISR dispatch.
+   - **`mtk-ccci-core` (state machine + SMEM + WWAN port mux):** Platform driver binding `mediatek,mddriver`. Parses `ccci,modem_info_v2` and `mblock-25-ccci_tag_mem` + `mblock-30/31` (`ap_md_nc_smem`, `ap_md_c_smem`), runs `HS1 -> HS2 -> HS3` / exception handshake over CCIF + SMEM ring, frames `16 B` `ccci_header` packets, and registers control ports via `wwan_create_port(..., WWAN_PORT_AT, ...)` (and `WWAN_PORT_MIPC` / `WWAN_PORT_MBIM` if enumerated by firmware).
+   - **`mtk-dpmaif` (SoC packet DMA + CCMNI netdev):** Platform driver binding `mediatek,dpmaif` (`0x10014000`, `0x1022d000`, `0x1022c000`, `0x1022e000`, SPI `238`/`259`, `3` clocks, `icc-mdspd-bw`). Reuses `t7xx_dpmaif` register/ring logic parameterized for SoC MMIO (no `DPMAIF_PORT_MODE_PCIE`) and exposes `wwan0..N` via `wwan_register_ops()`.
+3. **Userspace side:**
+   - Primary control: `/dev/wwan0at0` (`WWAN_PORT_AT`), plus `n_gsm` / `gsm0710muxd` only if `MOLY.NR15.R3.MP.V207` requires GSM 07.10 MUX over a single AT channel rather than dedicated CCCI channels, and `ModemManager` + `NetworkManager` (or `ip` + AT data-call setup) driving `wwan0`.
+
+#### 4.2 Explicit Unknowns (Not Measured Here)
+
+- **TF-A BL31 (`tee_a`) internals:** Exact SoC remap MMIO addresses programmed by SMC `0xc200040b` (`w1=1,2,3,4,8`) and exact EMI-MPU domain APC permission matrix enforced by SMC `0x82000415` (`w1=0,6`).
+- **Live `mblock-25-ccci_tag_mem` & SMEM contents:** Exact runtime tag entries (`tag_num = 27`), CCIF/CCCI NC ring offsets inside `mblock-30`, and CCB offsets inside `mblock-31` (RAM not dumped here).
+- **CCIF MMIO & MD boot state at Linux entry:** Exact `ap_ccif0`/`md_ccif0` register offsets (`0x10209000`/`0x1020a000`) and whether `MOLY.NR15.R3.MP.V207` waits indefinitely at HS1 after `ccci_let_md_go()` or triggers MD WDT/exception when Linux has no CCCI driver bound.
+- **SoC DPMAIF v3 deltas vs `t7xx`:** Role of the two extra `reg` windows (`0x1022c000`, `0x1022e000`), `net_spd_ver = 7`, and `dl_bat_entry_size = 0x2000` vs `t7xx` PCIe DPMAIF.
+- **Firmware userspace dependencies:** Whether `MOLY.NR15.R3.MP.V207` reaches network registration without stock `ccci_fsd` (AP-side NVRAM/MD-filesystem RPC over CCCI) or proprietary RIL initialization commands.
+
+#### 4.3 First Testable Code Step & Pass Criteria
+
+- **Step 1 (`mtk-ccci-tag-probe`, read-only platform diagnostic driver/module):**
+  - Bind `mediatek,mddriver`, validate `/soc/mddriver/ccci,modem_info_v2` against `/reserved-memory/mblock-25-ccci_tag_mem`, `memremap(..., MEMREMAP_WB)` read-only, parse and print the `27` LK tag names/sizes (specifically `md_platform`, `md_build_ver`, `md_bank0_base`, `md_mem_layout`, `nc_smem_layout`, `c_smem_layout`, and `err_trace` if non-empty — skipping any sensitive fields), and `ioremap` `ccifdriver@10209000` read-only to report non-mutating IRQ/busy status (zero register writes, zero IRQ enables, zero MD1 power changes).
+- **Pass criteria:**
+  1. `mtk-ccci-tag-probe` binds `mediatek,mddriver` with `rc = 0`, zero kernel warnings/Oops, and zero EMI-MPU security violations.
+  2. Tag parser verifies `version == 3`, `tag_num == 27`, `md_platform == "MT6855_S00"`, `md_build_ver == "MOLY.NR15.R3.MP.V207"`, `md_bank0_base == 0xd0000000`, and NC/C SMEM tag spans matching `mblock-30` (`0x8e000000`) and `mblock-31` (`0x8a000000`).
+  3. Read-only CCIF status + `err_trace` dump proves whether MD1 is alive/waiting in HS1 or faulted before Linux booted, giving the exact SMEM ring offsets needed for Step 2 (HS1/HS2 CCIF handshake).
