@@ -15,3 +15,4 @@ obj-$(CONFIG_MTK_MT6855_CUBOT_KINGKONG_11_STOCK_OVERLAY) += \
 	mt6855-cubot-kingkong-11-overlay.o \
 	mt6855-cubot-kingkong-11-overlay.dtbo.o
 obj-$(CONFIG_MTK_CCCI_PROBE) += mtk-ccci-probe.o
+obj-$(CONFIG_MTK_GNSS_STP_PROBE) += mtk_gnss_stp_probe.o

@@ -128,4 +128,16 @@ config MTK_CCCI_PROBE
 	  read-only AP CCIF status/busy registers without modifying any
 	  modem, CCIF, EMI-MPU, clock, regulator, or power-domain state.
 
+config MTK_GNSS_STP_PROBE
+	tristate "MediaTek MT6631 WMT/STP GNSS diagnostic probe"
+	depends on ARCH_MEDIATEK
+	default n
+	help
+	  Diagnostic kernel module that registers the WMT GPS message
+	  and STP event callbacks (WMTDRV_TYPE_GPS / GPS_TASK_INDX = 2)
+	  against wmt_drv. With default power_on=0 it performs no
+	  hardware operations; when explicitly loaded with power_on=1
+	  it powers on GPS for a bounded window, logs any received bytes,
+	  and powers GPS off cleanly.
+
 endmenu

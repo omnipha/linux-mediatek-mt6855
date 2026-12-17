@@ -15,6 +15,7 @@
 #   - wmt_chrdev_wifi.ko
 #   - wlan_drv_gen4m_6855.ko
 #   - hci_mtk_stp.ko
+#   - mtk_gnss_stp_probe.ko (when WMT_GPS_SUPPORT=1)
 
 set -euo pipefail
 
@@ -26,6 +27,8 @@ OUT_MOD_DIR="${OUT_MOD_DIR:-${OUT_DIR}/wifi-modules}"
 SCRATCH="${SCRATCH:-/tmp/mt6855-wifi-build}"
 JOBS="${JOBS:-$(nproc)}"
 WLAN_DBG_LEVEL="${WLAN_DBG_LEVEL:-0x03}"
+WMT_GPS_SUPPORT="${WMT_GPS_SUPPORT:-0}"
+BUILD_WLAN="${BUILD_WLAN:-1}"
 
 [ -d "${BERYL_DIR}/drivers/wmt_drv" ] || {
 	echo "ERROR: beryl WiFi sources not found under ${BERYL_DIR}/drivers" >&2
@@ -50,6 +53,20 @@ sed -i "s|/work/wifi_port|${SCRATCH}/wifi_port|g" \
 	"${SCRATCH}/wifi_port/wmt_chrdev_wifi/Kbuild" \
 	"${SCRATCH}/wifi_port/wlan_gen4m/Makefile"
 
+if [ "${WMT_GPS_SUPPORT}" = "1" ]; then
+	echo "== Enabling CFG_FUNC_GPS_SUPPORT=1 (CFG_FUNC_GPSL5_SUPPORT=0) in wmt_drv =="
+	WMT_FUNC_H="${SCRATCH}/wifi_port/wmt_drv/common_main/core/include/wmt_func.h"
+	sed -i 's/^#define CFG_FUNC_GPS_SUPPORT 0$/#define CFG_FUNC_GPS_SUPPORT 1/' "${WMT_FUNC_H}"
+	grep -q '^#define CFG_FUNC_GPS_SUPPORT 1$' "${WMT_FUNC_H}" || {
+		echo "ERROR: failed to enable CFG_FUNC_GPS_SUPPORT=1 in ${WMT_FUNC_H}" >&2
+		exit 1
+	}
+	grep -q '^#define CFG_FUNC_GPSL5_SUPPORT 0$' "${WMT_FUNC_H}" || {
+		echo "ERROR: expected CFG_FUNC_GPSL5_SUPPORT=0 in ${WMT_FUNC_H}" >&2
+		exit 1
+	}
+fi
+
 # Strip any gcc-only -mstack-protector-guard flags incompatible with clang/per-task
 # and silence clang-specific non-fatal warnings in vendor code.
 CLANG_QUIET="-Wno-strict-prototypes -Wno-old-style-definition -Wno-unused-variable -Wno-unused-function -Wno-unused-but-set-variable -Wno-missing-prototypes -Wno-enum-conversion -Wno-format -Wno-incompatible-pointer-types -Wno-int-conversion -Wno-sometimes-uninitialized -Wno-uninitialized -Wno-tautological-compare -Wno-shift-overflow -Wno-logical-not-parentheses -Wno-parentheses-equality -Wno-switch -Wno-address-of-packed-member -Wno-implicit-fallthrough -Wno-pointer-sign -Wno-empty-body -Wno-missing-declarations -Wno-gnu-variable-sized-type-not-at-end -Wno-fortify-source -Wno-error=strict-prototypes"
@@ -68,7 +85,7 @@ build_one() {
 		KCFLAGS="${CLANG_QUIET} ${extra_kcflags}" \
 		${symvers:+KBUILD_EXTRA_SYMBOLS="${symvers}"} \
 		${extra_cfg} \
-		modules >"${log}" 2>&1; then
+		modules </dev/null >"${log}" 2>&1; then
 		echo "BUILD FAILED: ${dir} (log: ${log})" >&2
 		tail -n 40 "${log}" >&2
 		exit 1
@@ -90,11 +107,13 @@ build_one mtk_wifi_shim
 build_one wmt_drv "" "" "${SCRATCH}/out/btif_drv.symvers ${SCRATCH}/out/mtk_wifi_shim.symvers"
 build_one wmt_chrdev_wifi "" "" "${SCRATCH}/out/wmt_drv.symvers ${SCRATCH}/out/mtk_wifi_shim.symvers"
 
-WLAN_GEN4M_CFG="WLAN_CHIP_ID=6855 MTK_COMBO_CHIP=SOC2_1X1 CONFIG_MTK_COMBO_WIFI_HIF=axi WM_RAM=mobile MTK_ANDROID_WMT=y"
-WLAN_GEN4M_KCFLAGS="-fno-stack-protector -DCFG_DEFAULT_DBG_LEVEL=${WLAN_DBG_LEVEL}"
-WLAN_GEN4M_SYMVERS="${SCRATCH}/out/wmt_drv.symvers ${SCRATCH}/out/wmt_chrdev_wifi.symvers ${SCRATCH}/out/mtk_wifi_shim.symvers"
+if [ "${BUILD_WLAN}" = "1" ]; then
+	WLAN_GEN4M_CFG="WLAN_CHIP_ID=6855 MTK_COMBO_CHIP=SOC2_1X1 CONFIG_MTK_COMBO_WIFI_HIF=axi WM_RAM=mobile MTK_ANDROID_WMT=y"
+	WLAN_GEN4M_KCFLAGS="-fno-stack-protector -DCFG_DEFAULT_DBG_LEVEL=${WLAN_DBG_LEVEL}"
+	WLAN_GEN4M_SYMVERS="${SCRATCH}/out/wmt_drv.symvers ${SCRATCH}/out/wmt_chrdev_wifi.symvers ${SCRATCH}/out/mtk_wifi_shim.symvers"
 
-build_one wlan_gen4m "${WLAN_GEN4M_CFG}" "${WLAN_GEN4M_KCFLAGS}" "${WLAN_GEN4M_SYMVERS}"
+	build_one wlan_gen4m "${WLAN_GEN4M_CFG}" "${WLAN_GEN4M_KCFLAGS}" "${WLAN_GEN4M_SYMVERS}"
+fi
 
 # Build our in-repo GPL Bluetooth HCI-over-STP driver strictly with W=1 (0 warnings).
 HCI_STP_SRC="${REPO_ROOT}/drivers/bluetooth/hci_mtk_stp"
@@ -112,12 +131,34 @@ if [ -f "${HCI_STP_SRC}/Kbuild" ]; then
 	cp -f "${SCRATCH}/wifi_port/hci_mtk_stp/hci_mtk_stp.ko" "${OUT_MOD_DIR}/"
 fi
 
+# Build our in-repo GPL GNSS STP diagnostic probe strictly with W=1 (0 warnings)
+# when WMT_GPS_SUPPORT=1.
+GNSS_PROBE_SRC="${REPO_ROOT}/drivers/soc/mediatek/mtk_gnss_stp_probe.c"
+if [ "${WMT_GPS_SUPPORT}" = "1" ] && [ -f "${GNSS_PROBE_SRC}" ]; then
+	echo "--- Building mtk_gnss_stp_probe (W=1) ---"
+	mkdir -p "${SCRATCH}/wifi_port/mtk_gnss_stp_probe"
+	cp -f "${GNSS_PROBE_SRC}" "${SCRATCH}/wifi_port/mtk_gnss_stp_probe/"
+	printf '%s\n' '# SPDX-License-Identifier: GPL-2.0' 'obj-m += mtk_gnss_stp_probe.o' \
+		>"${SCRATCH}/wifi_port/mtk_gnss_stp_probe/Kbuild"
+	if ! make -j"${JOBS}" -C "${OUT_DIR}" ARCH=arm64 LLVM=1 W=1 \
+		M="${SCRATCH}/wifi_port/mtk_gnss_stp_probe" \
+		KBUILD_EXTRA_SYMBOLS="${SCRATCH}/out/wmt_drv.symvers" \
+		modules </dev/null >"${SCRATCH}/out/build-mtk_gnss_stp_probe.log" 2>&1; then
+		echo "BUILD FAILED: mtk_gnss_stp_probe (log: ${SCRATCH}/out/build-mtk_gnss_stp_probe.log)" >&2
+		cat "${SCRATCH}/out/build-mtk_gnss_stp_probe.log" >&2
+		exit 1
+	fi
+	cp -f "${SCRATCH}/wifi_port/mtk_gnss_stp_probe/mtk_gnss_stp_probe.ko" "${OUT_MOD_DIR}/"
+fi
+
 cp -f "${SCRATCH}/out/btif_drv.ko" \
       "${SCRATCH}/out/mtk_wifi_shim.ko" \
       "${SCRATCH}/out/wmt_drv.ko" \
       "${SCRATCH}/out/wmt_chrdev_wifi.ko" \
       "${OUT_MOD_DIR}/"
-cp -f "${SCRATCH}/out/wlan_6855_axi.ko" "${OUT_MOD_DIR}/wlan_drv_gen4m_6855.ko"
+if [ "${BUILD_WLAN}" = "1" ]; then
+	cp -f "${SCRATCH}/out/wlan_6855_axi.ko" "${OUT_MOD_DIR}/wlan_drv_gen4m_6855.ko"
+fi
 llvm-strip --strip-debug "${OUT_MOD_DIR}"/*.ko 2>/dev/null || true
 
 echo "== Built MT6855 WiFi modules in ${OUT_MOD_DIR} =="

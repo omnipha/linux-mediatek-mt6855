@@ -337,3 +337,32 @@ Checked `drivers/net/wwan/` in this tree (`v7.3.8`) and `linux-next` (`drivers/n
     1. `wmt_drv.ko` + `mtk_gnss_stp_probe.ko` build with `0` warnings under `LLVM=1 W=1` and load/unload with `0` Oops, `0` SErrors, and `0` `[STP] <ASSERT>` panics.
     2. `mtk_wcn_wmt_func_on(WMTDRV_TYPE_GPS)` and `mtk_wcn_wmt_func_off(WMTDRV_TYPE_GPS)` both return non-zero (`MTK_WCN_BOOL_TRUE`) with `wlan0` SSH and `hci0` uninterrupted.
     3. `dmesg` conclusively records whether `GPS_TASK_INDX = 2` emits any spontaneous boot banner / `PMTK` / NMEA bytes or stays silent awaiting `_BootDSP_UART_V2` DSP download — deciding whether a `/dev/gnss0` cleanroom userspace path is viable or GNSS stays blocked (`🔴`) on proprietary `mnld`/`libmnl.so`.
+
+### 5. Step 1 Implementation, Self-Review & Scratch Build (`#91`, build and host test only)
+
+> **Scope:** Build and host-test verification only. Zero modules installed, loaded, or unloaded on the live unit; `out/wifi-modules/` and `lsmod` remain untouched.
+
+- **Build-option & driver changes:**
+  - [`scripts/build-mt6855-wifi.sh`](../../scripts/build-mt6855-wifi.sh): Added `WMT_GPS_SUPPORT` (default `0`, preserving existing behavior) and `BUILD_WLAN` (default `1`). When `WMT_GPS_SUPPORT=1`, enables `CFG_FUNC_GPS_SUPPORT 1` (leaving `CFG_FUNC_GPSL5_SUPPORT 0`) in the staged scratch copy of `wmt_drv/common_main/core/include/wmt_func.h` and builds `mtk_gnss_stp_probe.ko` with `LLVM=1 W=1` against `wmt_drv.symvers`.
+  - [`drivers/soc/mediatek/mtk_gnss_stp_probe.c`](../../drivers/soc/mediatek/mtk_gnss_stp_probe.c) (`CONFIG_MTK_GNSS_STP_PROBE`, `tristate`, `default n`, `depends on ARCH_MEDIATEK` in [`drivers/soc/mediatek/Kconfig`](../../drivers/soc/mediatek/Kconfig) and [`Makefile`](../../drivers/soc/mediatek/Makefile)):
+    - Registers `mtk_wcn_wmt_msgcb_reg(WMTDRV_TYPE_GPS, ...)` and `mtk_wcn_stp_register_event_cb(GPS_TASK_INDX, ...)`.
+    - Defaults to `power_on=0` (exits `init` immediately after callback registration with zero hardware access).
+    - With explicit `power_on=1`, calls `mtk_wcn_wmt_func_on(WMTDRV_TYPE_GPS)`, verifies `mtk_wcn_stp_is_ready()`, waits up to clamped `wait_ms` (`100..10000` ms, default `2000` ms) with early wakeup on `WMTRSTMSG_RESET_START`, drains `GPS_TASK_INDX = 2` (bounded to `64` iterations per pass) into `struct mtk_gnss_rx_summary`, logs `rx_bytes`, `chunks`, `head_len`, and first 16 hex bytes via pure helper `mtk_gnss_format_rx_hex()`, then calls `mtk_wcn_wmt_func_off(WMTDRV_TYPE_GPS)` and unwinds callbacks (`synchronize_rcu()` + `cancel_work_sync()`).
+- **Hardware-touch self-review:**
+  - **Hardware/firmware-touching calls (reachable ONLY when `power_on=1`):**
+    1. `mtk_wcn_wmt_func_on(WMTDRV_TYPE_GPS)` -> `DISABLE_PSM_MONITOR()` / `wmt_lib_host_awake_get()` (CONNSYS wake) -> `wmt_func_gps_on()` (`consys_hw_vcn28_ctrl(1)` `VCN33_2` 2.8 V, `wmt_func_gps_pre_on()` GPS sync/LNA pinctrl, `wmt_core_func_ctrl_cmd(WMTDRV_TYPE_GPS, TRUE)` WMT `FUNC_CTRL` `0x06` over BTIF/STP) + `opfunc_utc_time_sync(NULL)`.
+    2. `mtk_wcn_wmt_func_off(WMTDRV_TYPE_GPS)` -> `wmt_func_gps_off()` (`wmt_func_gps_pre_off()`, `wmt_core_func_ctrl_cmd(WMTDRV_TYPE_GPS, FALSE)`, `consys_hw_vcn28_ctrl(0)` if no other user).
+  - **Calls executed at `insmod` time with default `power_on=0`:** only `mtk_wcn_wmt_msgcb_reg(WMTDRV_TYPE_GPS, ...)` (writes `gDevWmt.rFdrvCb.fDrvRst[2]`) and `mtk_wcn_stp_register_event_cb(GPS_TASK_INDX, ...)` (writes `event_callback_tbl[2]` and resets software ring indices `read_p`/`write_p`). Confirmed: zero hardware, register, regulator, pinctrl, or STP TX/RX calls execute when `power_on=0`.
+- **Host unit tests & scratch build verification (`2026-12-17`, tree at `7.3.8-gbaaaa3604772`):**
+  - [`tests/test_mtk_gnss_stp_probe.py`](tests/test_mtk_gnss_stp_probe.py): `6/6` passed (`0.218 s`) compiling extracted pure C helpers (`mtk_gnss_clamp_wait_ms`, `mtk_gnss_rx_summary_init`, `mtk_gnss_rx_summary_append`, `mtk_gnss_format_rx_hex`) with `-Wall -Wextra -Werror` against synthetic fixtures; full suite `Documentation/kingkong-11/tests/test_*.py` passed `62/62` (`14.581 s`).
+  - Scratch `olddefconfig` (`/tmp/mt6855-gnss-kconfig`): confirms `# CONFIG_MTK_GNSS_STP_PROBE is not set` by default; enabling it builds `drivers/soc/mediatek/mtk_gnss_stp_probe.o` (`LLVM=1 W=1`) with `0` warnings.
+  - Scratch out-of-tree build (`SCRATCH=/tmp/mt6855-gnss-build OUT_MOD_DIR=/tmp/mt6855-gnss-modules JOBS=2 WMT_GPS_SUPPORT=1 BUILD_WLAN=0 bash scripts/build-mt6855-wifi.sh`):
+    - `wmt_drv.ko` built with `CFG_FUNC_GPS_SUPPORT=1` (`CFG_FUNC_GPSL5_SUPPORT=0`); `llvm-nm` confirms `wmt_func_gps_ops`/`wmt_func_gps_on`/`wmt_func_gps_off` present and `wmt_func_gpsl5_ops` absent; `wmt_func.c` and `wmt_core.c` compiled with `0` warnings (3 pre-existing beryl warnings in `stp_sdio.c:3582` and `stp_uart.c:47-48`).
+    - `mtk_gnss_stp_probe.ko` built (`LLVM=1 W=1`, `0` warnings, `vermagic: 7.3.8-gbaaaa3604772 SMP preempt mod_unload aarch64`, `depends: wmt_drv`).
+- **Live-test procedure & Wi-Fi link risk (deferred to a dedicated device-test step):**
+  - **Wi-Fi link risk:** `wmt_drv` shares `btif@1100c000`, the `wmtd` worker thread, CONNSYS MCU, STP multiplexer, and PMIC/clock rails (`XO_RFCK1B`, `VRFIO18`, `VCN33_2`) with `wlan_drv_gen4m_6855` (`wlan0`) and `hci_mtk_stp` (`hci0`). A `wmt_func_gps_on()` timeout waiting on CONNSYS `FUNC_CTRL` can trigger `dump_peri_bus_log()` (`0x0D0A0000` SError panic, [`BOOT-RESET-ANALYSIS.md`](BOOT-RESET-ANALYSIS.md)) or a whole-chip CONNSYS reset, dropping `wlan0` SSH.
+  - **Procedure:**
+    1. Establish non-Wi-Fi fallback access (`usb0` CDC-ECM or `ttyGS0`) before swapping `wmt_drv.ko`.
+    2. Build the full module set (`WMT_GPS_SUPPORT=1 BUILD_WLAN=1`), stage to `/lib/modules/$(uname -r)/updates/`, run `depmod -a`, and reboot cleanly (or swap from USB console).
+    3. Load default-safe first: `insmod mtk_gnss_stp_probe.ko` (`power_on=0`), verify `dmesg` confirms no hardware action, then `rmmod mtk_gnss_stp_probe`.
+    4. Run bounded probe: `insmod mtk_gnss_stp_probe.ko power_on=1 wait_ms=2000`, record `dmesg` `GPS_TASK_INDX rx_bytes=... head_hex=[...]` and `wlan0`/`hci0` health, then `rmmod mtk_gnss_stp_probe`.
