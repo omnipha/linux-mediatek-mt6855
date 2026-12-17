@@ -17,16 +17,23 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/interrupt.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/random.h>
 #include <linux/regulator/consumer.h>
 #include <linux/sizes.h>
 #include <linux/spinlock.h>
+#include <linux/time.h>
+#include <linux/timekeeping.h>
+#include <linux/unaligned.h>
 #include <linux/wait.h>
+
+#include "mtk-ccci-hs.h"
 
 #define DRV_NAME			"mtk-md1-boot"
 
@@ -122,7 +129,117 @@ MODULE_PARM_DESC(allow_md1_release,
 #define CCIF_HS1_CH_BIT			BIT(15)
 #define CCIF_EX_CH_MASK			(BIT(16) | BIT(21))
 #define CCIF_HS1_RESERVED		0x5555ffffU
-#define CCIF_HS1_MAX_WORDS		16
+#define CCIF_HS1_MAX_WORDS		(MTK_CCCI_HS1_FULL_SIZE / 4U)
+#define CCIF_HS1_LOG_WORDS		16U
+
+/* BEGIN_HOST_TESTABLE_HS_INTEGRATION */
+#define MD1_LK_TAG_HDR_BYTES		76U
+#define MD1_LK_SMEM_ENTRY_BYTES		40U
+#define MD1_LK_TAG_MAX_BYTES		(1024U * 1024U)
+#define MD1_LK_TAG_MAX_ENTRIES		64U
+#define MD1_LK_TAG_NAME_MAX		64U
+#define MD1_LK_SMEM_USER_CCISM_RAW	0x0dU
+#define MD1_HS_MAX_CTRL_MSGS		16U
+
+struct mtk_md1_smem_entry_info {
+	u64 ap_phy;
+	u32 md_view_phy;
+	u32 size;
+	bool valid;
+};
+
+struct mtk_md1_lk_layout {
+	struct mtk_md1_smem_entry_info nc_smem[MTK_SMEM_USER_MAX];
+	struct mtk_md1_smem_entry_info c_smem[MTK_SMEM_USER_MAX];
+	u64 nc_ap_base;
+	u32 nc_md_base;
+	u32 nc_total_size;
+	bool has_nc_layout;
+
+	bool has_md_bank0_base;
+	u64 md_bank0_base;
+	bool has_c_cache_offset;
+	u32 c_cache_offset;
+	bool has_c_layout;
+	bool has_bank4_c;
+	u64 bank4_c_ap_phy;
+	u32 bank4_c_md_phy;
+	u32 bank4_c_size;
+
+	/* Runtime/SMEM fields left false unless explicitly derived/cited */
+	bool has_booting_start_id;
+	u32 booting_start_id;
+	u32 boot_attributes;
+	bool has_sbp_code;
+	u32 sbp_code;
+	u32 wm_id;
+	bool has_sib_size;
+	u32 sib_size;
+	bool has_md_img_info;
+	u32 md_img_md_phy;
+	u32 md_img_size;
+	bool has_bank0_size;
+	u32 bank0_size;
+	bool has_c2k_flags;
+	u32 c2k_flags;
+	bool has_mtee_enabled;
+	u32 mtee_enabled;
+	bool has_unix_time;
+	u64 unix_sec;
+	u32 tz_min;
+	u32 dst_time;
+	bool has_random_seed;
+	u32 random_seed;
+};
+
+struct mtk_md1_hs2_unknowns {
+	bool missing_hs1_feature_query;
+	bool missing_runtime_smem_0e;
+	bool missing_nc_span;
+	bool ccism_q0_ring_unknown;
+	u64 missing_feature_mask;
+	u64 missing_smem_user_mask;
+	bool missing_booting_start_id;
+	bool missing_sbp_code;
+	bool missing_sib_size;
+	bool missing_md_img_info;
+	bool missing_bank0_size;
+	bool missing_c_smem_range;
+	bool missing_c2k_flags;
+	bool missing_mtee_enabled;
+};
+
+struct mtk_md1_hs_ctx {
+	struct mtk_ccci_hs_fsm fsm;
+	struct mtk_ccci_hs1_info hs1;
+	struct mtk_ccci_hs2_cfg hs2_cfg;
+	struct mtk_ccci_hs2_result hs2_res;
+	struct mtk_ccci_hs3_info hs3;
+	struct mtk_md1_hs2_unknowns unknowns;
+	enum mtk_ccci_ctrl_msg_kind last_ctrl_kind;
+	u8 hs1_buf[MTK_CCCI_HS1_FULL_SIZE];
+	size_t hs1_len;
+	u8 hs2_sram_pkt[MTK_CCCI_HS2_V2_PKT_SIZE];
+	u8 hs2_smem_buf[MTK_CCCI_SMEM_RUNTIME_AP_SIZE];
+	bool hs1_parsed;
+	bool hs2_built;
+	bool hs2_sent;
+	bool hs3_verified;
+};
+
+struct mtk_md1_ccif_ops {
+	void *priv;
+	u32 boot_timeout_ms;
+	u64 (*now_ms)(void *priv);
+	int (*wait_hs1)(void *priv, void *buf, size_t cap, size_t *out_len,
+			u32 timeout_ms);
+	int (*send_hs2)(void *priv, const struct mtk_md1_lk_layout *layout,
+			const void *sram_pkt, size_t sram_len,
+			const void *smem_tlv, size_t smem_len);
+	int (*wait_ctrl_msg)(void *priv, void *buf, size_t cap, size_t *out_len,
+			     u32 timeout_ms);
+};
+/* END_HOST_TESTABLE_HS_INTEGRATION */
 
 struct lk_modem_info_v2 {
 	__le64 tag_mem_addr;
@@ -130,24 +247,6 @@ struct lk_modem_info_v2 {
 	__le32 version;
 	__le32 tag_num;
 	__le32 md_enable_bitmap;
-} __packed;
-
-struct lk_tag_hdr {
-	char name[LK_TAG_NAME_LEN];
-	__le32 data_off;
-	__le32 data_size;
-	__le32 next_off;
-} __packed;
-
-struct lk_nc_smem_entry {
-	__le64 ap_phy;
-	__le64 ap_vir;
-	__le32 id;
-	__le32 ap_offset;
-	__le32 size;
-	__le32 flags;
-	__le32 valid;
-	__le32 md_offset;
 } __packed;
 
 struct mtk_md1_boot {
@@ -167,24 +266,19 @@ struct mtk_md1_boot {
 	u32 md_sub_ver;
 	u32 power_flow_cfg;
 	u32 srclken_o1;
-	u32 smem_0d_md_phy;
-	u32 smem_0d_size;
+	struct mtk_md1_lk_layout lk_layout;
+	struct mtk_md1_hs_ctx hs_ctx;
 
 	spinlock_t lock;
 	wait_queue_head_t hs1_wq;
 	u32 irq0_cnt;
 	u32 irq1_cnt;
 	u32 last_rchnum;
-	u32 hs1_sram[CCIF_HS1_MAX_WORDS];
+	u8 hs1_buf[MTK_CCCI_HS1_FULL_SIZE];
 	bool hs1_captured;
 };
 
 static struct platform_device *mtk_md1_boot_pdev;
-
-static bool is_hs1_header(const u32 *words)
-{
-	return words[1] == 0 && words[3] == CCIF_HS1_RESERVED;
-}
 
 enum mtk_md1_boot_status_class {
 	MD1_STATUS_EXPECTED_POST_BROM = 0,
@@ -245,15 +339,628 @@ static const char *mtk_md1_boot_status_desc(enum mtk_md1_boot_status_class cls)
 	}
 }
 
-static int parse_lk_smem_0d(struct device *dev, struct device_node *md_np,
-			    u32 *md_phy_out, u32 *size_out)
+/* BEGIN_HOST_TESTABLE_HS_INTEGRATION_FUNCS */
+static int mtk_md1_parse_lk_layout_buf(const void *buf, size_t mem_size,
+				       u32 tag_num,
+				       struct mtk_md1_lk_layout *out)
+{
+	const u8 *p = buf;
+	u64 min_ap = 0;
+	u64 max_ap_end = 0;
+	bool have_ap_span = false;
+	u32 pos = 0;
+	u32 i;
+
+	if (!buf || !out || tag_num == 0 || tag_num > MD1_LK_TAG_MAX_ENTRIES ||
+	    mem_size < MD1_LK_TAG_HDR_BYTES || mem_size > MD1_LK_TAG_MAX_BYTES)
+		return -EINVAL;
+
+	memset(out, 0, sizeof(*out));
+	out->nc_md_base = MTK_CCCI_MD_BANK4_NC_BASE;
+
+	for (i = 0; i < tag_num; i++) {
+		const u8 *hdr;
+		u32 doff, dsz, noff;
+
+		if (pos > mem_size || mem_size - pos < MD1_LK_TAG_HDR_BYTES)
+			return -EFAULT;
+
+		hdr = p + pos;
+		doff = get_unaligned_le32(hdr + MD1_LK_TAG_NAME_MAX);
+		dsz = get_unaligned_le32(hdr + MD1_LK_TAG_NAME_MAX + 4U);
+		noff = get_unaligned_le32(hdr + MD1_LK_TAG_NAME_MAX + 8U);
+
+		if (doff > mem_size || dsz > mem_size - doff || noff > mem_size)
+			return -EFAULT;
+
+		if (strncmp((const char *)hdr, "nc_smem_layout",
+			    MD1_LK_TAG_NAME_MAX) == 0) {
+			u32 nent = dsz / MD1_LK_SMEM_ENTRY_BYTES;
+			const u8 *ent = p + doff;
+			u32 j;
+
+			for (j = 0; j < nent; j++) {
+				const u8 *e = ent + (size_t)j * MD1_LK_SMEM_ENTRY_BYTES;
+				u64 ap_phy = get_unaligned_le64(e + 0x00);
+				u32 uid = get_unaligned_le32(e + 0x10);
+				u32 sz = get_unaligned_le32(e + 0x18);
+				u32 valid = get_unaligned_le32(e + 0x20);
+				u32 md_off = get_unaligned_le32(e + 0x24);
+
+				if (!valid)
+					continue;
+				if (md_off > 0xffffffffU - MTK_CCCI_MD_BANK4_NC_BASE)
+					return -EFAULT;
+
+				out->has_nc_layout = true;
+				if (ap_phy != 0 && sz != 0 &&
+				    ap_phy <= ~(u64)0 - (u64)sz) {
+					u64 ap_end = ap_phy + (u64)sz;
+
+					if (!have_ap_span || ap_phy < min_ap)
+						min_ap = ap_phy;
+					if (!have_ap_span || ap_end > max_ap_end)
+						max_ap_end = ap_end;
+					have_ap_span = true;
+				}
+				if (uid < MTK_SMEM_USER_MAX) {
+					out->nc_smem[uid].ap_phy = ap_phy;
+					out->nc_smem[uid].md_view_phy =
+						MTK_CCCI_MD_BANK4_NC_BASE + md_off;
+					out->nc_smem[uid].size = sz;
+					out->nc_smem[uid].valid = true;
+				}
+			}
+		} else if (strncmp((const char *)hdr, "md_bank0_base",
+				   MD1_LK_TAG_NAME_MAX) == 0) {
+			if (dsz == 8U) {
+				out->md_bank0_base = get_unaligned_le64(p + doff);
+				out->has_md_bank0_base = true;
+			} else if (dsz == 4U) {
+				out->md_bank0_base = get_unaligned_le32(p + doff);
+				out->has_md_bank0_base = true;
+			}
+		} else if (strncmp((const char *)hdr, "md1_smem_cache_offset",
+				   MD1_LK_TAG_NAME_MAX) == 0 ||
+			   strncmp((const char *)hdr, "md1_smem_cahce_offset",
+				   MD1_LK_TAG_NAME_MAX) == 0) {
+			if (dsz >= 4U) {
+				out->c_cache_offset = get_unaligned_le32(p + doff);
+				out->has_c_cache_offset = true;
+			}
+		} else if (strncmp((const char *)hdr, "c_smem_layout",
+				   MD1_LK_TAG_NAME_MAX) == 0) {
+			out->has_c_layout = true;
+		}
+
+		if (noff <= pos)
+			break;
+		pos = noff;
+	}
+
+	if (have_ap_span && max_ap_end > min_ap &&
+	    max_ap_end - min_ap <= 0xffffffffULL) {
+		out->nc_ap_base = min_ap;
+		out->nc_total_size = (u32)(max_ap_end - min_ap);
+	}
+
+	if (!out->nc_smem[MD1_LK_SMEM_USER_CCISM_RAW].valid ||
+	    out->nc_smem[MD1_LK_SMEM_USER_CCISM_RAW].size == 0)
+		return -ENOENT;
+
+	return 0;
+}
+
+static int mtk_md1_parse_hs1_sram(const void *buf, size_t len,
+				  struct mtk_ccci_hs1_info *hs1_out,
+				  enum mtk_ccci_ctrl_msg_kind *kind_out)
+{
+	const u8 *p = buf;
+	enum mtk_ccci_ctrl_msg_kind kind;
+	size_t i;
+	bool query_zero = true;
+
+	if (!buf || !hs1_out || len < MTK_CCCI_HS1_LEGACY_SIZE)
+		return -EINVAL;
+
+	kind = mtk_ccci_classify_ctrl_msg(buf, len);
+	if (kind_out)
+		*kind_out = kind;
+	if (kind != MTK_CCCI_CTRL_HS1)
+		return -EPROTO;
+
+	if (len == MTK_CCCI_HS1_LEGACY_SIZE)
+		return mtk_ccci_parse_hs1(buf, MTK_CCCI_HS1_LEGACY_SIZE, hs1_out);
+
+	if (len < MTK_CCCI_HS1_FULL_SIZE)
+		return -EINVAL;
+
+	for (i = MTK_CCCI_HS1_LEGACY_SIZE; i < MTK_CCCI_HS1_FULL_SIZE; i++) {
+		if (p[i] != 0) {
+			query_zero = false;
+			break;
+		}
+	}
+
+	if (query_zero)
+		return mtk_ccci_parse_hs1(buf, MTK_CCCI_HS1_LEGACY_SIZE, hs1_out);
+
+	return mtk_ccci_parse_hs1(buf, MTK_CCCI_HS1_FULL_SIZE, hs1_out);
+}
+
+static u8 mtk_md1_negotiate_feat_mask(const struct mtk_ccci_feat_cap *md,
+				      const struct mtk_ccci_feat_cap *ap,
+				      int *err)
+{
+	*err = 0;
+	if (md->support_mask == MTK_CCCI_FEAT_MUST_SUPPORT &&
+	    ap->support_mask < MTK_CCCI_FEAT_MUST_SUPPORT) {
+		*err = -EOPNOTSUPP;
+		return MTK_CCCI_FEAT_NOT_SUPPORT;
+	}
+
+	switch (md->support_mask) {
+	case MTK_CCCI_FEAT_NOT_EXIST:
+	case MTK_CCCI_FEAT_MUST_SUPPORT:
+		return md->support_mask;
+	case MTK_CCCI_FEAT_OPTIONAL_SUPPORT:
+		if (md->version == ap->version &&
+		    ap->support_mask >= MTK_CCCI_FEAT_MUST_SUPPORT)
+			return MTK_CCCI_FEAT_MUST_SUPPORT;
+		return MTK_CCCI_FEAT_NOT_SUPPORT;
+	case MTK_CCCI_FEAT_BACKWARD_COMPAT:
+		if (md->version >= ap->version &&
+		    ap->support_mask >= MTK_CCCI_FEAT_MUST_SUPPORT)
+			return MTK_CCCI_FEAT_MUST_SUPPORT;
+		return MTK_CCCI_FEAT_NOT_SUPPORT;
+	default:
+		return MTK_CCCI_FEAT_NOT_SUPPORT;
+	}
+}
+
+static void mtk_md1_flag_missing_smem(struct mtk_md1_hs2_unknowns *unk,
+				      u32 fid, enum mtk_ccci_smem_user_id uid)
+{
+	if (fid < 64U)
+		unk->missing_feature_mask |= (1ULL << fid);
+	if ((u32)uid < 64U)
+		unk->missing_smem_user_mask |= (1ULL << (u32)uid);
+}
+
+static int mtk_md1_prepare_hs2_cfg(const struct mtk_ccci_hs1_info *hs1,
+				   const struct mtk_md1_lk_layout *layout,
+				   struct mtk_ccci_hs2_cfg *cfg,
+				   struct mtk_md1_hs2_unknowns *unk)
+{
+	u32 fid;
+
+	if (!hs1 || !layout || !cfg || !unk)
+		return -EINVAL;
+
+	memset(unk, 0, sizeof(*unk));
+	mtk_ccci_hs2_cfg_init_gen97(cfg);
+
+	for (fid = 0; fid < MTK_SMEM_USER_MAX; fid++) {
+		if (layout->nc_smem[fid].valid) {
+			cfg->smem[fid].md_view_phy = layout->nc_smem[fid].md_view_phy;
+			cfg->smem[fid].size = layout->nc_smem[fid].size;
+		} else if (layout->c_smem[fid].valid) {
+			cfg->smem[fid].md_view_phy = layout->c_smem[fid].md_view_phy;
+			cfg->smem[fid].size = layout->c_smem[fid].size;
+		}
+	}
+
+	cfg->bank4_nc_ap_phy = layout->nc_ap_base;
+	cfg->bank4_nc_md_phy = layout->nc_md_base;
+	cfg->bank4_nc_size = layout->nc_total_size;
+
+	if (layout->has_bank4_c) {
+		cfg->bank4_c_ap_phy = layout->bank4_c_ap_phy;
+		cfg->bank4_c_md_phy = layout->bank4_c_md_phy;
+		cfg->bank4_c_size = layout->bank4_c_size;
+	}
+	if (layout->has_md_bank0_base)
+		cfg->bank0_ap_phy = layout->md_bank0_base;
+	if (layout->has_bank0_size)
+		cfg->bank0_size = layout->bank0_size;
+	if (layout->has_booting_start_id) {
+		cfg->booting_start_id = layout->booting_start_id;
+		cfg->boot_attributes = layout->boot_attributes;
+	}
+	if (layout->has_sbp_code) {
+		cfg->sbp_code = layout->sbp_code;
+		cfg->wm_id = layout->wm_id;
+	}
+	if (layout->has_sib_size)
+		cfg->sib_size = layout->sib_size;
+	if (layout->has_md_img_info) {
+		cfg->md_img_md_phy = layout->md_img_md_phy;
+		cfg->md_img_size = layout->md_img_size;
+	}
+	if (layout->has_c2k_flags)
+		cfg->c2k_flags = layout->c2k_flags;
+	if (layout->has_mtee_enabled)
+		cfg->mtee_enabled = layout->mtee_enabled;
+	if (layout->has_unix_time) {
+		cfg->unix_sec = layout->unix_sec;
+		cfg->tz_min = layout->tz_min;
+		cfg->dst_time = layout->dst_time;
+	}
+	if (layout->has_random_seed)
+		cfg->random_seed = layout->random_seed;
+
+	if (!hs1->has_feature_query) {
+		unk->missing_hs1_feature_query = true;
+		return -EINVAL;
+	}
+
+	if (!layout->nc_smem[MTK_SMEM_USER_RAW_RUNTIME_DATA].valid ||
+	    layout->nc_smem[MTK_SMEM_USER_RAW_RUNTIME_DATA].ap_phy == 0 ||
+	    layout->nc_smem[MTK_SMEM_USER_RAW_RUNTIME_DATA].md_view_phy == 0 ||
+	    layout->nc_smem[MTK_SMEM_USER_RAW_RUNTIME_DATA].size <
+	    MTK_CCCI_SMEM_RUNTIME_TOTAL_SZ) {
+		unk->missing_runtime_smem_0e = true;
+		unk->missing_smem_user_mask |=
+			(1ULL << MTK_SMEM_USER_RAW_RUNTIME_DATA);
+	}
+
+	if (cfg->bank4_nc_md_phy == 0 || cfg->bank4_nc_size == 0)
+		unk->missing_nc_span = true;
+
+	for (fid = 0; fid < MTK_CCCI_FEATURE_COUNT; fid++) {
+		int err = 0;
+		u8 mask = mtk_md1_negotiate_feat_mask(&hs1->features[fid],
+						      &cfg->ap_features[fid],
+						      &err);
+
+		if (err)
+			return err;
+		if (mask != MTK_CCCI_FEAT_MUST_SUPPORT)
+			continue;
+
+		switch (fid) {
+		case MTK_CCCI_FT_BOOT_INFO:
+			if (!layout->has_booting_start_id) {
+				unk->missing_booting_start_id = true;
+				unk->missing_feature_mask |= (1ULL << fid);
+			}
+			break;
+		case MTK_CCCI_FT_EXCEPTION_SMEM:
+			if (!cfg->smem[MTK_SMEM_USER_RAW_MDCCCI_DBG].md_view_phy)
+				mtk_md1_flag_missing_smem(unk, fid,
+							  MTK_SMEM_USER_RAW_MDCCCI_DBG);
+			break;
+		case MTK_CCCI_FT_CCIF_SMEM:
+			if (!cfg->smem[MTK_SMEM_USER_CCISM_MCU].size)
+				mtk_md1_flag_missing_smem(unk, fid,
+							  MTK_SMEM_USER_CCISM_MCU);
+			break;
+		case MTK_CCCI_FT_CCISM_SMEM:
+			if (!cfg->smem[MTK_SMEM_USER_CCISM_SCP].size)
+				mtk_md1_flag_missing_smem(unk, fid,
+							  MTK_SMEM_USER_CCISM_SCP);
+			break;
+		case MTK_CCCI_FT_CCB_SMEM:
+			if (!cfg->smem[MTK_SMEM_USER_RAW_CCB_CTRL].size)
+				mtk_md1_flag_missing_smem(unk, fid,
+							  MTK_SMEM_USER_RAW_CCB_CTRL);
+			if (cfg->smem[MTK_SMEM_USER_CCB_DHL].size == 0 &&
+			    cfg->smem[MTK_SMEM_USER_CCB_MD_MONITOR].size == 0 &&
+			    cfg->smem[MTK_SMEM_USER_CCB_META].size == 0) {
+				unk->missing_c_smem_range = true;
+				mtk_md1_flag_missing_smem(unk, fid,
+							  MTK_SMEM_USER_CCB_DHL);
+			}
+			break;
+		case MTK_CCCI_FT_DHL_RAW_SMEM:
+			if (!cfg->smem[MTK_SMEM_USER_RAW_DHL].size) {
+				unk->missing_c_smem_range = true;
+				mtk_md1_flag_missing_smem(unk, fid,
+							  MTK_SMEM_USER_RAW_DHL);
+			}
+			break;
+		case MTK_CCCI_FT_DT_NETD_SMEM:
+			if (!cfg->smem[MTK_SMEM_USER_RAW_NETD].size)
+				mtk_md1_flag_missing_smem(unk, fid,
+							  MTK_SMEM_USER_RAW_NETD);
+			break;
+		case MTK_CCCI_FT_DT_USB_SMEM:
+			if (!cfg->smem[MTK_SMEM_USER_RAW_USB].size)
+				mtk_md1_flag_missing_smem(unk, fid,
+							  MTK_SMEM_USER_RAW_USB);
+			break;
+		case MTK_CCCI_FT_LWA_SMEM:
+			if (!cfg->smem[MTK_SMEM_USER_RAW_LWA].size)
+				mtk_md1_flag_missing_smem(unk, fid,
+							  MTK_SMEM_USER_RAW_LWA);
+			break;
+		case MTK_CCCI_FT_AUDIO_RAW_SMEM:
+			if (!cfg->smem[MTK_SMEM_USER_RAW_AUDIO].size)
+				mtk_md1_flag_missing_smem(unk, fid,
+							  MTK_SMEM_USER_RAW_AUDIO);
+			break;
+		case MTK_CCCI_FT_MULTI_MD_MPU:
+			if (!cfg->bank4_c_size) {
+				unk->missing_c_smem_range = true;
+				unk->missing_feature_mask |= (1ULL << fid);
+			}
+			break;
+		case MTK_CCCI_FT_CCISM_SMEM_EXP:
+			if (!cfg->smem[MTK_SMEM_USER_CCISM_MCU_EXP].size)
+				mtk_md1_flag_missing_smem(unk, fid,
+							  MTK_SMEM_USER_CCISM_MCU_EXP);
+			break;
+		case MTK_CCCI_FT_MD_CONSYS_SMEM:
+			if (!cfg->smem[MTK_SMEM_USER_RAW_MD_CONSYS].size) {
+				unk->missing_c_smem_range = true;
+				mtk_md1_flag_missing_smem(unk, fid,
+							  MTK_SMEM_USER_RAW_MD_CONSYS);
+			}
+			break;
+		case MTK_CCCI_FT_MD_USIP_SMEM:
+			if (!cfg->smem[MTK_SMEM_USER_RAW_USIP].size) {
+				unk->missing_c_smem_range = true;
+				mtk_md1_flag_missing_smem(unk, fid,
+							  MTK_SMEM_USER_RAW_USIP);
+			}
+			break;
+		case MTK_CCCI_FT_MD_WIFI_PROXY_SMEM:
+			if (!cfg->smem[MTK_SMEM_USER_MD_WIFI_PROXY].size)
+				mtk_md1_flag_missing_smem(unk, fid,
+							  MTK_SMEM_USER_MD_WIFI_PROXY);
+			break;
+		case MTK_CCCI_FT_NVRAM_CACHE_SMEM:
+			if (!cfg->smem[MTK_SMEM_USER_MD_NVRAM_CACHE].size) {
+				unk->missing_c_smem_range = true;
+				mtk_md1_flag_missing_smem(unk, fid,
+							  MTK_SMEM_USER_MD_NVRAM_CACHE);
+			}
+			break;
+		case MTK_CCCI_FT_AMMS_DRDI_COPY:
+			if (!cfg->smem[MTK_SMEM_USER_MD_DRDI].size)
+				mtk_md1_flag_missing_smem(unk, fid,
+							  MTK_SMEM_USER_MD_DRDI);
+			break;
+		case MTK_CCCI_FT_MISC_SBP_ID:
+			if (!layout->has_sbp_code) {
+				unk->missing_sbp_code = true;
+				unk->missing_feature_mask |= (1ULL << fid);
+			}
+			break;
+		case MTK_CCCI_FT_MD_PHY_CAPTURE:
+			if (cfg->md_gen >= 6297U && !layout->has_sib_size) {
+				unk->missing_sib_size = true;
+				unk->missing_feature_mask |= (1ULL << fid);
+			}
+			break;
+		case MTK_CCCI_FT_MD_IMAGE_START_MEM:
+			if (!layout->has_md_img_info) {
+				unk->missing_md_img_info = true;
+				unk->missing_feature_mask |= (1ULL << fid);
+			}
+			break;
+		case MTK_CCCI_FT_MD_MEM_AP_VIEW_INF:
+			if (!layout->has_md_bank0_base || !layout->has_bank0_size ||
+			    !cfg->bank4_nc_size || !cfg->bank4_c_size) {
+				if (!layout->has_bank0_size)
+					unk->missing_bank0_size = true;
+				if (!cfg->bank4_c_size)
+					unk->missing_c_smem_range = true;
+				unk->missing_feature_mask |= (1ULL << fid);
+			}
+			break;
+		case MTK_CCCI_FT_MISC_C2K:
+			if (!layout->has_c2k_flags) {
+				unk->missing_c2k_flags = true;
+				unk->missing_feature_mask |= (1ULL << fid);
+			}
+			break;
+		case MTK_CCCI_FT_MD_MTEE_SMEM_EN:
+			if (!layout->has_mtee_enabled) {
+				unk->missing_mtee_enabled = true;
+				unk->missing_feature_mask |= (1ULL << fid);
+			}
+			break;
+		case MTK_CCCI_FT_MISC_RANDOM_SEED:
+			if (!layout->has_random_seed)
+				unk->missing_feature_mask |= (1ULL << fid);
+			break;
+		case MTK_CCCI_FT_MISC_CLIB_TIME:
+			if (!layout->has_unix_time)
+				unk->missing_feature_mask |= (1ULL << fid);
+			break;
+		default:
+			break;
+		}
+	}
+
+	if (unk->missing_runtime_smem_0e || unk->missing_nc_span ||
+	    unk->missing_feature_mask != 0 || unk->missing_smem_user_mask != 0)
+		return -ENODATA;
+
+	return 0;
+}
+
+static int mtk_md1_handle_ctrl_msg(struct mtk_md1_hs_ctx *hs,
+				   const void *buf, size_t len, u64 now_ms)
+{
+	enum mtk_ccci_ctrl_msg_kind kind;
+	int ret;
+
+	if (!hs || !buf)
+		return -EINVAL;
+
+	ret = mtk_ccci_hs_fsm_tick(&hs->fsm, now_ms);
+	if (ret)
+		return ret;
+
+	kind = mtk_ccci_classify_ctrl_msg(buf, len);
+	hs->last_ctrl_kind = kind;
+
+	switch (kind) {
+	case MTK_CCCI_CTRL_HS3_READY:
+		ret = mtk_ccci_check_hs3(buf, len, &hs->hs3);
+		if (ret)
+			return ret;
+		ret = mtk_ccci_hs_fsm_step(&hs->fsm, MTK_CCCI_FSM_EV_HS3, now_ms);
+		if (!ret)
+			hs->hs3_verified = true;
+		return ret;
+	case MTK_CCCI_CTRL_MD_EX:
+		return mtk_ccci_hs_fsm_step(&hs->fsm, MTK_CCCI_FSM_EV_MD_EX,
+					    now_ms);
+	case MTK_CCCI_CTRL_MD_EX_REC_OK:
+		return mtk_ccci_hs_fsm_step(&hs->fsm,
+					    MTK_CCCI_FSM_EV_MD_EX_REC_OK,
+					    now_ms);
+	case MTK_CCCI_CTRL_MD_EX_PASS:
+		return mtk_ccci_hs_fsm_step(&hs->fsm,
+					    MTK_CCCI_FSM_EV_MD_EX_PASS, now_ms);
+	case MTK_CCCI_CTRL_DRV_VER_ERROR:
+		mtk_ccci_hs_fsm_step(&hs->fsm, MTK_CCCI_FSM_EV_MD_EX, now_ms);
+		return -EPROTO;
+	default:
+		return -EPROTO;
+	}
+}
+
+static int mtk_md1_run_hs_sequence(struct mtk_md1_hs_ctx *hs,
+				   const struct mtk_md1_lk_layout *layout,
+				   const struct mtk_md1_ccif_ops *ops,
+				   bool authorized)
+{
+	u64 now_ms;
+	u32 msg_idx;
+	int ret, tick_ret;
+
+	if (!authorized)
+		return -EPERM;
+
+	if (!hs || !layout || !ops || !ops->now_ms ||
+	    !ops->wait_hs1 || !ops->send_hs2)
+		return -EINVAL;
+
+	memset(hs, 0, sizeof(*hs));
+	mtk_ccci_hs_fsm_init(&hs->fsm);
+	if (ops->boot_timeout_ms > 0)
+		hs->fsm.boot_timeout_ms = ops->boot_timeout_ms;
+
+	now_ms = ops->now_ms(ops->priv);
+	ret = mtk_ccci_hs_fsm_step(&hs->fsm, MTK_CCCI_FSM_EV_START, now_ms);
+	if (ret)
+		return ret;
+
+	ret = ops->wait_hs1(ops->priv, hs->hs1_buf, sizeof(hs->hs1_buf),
+			    &hs->hs1_len, hs->fsm.boot_timeout_ms);
+	now_ms = ops->now_ms(ops->priv);
+	tick_ret = mtk_ccci_hs_fsm_tick(&hs->fsm, now_ms);
+	if (tick_ret)
+		return tick_ret;
+	if (ret)
+		return ret;
+
+	ret = mtk_md1_parse_hs1_sram(hs->hs1_buf, hs->hs1_len, &hs->hs1,
+				     &hs->last_ctrl_kind);
+	if (ret) {
+		if (hs->last_ctrl_kind == MTK_CCCI_CTRL_MD_EX ||
+		    hs->last_ctrl_kind == MTK_CCCI_CTRL_DRV_VER_ERROR)
+			mtk_ccci_hs_fsm_step(&hs->fsm, MTK_CCCI_FSM_EV_MD_EX,
+					     now_ms);
+		return ret;
+	}
+	hs->hs1_parsed = true;
+
+	ret = mtk_ccci_hs_fsm_step(&hs->fsm, MTK_CCCI_FSM_EV_HS1, now_ms);
+	if (ret)
+		return ret;
+
+	ret = mtk_md1_prepare_hs2_cfg(&hs->hs1, layout, &hs->hs2_cfg,
+				      &hs->unknowns);
+	if (ret)
+		return ret;
+
+	ret = mtk_ccci_build_hs2(&hs->hs1, &hs->hs2_cfg,
+				 hs->hs2_sram_pkt, sizeof(hs->hs2_sram_pkt),
+				 hs->hs2_smem_buf, sizeof(hs->hs2_smem_buf),
+				 &hs->hs2_res);
+	if (ret)
+		return ret;
+	hs->hs2_built = true;
+
+	ret = ops->send_hs2(ops->priv, layout,
+			    hs->hs2_sram_pkt, hs->hs2_res.sram_len,
+			    hs->hs2_smem_buf, hs->hs2_res.smem_len);
+	if (ret)
+		return ret;
+	hs->hs2_sent = true;
+
+	now_ms = ops->now_ms(ops->priv);
+	ret = mtk_ccci_hs_fsm_step(&hs->fsm, MTK_CCCI_FSM_EV_HS2_SENT, now_ms);
+	if (ret)
+		return ret;
+
+	if (!ops->wait_ctrl_msg) {
+		hs->unknowns.ccism_q0_ring_unknown = true;
+		return -EOPNOTSUPP;
+	}
+
+	for (msg_idx = 0; msg_idx < MD1_HS_MAX_CTRL_MSGS; msg_idx++) {
+		u8 ctrl_buf[MTK_CCCI_HDR_SIZE];
+		size_t ctrl_len = 0;
+		u64 deadline;
+		u32 rem_ms;
+
+		now_ms = ops->now_ms(ops->priv);
+		tick_ret = mtk_ccci_hs_fsm_tick(&hs->fsm, now_ms);
+		if (tick_ret)
+			return tick_ret;
+
+		if (hs->fsm.state == MTK_CCCI_HS_WAIT_HS3)
+			deadline = hs->fsm.boot_deadline_ms;
+		else if (hs->fsm.state == MTK_CCCI_HS_EXCEPTION)
+			deadline = hs->fsm.ex_deadline_ms;
+		else
+			break;
+
+		rem_ms = (hs->fsm.fs_ongoing &&
+			  hs->fsm.state == MTK_CCCI_HS_WAIT_HS3) ?
+			hs->fsm.boot_timeout_ms :
+			(deadline > now_ms ? (u32)(deadline - now_ms) : 0U);
+
+		ret = ops->wait_ctrl_msg(ops->priv, ctrl_buf, sizeof(ctrl_buf),
+					 &ctrl_len, rem_ms);
+		now_ms = ops->now_ms(ops->priv);
+		if (ret == -ETIMEDOUT) {
+			tick_ret = mtk_ccci_hs_fsm_tick(&hs->fsm, now_ms);
+			return tick_ret ? tick_ret : -ETIMEDOUT;
+		}
+		if (ret)
+			return ret;
+
+		ret = mtk_md1_handle_ctrl_msg(hs, ctrl_buf, ctrl_len, now_ms);
+		if (ret)
+			return ret;
+		if (hs->fsm.state == MTK_CCCI_HS_READY)
+			return 0;
+		if (hs->fsm.state == MTK_CCCI_HS_EXCEPTION &&
+		    hs->fsm.ex_pass_seen)
+			return -EPROTO;
+	}
+
+	return -ETIMEDOUT;
+}
+/* END_HOST_TESTABLE_HS_INTEGRATION_FUNCS */
+
+static int parse_lk_layout(struct device *dev, struct device_node *md_np,
+			   struct mtk_md1_lk_layout *layout)
 {
 	const struct lk_modem_info_v2 *info;
+	struct timespec64 ts;
 	u64 mem_addr, mem_size;
-	u32 ver, tag_num, pos;
+	u32 ver, tag_num;
 	void *tags_va;
 	int prop_len = 0;
-	int ret, i;
+	int ret;
 
 	info = of_get_property(md_np, "ccci,modem_info_v2", &prop_len);
 	if (!info || prop_len < sizeof(*info)) {
@@ -267,7 +974,7 @@ static int parse_lk_smem_0d(struct device *dev, struct device_node *md_np,
 	tag_num = le32_to_cpu(info->tag_num);
 
 	if (ver != LK_TAG_VERSION_V3 || tag_num == 0 || tag_num > LK_TAG_MAX_NUM ||
-	    mem_size < sizeof(struct lk_tag_hdr) || mem_size > SZ_1M) {
+	    mem_size < MD1_LK_TAG_HDR_BYTES || mem_size > SZ_1M) {
 		dev_err(dev, "invalid LK tag header: ver=%u num=%u addr=0x%llx sz=0x%llx\n",
 			ver, tag_num, mem_addr, mem_size);
 		return -EINVAL;
@@ -277,64 +984,38 @@ static int parse_lk_smem_0d(struct device *dev, struct device_node *md_np,
 	if (!tags_va)
 		return -ENOMEM;
 
-	ret = -ENOENT;
-	pos = 0;
-	for (i = 0; i < tag_num; i++) {
-		const struct lk_tag_hdr *hdr;
-		u32 doff, dsz, noff;
-
-		if (pos + sizeof(*hdr) > mem_size) {
-			ret = -EFAULT;
-			break;
-		}
-		hdr = tags_va + pos;
-		doff = le32_to_cpu(hdr->data_off);
-		dsz = le32_to_cpu(hdr->data_size);
-		noff = le32_to_cpu(hdr->next_off);
-
-		if (doff + dsz > mem_size || noff > mem_size) {
-			ret = -EFAULT;
-			break;
-		}
-
-		if (strncmp(hdr->name, "nc_smem_layout", LK_TAG_NAME_LEN) == 0) {
-			u32 nent = dsz / sizeof(struct lk_nc_smem_entry);
-			const struct lk_nc_smem_entry *ent = tags_va + doff;
-			u32 j;
-
-			for (j = 0; j < nent; j++) {
-				if (le32_to_cpu(ent[j].id) == LK_SMEM_USER_CCISM_RAW &&
-				    le32_to_cpu(ent[j].valid)) {
-					*md_phy_out = MD_BANK4_NC_BASE +
-						      le32_to_cpu(ent[j].md_offset);
-					*size_out = le32_to_cpu(ent[j].size);
-					ret = 0;
-					break;
-				}
-			}
-			break;
-		}
-
-		if (noff <= pos)
-			break;
-		pos = noff;
+	ret = mtk_md1_parse_lk_layout_buf(tags_va, (size_t)mem_size, tag_num,
+					  layout);
+	memunmap(tags_va);
+	if (ret) {
+		dev_err(dev, "failed to parse LK SMEM layout (%d)\n", ret);
+		return ret;
 	}
 
-	memunmap(tags_va);
-	if (ret)
-		dev_err(dev, "failed to locate nc_smem_layout id=0x%x (%d)\n",
-			LK_SMEM_USER_CCISM_RAW, ret);
-	return ret;
+	ktime_get_real_ts64(&ts);
+	layout->has_unix_time = true;
+	layout->unix_sec = (u64)ts.tv_sec;
+	layout->tz_min = (u32)sys_tz.tz_minuteswest;
+	layout->dst_time = 0;
+	layout->has_random_seed = true;
+	layout->random_seed = get_random_u32();
+
+	return 0;
 }
 
-static void snapshot_ccif_sram(struct mtk_md1_boot *ctx, u32 rchnum)
+static void snapshot_ccif_sram(struct mtk_md1_boot *ctx)
 {
 	u32 i;
 
-	if (!ctx->hs1_captured || (rchnum & CCIF_HS1_CH_BIT)) {
-		for (i = 0; i < CCIF_HS1_MAX_WORDS; i++)
-			ctx->hs1_sram[i] = readl(ctx->ap_ccif + CCIF_SRAM_BASE + i * 4);
-		if (is_hs1_header(ctx->hs1_sram))
+	if (!ctx->hs1_captured) {
+		for (i = 0; i < CCIF_HS1_MAX_WORDS; i++) {
+			u32 w = readl(ctx->ap_ccif + CCIF_SRAM_BASE + i * 4);
+
+			put_unaligned_le32(w, ctx->hs1_buf + i * 4);
+		}
+		if (mtk_ccci_classify_ctrl_msg(ctx->hs1_buf,
+					       sizeof(ctx->hs1_buf)) ==
+		    MTK_CCCI_CTRL_HS1)
 			ctx->hs1_captured = true;
 	}
 }
@@ -349,7 +1030,7 @@ static irqreturn_t mtk_md1_ccif_irq0(int irq, void *data)
 	rchnum = readl(ctx->ap_ccif + CCIF_RCHNUM);
 	ctx->irq0_cnt++;
 	ctx->last_rchnum |= rchnum;
-	snapshot_ccif_sram(ctx, rchnum);
+	snapshot_ccif_sram(ctx);
 	if (rchnum & 0xffffU)
 		writel(rchnum & 0xffffU, ctx->ap_ccif + CCIF_ACK);
 	spin_unlock_irqrestore(&ctx->lock, flags);
@@ -368,7 +1049,7 @@ static irqreturn_t mtk_md1_ccif_irq1(int irq, void *data)
 	rchnum = readl(ctx->ap_ccif + CCIF_RCHNUM);
 	ctx->irq1_cnt++;
 	ctx->last_rchnum |= rchnum;
-	snapshot_ccif_sram(ctx, rchnum);
+	snapshot_ccif_sram(ctx);
 	if (rchnum & 0x7fff8000U)
 		writel(rchnum & 0x7fff8000U, ctx->ap_ccif + CCIF_ACK);
 	spin_unlock_irqrestore(&ctx->lock, flags);
@@ -615,8 +1296,10 @@ static void reset_ccif_and_write_nbrt(struct mtk_md1_boot *ctx)
 	}
 
 	writel(CCIF_NBRT_MAGIC, ctx->ap_ccif + CCIF_SRAM_BASE + CCIF_SRAM_NBRT_OFF);
-	writel(ctx->smem_0d_md_phy, ctx->ap_ccif + CCIF_SRAM_BASE + CCIF_SRAM_SMEM_ADDR_OFF);
-	writel(ctx->smem_0d_size, ctx->ap_ccif + CCIF_SRAM_BASE + CCIF_SRAM_SMEM_SIZE_OFF);
+	writel(ctx->lk_layout.nc_smem[MD1_LK_SMEM_USER_CCISM_RAW].md_view_phy,
+	       ctx->ap_ccif + CCIF_SRAM_BASE + CCIF_SRAM_SMEM_ADDR_OFF);
+	writel(ctx->lk_layout.nc_smem[MD1_LK_SMEM_USER_CCISM_RAW].size,
+	       ctx->ap_ccif + CCIF_SRAM_BASE + CCIF_SRAM_SMEM_SIZE_OFF);
 	wmb(); /* Publish nbrt + SMEM 0xd descriptor before MD1 release */
 
 	dev_info(ctx->dev, "ccif_reset done: +0x2f4..+0x2fc = 0x%08x 0x%08x 0x%08x\n",
@@ -625,15 +1308,125 @@ static void reset_ccif_and_write_nbrt(struct mtk_md1_boot *ctx)
 		 readl(ctx->ap_ccif + CCIF_SRAM_BASE + CCIF_SRAM_SMEM_SIZE_OFF));
 }
 
+static u64 mtk_md1_ccif_now_ms(void *priv)
+{
+	return (u64)ktime_to_ms(ktime_get_boottime());
+}
+
+static int mtk_md1_ccif_wait_hs1(void *priv, void *buf, size_t cap,
+				 size_t *out_len, u32 timeout_ms)
+{
+	struct mtk_md1_boot *ctx = priv;
+	unsigned long flags;
+	u32 rchnum;
+	bool got_hs1;
+	long wait_rc;
+
+	if (!allow_md1_release)
+		return -EPERM;
+
+	if (cap < MTK_CCCI_HS1_FULL_SIZE)
+		return -ENOSPC;
+
+	wait_rc = wait_event_timeout(ctx->hs1_wq,
+				     READ_ONCE(ctx->hs1_captured) ||
+				     (readl(ctx->ap_ccif + CCIF_RCHNUM) &
+				      CCIF_HS1_CH_BIT),
+				     msecs_to_jiffies(timeout_ms));
+
+	spin_lock_irqsave(&ctx->lock, flags);
+	rchnum = readl(ctx->ap_ccif + CCIF_RCHNUM);
+	if (rchnum)
+		ctx->last_rchnum |= rchnum;
+	snapshot_ccif_sram(ctx);
+	got_hs1 = ctx->hs1_captured;
+	memcpy(buf, ctx->hs1_buf, MTK_CCCI_HS1_FULL_SIZE);
+	*out_len = MTK_CCCI_HS1_FULL_SIZE;
+	spin_unlock_irqrestore(&ctx->lock, flags);
+
+	if (!got_hs1 && wait_rc == 0)
+		return -ETIMEDOUT;
+
+	return got_hs1 ? 0 : -EPROTO;
+}
+
+static int mtk_md1_ccif_send_hs2(void *priv,
+				 const struct mtk_md1_lk_layout *layout,
+				 const void *sram_pkt, size_t sram_len,
+				 const void *smem_tlv, size_t smem_len)
+{
+	struct mtk_md1_boot *ctx = priv;
+	const struct mtk_md1_smem_entry_info *rt_smem;
+	const u8 *pkt = sram_pkt;
+	void *smem_va;
+	u32 busy_val;
+	size_t i;
+	int ret;
+
+	if (!allow_md1_release)
+		return -EPERM;
+
+	if (sram_len == 0 || (sram_len % 4U) != 0 ||
+	    MTK_CCCI_HS2_SRAM_OFF + sram_len > MTK_CCCI_NBRT_SRAM_OFF ||
+	    MTK_CCCI_HS2_SRAM_OFF + sram_len > ctx->sram_size ||
+	    smem_len > MTK_CCCI_SMEM_RUNTIME_AP_SIZE)
+		return -EINVAL;
+
+	rt_smem = &layout->nc_smem[MTK_SMEM_USER_RAW_RUNTIME_DATA];
+	if (!rt_smem->valid || !rt_smem->ap_phy ||
+	    rt_smem->size < MTK_CCCI_SMEM_RUNTIME_TOTAL_SZ)
+		return -ENODATA;
+
+	smem_va = memremap((resource_size_t)rt_smem->ap_phy,
+			   MTK_CCCI_SMEM_RUNTIME_AP_SIZE, MEMREMAP_WC);
+	if (!smem_va)
+		return -ENOMEM;
+
+	memset(smem_va, 0, MTK_CCCI_SMEM_RUNTIME_AP_SIZE);
+	memcpy(smem_va, smem_tlv, smem_len);
+	wmb(); /* Publish runtime TLV stream in SMEM before ringing CCIF */
+	memunmap(smem_va);
+
+	ret = readl_poll_timeout(ctx->ap_ccif + CCIF_BUSY, busy_val,
+				 !(busy_val & BIT(MTK_CCIF_H2D_SRAM)),
+				 10, 10000);
+	if (ret)
+		return ret;
+
+	writel(BIT(MTK_CCIF_H2D_SRAM), ctx->ap_ccif + CCIF_BUSY);
+	for (i = 0; i < sram_len; i += 4U)
+		writel(get_unaligned_le32(pkt + i),
+		       ctx->ap_ccif + CCIF_SRAM_BASE + MTK_CCCI_HS2_SRAM_OFF + i);
+	wmb(); /* Ensure HS2 SRAM descriptor lands before triggering H2D_SRAM */
+	writel(MTK_CCIF_H2D_SRAM, ctx->ap_ccif + CCIF_TCHNUM);
+
+	return 0;
+}
+
 static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 {
 	struct arm_smccc_res res;
 	enum mtk_md1_boot_status_class status_cls;
+	const struct mtk_md1_ccif_ops ops = {
+		.priv = ctx,
+		.boot_timeout_ms = MD1_HS1_WAIT_MS,
+		.now_ms = mtk_md1_ccif_now_ms,
+		.wait_hs1 = mtk_md1_ccif_wait_hs1,
+		.send_hs2 = mtk_md1_ccif_send_hs2,
+		/*
+		 * SMEM_USER_CCISM_MCU (0x13) Q0 ring header/index offsets are
+		 * not cited in repo docs yet; leave live Q0 dequeue disabled.
+		 */
+		.wait_ctrl_msg = NULL,
+	};
 	unsigned long flags;
-	u32 sram[CCIF_HS1_MAX_WORDS];
-	u32 rchnum, irq0_cnt, irq1_cnt, boot0, boot1, expected;
-	int wait_rc;
+	u32 sram[CCIF_HS1_LOG_WORDS];
+	u32 rchnum, irq0_cnt, irq1_cnt, boot0, boot1, expected, i;
 	bool got_hs1;
+	int hs_rc;
+
+	if (!allow_md1_release)
+		return -EPERM;
 
 	/* md_cd_let_md_go: BL31 writes 1 to MD boot_slave 0x20000024 */
 	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCCI_SMC_OP_MD1_CTRL,
@@ -641,20 +1434,13 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 	dev_info(ctx->dev, "SMC LET_MD_GO: a0=0x%lx status0=0x%lx status1=0x%lx slave=0x%lx\n",
 		 res.a0, res.a1, res.a2, res.a3);
 
-	/* Wait for CCIF HS1 interrupt or poll RCHNUM/SRAM */
-	wait_rc = wait_event_timeout(ctx->hs1_wq,
-				     READ_ONCE(ctx->hs1_captured) ||
-				     (readl(ctx->ap_ccif + CCIF_RCHNUM) & CCIF_HS1_CH_BIT),
-				     msecs_to_jiffies(MD1_HS1_WAIT_MS));
+	hs_rc = mtk_md1_run_hs_sequence(&ctx->hs_ctx, &ctx->lk_layout, &ops,
+					allow_md1_release);
 
-	/* Also snapshot if HS1 landed before wait or IRQ not triggered */
 	spin_lock_irqsave(&ctx->lock, flags);
-	rchnum = readl(ctx->ap_ccif + CCIF_RCHNUM);
-	if (rchnum)
-		ctx->last_rchnum |= rchnum;
-	snapshot_ccif_sram(ctx, rchnum ? rchnum : CCIF_HS1_CH_BIT);
 	got_hs1 = ctx->hs1_captured;
-	memcpy(sram, ctx->hs1_sram, sizeof(sram));
+	for (i = 0; i < CCIF_HS1_LOG_WORDS; i++)
+		sram[i] = get_unaligned_le32(ctx->hs1_buf + i * 4U);
 	rchnum = ctx->last_rchnum;
 	irq0_cnt = ctx->irq0_cnt;
 	irq1_cnt = ctx->irq1_cnt;
@@ -668,8 +1454,9 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 	status_cls = mtk_md1_classify_boot_status(boot0, sram[0], expected);
 
 	dev_info(ctx->dev,
-		 "post-release (wait_rc=%d): boot0=0x%08x (exp=0x%08x, %s) boot1=0x%08x irq=(%u,%u) rchnum=0x%08x ex=%d\n",
-		 wait_rc, boot0, expected, mtk_md1_boot_status_desc(status_cls),
+		 "post-release (hs_rc=%d fsm=%d fail=%d): boot0=0x%08x (exp=0x%08x, %s) boot1=0x%08x irq=(%u,%u) rchnum=0x%08x ex=%d\n",
+		 hs_rc, ctx->hs_ctx.fsm.state, ctx->hs_ctx.fsm.fail_reason,
+		 boot0, expected, mtk_md1_boot_status_desc(status_cls),
 		 boot1, irq0_cnt, irq1_cnt, rchnum, !!(rchnum & CCIF_EX_CH_MASK));
 	dev_info(ctx->dev,
 		 "AP_CCIF0 regs: CON=0x%08x BUSY=0x%08x START=0x%08x RCH=0x%08x MASK0=0x%08x MASK1=0x%08x\n",
@@ -687,12 +1474,30 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 		 "AP_CCIF0 SRAM[8..15]: %08x %08x %08x %08x %08x %08x %08x %08x\n",
 		 sram[8], sram[9], sram[10], sram[11],
 		 sram[12], sram[13], sram[14], sram[15]);
-	dev_info(ctx->dev, "HS1 match=%d (data0=0x%08x data1=0x%08x ch_len=0x%08x rsv=0x%08x)\n",
-		 got_hs1, sram[0], sram[1], sram[2], sram[3]);
+	dev_info(ctx->dev,
+		 "HS1 match=%d parsed=%d (data0=0x%08x seq=%u feat_q=%d) hs2_sent=%d hs3=%d\n",
+		 got_hs1, ctx->hs_ctx.hs1_parsed, sram[0],
+		 ctx->hs_ctx.hs1.seq_num, ctx->hs_ctx.hs1.has_feature_query,
+		 ctx->hs_ctx.hs2_sent, ctx->hs_ctx.hs3_verified);
 
 	if (!got_hs1)
 		dev_warn(ctx->dev, "CCIF HS1 pattern not observed within %u ms (%s)\n",
 			 MD1_HS1_WAIT_MS, mtk_md1_boot_status_desc(status_cls));
+	else if (hs_rc == -ENODATA)
+		dev_warn(ctx->dev,
+			 "HS2 TX disabled due to unknown/missing runtime fields (feat_mask=0x%llx smem_mask=0x%llx boot_id_unk=%d sbp_unk=%d sib_unk=%d c_smem_unk=%d bank0_unk=%d)\n",
+			 (unsigned long long)ctx->hs_ctx.unknowns.missing_feature_mask,
+			 (unsigned long long)ctx->hs_ctx.unknowns.missing_smem_user_mask,
+			 ctx->hs_ctx.unknowns.missing_booting_start_id,
+			 ctx->hs_ctx.unknowns.missing_sbp_code,
+			 ctx->hs_ctx.unknowns.missing_sib_size,
+			 ctx->hs_ctx.unknowns.missing_c_smem_range,
+			 ctx->hs_ctx.unknowns.missing_bank0_size);
+	else if (ctx->hs_ctx.unknowns.ccism_q0_ring_unknown)
+		dev_warn(ctx->dev,
+			 "HS2 sent (sram=%u smem=%u); HS3 SMEM_USER_CCISM_MCU (0x13) Q0 ring layout unknown, HS3 dequeue disabled\n",
+			 ctx->hs_ctx.hs2_res.sram_len,
+			 ctx->hs_ctx.hs2_res.smem_len);
 
 	return 0;
 }
@@ -775,7 +1580,7 @@ static int mtk_md1_boot_probe(struct platform_device *pdev)
 	if (of_property_read_u32(ccif_np, "mediatek,sram_size", &ctx->sram_size))
 		ctx->sram_size = CCIF_SRAM_SIZE_DEF;
 
-	ret = parse_lk_smem_0d(&pdev->dev, md_np, &ctx->smem_0d_md_phy, &ctx->smem_0d_size);
+	ret = parse_lk_layout(&pdev->dev, md_np, &ctx->lk_layout);
 	if (ret)
 		goto out_put_nodes;
 

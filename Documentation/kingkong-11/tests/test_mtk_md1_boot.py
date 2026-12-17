@@ -77,6 +77,7 @@ class TestMtkMd1Boot(unittest.TestCase):
         self.assertIn("return -EPERM;", probe_body[guard_pos : guard_pos + 300])
         ordered_ops = (
             "devm_kzalloc",
+            "parse_lk_layout",
             "of_iomap",
             "check_md_regulators",
             "unmask_ccif_clocks",
@@ -92,6 +93,15 @@ class TestMtkMd1Boot(unittest.TestCase):
             self.assertGreater(pos, guard_pos, f"{op} must follow guard")
             self.assertGreater(pos, prev, f"{op} out of release sequence order")
             prev = pos
+
+        for fn in (
+            "mtk_md1_ccif_wait_hs1",
+            "mtk_md1_ccif_send_hs2",
+            "release_md1_and_verify_hs1",
+        ):
+            fn_body = src.split(f"{fn}(", 1)[1].split("\n}\n", 1)[0]
+            self.assertIn("if (!allow_md1_release)", fn_body)
+            self.assertIn("return -EPERM;", fn_body)
 
     def test_c_boot_status_helpers(self):
         src = DRV.read_text()
@@ -168,6 +178,733 @@ int main(void) {{
         )
         addr, sz, ver, num, bm = struct.unpack("<QQIII", raw)
         self.assertEqual((addr, sz, ver, num, bm), (0xBF6F0000, 0x17C0, 3, 27, 1))
+
+
+RE_INTEGRATION_TYPES = (
+    r"/\* BEGIN_HOST_TESTABLE_HS_INTEGRATION \*/(.*?)"
+    r"/\* END_HOST_TESTABLE_HS_INTEGRATION \*/"
+)
+RE_INTEGRATION_FUNCS = (
+    r"/\* BEGIN_HOST_TESTABLE_HS_INTEGRATION_FUNCS \*/(.*?)"
+    r"/\* END_HOST_TESTABLE_HS_INTEGRATION_FUNCS \*/"
+)
+
+SHIM_TYPES_H = """#ifndef _SHIM_LINUX_TYPES_H
+#define _SHIM_LINUX_TYPES_H
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef uint32_t __le32;
+typedef uint64_t __le64;
+#ifndef __packed
+#define __packed __attribute__((__packed__))
+#endif
+#define cpu_to_le32(x) ((__le32)(uint32_t)(x))
+#define le32_to_cpu(x) ((uint32_t)(x))
+#define le64_to_cpu(x) ((uint64_t)(x))
+#endif
+"""
+
+SHIM_ERRNO_H = """#ifndef _SHIM_LINUX_ERRNO_H
+#define _SHIM_LINUX_ERRNO_H
+#define EPERM 1
+#define ENOENT 2
+#define EIO 5
+#define ENOMEM 12
+#define EFAULT 14
+#define EBUSY 16
+#define EINVAL 22
+#define ENOSPC 28
+#define EPROTO 71
+#define EBADMSG 74
+#define EOPNOTSUPP 95
+#define ETIMEDOUT 110
+#define EALREADY 114
+#define ENODATA 61
+#endif
+"""
+
+SHIM_UNALIGNED_H = """#ifndef _SHIM_LINUX_UNALIGNED_H
+#define _SHIM_LINUX_UNALIGNED_H
+#include <stdint.h>
+#include <string.h>
+static inline uint32_t get_unaligned_le32(const void *p)
+{
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+static inline uint64_t get_unaligned_le64(const void *p)
+{
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+static inline void put_unaligned_le32(uint32_t val, void *p)
+{
+    memcpy(p, &val, sizeof(val));
+}
+#endif
+"""
+
+INTEGRATION_HARNESS_C = r"""
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <linux/types.h>
+#include <linux/errno.h>
+#include <linux/unaligned.h>
+#include "mtk-ccci-hs.h"
+
+{TYPES_BLOCK}
+
+{FUNCS_BLOCK}
+
+struct synth_ccif_env {
+	u64 now_ms;
+	u64 hs1_advance_ms;
+	u64 ctrl_advance_ms[4];
+	int hs1_rc;
+	u8 hs1_pkt[MTK_CCCI_HS1_FULL_SIZE];
+	size_t hs1_len;
+	int send_hs2_rc;
+	u8 sent_sram[MTK_CCCI_HS2_V2_PKT_SIZE];
+	size_t sent_sram_len;
+	u8 sent_smem[MTK_CCCI_SMEM_RUNTIME_AP_SIZE];
+	size_t sent_smem_len;
+	u8 ctrl_pkts[4][MTK_CCCI_HDR_SIZE];
+	size_t ctrl_lens[4];
+	int ctrl_rcs[4];
+	size_t ctrl_count;
+	size_t ctrl_idx;
+	u32 now_calls;
+	u32 wait_hs1_calls;
+	u32 send_hs2_calls;
+	u32 wait_ctrl_calls;
+};
+
+static u64 synth_now_ms(void *priv)
+{
+	struct synth_ccif_env *env = priv;
+
+	env->now_calls++;
+	return env->now_ms;
+}
+
+static int synth_wait_hs1(void *priv, void *buf, size_t cap, size_t *out_len,
+			  u32 timeout_ms)
+{
+	struct synth_ccif_env *env = priv;
+
+	(void)timeout_ms;
+	env->wait_hs1_calls++;
+	env->now_ms += env->hs1_advance_ms;
+	if (env->hs1_rc != 0)
+		return env->hs1_rc;
+	if (cap < env->hs1_len)
+		return -ENOSPC;
+	memcpy(buf, env->hs1_pkt, env->hs1_len);
+	*out_len = env->hs1_len;
+	return 0;
+}
+
+static int synth_send_hs2(void *priv, const struct mtk_md1_lk_layout *layout,
+			  const void *sram_pkt, size_t sram_len,
+			  const void *smem_tlv, size_t smem_len)
+{
+	struct synth_ccif_env *env = priv;
+
+	(void)layout;
+	env->send_hs2_calls++;
+	if (env->send_hs2_rc != 0)
+		return env->send_hs2_rc;
+	assert(sram_len <= sizeof(env->sent_sram));
+	assert(smem_len <= sizeof(env->sent_smem));
+	memcpy(env->sent_sram, sram_pkt, sram_len);
+	env->sent_sram_len = sram_len;
+	memcpy(env->sent_smem, smem_tlv, smem_len);
+	env->sent_smem_len = smem_len;
+	return 0;
+}
+
+static int synth_wait_ctrl(void *priv, void *buf, size_t cap, size_t *out_len,
+			   u32 timeout_ms)
+{
+	struct synth_ccif_env *env = priv;
+	size_t idx;
+
+	(void)timeout_ms;
+	env->wait_ctrl_calls++;
+	if (env->ctrl_idx >= env->ctrl_count)
+		return -ETIMEDOUT;
+	idx = env->ctrl_idx++;
+	env->now_ms += env->ctrl_advance_ms[idx];
+	if (env->ctrl_rcs[idx] != 0)
+		return env->ctrl_rcs[idx];
+	if (cap < env->ctrl_lens[idx])
+		return -ENOSPC;
+	memcpy(buf, env->ctrl_pkts[idx], env->ctrl_lens[idx]);
+	*out_len = env->ctrl_lens[idx];
+	return 0;
+}
+
+static void write_ccci_hdr_le(u8 *dst, u32 d0, u32 d1, u16 ch, u16 seq,
+			      bool assert_bit, u32 rsv)
+{
+	u32 w2 = (u32)ch | (((u32)seq & 0x7fffU) << 16) |
+		 (assert_bit ? 0x80000000U : 0U);
+
+	put_unaligned_le32(d0, dst + 0x00);
+	put_unaligned_le32(d1, dst + 0x04);
+	put_unaligned_le32(w2, dst + 0x08);
+	put_unaligned_le32(rsv, dst + 0x0c);
+}
+
+static void build_synth_hs1(u8 *buf, const u8 *feats, u32 head_pat,
+			    u32 tail_pat)
+{
+	memset(buf, 0, MTK_CCCI_HS1_FULL_SIZE);
+	write_ccci_hdr_le(buf, 0x10203040U, MTK_CCCI_MSG_MD_INIT_START_BOOT,
+			  MTK_CCCI_CH_CONTROL_RX, 7U, false,
+			  MTK_CCCI_CHK_ID_HS1);
+	put_unaligned_le32(head_pat, buf + 16U);
+	if (feats)
+		memcpy(buf + 20U, feats, MTK_CCCI_FEATURE_COUNT);
+	put_unaligned_le32(tail_pat, buf + 20U + MTK_CCCI_FEATURE_COUNT);
+}
+
+static void put_lk_tag(u8 *buf, u32 pos, const char *name, u32 doff, u32 dsz,
+		       u32 noff)
+{
+	memset(buf + pos, 0, MD1_LK_TAG_HDR_BYTES);
+	strncpy((char *)(buf + pos), name, MD1_LK_TAG_NAME_MAX - 1U);
+	put_unaligned_le32(doff, buf + pos + MD1_LK_TAG_NAME_MAX);
+	put_unaligned_le32(dsz, buf + pos + MD1_LK_TAG_NAME_MAX + 4U);
+	put_unaligned_le32(noff, buf + pos + MD1_LK_TAG_NAME_MAX + 8U);
+}
+
+static void put_smem_ent(u8 *dst, u64 ap_phy, u32 uid, u32 sz, u32 valid,
+			 u32 md_off)
+{
+	memset(dst, 0, MD1_LK_SMEM_ENTRY_BYTES);
+	memcpy(dst + 0x00, &ap_phy, sizeof(ap_phy));
+	put_unaligned_le32(uid, dst + 0x10);
+	put_unaligned_le32(sz, dst + 0x18);
+	put_unaligned_le32(valid, dst + 0x20);
+	put_unaligned_le32(md_off, dst + 0x24);
+}
+
+static void build_synth_lk_tags(u8 *tag_buf, bool include_0e, u32 size_0e)
+{
+	u8 *ent;
+	u32 nent = 0;
+
+	memset(tag_buf, 0, 2048);
+	/* Tag 0: md_bank0_base (u64) at +76, next at +84 */
+	put_lk_tag(tag_buf, 0, "md_bank0_base", 76, 8, 84);
+	{
+		u64 bank0 = 0xd0000000ULL;
+		memcpy(tag_buf + 76, &bank0, sizeof(bank0));
+	}
+	/* Tag 1: md1_smem_cache_offset (u32) at +160, next at +164 */
+	put_lk_tag(tag_buf, 84, "md1_smem_cache_offset", 160, 4, 164);
+	put_unaligned_le32(0x08000000U, tag_buf + 160);
+
+	/* Tag 2: nc_smem_layout at +240 */
+	ent = tag_buf + 240;
+	put_smem_ent(ent + nent * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8e010000ULL, MTK_SMEM_USER_RAW_MDCCCI_DBG,
+		     0x800U, 1U, 0x10000U);
+	nent++;
+	put_smem_ent(ent + nent * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8e010800ULL, MTK_SMEM_USER_RAW_MDSS_DBG,
+		     0x3800U, 1U, 0x10800U);
+	nent++;
+	if (include_0e) {
+		put_smem_ent(ent + nent * MD1_LK_SMEM_ENTRY_BYTES,
+			     0x8e01e800ULL, MTK_SMEM_USER_RAW_RUNTIME_DATA,
+			     size_0e, 1U, 0x1e800U);
+		nent++;
+	}
+	put_smem_ent(ent + nent * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8e028000ULL, MTK_SMEM_USER_RAW_CCB_CTRL,
+		     0x1000U, 1U, 0x28000U);
+	nent++;
+	put_smem_ent(ent + nent * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8e029000ULL, MTK_SMEM_USER_RAW_NETD,
+		     0x2000U, 1U, 0x29000U);
+	nent++;
+	put_smem_ent(ent + nent * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8e02b000ULL, MTK_SMEM_USER_RAW_USB,
+		     0x1000U, 1U, 0x2b000U);
+	nent++;
+	put_smem_ent(ent + nent * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8e02c000ULL, MTK_SMEM_USER_RAW_AUDIO,
+		     0xd000U, 1U, 0x2c000U);
+	nent++;
+	put_smem_ent(ent + nent * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8e039000ULL, MTK_SMEM_USER_CCISM_MCU,
+		     0xb4400U, 1U, 0x39000U);
+	nent++;
+	put_smem_ent(ent + nent * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8e0ed400ULL, MTK_SMEM_USER_CCISM_MCU_EXP,
+		     0x1e400U, 1U, 0xed400U);
+	nent++;
+	put_smem_ent(ent + nent * MD1_LK_SMEM_ENTRY_BYTES,
+		     0x8e110000ULL, MTK_SMEM_USER_MD_DRDI,
+		     0x10000U, 1U, 0x110000U);
+	nent++;
+
+	put_lk_tag(tag_buf, 164, "nc_smem_layout", 240,
+		   nent * MD1_LK_SMEM_ENTRY_BYTES,
+		   240 + nent * MD1_LK_SMEM_ENTRY_BYTES);
+}
+
+static void add_full_synth_runtime_fields(struct mtk_md1_lk_layout *layout)
+{
+	layout->has_booting_start_id = true;
+	layout->booting_start_id = 0x5a000001U;
+	layout->boot_attributes = 1U;
+	layout->has_sbp_code = true;
+	layout->sbp_code = 0x123U;
+	layout->wm_id = 0x45U;
+	layout->has_sib_size = true;
+	layout->sib_size = 0x800000U;
+	layout->has_bank0_size = true;
+	layout->bank0_size = 0x0ae00000U;
+	layout->has_bank4_c = true;
+	layout->bank4_c_ap_phy = 0x8a000000ULL;
+	layout->bank4_c_md_phy = 0x48000000U;
+	layout->bank4_c_size = 0x02960000U;
+	layout->c_smem[MTK_SMEM_USER_CCB_DHL].md_view_phy = 0x48880000U;
+	layout->c_smem[MTK_SMEM_USER_CCB_DHL].size = 0x2080000U;
+	layout->c_smem[MTK_SMEM_USER_CCB_DHL].valid = true;
+	layout->c_smem[MTK_SMEM_USER_RAW_MD_CONSYS].md_view_phy = 0x48000000U;
+	layout->c_smem[MTK_SMEM_USER_RAW_MD_CONSYS].size = 0x180000U;
+	layout->c_smem[MTK_SMEM_USER_RAW_MD_CONSYS].valid = true;
+	layout->c_smem[MTK_SMEM_USER_MD_NVRAM_CACHE].md_view_phy = 0x48180000U;
+	layout->c_smem[MTK_SMEM_USER_MD_NVRAM_CACHE].size = 0x700000U;
+	layout->c_smem[MTK_SMEM_USER_MD_NVRAM_CACHE].valid = true;
+	layout->c_smem[MTK_SMEM_USER_RAW_USIP].md_view_phy = 0x4a900000U;
+	layout->c_smem[MTK_SMEM_USER_RAW_USIP].size = 0x60000U;
+	layout->c_smem[MTK_SMEM_USER_RAW_USIP].valid = true;
+	layout->has_unix_time = true;
+	layout->unix_sec = 1797535200ULL;
+	layout->tz_min = 60U;
+	layout->has_random_seed = true;
+	layout->random_seed = 0xcafebabeU;
+}
+
+static void init_default_ops(struct synth_ccif_env *env,
+			     struct mtk_md1_ccif_ops *ops)
+{
+	memset(ops, 0, sizeof(*ops));
+	ops->priv = env;
+	ops->boot_timeout_ms = 5000U;
+	ops->now_ms = synth_now_ms;
+	ops->wait_hs1 = synth_wait_hs1;
+	ops->send_hs2 = synth_send_hs2;
+	ops->wait_ctrl_msg = synth_wait_ctrl;
+}
+
+static void test_default_off(void)
+{
+	struct mtk_md1_hs_ctx hs;
+	struct mtk_md1_lk_layout layout;
+	struct synth_ccif_env env;
+	struct mtk_md1_ccif_ops ops;
+
+	memset(&hs, 0, sizeof(hs));
+	memset(&layout, 0, sizeof(layout));
+	memset(&env, 0, sizeof(env));
+	init_default_ops(&env, &ops);
+
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, false) == -EPERM);
+	assert(env.now_calls == 0);
+	assert(env.wait_hs1_calls == 0);
+	assert(env.send_hs2_calls == 0);
+	assert(env.wait_ctrl_calls == 0);
+	assert(!hs.hs1_parsed && !hs.hs2_sent && !hs.hs3_verified);
+}
+
+static void test_malformed_hs1(void)
+{
+	u8 tag_buf[2048];
+	u8 feats[MTK_CCCI_FEATURE_COUNT];
+	struct mtk_md1_lk_layout layout;
+	struct mtk_md1_hs_ctx hs;
+	struct synth_ccif_env env;
+	struct mtk_md1_ccif_ops ops;
+
+	build_synth_lk_tags(tag_buf, true, MTK_CCCI_SMEM_RUNTIME_TOTAL_SZ);
+	assert(mtk_md1_parse_lk_layout_buf(tag_buf, sizeof(tag_buf), 3,
+					   &layout) == 0);
+	add_full_synth_runtime_fields(&layout);
+	memset(feats, 0, sizeof(feats));
+	feats[MTK_CCCI_FT_CCIF_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+
+	/* Bad tail pattern -> -EBADMSG */
+	memset(&env, 0, sizeof(env));
+	env.now_ms = 1000ULL;
+	env.hs1_advance_ms = 50ULL;
+	env.hs1_len = MTK_CCCI_HS1_FULL_SIZE;
+	build_synth_hs1(env.hs1_pkt, feats, MTK_CCCI_MD_FEATURE_PATTERN,
+			0xdeadbeefU);
+	init_default_ops(&env, &ops);
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -EBADMSG);
+	assert(!hs.hs1_parsed && !hs.hs2_built && !hs.hs2_sent);
+	assert(env.send_hs2_calls == 0 && env.wait_ctrl_calls == 0);
+
+	/* Wrong message ID (MD_EX instead of HS1) -> -EPROTO + EXCEPTION state */
+	memset(&env, 0, sizeof(env));
+	env.now_ms = 1000ULL;
+	env.hs1_advance_ms = 50ULL;
+	env.hs1_len = MTK_CCCI_HS1_FULL_SIZE;
+	build_synth_hs1(env.hs1_pkt, feats, MTK_CCCI_MD_FEATURE_PATTERN,
+			MTK_CCCI_MD_FEATURE_PATTERN);
+	write_ccci_hdr_le(env.hs1_pkt, 0x45584350U, MTK_CCCI_MSG_MD_EX,
+			  MTK_CCCI_CH_CONTROL_RX, 1U, true, 0U);
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -EPROTO);
+	assert(hs.fsm.state == MTK_CCCI_HS_EXCEPTION);
+	assert(hs.fsm.fail_reason == MTK_CCCI_FAIL_EE);
+	assert(env.send_hs2_calls == 0);
+
+	/* Truncated buffer (32 B) -> -EINVAL */
+	memset(&env, 0, sizeof(env));
+	env.now_ms = 1000ULL;
+	env.hs1_advance_ms = 50ULL;
+	env.hs1_len = 32U;
+	build_synth_hs1(env.hs1_pkt, feats, MTK_CCCI_MD_FEATURE_PATTERN,
+			MTK_CCCI_MD_FEATURE_PATTERN);
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -EINVAL);
+	assert(env.send_hs2_calls == 0);
+}
+
+static void test_valid_hs2_hs3(void)
+{
+	u8 tag_buf[2048];
+	u8 feats[MTK_CCCI_FEATURE_COUNT];
+	struct mtk_md1_lk_layout layout;
+	struct mtk_md1_hs_ctx hs;
+	struct synth_ccif_env env;
+	struct mtk_md1_ccif_ops ops;
+
+	build_synth_lk_tags(tag_buf, true, MTK_CCCI_SMEM_RUNTIME_TOTAL_SZ);
+	assert(mtk_md1_parse_lk_layout_buf(tag_buf, sizeof(tag_buf), 3,
+					   &layout) == 0);
+	add_full_synth_runtime_fields(&layout);
+
+	memset(feats, 0, sizeof(feats));
+	feats[MTK_CCCI_FT_BOOT_INFO] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_EXCEPTION_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_CCIF_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_CCB_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_DT_NETD_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_DT_USB_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_AP_CCMNI_MTU] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_AUDIO_RAW_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_MULTI_MD_MPU] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_CCISM_SMEM_EXP] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_MD_CONSYS_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_NVRAM_CACHE_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_AMMS_DRDI_COPY] = MTK_CCCI_FEAT_MUST_SUPPORT;
+
+	memset(&env, 0, sizeof(env));
+	env.now_ms = 1000ULL;
+	env.hs1_advance_ms = 100ULL;
+	env.hs1_len = MTK_CCCI_HS1_FULL_SIZE;
+	build_synth_hs1(env.hs1_pkt, feats, MTK_CCCI_MD_FEATURE_PATTERN,
+			MTK_CCCI_MD_FEATURE_PATTERN);
+	env.ctrl_count = 1U;
+	env.ctrl_advance_ms[0] = 250ULL;
+	env.ctrl_lens[0] = MTK_CCCI_HDR_SIZE;
+	write_ccci_hdr_le(env.ctrl_pkts[0], 0x22446688U,
+			  MTK_CCCI_MSG_MD_NORMAL_BOOT,
+			  MTK_CCCI_CH_CONTROL_RX, 9U, false, 0x00010002U);
+
+	init_default_ops(&env, &ops);
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == 0);
+	assert(hs.hs1_parsed && hs.hs2_built && hs.hs2_sent && hs.hs3_verified);
+	assert(hs.fsm.state == MTK_CCCI_HS_READY);
+	assert(hs.hs3.boot_ready_id == 0x00010002U);
+	assert(hs.hs3.data0 == 0x22446688U);
+	assert(env.send_hs2_calls == 1U);
+	assert(env.sent_sram_len == MTK_CCCI_HS2_V2_1_PKT_SIZE);
+	assert(get_unaligned_le32(env.sent_sram + 0x04) == MTK_CCCI_HS2_V2_1_PKT_SIZE);
+	assert(get_unaligned_le32(env.sent_sram + 0x0c) == MTK_CCCI_CHK_ID_HS1);
+	assert(get_unaligned_le32(env.sent_sram + 0x10) == MTK_CCCI_AP_FEATURE_PATTERN);
+	assert(env.sent_smem_len > 0);
+}
+
+static void test_timeouts(void)
+{
+	u8 tag_buf[2048];
+	u8 feats[MTK_CCCI_FEATURE_COUNT];
+	struct mtk_md1_lk_layout layout;
+	struct mtk_md1_hs_ctx hs;
+	struct synth_ccif_env env;
+	struct mtk_md1_ccif_ops ops;
+
+	build_synth_lk_tags(tag_buf, true, MTK_CCCI_SMEM_RUNTIME_TOTAL_SZ);
+	assert(mtk_md1_parse_lk_layout_buf(tag_buf, sizeof(tag_buf), 3,
+					   &layout) == 0);
+	add_full_synth_runtime_fields(&layout);
+	memset(feats, 0, sizeof(feats));
+	feats[MTK_CCCI_FT_CCIF_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+
+	/* HS1 timeout */
+	memset(&env, 0, sizeof(env));
+	env.now_ms = 1000ULL;
+	env.hs1_advance_ms = 5000ULL;
+	env.hs1_rc = -ETIMEDOUT;
+	init_default_ops(&env, &ops);
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -ETIMEDOUT);
+	assert(hs.fsm.state == MTK_CCCI_HS_EXCEPTION);
+	assert(hs.fsm.fail_reason == MTK_CCCI_FAIL_HS1_TIMEOUT);
+	assert(env.send_hs2_calls == 0);
+
+	/* HS3 timeout after HS2 TX */
+	memset(&env, 0, sizeof(env));
+	env.now_ms = 1000ULL;
+	env.hs1_advance_ms = 200ULL;
+	env.hs1_len = MTK_CCCI_HS1_FULL_SIZE;
+	build_synth_hs1(env.hs1_pkt, feats, MTK_CCCI_MD_FEATURE_PATTERN,
+			MTK_CCCI_MD_FEATURE_PATTERN);
+	env.ctrl_count = 1U;
+	env.ctrl_advance_ms[0] = 4800ULL;
+	env.ctrl_rcs[0] = -ETIMEDOUT;
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -ETIMEDOUT);
+	assert(hs.hs1_parsed && hs.hs2_built && hs.hs2_sent && !hs.hs3_verified);
+	assert(hs.fsm.state == MTK_CCCI_HS_EXCEPTION);
+	assert(hs.fsm.fail_reason == MTK_CCCI_FAIL_HS2_TIMEOUT);
+
+	/* MD_EX during HS3 followed by EX_REC_OK timeout */
+	memset(&env, 0, sizeof(env));
+	env.now_ms = 1000ULL;
+	env.hs1_advance_ms = 200ULL;
+	env.hs1_len = MTK_CCCI_HS1_FULL_SIZE;
+	build_synth_hs1(env.hs1_pkt, feats, MTK_CCCI_MD_FEATURE_PATTERN,
+			MTK_CCCI_MD_FEATURE_PATTERN);
+	env.ctrl_count = 2U;
+	env.ctrl_advance_ms[0] = 100ULL;
+	env.ctrl_lens[0] = MTK_CCCI_HDR_SIZE;
+	write_ccci_hdr_le(env.ctrl_pkts[0], 0x45584350U, MTK_CCCI_MSG_MD_EX,
+			  MTK_CCCI_CH_CONTROL_RX, 2U, true, 0U);
+	env.ctrl_advance_ms[1] = 10000ULL;
+	env.ctrl_rcs[1] = -ETIMEDOUT;
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -ETIMEDOUT);
+	assert(hs.fsm.state == MTK_CCCI_HS_EXCEPTION);
+	assert(hs.fsm.fail_reason == MTK_CCCI_FAIL_EX_REC_OK_TIMEOUT);
+}
+
+static void test_insufficient_layout_and_unknowns(void)
+{
+	u8 tag_buf[2048];
+	u8 feats[MTK_CCCI_FEATURE_COUNT];
+	struct mtk_md1_lk_layout layout;
+	struct mtk_md1_hs_ctx hs;
+	struct synth_ccif_env env;
+	struct mtk_md1_ccif_ops ops;
+
+	/* Missing 0x0e runtime SMEM in LK tags -> -ENODATA, HS2 TX disabled */
+	build_synth_lk_tags(tag_buf, false, 0U);
+	assert(mtk_md1_parse_lk_layout_buf(tag_buf, sizeof(tag_buf), 3,
+					   &layout) == 0);
+	memset(feats, 0, sizeof(feats));
+	feats[MTK_CCCI_FT_CCIF_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+
+	memset(&env, 0, sizeof(env));
+	env.now_ms = 1000ULL;
+	env.hs1_advance_ms = 50ULL;
+	env.hs1_len = MTK_CCCI_HS1_FULL_SIZE;
+	build_synth_hs1(env.hs1_pkt, feats, MTK_CCCI_MD_FEATURE_PATTERN,
+			MTK_CCCI_MD_FEATURE_PATTERN);
+	init_default_ops(&env, &ops);
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -ENODATA);
+	assert(hs.hs1_parsed && !hs.hs2_built && !hs.hs2_sent);
+	assert(hs.unknowns.missing_runtime_smem_0e);
+	assert(env.send_hs2_calls == 0);
+
+	/* Undersized 0x0e (< 0x1000) -> -ENODATA */
+	build_synth_lk_tags(tag_buf, true, 0x400U);
+	assert(mtk_md1_parse_lk_layout_buf(tag_buf, sizeof(tag_buf), 3,
+					   &layout) == 0);
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -ENODATA);
+	assert(hs.unknowns.missing_runtime_smem_0e);
+	assert(env.send_hs2_calls == 0);
+
+	/* Realistic LK parse with unknown booting_start_id / sbp_code / c_smem */
+	build_synth_lk_tags(tag_buf, true, MTK_CCCI_SMEM_RUNTIME_TOTAL_SZ);
+	assert(mtk_md1_parse_lk_layout_buf(tag_buf, sizeof(tag_buf), 3,
+					   &layout) == 0);
+	feats[MTK_CCCI_FT_BOOT_INFO] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_MISC_SBP_ID] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_MULTI_MD_MPU] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	build_synth_hs1(env.hs1_pkt, feats, MTK_CCCI_MD_FEATURE_PATTERN,
+			MTK_CCCI_MD_FEATURE_PATTERN);
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -ENODATA);
+	assert(hs.unknowns.missing_booting_start_id);
+	assert(hs.unknowns.missing_sbp_code);
+	assert(hs.unknowns.missing_c_smem_range);
+	assert(!hs.hs2_built && !hs.hs2_sent && env.send_hs2_calls == 0);
+
+	/* Legacy 16 B HS1 without feature query -> HS2 disabled (-EINVAL) */
+	memset(&env, 0, sizeof(env));
+	env.now_ms = 1000ULL;
+	env.hs1_advance_ms = 50ULL;
+	env.hs1_len = MTK_CCCI_HS1_FULL_SIZE;
+	write_ccci_hdr_le(env.hs1_pkt, 0x1122U, MTK_CCCI_MSG_MD_INIT_START_BOOT,
+			  MTK_CCCI_CH_CONTROL_RX, 3U, false, MTK_CCCI_CHK_ID_HS1);
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -EINVAL);
+	assert(hs.hs1_parsed && !hs.hs1.has_feature_query);
+	assert(hs.unknowns.missing_hs1_feature_query);
+	assert(!hs.hs2_built && env.send_hs2_calls == 0);
+}
+
+static void test_q0_ring_unknown_disables_hs3(void)
+{
+	u8 tag_buf[2048];
+	u8 feats[MTK_CCCI_FEATURE_COUNT];
+	struct mtk_md1_lk_layout layout;
+	struct mtk_md1_hs_ctx hs;
+	struct synth_ccif_env env;
+	struct mtk_md1_ccif_ops ops;
+
+	build_synth_lk_tags(tag_buf, true, MTK_CCCI_SMEM_RUNTIME_TOTAL_SZ);
+	assert(mtk_md1_parse_lk_layout_buf(tag_buf, sizeof(tag_buf), 3,
+					   &layout) == 0);
+	/* Only NC SMEM features backed by documented nc_smem_layout */
+	memset(feats, 0, sizeof(feats));
+	feats[MTK_CCCI_FT_EXCEPTION_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_CCIF_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_DT_NETD_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_DT_USB_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_AP_CCMNI_MTU] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_AUDIO_RAW_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_CCISM_SMEM_EXP] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_AMMS_DRDI_COPY] = MTK_CCCI_FEAT_MUST_SUPPORT;
+
+	memset(&env, 0, sizeof(env));
+	env.now_ms = 1000ULL;
+	env.hs1_advance_ms = 50ULL;
+	env.hs1_len = MTK_CCCI_HS1_FULL_SIZE;
+	build_synth_hs1(env.hs1_pkt, feats, MTK_CCCI_MD_FEATURE_PATTERN,
+			MTK_CCCI_MD_FEATURE_PATTERN);
+	init_default_ops(&env, &ops);
+	ops.wait_ctrl_msg = NULL;
+
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -EOPNOTSUPP);
+	assert(hs.hs1_parsed && hs.hs2_built && hs.hs2_sent);
+	assert(!hs.hs3_verified && hs.unknowns.ccism_q0_ring_unknown);
+	assert(env.send_hs2_calls == 1U);
+	assert(env.sent_sram_len == MTK_CCCI_HS2_V2_PKT_SIZE);
+}
+
+int main(int argc, char **argv)
+{
+	if (argc != 2)
+		return 2;
+	if (strcmp(argv[1], "default_off") == 0) {
+		test_default_off();
+	} else if (strcmp(argv[1], "malformed_hs1") == 0) {
+		test_malformed_hs1();
+	} else if (strcmp(argv[1], "valid_hs2_hs3") == 0) {
+		test_valid_hs2_hs3();
+	} else if (strcmp(argv[1], "timeouts") == 0) {
+		test_timeouts();
+	} else if (strcmp(argv[1], "insufficient_layout") == 0) {
+		test_insufficient_layout_and_unknowns();
+	} else if (strcmp(argv[1], "q0_unknown") == 0) {
+		test_q0_ring_unknown_disables_hs3();
+	} else {
+		return 2;
+	}
+	return 0;
+}
+"""
+
+
+class TestMtkMd1BootIntegration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmpdir = tempfile.TemporaryDirectory()
+        td = pathlib.Path(cls._tmpdir.name)
+        inc_dir = td / "include"
+        linux_dir = inc_dir / "linux"
+        linux_dir.mkdir(parents=True)
+        (linux_dir / "types.h").write_text(SHIM_TYPES_H)
+        (linux_dir / "errno.h").write_text(SHIM_ERRNO_H)
+        (linux_dir / "string.h").write_text("#include <string.h>\n")
+        (linux_dir / "export.h").write_text("#define EXPORT_SYMBOL_GPL(sym)\n")
+        (linux_dir / "module.h").write_text(
+            "#define MODULE_AUTHOR(x)\n"
+            "#define MODULE_DESCRIPTION(x)\n"
+            "#define MODULE_LICENSE(x)\n"
+        )
+        (linux_dir / "unaligned.h").write_text(SHIM_UNALIGNED_H)
+
+        src_dir = td / "src"
+        src_dir.mkdir()
+        shutil.copy2(REPO / "drivers/soc/mediatek/mtk-ccci-hs.c", src_dir / "mtk-ccci-hs.c")
+        shutil.copy2(REPO / "drivers/soc/mediatek/mtk-ccci-hs.h", src_dir / "mtk-ccci-hs.h")
+
+        drv_src = DRV.read_text()
+        m_types = re.search(RE_INTEGRATION_TYPES, drv_src, re.S)
+        m_funcs = re.search(RE_INTEGRATION_FUNCS, drv_src, re.S)
+        assert m_types and m_funcs, "Failed to extract integration blocks from mtk-md1-boot.c"
+
+        harness_src = INTEGRATION_HARNESS_C.replace("{TYPES_BLOCK}", m_types.group(1)).replace(
+            "{FUNCS_BLOCK}", m_funcs.group(1)
+        )
+        harness_c = src_dir / "test_integration.c"
+        harness_c.write_text(harness_src)
+
+        cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
+        assert cc, "Need a host C compiler to execute integration tests"
+        cls.bin_path = td / "test_integration"
+        subprocess.run(
+            [
+                cc,
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                f"-I{inc_dir}",
+                f"-I{src_dir}",
+                str(harness_c),
+                str(src_dir / "mtk-ccci-hs.c"),
+                "-o",
+                str(cls.bin_path),
+            ],
+            check=True,
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmpdir.cleanup()
+
+    def test_hs_integration_default_off(self):
+        subprocess.run([str(self.bin_path), "default_off"], check=True)
+
+    def test_hs_integration_malformed_hs1(self):
+        subprocess.run([str(self.bin_path), "malformed_hs1"], check=True)
+
+    def test_hs_integration_valid_hs2_hs3(self):
+        subprocess.run([str(self.bin_path), "valid_hs2_hs3"], check=True)
+
+    def test_hs_integration_timeouts(self):
+        subprocess.run([str(self.bin_path), "timeouts"], check=True)
+
+    def test_hs_integration_insufficient_layout_and_unknowns(self):
+        subprocess.run([str(self.bin_path), "insufficient_layout"], check=True)
+
+    def test_hs_integration_q0_ring_unknown_disables_hs3(self):
+        subprocess.run([str(self.bin_path), "q0_unknown"], check=True)
 
 
 if __name__ == "__main__":

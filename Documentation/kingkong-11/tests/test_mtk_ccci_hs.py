@@ -528,8 +528,10 @@ class TestMtkCcciHs(unittest.TestCase):
     def test_kconfig_makefile_and_purity(self) -> None:
         kcfg = KCONFIG.read_text()
         self.assertIn("config MTK_CCCI_HS", kcfg)
-        block = kcfg.split("config MTK_CCCI_HS", 1)[1].split("endmenu", 1)[0]
-        self.assertIn("\tdepends on MTK_MD1_BOOT\n", block)
+        md1_block = kcfg.split("config MTK_MD1_BOOT", 1)[1].split("config MTK_CCCI_HS", 1)[0]
+        self.assertIn("\tselect MTK_CCCI_HS\n", md1_block)
+        block = kcfg.split("config MTK_CCCI_HS", 1)[1].split("config MTK_DPMAIF_DESC", 1)[0]
+        self.assertIn("\tdepends on ARCH_MEDIATEK && ARM64\n", block)
         self.assertIn("\tdefault n\n", block)
 
         mk = MAKEFILE.read_text()
