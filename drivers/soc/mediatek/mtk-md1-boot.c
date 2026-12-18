@@ -6840,8 +6840,13 @@ static int mtk_md1_fs_find_first_real(void *priv, char drv_letter,
 
 	dir_filp = filp_open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
 	if (IS_ERR(dir_filp)) {
+		/*
+		 * Stock /vendor/bin/ccci_fsd FS_CCCI_FindFirst (0x16ea4..0x174c8)
+		 * passes opendir() errno to FS_ErrorConv() (0x1af38..0x1afb8),
+		 * returning -9 (FS_FILE_NOT_FOUND) on ENOENT, not -19.
+		 */
 		*handle_out = mtk_md1_errno_to_fs_err((int)PTR_ERR(dir_filp),
-						      true);
+						      false);
 		return 0;
 	}
 	if (expected_mnt && dir_filp->f_path.mnt != expected_mnt) {

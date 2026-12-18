@@ -6683,6 +6683,21 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
         hs3_fn = src.split("static void mtk_md1_post_hs3_work_fn(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("Q0 post-HS3 ctrl: len=%zu rc=%d kind=%d ch=%u seq=%u msg=0x%08x resv=0x%08x", hs3_fn)
 
+    def test_find_first_real_enoent_maps_to_file_not_found_static(self):
+        src = DRV.read_text()
+        ff_fn = src.split("static int mtk_md1_fs_find_first_real(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn(
+            "mtk_md1_errno_to_fs_err((int)PTR_ERR(dir_filp),\n\t\t\t\t\t\t      false);",
+            ff_fn,
+        )
+        err_fn = src.split("static int mtk_md1_errno_to_fs_err(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn(
+            "if (err == -ENOENT || err == -ELOOP)\n"
+            "\t\treturn is_parent_lookup ? MTK_CCCI_FS_PATH_NOT_FOUND :\n"
+            "\t\t\t\t\t  MTK_CCCI_FS_FILE_NOT_FOUND;",
+            err_fn,
+        )
+
     def test_hs_integration_q_drive_scratch_alongside_real_roots(self):
         subprocess.run([str(self.bin_path), "q_drive_scratch_real"], check=True)
 
