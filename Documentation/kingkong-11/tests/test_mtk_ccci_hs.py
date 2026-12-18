@@ -2886,6 +2886,7 @@ int main(void)
     const u8 *full_buf = NULL;
     size_t full_len = 0, rep_len = 0, frag_len = 0, reasm_off = 0, off = 0;
     u32 tx_off = 0, i, frag_cnt = 0;
+    u16 tx_seq = 9U;
     int rc;
 
     assert(slots && big_req && big_rep && reasm_rep && payload);
@@ -2957,21 +2958,30 @@ int main(void)
     out_args[1].len = 4U; out_args[1].data = fsz;
     out_args[2].len = 4U; out_args[2].data = act;
     out_args[3].len = 9000U; out_args[3].data = payload;
+    req.data0 = 0x1234U;
     req.op_id = MTK_CCCI_FS_OP_CMPT_READ;
-    assert(mtk_ccci_fs_build_reply_full(&req, 9U, true, out_args, 4U,
+    assert(mtk_ccci_fs_build_reply_full(&req, tx_seq, true, out_args, 4U,
                                         big_rep, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len) == 0);
     assert(rep_len == 9056U);
 
     do {
-        rc = mtk_ccci_fs_next_tx_frag(big_rep, rep_len, &tx_off, frag, sizeof(frag), &frag_len);
+        u32 word2;
+
+        rc = mtk_ccci_fs_next_tx_frag(big_rep, rep_len, &tx_off, &tx_seq,
+                                      frag, sizeof(frag), &frag_len);
         assert(rc == 0 || rc == 1);
         assert(frag_len >= 20U && frag_len <= 20U + MTK_CCCI_FS_MAX_PKT_SIZE);
         assert(get_le32(frag + 0x04) == frag_len);
+        word2 = get_le32(frag + 0x08);
+        assert((word2 & MTK_CCCI_HDR_CH_MASK) == MTK_CCCI_CH_FS_TX);
+        assert(((word2 & MTK_CCCI_HDR_SEQ_MASK) >> MTK_CCCI_HDR_SEQ_SHIFT) == (9U + frag_cnt));
+        assert((word2 & MTK_CCCI_HDR_ASSERT_BIT) != 0U);
+        assert(get_le32(frag + 0x0c) == 2U);
         assert(get_le32(frag + 0x10) == (MTK_CCCI_FS_API_RESP_ID | MTK_CCCI_FS_OP_CMPT_READ));
         if (rc == 1)
-            assert((get_le32(frag) & MTK_CCCI_FS_REQ_SEND_AGAIN) != 0U);
+            assert(get_le32(frag) == (0x1234U | MTK_CCCI_FS_REQ_SEND_AGAIN));
         else
-            assert((get_le32(frag) & MTK_CCCI_FS_REQ_SEND_AGAIN) == 0U);
+            assert(get_le32(frag) == 0x1234U);
         if (frag_cnt == 0U) {
             memcpy(reasm_rep, frag, frag_len);
             reasm_off = frag_len;
@@ -2981,17 +2991,88 @@ int main(void)
         }
         frag_cnt++;
     } while (rc == 1);
-    assert(frag_cnt == 3U && reasm_off == rep_len);
+    assert(frag_cnt == 3U && reasm_off == rep_len && tx_seq == 12U);
     assert(memcmp(reasm_rep + 20U, big_rep + 20U, rep_len - 20U) == 0);
 
-    /* Error/bounds checks on rx_feed & next_tx_frag */
+    /* Exact FS[37] 5092-byte reply at tx_seq=36: 2 fragments with seq=36, seq=37 */
+    put_le32(fsz, 5036U);
+    put_le32(act, 5036U);
+    out_args[3].len = 5036U;
+    req.data0 = 0U;
+    assert(mtk_ccci_fs_build_reply_full(&req, 36U, true, out_args, 4U,
+                                        big_rep, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len) == 0);
+    assert(rep_len == 5092U);
+    tx_off = 0U;
+    tx_seq = 36U;
+    assert(mtk_ccci_fs_next_tx_frag(big_rep, rep_len, &tx_off, &tx_seq,
+                                    frag, sizeof(frag), &frag_len) == 1);
+    assert(frag_len == 20U + MTK_CCCI_FS_MAX_PKT_SIZE && tx_seq == 37U);
+    assert((get_le32(frag) & MTK_CCCI_FS_REQ_SEND_AGAIN) != 0U);
+    assert(((get_le32(frag + 0x08) & MTK_CCCI_HDR_SEQ_MASK) >> MTK_CCCI_HDR_SEQ_SHIFT) == 36U);
+    assert(mtk_ccci_fs_next_tx_frag(big_rep, rep_len, &tx_off, &tx_seq,
+                                    frag, sizeof(frag), &frag_len) == 0);
+    assert(frag_len == 20U + (5092U - 20U - MTK_CCCI_FS_MAX_PKT_SIZE) && tx_seq == 38U);
+    assert((get_le32(frag) & MTK_CCCI_FS_REQ_SEND_AGAIN) == 0U);
+    assert(((get_le32(frag + 0x08) & MTK_CCCI_HDR_SEQ_MASK) >> MTK_CCCI_HDR_SEQ_SHIFT) == 37U);
+
+    /* 15-bit sequence wraparound (0x7ffe -> 0x7fff -> 0) preserving assert_bit=false */
+    put_le32(fsz, 9000U);
+    put_le32(act, 9000U);
+    out_args[3].len = 9000U;
+    assert(mtk_ccci_fs_build_reply_full(&req, 0x7ffeU, false, out_args, 4U,
+                                        big_rep, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len) == 0);
+    {
+        static const u16 exp_wrap[3] = { 0x7ffeU, 0x7fffU, 0U };
+        tx_off = 0U;
+        tx_seq = 0x7ffeU;
+        frag_cnt = 0U;
+        do {
+            u32 w2;
+
+            rc = mtk_ccci_fs_next_tx_frag(big_rep, rep_len, &tx_off, &tx_seq,
+                                          frag, sizeof(frag), &frag_len);
+            assert(rc == 0 || rc == 1);
+            w2 = get_le32(frag + 0x08);
+            assert((w2 & MTK_CCCI_HDR_CH_MASK) == MTK_CCCI_CH_FS_TX);
+            assert((w2 & MTK_CCCI_HDR_ASSERT_BIT) == 0U);
+            assert(((w2 & MTK_CCCI_HDR_SEQ_MASK) >> MTK_CCCI_HDR_SEQ_SHIFT) == exp_wrap[frag_cnt]);
+            frag_cnt++;
+        } while (rc == 1);
+        assert(frag_cnt == 3U && tx_seq == 1U);
+    }
+
+    /* Single-fragment boundary (20 + MAX_PKT_SIZE) vs 2-fragment boundary (+1) */
+    {
+        size_t exact_payload = MTK_CCCI_FS_MAX_PKT_SIZE - (0x38U - 20U);
+
+        put_le32(fsz, (u32)exact_payload);
+        put_le32(act, (u32)exact_payload);
+        out_args[3].len = (u32)exact_payload;
+        assert(mtk_ccci_fs_build_reply_full(&req, 0x7fffU, true, out_args, 4U,
+                                            big_rep, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len) == 0);
+        assert(rep_len == 20U + MTK_CCCI_FS_MAX_PKT_SIZE);
+        tx_off = 0U;
+        tx_seq = 0x7fffU;
+        assert(mtk_ccci_fs_next_tx_frag(big_rep, rep_len, &tx_off, &tx_seq,
+                                        frag, sizeof(frag), &frag_len) == 0);
+        assert(frag_len == rep_len && tx_seq == 0U);
+        assert((get_le32(frag) & MTK_CCCI_FS_REQ_SEND_AGAIN) == 0U);
+        assert((get_le32(frag + 0x08) & MTK_CCCI_HDR_ASSERT_BIT) != 0U);
+        assert(((get_le32(frag + 0x08) & MTK_CCCI_HDR_SEQ_MASK) >> MTK_CCCI_HDR_SEQ_SHIFT) == 0x7fffU);
+    }
+
+    /* Error/bounds checks on rx_feed & next_tx_frag (errors must not advance tx_seq) */
     make_hdr(frag, 0U, 24U, MTK_CCCI_CH_FS_TX, 0U, false, 0U);
     assert(mtk_ccci_fs_rx_feed(slots, frag, 24U, &full_buf, &full_len) == -EPROTO);
     make_hdr(frag, 0U, 24U, MTK_CCCI_CH_FS_RX, 0U, false, MTK_CCCI_FS_REQ_BUF_NUM);
     assert(mtk_ccci_fs_rx_feed(slots, frag, 24U, &full_buf, &full_len) == -EPROTO);
-    assert(mtk_ccci_fs_next_tx_frag(big_rep, rep_len, &tx_off, frag, sizeof(frag), &frag_len) == -EINVAL);
+    tx_seq = 42U;
+    assert(mtk_ccci_fs_next_tx_frag(big_rep, rep_len, &tx_off, &tx_seq, frag, sizeof(frag), &frag_len) == -EINVAL);
+    assert(tx_seq == 42U);
     tx_off = 0U;
-    assert(mtk_ccci_fs_next_tx_frag(big_rep, rep_len, &tx_off, frag, 16U, &frag_len) == -ENOSPC);
+    assert(mtk_ccci_fs_next_tx_frag(big_rep, rep_len, &tx_off, NULL, frag, sizeof(frag), &frag_len) == -EINVAL);
+    assert(mtk_ccci_fs_next_tx_frag(big_rep, rep_len, &tx_off, &tx_seq, frag, 16U, &frag_len) == -ENOSPC);
+    assert(tx_seq == 42U);
 
     free(slots); free(big_req); free(big_rep); free(reasm_rep); free(payload);
     return 0;

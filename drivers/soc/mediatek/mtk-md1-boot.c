@@ -374,6 +374,50 @@ struct mtk_md1_ccif_ops {
 	int (*wait_ctrl_msg)(void *priv, void *buf, size_t cap, size_t *out_len,
 			     u32 timeout_ms);
 };
+
+enum mtk_md1_q4_fs_err_stage {
+	MTK_MD1_Q4_ERR_NONE = 0,
+	MTK_MD1_Q4_ERR_DEQUEUE,
+	MTK_MD1_Q4_ERR_REASSEMBLE,
+	MTK_MD1_Q4_ERR_PARSE,
+	MTK_MD1_Q4_ERR_DISPATCH,
+	MTK_MD1_Q4_ERR_TX_FRAG,
+	MTK_MD1_Q4_ERR_TX_ENQUEUE,
+	MTK_MD1_Q4_ERR_CCIF_SEND,
+};
+
+struct mtk_md1_q4_fs_io {
+	void *priv;
+	void *q4_rb;
+	u32 q4_span;
+	const struct mtk_md1_fs_env *fs_env;
+	struct mtk_ccci_fs_rx_slots *rx_slots;
+	u8 *rx_pkt_buf;
+	size_t rx_pkt_cap;
+	u8 *read_buf;
+	size_t read_cap;
+	u8 *reply_buf;
+	size_t reply_cap;
+	u8 *tx_frag_buf;
+	size_t tx_frag_cap;
+	u16 *tx_seq_io;
+	bool assert_bit;
+	u32 *handled_cnt_io;
+	u32 *denied_cnt_io;
+	u32 max_poll_pkts;
+	u32 max_denied_pkts;
+	int (*send_q4)(void *priv);
+	void (*on_fs_done)(void *priv, u32 handled_idx, size_t full_len,
+			   const struct mtk_ccci_fs_req *req, int fs_status,
+			   size_t reply_len, const char *path_class,
+			   bool denied, u32 tx_frags, u16 first_tx_seq,
+			   u16 last_tx_seq);
+	bool fs_observed;
+	u32 last_fs_op;
+	int last_fs_status;
+	enum mtk_md1_q4_fs_err_stage err_stage;
+	size_t err_len;
+};
 /* END_HOST_TESTABLE_HS_INTEGRATION */
 
 struct lk_modem_info_v2 {
@@ -2240,7 +2284,7 @@ out_ret:
 
 static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 				   const struct mtk_md1_fs_env *env,
-				   u16 *tx_seq_io, bool assert_bit,
+				   u16 tx_seq, bool assert_bit,
 				   u8 *read_scratch, size_t read_scratch_cap,
 				   void *reply_buf, size_t reply_cap,
 				   size_t *reply_len_out,
@@ -2259,7 +2303,6 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 	u32 out_n = 0;
 	int fs_ret = MTK_CCCI_FS_PARAM_ERROR;
 	bool denied = false;
-	int ret;
 
 	if (fs_status_out)
 		*fs_status_out = fs_ret;
@@ -2268,7 +2311,7 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 	if (path_class_out)
 		*path_class_out = "none";
 
-	if (!req || !tx_seq_io || !reply_buf || !reply_len_out)
+	if (!req || !reply_buf || !reply_len_out)
 		return -EINVAL;
 
 	allow_scratch = (env && env->scratch);
@@ -3062,18 +3105,144 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 		*path_class_out = pclass_label;
 
 	if (reply_cap > MTK_CCCI_FS_MAX_PKT_SIZE)
-		ret = mtk_ccci_fs_build_reply_full(req, *tx_seq_io, assert_bit,
-						   out_args, out_n,
-						   reply_buf, reply_cap,
-						   reply_len_out);
-	else
-		ret = mtk_ccci_fs_build_reply(req, *tx_seq_io, assert_bit,
-					      out_args, out_n,
-					      reply_buf, reply_cap,
-					      reply_len_out);
-	if (ret == 0)
-		*tx_seq_io = (u16)((*tx_seq_io + 1U) & 0x7fffU);
-	return ret;
+		return mtk_ccci_fs_build_reply_full(req, tx_seq, assert_bit,
+						    out_args, out_n,
+						    reply_buf, reply_cap,
+						    reply_len_out);
+	return mtk_ccci_fs_build_reply(req, tx_seq, assert_bit,
+				       out_args, out_n,
+				       reply_buf, reply_cap,
+				       reply_len_out);
+}
+
+static int mtk_md1_handle_q4_fs(struct mtk_md1_q4_fs_io *io,
+				u32 *handled_out, bool *policy_stop_out)
+{
+	u32 i, handled = 0;
+	int rc = 0;
+
+	if (handled_out)
+		*handled_out = 0;
+	if (policy_stop_out)
+		*policy_stop_out = false;
+
+	if (!io || !io->q4_rb || !io->fs_env || !io->rx_pkt_buf ||
+	    !io->reply_buf || !io->tx_frag_buf || !io->tx_seq_io ||
+	    !io->handled_cnt_io || !io->denied_cnt_io || !io->send_q4)
+		return -EINVAL;
+
+	io->err_stage = MTK_MD1_Q4_ERR_NONE;
+	io->err_len = 0;
+
+	for (i = 0; i < io->max_poll_pkts; i++) {
+		struct mtk_ccci_fs_req req;
+		const char *path_class = NULL;
+		const u8 *full_req = NULL;
+		size_t pkt_len = 0, full_len = 0, reply_len = 0, frag_len = 0;
+		int fs_status = 0, frag_more;
+		u32 tx_off, tx_frags = 0U;
+		u16 first_tx_seq = *io->tx_seq_io;
+		u16 last_tx_seq = first_tx_seq;
+		bool denied = false;
+
+		if (!io->rx_slots) {
+			rc = -ENOMEM;
+			break;
+		}
+
+		rc = mtk_ccci_ringbuf_dequeue_rx(io->q4_rb, io->q4_span,
+						 io->rx_pkt_buf, io->rx_pkt_cap,
+						 &pkt_len);
+		if (rc == -EAGAIN) {
+			rc = 0;
+			break;
+		}
+		if (rc) {
+			io->err_stage = MTK_MD1_Q4_ERR_DEQUEUE;
+			break;
+		}
+
+		io->fs_observed = true;
+		rc = mtk_ccci_fs_rx_feed(io->rx_slots, io->rx_pkt_buf, pkt_len,
+					 &full_req, &full_len);
+		if (rc == -EAGAIN)
+			continue;
+		if (rc) {
+			io->err_stage = MTK_MD1_Q4_ERR_REASSEMBLE;
+			io->err_len = pkt_len;
+			break;
+		}
+
+		rc = mtk_ccci_fs_parse_req_full(full_req, full_len, &req);
+		if (rc) {
+			io->err_stage = MTK_MD1_Q4_ERR_PARSE;
+			io->err_len = full_len;
+			break;
+		}
+
+		io->last_fs_op = req.op_id;
+		rc = mtk_md1_dispatch_fs_req(&req, io->fs_env, *io->tx_seq_io,
+					     io->assert_bit, io->read_buf,
+					     io->read_cap, io->reply_buf,
+					     io->reply_cap, &reply_len,
+					     &fs_status, &denied, &path_class);
+		if (rc) {
+			io->err_stage = MTK_MD1_Q4_ERR_DISPATCH;
+			break;
+		}
+
+		io->last_fs_status = fs_status;
+		tx_off = 0U;
+		do {
+			u16 frag_seq = *io->tx_seq_io;
+
+			frag_more = mtk_ccci_fs_next_tx_frag(
+				io->reply_buf, reply_len, &tx_off,
+				io->tx_seq_io, io->tx_frag_buf,
+				io->tx_frag_cap, &frag_len);
+			if (frag_more < 0) {
+				rc = frag_more;
+				io->err_stage = MTK_MD1_Q4_ERR_TX_FRAG;
+				break;
+			}
+			rc = mtk_ccci_ringbuf_enqueue_tx(
+				io->q4_rb, io->q4_span,
+				io->tx_frag_buf, frag_len);
+			if (rc) {
+				io->err_stage = MTK_MD1_Q4_ERR_TX_ENQUEUE;
+				break;
+			}
+			tx_frags++;
+			last_tx_seq = frag_seq;
+
+			rc = io->send_q4(io->priv);
+			if (rc) {
+				io->err_stage = MTK_MD1_Q4_ERR_CCIF_SEND;
+				break;
+			}
+		} while (frag_more > 0);
+		if (rc)
+			break;
+
+		handled++;
+		(*io->handled_cnt_io)++;
+		if (denied)
+			(*io->denied_cnt_io)++;
+		if (io->on_fs_done)
+			io->on_fs_done(io->priv, *io->handled_cnt_io, full_len,
+				       &req, fs_status, reply_len, path_class,
+				       denied, tx_frags, first_tx_seq,
+				       last_tx_seq);
+		if (denied && *io->denied_cnt_io >= io->max_denied_pkts) {
+			if (policy_stop_out)
+				*policy_stop_out = true;
+			break;
+		}
+	}
+
+	if (handled_out)
+		*handled_out = handled;
+	return rc;
 }
 /* END_HOST_TESTABLE_HS_INTEGRATION_FUNCS */
 
@@ -5495,6 +5664,36 @@ static int mtk_md1_fs_restore_real(void *priv, char drv_letter,
 	return MTK_CCCI_FS_NO_ERROR;
 }
 
+static int mtk_md1_q4_send(void *priv)
+{
+	struct mtk_md1_boot *ctx = priv;
+
+	wmb(); /* Ensure Q4 TX ringbuf payload & write ptr land first */
+	return mtk_md1_ccif_send_q(ctx, MTK_CCIF_H2D_RINGQ4);
+}
+
+static void mtk_md1_q4_on_fs_done(void *priv, u32 handled_idx, size_t full_len,
+				  const struct mtk_ccci_fs_req *req,
+				  int fs_status, size_t reply_len,
+				  const char *path_class, bool denied,
+				  u32 tx_frags, u16 first_tx_seq,
+				  u16 last_tx_seq)
+{
+	struct mtk_md1_boot *ctx = priv;
+
+	dev_info(ctx->dev,
+		 "Q4 FS[%u] RX/TX: len=%zu seq=%u op=0x%04x status=%d reply_len=%zu class=%s%s\n",
+		 handled_idx, full_len, req->seq_num, req->op_id,
+		 fs_status, reply_len,
+		 path_class ? path_class : "none",
+		 denied ? " (policy-denied)" : "");
+	if (tx_frags > 1U)
+		dev_info(ctx->dev,
+			 "Q4 FS[%u] TX_FRAG: op=0x%04x frags=%u tx_seq=%u..%u reply_len=%zu\n",
+			 handled_idx, req->op_id, tx_frags,
+			 first_tx_seq, last_tx_seq, reply_len);
+}
+
 static int mtk_md1_ccif_poll_fs(void *priv, u32 *handled_out,
 				bool *policy_stop_out)
 {
@@ -5527,10 +5726,11 @@ static int mtk_md1_ccif_poll_fs(void *priv, u32 *handled_out,
 		.find_close = mtk_md1_fs_find_close_real,
 		.restore_file = mtk_md1_fs_restore_real,
 	};
+	struct mtk_md1_q4_fs_io io;
 	void *smem_va;
 	u32 q4_off = 0, q4_rx = 0, q4_tx = 0, q4_span;
-	u32 i, handled = 0;
-	int rc = 0;
+	u32 handled = 0;
+	int rc;
 
 	if (handled_out)
 		*handled_out = 0;
@@ -5558,120 +5758,67 @@ static int mtk_md1_ccif_poll_fs(void *priv, u32 *handled_out,
 		return -ENOMEM;
 
 	rmb(); /* Observe latest MD1 writes in Q4 before reading */
-	for (i = 0; i < MD1_FS_MAX_POLL_PKTS; i++) {
-		struct mtk_ccci_fs_req req;
-		const char *path_class = NULL;
-		const u8 *full_req = NULL;
-		size_t pkt_len = 0, full_len = 0, reply_len = 0, frag_len = 0;
-		int fs_status = 0, frag_more;
-		u32 tx_off;
-		bool denied = false;
-		bool assert_bit;
+	memset(&io, 0, sizeof(io));
+	io.priv = ctx;
+	io.q4_rb = (u8 *)smem_va + q4_off;
+	io.q4_span = q4_span;
+	io.fs_env = &fs_env;
+	io.rx_slots = ctx->fs_rx_slots;
+	io.rx_pkt_buf = ctx->fs_rx_pkt_buf;
+	io.rx_pkt_cap = sizeof(ctx->fs_rx_pkt_buf);
+	io.read_buf = ctx->fs_read_buf;
+	io.read_cap = sizeof(ctx->fs_read_buf);
+	io.reply_buf = ctx->fs_reply_buf;
+	io.reply_cap = sizeof(ctx->fs_reply_buf);
+	io.tx_frag_buf = ctx->fs_tx_frag_buf;
+	io.tx_frag_cap = sizeof(ctx->fs_tx_frag_buf);
+	io.tx_seq_io = &ctx->fs_tx_seq;
+	io.assert_bit = (ctx->hs_ctx.fsm.state == MTK_CCCI_HS_WAIT_HS3);
+	io.handled_cnt_io = &ctx->fs_handled_cnt;
+	io.denied_cnt_io = &ctx->fs_denied_cnt;
+	io.max_poll_pkts = MD1_FS_MAX_POLL_PKTS;
+	io.max_denied_pkts = MD1_FS_MAX_DENIED_PKTS;
+	io.send_q4 = mtk_md1_q4_send;
+	io.on_fs_done = mtk_md1_q4_on_fs_done;
+	io.last_fs_op = ctx->hs_ctx.last_fs_op;
+	io.last_fs_status = ctx->hs_ctx.last_fs_status;
 
-		if (!ctx->fs_rx_slots) {
-			rc = -ENOMEM;
-			break;
-		}
+	rc = mtk_md1_handle_q4_fs(&io, &handled, policy_stop_out);
 
-		rc = mtk_ccci_ringbuf_dequeue_rx((u8 *)smem_va + q4_off,
-						 q4_span, ctx->fs_rx_pkt_buf,
-						 sizeof(ctx->fs_rx_pkt_buf),
-						 &pkt_len);
-		if (rc == -EAGAIN) {
-			rc = 0;
-			break;
-		}
-		if (rc) {
-			dev_warn(ctx->dev, "Q4 FS RX dequeue err=%d\n", rc);
-			break;
-		}
-
+	if (io.fs_observed)
 		ctx->fs_observed = true;
-		rc = mtk_ccci_fs_rx_feed(ctx->fs_rx_slots, ctx->fs_rx_pkt_buf,
-					 pkt_len, &full_req, &full_len);
-		if (rc == -EAGAIN)
-			continue;
-		if (rc) {
-			dev_warn(ctx->dev,
-				 "Q4 FS RX reassemble err=%d len=%zu\n",
-				 rc, pkt_len);
-			break;
-		}
+	ctx->hs_ctx.last_fs_op = io.last_fs_op;
+	ctx->hs_ctx.last_fs_status = io.last_fs_status;
+	ctx->hs_ctx.fs_denied_cnt = ctx->fs_denied_cnt;
 
-		rc = mtk_ccci_fs_parse_req_full(full_req, full_len, &req);
-		if (rc) {
-			dev_warn(ctx->dev,
-				 "Q4 FS RX parse err=%d len=%zu\n",
-				 rc, full_len);
-			break;
-		}
-
-		ctx->hs_ctx.last_fs_op = req.op_id;
-		assert_bit = (ctx->hs_ctx.fsm.state == MTK_CCCI_HS_WAIT_HS3);
-		rc = mtk_md1_dispatch_fs_req(&req, &fs_env, &ctx->fs_tx_seq,
-					     assert_bit, ctx->fs_read_buf,
-					     sizeof(ctx->fs_read_buf),
-					     ctx->fs_reply_buf,
-					     sizeof(ctx->fs_reply_buf),
-					     &reply_len, &fs_status, &denied,
-					     &path_class);
-		if (rc) {
-			dev_warn(ctx->dev,
-				 "Q4 FS op=0x%04x unsupported/err (%d); stopping without guessing\n",
-				 req.op_id, rc);
-			break;
-		}
-
-		ctx->hs_ctx.last_fs_status = fs_status;
-		tx_off = 0U;
-		do {
-			frag_more = mtk_ccci_fs_next_tx_frag(
-				ctx->fs_reply_buf, reply_len, &tx_off,
-				ctx->fs_tx_frag_buf, sizeof(ctx->fs_tx_frag_buf),
-				&frag_len);
-			if (frag_more < 0) {
-				rc = frag_more;
-				dev_err(ctx->dev, "Q4 FS TX frag err=%d\n", rc);
-				break;
-			}
-			rc = mtk_ccci_ringbuf_enqueue_tx(
-				(u8 *)smem_va + q4_off, q4_span,
-				ctx->fs_tx_frag_buf, frag_len);
-			if (rc) {
-				dev_err(ctx->dev,
-					"Q4 FS TX ring enqueue err=%d\n", rc);
-				break;
-			}
-			wmb(); /* Ensure Q4 TX ringbuf payload & write ptr land first */
-
-			rc = mtk_md1_ccif_send_q(ctx, MTK_CCIF_H2D_RINGQ4);
-			if (rc) {
-				dev_err(ctx->dev,
-					"Q4 CCIF H2D_RINGQ4 trigger err=%d\n",
-					rc);
-				break;
-			}
-		} while (frag_more > 0);
-		if (rc)
-			break;
-
-		handled++;
-		ctx->fs_handled_cnt++;
-		if (denied) {
-			ctx->fs_denied_cnt++;
-			ctx->hs_ctx.fs_denied_cnt = ctx->fs_denied_cnt;
-		}
-		dev_info(ctx->dev,
-			 "Q4 FS[%u] RX/TX: len=%zu seq=%u op=0x%04x status=%d reply_len=%zu class=%s%s\n",
-			 ctx->fs_handled_cnt, full_len, req.seq_num, req.op_id,
-			 fs_status, reply_len,
-			 path_class ? path_class : "none",
-			 denied ? " (policy-denied)" : "");
-		if (denied && ctx->fs_denied_cnt >= MD1_FS_MAX_DENIED_PKTS) {
-			if (policy_stop_out)
-				*policy_stop_out = true;
-			break;
-		}
+	switch (io.err_stage) {
+	case MTK_MD1_Q4_ERR_DEQUEUE:
+		dev_warn(ctx->dev, "Q4 FS RX dequeue err=%d\n", rc);
+		break;
+	case MTK_MD1_Q4_ERR_REASSEMBLE:
+		dev_warn(ctx->dev, "Q4 FS RX reassemble err=%d len=%zu\n",
+			 rc, io.err_len);
+		break;
+	case MTK_MD1_Q4_ERR_PARSE:
+		dev_warn(ctx->dev, "Q4 FS RX parse err=%d len=%zu\n",
+			 rc, io.err_len);
+		break;
+	case MTK_MD1_Q4_ERR_DISPATCH:
+		dev_warn(ctx->dev,
+			 "Q4 FS op=0x%04x unsupported/err (%d); stopping without guessing\n",
+			 io.last_fs_op, rc);
+		break;
+	case MTK_MD1_Q4_ERR_TX_FRAG:
+		dev_err(ctx->dev, "Q4 FS TX frag err=%d\n", rc);
+		break;
+	case MTK_MD1_Q4_ERR_TX_ENQUEUE:
+		dev_err(ctx->dev, "Q4 FS TX ring enqueue err=%d\n", rc);
+		break;
+	case MTK_MD1_Q4_ERR_CCIF_SEND:
+		dev_err(ctx->dev, "Q4 CCIF H2D_RINGQ4 trigger err=%d\n", rc);
+		break;
+	case MTK_MD1_Q4_ERR_NONE:
+		break;
 	}
 
 	memunmap(smem_va);

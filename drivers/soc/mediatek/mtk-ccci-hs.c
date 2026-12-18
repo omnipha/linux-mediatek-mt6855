@@ -1842,28 +1842,40 @@ int mtk_ccci_fs_build_reply_full(const struct mtk_ccci_fs_req *req,
 EXPORT_SYMBOL_GPL(mtk_ccci_fs_build_reply_full);
 
 int mtk_ccci_fs_next_tx_frag(const void *full_buf, size_t full_len,
-			     u32 *offset_io, void *frag_buf, size_t frag_cap,
+			     u32 *offset_io, u16 *tx_seq_io,
+			     void *frag_buf, size_t frag_cap,
 			     size_t *frag_len_out)
 {
 	const u8 *src = full_buf;
-	u32 data_len, rem, chunk, orig_data0, frag_data0;
+	u32 data_len, rem, chunk, orig_data0, frag_data0, orig_word2, seq_word2;
 	size_t frag_len;
 	bool again;
 
 	if (frag_len_out)
 		*frag_len_out = 0;
 
-	if (!full_buf || !offset_io || !frag_buf || !frag_len_out)
+	if (!full_buf || !offset_io || !tx_seq_io || !frag_buf || !frag_len_out)
 		return -EINVAL;
 	if (full_len < MTK_CCCI_FS_HDR_SIZE ||
 	    full_len > MTK_CCCI_FS_MAX_FULL_BUF_SIZE)
 		return -EINVAL;
 
 	/*
-	 * Matches FS_WriteToMD() / FS_PreparePktEx() in ccci_fsd.c:531-575,641-691:
+	 * Matches FS_WriteToMD() / FS_PreparePktEx() in ccci_fsd.c:531-575,641-691,
+	 * port_dev_write()/port_send_skb_to_md() in port_proxy.c:480-599,1189-1223,
+	 * and md_ccif_op_send_skb()/ccci_md_inc_tx_seq_num() in
+	 * ccci_hif_ccif.c:1474-1475 / ccci_hif_internal.h:151-174:
 	 * payload after the 20B (CCCI_H + OP_ID) header fragments across
-	 * MTK_CCCI_FS_MAX_PKT_SIZE chunks with SEND_AGAIN set on non-final pkts.
+	 * MTK_CCCI_FS_MAX_PKT_SIZE chunks with SEND_AGAIN set on non-final pkts,
+	 * while each transmitted CCIF packet receives its own consecutive 15-bit
+	 * per-channel seq_num (preserving channel, assert_bit, reserved, OP_ID).
 	 */
+	orig_data0 = get_unaligned_le32(src);
+	orig_word2 = get_unaligned_le32(src + 8U);
+	seq_word2 = (orig_word2 & ~MTK_CCCI_HDR_SEQ_MASK) |
+		    (((u32)*tx_seq_io << MTK_CCCI_HDR_SEQ_SHIFT) &
+		     MTK_CCCI_HDR_SEQ_MASK);
+
 	data_len = (u32)(full_len - 20U);
 	if (data_len <= MTK_CCCI_FS_MAX_PKT_SIZE) {
 		if (*offset_io != 0U)
@@ -1871,6 +1883,10 @@ int mtk_ccci_fs_next_tx_frag(const void *full_buf, size_t full_len,
 		if (full_len > frag_cap)
 			return -ENOSPC;
 		memcpy(frag_buf, full_buf, full_len);
+		put_le32_at(frag_buf, 0U,
+			    orig_data0 & ~MTK_CCCI_FS_REQ_SEND_AGAIN);
+		put_le32_at(frag_buf, 8U, seq_word2);
+		*tx_seq_io = (u16)((*tx_seq_io + 1U) & 0x7fffU);
 		*offset_io = data_len;
 		*frag_len_out = full_len;
 		return 0;
@@ -1887,13 +1903,14 @@ int mtk_ccci_fs_next_tx_frag(const void *full_buf, size_t full_len,
 	if (frag_len > frag_cap)
 		return -ENOSPC;
 
-	orig_data0 = get_unaligned_le32(src);
 	frag_data0 = (orig_data0 & ~MTK_CCCI_FS_REQ_SEND_AGAIN) |
 		     (again ? MTK_CCCI_FS_REQ_SEND_AGAIN : 0U);
 	memcpy(frag_buf, src, 20U);
 	put_le32_at(frag_buf, 0U, frag_data0);
 	put_le32_at(frag_buf, 4U, (u32)frag_len);
+	put_le32_at(frag_buf, 8U, seq_word2);
 	memcpy((u8 *)frag_buf + 20U, src + 20U + *offset_io, chunk);
+	*tx_seq_io = (u16)((*tx_seq_io + 1U) & 0x7fffU);
 	*offset_io += chunk;
 	*frag_len_out = frag_len;
 	return again ? 1 : 0;

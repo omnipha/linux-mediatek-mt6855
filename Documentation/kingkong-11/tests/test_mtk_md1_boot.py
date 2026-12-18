@@ -1869,7 +1869,7 @@ static int synth_poll_fs(void *priv, u32 *handled_out, bool *policy_stop_out)
 		rc = mtk_ccci_fs_parse_req(req_buf, req_len, &req);
 		if (rc)
 			return rc;
-		rc = mtk_md1_dispatch_fs_req(&req, &fs_env, &fenv->tx_seq,
+		rc = mtk_md1_dispatch_fs_req(&req, &fs_env, fenv->tx_seq,
 					     true, read_scratch,
 					     sizeof(read_scratch),
 					     rep_buf, sizeof(rep_buf),
@@ -1886,10 +1886,26 @@ static int synth_poll_fs(void *priv, u32 *handled_out, bool *policy_stop_out)
 			fenv->log_classes[fenv->log_cnt] = path_class;
 			fenv->log_cnt++;
 		}
-		rc = mtk_ccci_ringbuf_enqueue_tx(fenv->smem_0x13 + fenv->q4_off,
-						 fenv->q4_span, rep_buf, rep_len);
-		if (rc)
-			return rc;
+		{
+			u8 frag_buf[20U + MTK_CCCI_FS_MAX_PKT_SIZE];
+			u32 tx_off = 0U;
+			size_t frag_len = 0U;
+			int frag_more;
+
+			do {
+				frag_more = mtk_ccci_fs_next_tx_frag(
+					rep_buf, rep_len, &tx_off,
+					&fenv->tx_seq, frag_buf,
+					sizeof(frag_buf), &frag_len);
+				if (frag_more < 0)
+					return frag_more;
+				rc = mtk_ccci_ringbuf_enqueue_tx(
+					fenv->smem_0x13 + fenv->q4_off,
+					fenv->q4_span, frag_buf, frag_len);
+				if (rc)
+					return rc;
+			} while (frag_more > 0);
+		}
 		handled++;
 		if (denied) {
 			fenv->denied_cnt++;
@@ -2331,7 +2347,7 @@ static void test_q4_fs_policy_deny(void)
 	put_unaligned_le32(0x1099U, unk_pkt + 0x10);
 	put_unaligned_le32(0U, unk_pkt + 0x14);
 	assert(mtk_ccci_fs_parse_req(unk_pkt, MTK_CCCI_FS_HDR_SIZE, &req) == 0);
-	assert(mtk_md1_dispatch_fs_req(&req, NULL, &tx_seq, false, NULL, 0U,
+	assert(mtk_md1_dispatch_fs_req(&req, NULL, tx_seq, false, NULL, 0U,
 				       rep_pkt, sizeof(rep_pkt), &rep_len,
 				       &fs_status, &denied, &pclass) == -EOPNOTSUPP);
 
@@ -2393,10 +2409,11 @@ static void q4_dispatch_one(struct mtk_md1_fs_env *fs_env, u16 *tx_seq,
 	put_unaligned_le32(op_id, req_buf + 0x10);
 	put_unaligned_le32(argc, req_buf + 0x14);
 	assert(mtk_ccci_fs_parse_req(req_buf, off, &req) == 0);
-	assert(mtk_md1_dispatch_fs_req(&req, fs_env, tx_seq, true,
+	assert(mtk_md1_dispatch_fs_req(&req, fs_env, *tx_seq, true,
 				       read_scratch, sizeof(read_scratch),
 				       rep_pkt, rep_cap, rep_len,
 				       fs_status, denied, pclass) == 0);
+	*tx_seq = (u16)((*tx_seq + 1U) & 0x7fffU);
 	assert(*pclass != NULL);
 	assert(strchr(*pclass, '/') == NULL);
 	assert(strchr(*pclass, '\\') == NULL);
@@ -2480,7 +2497,7 @@ static void test_q4_fs_scratch_roundtrip(void)
 		put_unaligned_le32(MTK_CCCI_FS_OP_FINDFIRST, ff_pkt + 0x10);
 		put_unaligned_le32(4U, ff_pkt + 0x14);
 		assert(mtk_ccci_fs_parse_req(ff_pkt, off, &req) == 0);
-		assert(mtk_md1_dispatch_fs_req(&req, &fs_env, &tx_seq, false,
+		assert(mtk_md1_dispatch_fs_req(&req, &fs_env, tx_seq, false,
 					       NULL, 0U, rep_pkt, sizeof(rep_pkt),
 					       &rep_len, &fs_status, &denied,
 					       &pclass) == -EOPNOTSUPP);
@@ -2686,7 +2703,7 @@ static void test_q4_fs_scratch_roundtrip(void)
 			put_unaligned_le32(op, unk_pkt + 0x10);
 			put_unaligned_le32(0U, unk_pkt + 0x14);
 			assert(mtk_ccci_fs_parse_req(unk_pkt, MTK_CCCI_FS_HDR_SIZE, &req) == 0);
-			assert(mtk_md1_dispatch_fs_req(&req, &fs_env, &tx_seq, false, NULL, 0U,
+			assert(mtk_md1_dispatch_fs_req(&req, &fs_env, tx_seq, false, NULL, 0U,
 						       rep_pkt, sizeof(rep_pkt), &rep_len,
 						       &fs_status, &denied, &pclass) == -EOPNOTSUPP);
 		}
@@ -3494,10 +3511,11 @@ static void cmpt_build_and_dispatch(struct mtk_md1_fs_env *fs_env, u16 *tx_seq,
 	put_unaligned_le32(op_id, req_buf + 0x10);
 	put_unaligned_le32(argc, req_buf + 0x14);
 	assert(mtk_ccci_fs_parse_req_full(req_buf, off, &req) == 0);
-	assert(mtk_md1_dispatch_fs_req(&req, fs_env, tx_seq, true,
+	assert(mtk_md1_dispatch_fs_req(&req, fs_env, *tx_seq, true,
 				       read_scratch, read_cap,
 				       rep_pkt, rep_cap, rep_len,
 				       fs_status, denied, pclass) == 0);
+	*tx_seq = (u16)((*tx_seq + 1U) & 0x7fffU);
 	free(req_buf);
 }
 
@@ -3809,6 +3827,376 @@ static void test_q4_fs_cmpt_ops(void)
 	free(big_data);
 }
 
+struct q4_frag_seq_track {
+	u32 send_calls;
+	u32 done_calls;
+	u32 last_frags;
+	u16 last_first_seq;
+	u16 last_last_seq;
+};
+
+static int q4_frag_send_cb(void *priv)
+{
+	struct q4_frag_seq_track *tr = priv;
+
+	tr->send_calls++;
+	return 0;
+}
+
+static void q4_frag_done_cb(void *priv, u32 handled_idx, size_t full_len,
+			    const struct mtk_ccci_fs_req *req,
+			    int fs_status, size_t reply_len,
+			    const char *path_class, bool denied,
+			    u32 tx_frags, u16 first_tx_seq,
+			    u16 last_tx_seq)
+{
+	struct q4_frag_seq_track *tr = priv;
+
+	(void)handled_idx;
+	(void)full_len;
+	(void)req;
+	(void)fs_status;
+	(void)reply_len;
+	(void)path_class;
+	(void)denied;
+	tr->done_calls++;
+	tr->last_frags = tx_frags;
+	tr->last_first_seq = first_tx_seq;
+	tr->last_last_seq = last_tx_seq;
+}
+
+static void q4_push_rx_raw(u8 *q4_buf, const void *pkt, size_t pkt_len)
+{
+	u32 rx_len = get_unaligned_le32(q4_buf + 0x10);
+	u32 w = get_unaligned_le32(q4_buf + 0x0c);
+	u32 padded = ((u32)pkt_len + 16U + 7U) & ~7U;
+	u32 avail;
+	u32 r = get_unaligned_le32(q4_buf + 0x08);
+
+	avail = (r == w) ? (rx_len - 1U) :
+		((r < w) ? (rx_len - w - 1U + r) : (r - w - 1U));
+	assert(padded < avail);
+	if (w + padded <= rx_len) {
+		put_unaligned_le32(MTK_CCCI_RB_PKT_HDR_MAGIC, q4_buf + 0x20 + w);
+		put_unaligned_le32((u32)pkt_len, q4_buf + 0x20 + w + 4U);
+		memcpy(q4_buf + 0x20 + w + 8U, pkt, pkt_len);
+		if (padded > pkt_len + 16U)
+			memset(q4_buf + 0x20 + w + 8U + pkt_len, 0,
+			       padded - pkt_len - 16U);
+		put_unaligned_le32(MTK_CCCI_RB_PKT_FTR_MAGIC,
+				   q4_buf + 0x20 + w + padded - 8U);
+		put_unaligned_le32(MTK_CCCI_RB_PKT_FTR_MAGIC,
+				   q4_buf + 0x20 + w + padded - 4U);
+		put_unaligned_le32((w + padded) % rx_len, q4_buf + 0x0c);
+	} else {
+		u32 first = rx_len - w;
+		u8 *tmp = calloc(1U, padded);
+
+		assert(tmp != NULL);
+		put_unaligned_le32(MTK_CCCI_RB_PKT_HDR_MAGIC, tmp);
+		put_unaligned_le32((u32)pkt_len, tmp + 4U);
+		memcpy(tmp + 8U, pkt, pkt_len);
+		put_unaligned_le32(MTK_CCCI_RB_PKT_FTR_MAGIC, tmp + padded - 8U);
+		put_unaligned_le32(MTK_CCCI_RB_PKT_FTR_MAGIC, tmp + padded - 4U);
+		memcpy(q4_buf + 0x20 + w, tmp, first);
+		memcpy(q4_buf + 0x20, tmp + first, padded - first);
+		put_unaligned_le32((w + padded) % rx_len, q4_buf + 0x0c);
+		free(tmp);
+	}
+}
+
+static size_t q4_pop_tx_pkt_wrap(u8 *q4_buf, u8 *out_pkt, size_t cap)
+{
+	u32 rx_len = get_unaligned_le32(q4_buf + 0x10);
+	u32 tx_read = get_unaligned_le32(q4_buf + 0x14);
+	u32 tx_write = get_unaligned_le32(q4_buf + 0x18);
+	u32 tx_len = get_unaligned_le32(q4_buf + 0x1c);
+	u8 *tx_base = q4_buf + 0x20 + rx_len;
+	u8 hdr[8], ftr[8];
+	u32 pkt_len, padded, i;
+
+	assert(tx_read != tx_write);
+	for (i = 0U; i < 8U; i++)
+		hdr[i] = tx_base[(tx_read + i) % tx_len];
+	assert(get_unaligned_le32(hdr) == MTK_CCCI_RB_PKT_HDR_MAGIC);
+	pkt_len = get_unaligned_le32(hdr + 4U);
+	assert(pkt_len <= cap);
+	for (i = 0U; i < pkt_len; i++)
+		out_pkt[i] = tx_base[(tx_read + 8U + i) % tx_len];
+	padded = (pkt_len + 16U + 7U) & ~7U;
+	for (i = 0U; i < 8U; i++)
+		ftr[i] = tx_base[(tx_read + padded - 8U + i) % tx_len];
+	assert(get_unaligned_le32(ftr) == MTK_CCCI_RB_PKT_FTR_MAGIC);
+	assert(get_unaligned_le32(ftr + 4U) == MTK_CCCI_RB_PKT_FTR_MAGIC);
+	tx_read = (tx_read + padded) % tx_len;
+	put_unaligned_le32(tx_read, q4_buf + 0x14);
+	return pkt_len;
+}
+
+static size_t build_cmpt_req_pkt(u8 *buf, size_t cap, u32 op_id,
+				 const char *path_ascii,
+				 const void *para, size_t para_len,
+				 const void *wbuf, size_t wlen, u32 argc,
+				 u32 data0, u16 seq, u32 reserved)
+{
+	u8 wp[256];
+	size_t wp_len = 0U, off = MTK_CCCI_FS_HDR_SIZE;
+
+	if (path_ascii)
+		wp_len = encode_ascii_utf16le(path_ascii, wp, sizeof(wp));
+	if (argc >= 1U) {
+		put_unaligned_le32((u32)wp_len, buf + off);
+		off += 4U;
+		if (wp_len > 0U)
+			memcpy(buf + off, wp, wp_len);
+		off += (wp_len + 3U) & ~3U;
+	}
+	if (argc >= 2U) {
+		put_unaligned_le32((u32)para_len, buf + off);
+		off += 4U;
+		if (para_len > 0U)
+			memcpy(buf + off, para, para_len);
+		off += (para_len + 3U) & ~3U;
+	}
+	if (argc >= 3U) {
+		put_unaligned_le32((u32)wlen, buf + off);
+		off += 4U;
+		if (wlen > 0U)
+			memcpy(buf + off, wbuf, wlen);
+		off += (wlen + 3U) & ~3U;
+	}
+	assert(off <= cap);
+	write_ccci_hdr_le(buf, data0, (u32)off, MTK_CCCI_CH_FS_RX, seq, true, reserved);
+	put_unaligned_le32(op_id, buf + 0x10);
+	put_unaligned_le32(argc, buf + 0x14);
+	return off;
+}
+
+static void test_q4_fs_tx_frag_seq_and_wrap(void)
+{
+	struct synth_real_env re;
+	struct mtk_md1_fs_env fs_env;
+	struct mtk_ccci_fs_rx_slots *rx_slots;
+	struct q4_frag_seq_track tr;
+	struct mtk_md1_q4_fs_io io;
+	u8 *smem_0x13 = calloc(1U, MTK_CCIF_GEN97_SMEM_TOTAL_SIZE);
+	u8 *rx_pkt_buf = calloc(1U, MTK_CCCI_FS_MAX_BUF_SIZE);
+	u8 *read_buf = calloc(1U, MTK_CCCI_FS_MAX_DATA_CHUNK);
+	u8 *reply_buf = calloc(1U, MTK_CCCI_FS_MAX_FULL_BUF_SIZE);
+	u8 *tx_frag_buf = calloc(1U, 20U + MTK_CCCI_FS_MAX_PKT_SIZE);
+	u8 *req_full = calloc(1U, MTK_CCCI_FS_MAX_FULL_BUF_SIZE);
+	u8 *reasm = calloc(1U, MTK_CCCI_FS_MAX_FULL_BUF_SIZE);
+	u8 *pattern = calloc(1U, 9000U);
+	u8 cmpt[MTK_CCCI_FS_CMPT_PARA_SIZE];
+	u8 cmptw[MTK_CCCI_FS_CMPTW_PARA_SIZE];
+	u8 tx_pkt[20U + MTK_CCCI_FS_MAX_PKT_SIZE];
+	u32 q4_off = 0U, q4_rx = 0U, q4_tx = 0U, q4_span, total = 0U;
+	u32 handled = 0U, handled_cnt = 0U, denied_cnt = 0U, i;
+	u16 tx_seq = 35U;
+	bool policy_stop = false;
+	size_t req_len, pkt_len, reasm_off;
+
+	rx_slots = calloc(1U, sizeof(*rx_slots));
+	assert(smem_0x13 && rx_slots && rx_pkt_buf && read_buf &&
+	       reply_buf && tx_frag_buf && req_full && reasm && pattern);
+	assert(mtk_ccci_ccism_ringbuf_init_gen97(
+		smem_0x13, MTK_CCIF_GEN97_SMEM_TOTAL_SIZE, false, &total) == 0);
+	assert(mtk_ccci_ccism_queue_geom_gen97(
+		MTK_CCCI_FS_Q_IDX, false, &q4_off, &q4_rx, &q4_tx) == 0);
+	q4_span = MTK_CCCI_RINGBUF_CTL_LEN + q4_rx + q4_tx;
+
+	memset(&re, 0, sizeof(re));
+	for (i = 0U; i < 9000U; i++)
+		pattern[i] = (u8)((i * 29U + 7U) & 0xffU);
+	memcpy(re.data, pattern, 5036U);
+	re.data_len = 5036U;
+
+	memset(&fs_env, 0, sizeof(fs_env));
+	fs_env.priv = &re;
+	fs_env.allow_real_roots = true;
+	fs_env.open_file = synth_real_open_file;
+	fs_env.handle_class = synth_real_handle_class;
+	fs_env.get_size = synth_real_get_size;
+	fs_env.seek = synth_real_seek;
+	fs_env.read = synth_real_read;
+	fs_env.write = synth_real_write;
+	fs_env.close = synth_real_close;
+
+	memset(&tr, 0, sizeof(tr));
+	memset(&io, 0, sizeof(io));
+	io.priv = &tr;
+	io.q4_rb = smem_0x13 + q4_off;
+	io.q4_span = q4_span;
+	io.fs_env = &fs_env;
+	io.rx_slots = rx_slots;
+	io.rx_pkt_buf = rx_pkt_buf;
+	io.rx_pkt_cap = MTK_CCCI_FS_MAX_BUF_SIZE;
+	io.read_buf = read_buf;
+	io.read_cap = MTK_CCCI_FS_MAX_DATA_CHUNK;
+	io.reply_buf = reply_buf;
+	io.reply_cap = MTK_CCCI_FS_MAX_FULL_BUF_SIZE;
+	io.tx_frag_buf = tx_frag_buf;
+	io.tx_frag_cap = 20U + MTK_CCCI_FS_MAX_PKT_SIZE;
+	io.tx_seq_io = &tx_seq;
+	io.assert_bit = true;
+	io.handled_cnt_io = &handled_cnt;
+	io.denied_cnt_io = &denied_cnt;
+	io.max_poll_pkts = MD1_FS_MAX_POLL_PKTS;
+	io.max_denied_pkts = MD1_FS_MAX_DENIED_PKTS;
+	io.send_q4 = q4_frag_send_cb;
+	io.on_fs_done = q4_frag_done_cb;
+
+	/* 1. Single-fragment op at seq=35, then 5092-byte FS[37] reply at seq=36..37, then seq=38 */
+	q4_write_fs_req(smem_0x13 + q4_off, MTK_CCCI_FS_OP_CLOSEALL, 35U,
+			NULL, 0U, NULL, 0U, NULL, 0U, 0U);
+	memset(cmpt, 0, sizeof(cmpt));
+	put_unaligned_le32(MTK_CCCI_FS_CMPT_OPEN | MTK_CCCI_FS_CMPT_GETFILESIZE |
+			   MTK_CCCI_FS_CMPT_SEEK | MTK_CCCI_FS_CMPT_READ |
+			   MTK_CCCI_FS_CMPT_CLOSE, cmpt + 0x00U);
+	put_unaligned_le32(MTK_CCCI_FS_READ_ONLY, cmpt + 0x0cU);
+	put_unaligned_le32(5036U, cmpt + 0x20U);
+	req_len = build_cmpt_req_pkt(req_full, MTK_CCCI_FS_MAX_FULL_BUF_SIZE,
+				     MTK_CCCI_FS_OP_CMPT_READ, "X:\\NVRAM\\F37",
+				     cmpt, sizeof(cmpt), NULL, 0U, 2U,
+				     0x00001234U, 36U, 3U);
+	q4_push_rx_raw(smem_0x13 + q4_off, req_full, req_len);
+	q4_write_fs_req(smem_0x13 + q4_off, MTK_CCCI_FS_OP_CLOSEALL, 37U,
+			NULL, 0U, NULL, 0U, NULL, 0U, 0U);
+
+	assert(mtk_md1_handle_q4_fs(&io, &handled, &policy_stop) == 0);
+	assert(handled == 3U && handled_cnt == 3U && !policy_stop);
+	assert(tr.send_calls == 4U && tr.done_calls == 3U && tx_seq == 39U);
+
+	/* Pop seq=35 (CLOSEALL) */
+	pkt_len = q4_pop_tx_pkt_wrap(smem_0x13 + q4_off, tx_pkt, sizeof(tx_pkt));
+	assert(pkt_len == 32U);
+	assert((get_unaligned_le32(tx_pkt) & MTK_CCCI_FS_REQ_SEND_AGAIN) == 0U);
+	assert((get_unaligned_le32(tx_pkt + 0x08U) & MTK_CCCI_HDR_CH_MASK) == MTK_CCCI_CH_FS_TX);
+	assert(((get_unaligned_le32(tx_pkt + 0x08U) & MTK_CCCI_HDR_SEQ_MASK) >> MTK_CCCI_HDR_SEQ_SHIFT) == 35U);
+	assert((get_unaligned_le32(tx_pkt + 0x08U) & MTK_CCCI_HDR_ASSERT_BIT) != 0U);
+
+	/* Pop FS[37] frag 0 (seq=36, SEND_AGAIN=1) & frag 1 (seq=37, SEND_AGAIN=0) */
+	pkt_len = q4_pop_tx_pkt_wrap(smem_0x13 + q4_off, tx_pkt, sizeof(tx_pkt));
+	assert(pkt_len == 20U + MTK_CCCI_FS_MAX_PKT_SIZE);
+	assert(get_unaligned_le32(tx_pkt) == (0x00001234U | MTK_CCCI_FS_REQ_SEND_AGAIN));
+	assert(get_unaligned_le32(tx_pkt + 0x04U) == pkt_len);
+	assert((get_unaligned_le32(tx_pkt + 0x08U) & MTK_CCCI_HDR_CH_MASK) == MTK_CCCI_CH_FS_TX);
+	assert(((get_unaligned_le32(tx_pkt + 0x08U) & MTK_CCCI_HDR_SEQ_MASK) >> MTK_CCCI_HDR_SEQ_SHIFT) == 36U);
+	assert((get_unaligned_le32(tx_pkt + 0x08U) & MTK_CCCI_HDR_ASSERT_BIT) != 0U);
+	assert(get_unaligned_le32(tx_pkt + 0x0cU) == 3U);
+	assert(get_unaligned_le32(tx_pkt + 0x10U) == (MTK_CCCI_FS_API_RESP_ID | MTK_CCCI_FS_OP_CMPT_READ));
+	memcpy(reasm, tx_pkt, pkt_len);
+	reasm_off = pkt_len;
+
+	pkt_len = q4_pop_tx_pkt_wrap(smem_0x13 + q4_off, tx_pkt, sizeof(tx_pkt));
+	assert(pkt_len == 20U + (5092U - 20U - MTK_CCCI_FS_MAX_PKT_SIZE));
+	assert(get_unaligned_le32(tx_pkt) == 0x00001234U);
+	assert(get_unaligned_le32(tx_pkt + 0x04U) == pkt_len);
+	assert((get_unaligned_le32(tx_pkt + 0x08U) & MTK_CCCI_HDR_CH_MASK) == MTK_CCCI_CH_FS_TX);
+	assert(((get_unaligned_le32(tx_pkt + 0x08U) & MTK_CCCI_HDR_SEQ_MASK) >> MTK_CCCI_HDR_SEQ_SHIFT) == 37U);
+	assert((get_unaligned_le32(tx_pkt + 0x08U) & MTK_CCCI_HDR_ASSERT_BIT) != 0U);
+	assert(get_unaligned_le32(tx_pkt + 0x0cU) == 3U);
+	assert(get_unaligned_le32(tx_pkt + 0x10U) == (MTK_CCCI_FS_API_RESP_ID | MTK_CCCI_FS_OP_CMPT_READ));
+	memcpy(reasm + reasm_off, tx_pkt + 20U, pkt_len - 20U);
+	reasm_off += pkt_len - 20U;
+	assert(reasm_off == 5092U);
+	assert(get_unaligned_le32(reasm + 0x34U) == 5036U);
+	assert(memcmp(reasm + 0x38U, pattern, 5036U) == 0);
+
+	/* Pop seq=38 (follow-up CLOSEALL) */
+	pkt_len = q4_pop_tx_pkt_wrap(smem_0x13 + q4_off, tx_pkt, sizeof(tx_pkt));
+	assert(pkt_len == 32U);
+	assert(((get_unaligned_le32(tx_pkt + 0x08U) & MTK_CCCI_HDR_SEQ_MASK) >> MTK_CCCI_HDR_SEQ_SHIFT) == 38U);
+
+	/* 2. Multi-fragment RX reassembly (CMPT_WRITE 5000 B across 2 RX fragments) -> single TX seq=39 */
+	re.data_len = 0U;
+	memset(re.data, 0, sizeof(re.data));
+	memset(cmptw, 0, sizeof(cmptw));
+	put_unaligned_le32(MTK_CCCI_FS_CMPT_OPEN | MTK_CCCI_FS_CMPT_WRITE |
+			   MTK_CCCI_FS_CMPT_CLOSE, cmptw + 0x00U);
+	put_unaligned_le32(MTK_CCCI_FS_CREATE_ALWAYS, cmptw + 0x0cU);
+	put_unaligned_le32(5000U, cmptw + 0x1cU);
+	put_unaligned_le32((u32)-1, cmptw + 0x20U);
+	req_len = build_cmpt_req_pkt(req_full, MTK_CCCI_FS_MAX_FULL_BUF_SIZE,
+				     MTK_CCCI_FS_OP_CMPT_WRITE, "Y:\\NVRAM\\RXFRAG",
+				     cmptw, sizeof(cmptw), pattern, 5000U, 3U,
+				     0U, 38U, 4U);
+	{
+		u32 rx_off = 0U, data_len = (u32)(req_len - 20U);
+		u8 rx_frag[20U + MTK_CCCI_FS_MAX_PKT_SIZE];
+
+		while (rx_off < data_len) {
+			u32 rem = data_len - rx_off;
+			u32 chunk = rem > MTK_CCCI_FS_MAX_PKT_SIZE ?
+				    MTK_CCCI_FS_MAX_PKT_SIZE : rem;
+			bool again = rem > MTK_CCCI_FS_MAX_PKT_SIZE;
+			size_t flen = 20U + chunk;
+
+			memcpy(rx_frag, req_full, 20U);
+			write_ccci_hdr_le(rx_frag, again ? MTK_CCCI_FS_REQ_SEND_AGAIN : 0U,
+					  (u32)flen, MTK_CCCI_CH_FS_RX, 38U, true, 4U);
+			memcpy(rx_frag + 20U, req_full + 20U + rx_off, chunk);
+			q4_push_rx_raw(smem_0x13 + q4_off, rx_frag, flen);
+			rx_off += chunk;
+		}
+	}
+	assert(mtk_md1_handle_q4_fs(&io, &handled, &policy_stop) == 0);
+	assert(handled == 1U && tx_seq == 40U && re.data_len == 5000U);
+	assert(memcmp(re.data, pattern, 5000U) == 0);
+	pkt_len = q4_pop_tx_pkt_wrap(smem_0x13 + q4_off, tx_pkt, sizeof(tx_pkt));
+	assert(pkt_len == 52U);
+	assert(((get_unaligned_le32(tx_pkt + 0x08U) & MTK_CCCI_HDR_SEQ_MASK) >> MTK_CCCI_HDR_SEQ_SHIFT) == 39U);
+	assert(get_unaligned_le32(tx_pkt + 0x0cU) == 4U);
+
+	/* 3. Sequence wraparound (0x7ffe -> 0x7fff -> 0) across 3 TX fragments in Q4 handler */
+	memcpy(re.data, pattern, 9000U);
+	re.data_len = 9000U;
+	put_unaligned_le32(9000U, cmpt + 0x20U);
+	req_len = build_cmpt_req_pkt(req_full, MTK_CCCI_FS_MAX_FULL_BUF_SIZE,
+				     MTK_CCCI_FS_OP_CMPT_READ, "Z:\\NVRAM\\WRAP",
+				     cmpt, sizeof(cmpt), NULL, 0U, 2U,
+				     0U, 40U, 1U);
+	q4_push_rx_raw(smem_0x13 + q4_off, req_full, req_len);
+	/* Denied path still increments seq monotonically after wrap */
+	req_len = build_cmpt_req_pkt(req_full, MTK_CCCI_FS_MAX_FULL_BUF_SIZE,
+				     MTK_CCCI_FS_OP_CMPT_READ, "S:\\nvcfg\\denied",
+				     cmpt, sizeof(cmpt), NULL, 0U, 2U,
+				     0U, 41U, 2U);
+	q4_push_rx_raw(smem_0x13 + q4_off, req_full, req_len);
+
+	tx_seq = 0x7ffeU;
+	assert(mtk_md1_handle_q4_fs(&io, &handled, &policy_stop) == 0);
+	assert(handled == 2U && denied_cnt == 1U && !policy_stop && tx_seq == 2U);
+	{
+		static const u16 exp_seq[4] = { 0x7ffeU, 0x7fffU, 0U, 1U };
+		u32 k;
+
+		for (k = 0U; k < 4U; k++) {
+			u32 w2;
+
+			pkt_len = q4_pop_tx_pkt_wrap(smem_0x13 + q4_off, tx_pkt, sizeof(tx_pkt));
+			w2 = get_unaligned_le32(tx_pkt + 0x08U);
+			assert(((w2 & MTK_CCCI_HDR_SEQ_MASK) >> MTK_CCCI_HDR_SEQ_SHIFT) == exp_seq[k]);
+			if (k < 2U)
+				assert((get_unaligned_le32(tx_pkt) & MTK_CCCI_FS_REQ_SEND_AGAIN) != 0U);
+			else
+				assert((get_unaligned_le32(tx_pkt) & MTK_CCCI_FS_REQ_SEND_AGAIN) == 0U);
+			if (k == 3U)
+				assert((s32)get_unaligned_le32(tx_pkt + 0x20U) == MTK_CCCI_FS_ACCESS_DENIED);
+		}
+	}
+
+	free(smem_0x13);
+	free(rx_slots);
+	free(rx_pkt_buf);
+	free(read_buf);
+	free(reply_buf);
+	free(tx_frag_buf);
+	free(req_full);
+	free(reasm);
+	free(pattern);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -3841,6 +4229,8 @@ int main(int argc, char **argv)
 		test_q4_fs_real_roundtrip();
 	} else if (strcmp(argv[1], "q4_fs_cmpt_ops") == 0) {
 		test_q4_fs_cmpt_ops();
+	} else if (strcmp(argv[1], "q4_fs_tx_frag_seq_and_wrap") == 0) {
+		test_q4_fs_tx_frag_seq_and_wrap();
 	} else {
 		return 2;
 	}
@@ -3961,6 +4351,9 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
 
     def test_hs_integration_q4_fs_cmpt_ops(self):
         subprocess.run([str(self.bin_path), "q4_fs_cmpt_ops"], check=True)
+
+    def test_hs_integration_q4_fs_tx_frag_seq_and_wrap(self):
+        subprocess.run([str(self.bin_path), "q4_fs_tx_frag_seq_and_wrap"], check=True)
 
 
 if __name__ == "__main__":

@@ -789,7 +789,8 @@ int mtk_ccci_fs_build_reply_full(const struct mtk_ccci_fs_req *req,
 				 void *reply_buf, size_t reply_cap,
 				 size_t *reply_len_out);
 int mtk_ccci_fs_next_tx_frag(const void *full_buf, size_t full_len,
-			     u32 *offset_io, void *frag_buf, size_t frag_cap,
+			     u32 *offset_io, u16 *tx_seq_io,
+			     void *frag_buf, size_t frag_cap,
 			     size_t *frag_len_out);
 enum mtk_ccci_fs_path_class
 mtk_ccci_fs_classify_wpath(const u8 *utf16le, size_t byte_len,
