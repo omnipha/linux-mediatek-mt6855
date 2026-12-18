@@ -999,6 +999,10 @@ static void q0_build_gen97_hs3_ring(u8 *q0_buf, size_t q0_len, u32 start_pos)
 	q0_write_hs3_pkt_into_ring(q0_buf, start_pos, MTK_CCCI_HDR_SIZE);
 }
 
+static bool find_smem_tlv(const u8 *buf, size_t total_len, u8 target_fid,
+			  u8 *mask_out, u8 *ver_out, u32 *dlen_out,
+			  u32 *w0_out, u32 *w1_out);
+
 static void test_kingkong11_lk_dt_and_q0_ring(void)
 {
 	u8 tag_buf[4096];
@@ -1183,7 +1187,18 @@ static void test_kingkong11_lk_dt_and_q0_ring(void)
 	assert(!hs.unknowns.missing_booting_start_id && !hs.unknowns.missing_sbp_code &&
 	       !hs.unknowns.missing_c_smem_range && !hs.unknowns.missing_bank0_size);
 	assert(hs.hs2_cfg.ap_features[MTK_CCCI_FT_LWA_SMEM].support_mask ==
-	       MTK_CCCI_FEAT_NOT_SUPPORT);
+	       MTK_CCCI_FEAT_MUST_SUPPORT);
+	assert((hs.hs2_res.announced_smem_mask & (1ULL << MTK_SMEM_USER_RAW_LWA)) == 0ULL);
+	{
+		u8 lwa_mask = 0, lwa_ver = 0;
+		u32 lwa_len = 0, lwa_addr = 1U, lwa_sz = 1U;
+
+		assert(find_smem_tlv(qenv.base.sent_smem, qenv.base.sent_smem_len,
+				     MTK_CCCI_FT_LWA_SMEM, &lwa_mask, &lwa_ver,
+				     &lwa_len, &lwa_addr, &lwa_sz));
+		assert(lwa_mask == MTK_CCCI_FEAT_MUST_SUPPORT && lwa_ver == 0U &&
+		       lwa_len == 8U && lwa_addr == 0U && lwa_sz == 0U);
+	}
 	assert(hs.hs2_cfg.ap_features[MTK_CCCI_FT_CCISM_SMEM].support_mask ==
 	       MTK_CCCI_FEAT_MUST_SUPPORT);
 	assert((hs.hs2_res.announced_smem_mask & (1ULL << MTK_SMEM_USER_CCISM_SCP)) != 0ULL);
@@ -5044,6 +5059,123 @@ static void test_ccif_smem_feature2(void)
 	assert(mtk_md1_parse_lk_layout_buf(tag_buf, sizeof(tag_buf), 3U, &layout) == -EFAULT);
 }
 
+static void test_lwa_smem_feature25(void)
+{
+	u8 tag_buf[2048];
+	u8 feats[MTK_CCCI_FEATURE_COUNT];
+	struct mtk_md1_lk_layout layout;
+	struct mtk_md1_hs_ctx hs;
+	struct synth_ccif_env env;
+	struct mtk_md1_ccif_ops ops;
+	u8 mask = 0, ver = 0;
+	u32 dlen = 0, w0 = 1U, w1 = 1U;
+	u32 smem_len_no_lwa;
+
+	/* 1. Unmapped 0x0b (KK11): MUST_SUPPORT + {0, 0} (8B) and no -ENODATA */
+	build_synth_lk_tags(tag_buf, true, MTK_CCCI_SMEM_RUNTIME_TOTAL_SZ);
+	assert(mtk_md1_parse_lk_layout_buf(tag_buf, sizeof(tag_buf), 3U, &layout) == 0);
+	add_full_synth_runtime_fields(&layout);
+	assert(!layout.nc_smem[MTK_SMEM_USER_RAW_LWA].valid);
+
+	memset(feats, 0, sizeof(feats));
+	feats[MTK_CCCI_FT_BOOT_INFO] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_EXCEPTION_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_LWA_SMEM] = MTK_CCCI_FEAT_OPTIONAL_SUPPORT;
+
+	memset(&env, 0, sizeof(env));
+	env.now_ms = 1000ULL;
+	env.hs1_advance_ms = 50ULL;
+	env.hs1_len = MTK_CCCI_HS1_FULL_SIZE;
+	build_synth_hs1(env.hs1_pkt, feats, MTK_CCCI_MD_FEATURE_PATTERN,
+			MTK_CCCI_MD_FEATURE_PATTERN);
+	env.ctrl_count = 1U;
+	env.ctrl_advance_ms[0] = 50ULL;
+	env.ctrl_lens[0] = MTK_CCCI_HDR_SIZE;
+	write_ccci_hdr_le(env.ctrl_pkts[0], 0x12345678U,
+			  MTK_CCCI_MSG_MD_NORMAL_BOOT,
+			  MTK_CCCI_CH_CONTROL_RX, 0U, false, 0x00010001U);
+	init_default_ops(&env, &ops);
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == 0);
+	assert(hs.hs2_sent && hs.hs3_verified);
+	assert(hs.unknowns.missing_feature_mask == 0ULL);
+	assert(hs.unknowns.missing_smem_user_mask == 0ULL);
+	assert((hs.hs2_res.announced_smem_mask &
+		(1ULL << MTK_SMEM_USER_RAW_LWA)) == 0ULL);
+	assert(find_smem_tlv(env.sent_smem, env.sent_smem_len,
+			     MTK_CCCI_FT_LWA_SMEM, &mask, &ver,
+			     &dlen, &w0, &w1));
+	assert(mask == MTK_CCCI_FEAT_MUST_SUPPORT && ver == 0U && dlen == 8U);
+	assert(w0 == 0U && w1 == 0U);
+	smem_len_no_lwa = hs.hs2_res.smem_len;
+
+	/* 2. MD MUST_SUPPORT with unmapped 0x0b succeeds with {0, 0} */
+	feats[MTK_CCCI_FT_LWA_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	memset(&env, 0, sizeof(env));
+	env.now_ms = 1000ULL;
+	env.hs1_advance_ms = 50ULL;
+	env.hs1_len = MTK_CCCI_HS1_FULL_SIZE;
+	build_synth_hs1(env.hs1_pkt, feats, MTK_CCCI_MD_FEATURE_PATTERN,
+			MTK_CCCI_MD_FEATURE_PATTERN);
+	env.ctrl_count = 1U;
+	env.ctrl_advance_ms[0] = 50ULL;
+	env.ctrl_lens[0] = MTK_CCCI_HDR_SIZE;
+	write_ccci_hdr_le(env.ctrl_pkts[0], 0x12345678U,
+			  MTK_CCCI_MSG_MD_NORMAL_BOOT,
+			  MTK_CCCI_CH_CONTROL_RX, 0U, false, 0x00010001U);
+	init_default_ops(&env, &ops);
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == 0);
+	assert(hs.hs2_res.smem_len == smem_len_no_lwa);
+
+	/* 3. Valid Bank4-NC 0x0b announces {md_view_phy, size} */
+	layout.nc_smem[MTK_SMEM_USER_RAW_LWA] = (struct mtk_md1_smem_entry_info){
+		.ap_phy = 0x8e0f0000ULL,
+		.md_view_phy = 0x400f0000U,
+		.size = 0x8000U,
+		.valid = true,
+	};
+	memset(&env, 0, sizeof(env));
+	env.now_ms = 1000ULL;
+	env.hs1_advance_ms = 50ULL;
+	env.hs1_len = MTK_CCCI_HS1_FULL_SIZE;
+	build_synth_hs1(env.hs1_pkt, feats, MTK_CCCI_MD_FEATURE_PATTERN,
+			MTK_CCCI_MD_FEATURE_PATTERN);
+	env.ctrl_count = 1U;
+	env.ctrl_advance_ms[0] = 50ULL;
+	env.ctrl_lens[0] = MTK_CCCI_HDR_SIZE;
+	write_ccci_hdr_le(env.ctrl_pkts[0], 0x12345678U,
+			  MTK_CCCI_MSG_MD_NORMAL_BOOT,
+			  MTK_CCCI_CH_CONTROL_RX, 0U, false, 0x00010001U);
+	init_default_ops(&env, &ops);
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == 0);
+	assert((hs.hs2_res.announced_smem_mask &
+		(1ULL << MTK_SMEM_USER_RAW_LWA)) != 0ULL);
+	assert(find_smem_tlv(env.sent_smem, env.sent_smem_len,
+			     MTK_CCCI_FT_LWA_SMEM, &mask, &ver,
+			     &dlen, &w0, &w1));
+	assert(mask == MTK_CCCI_FEAT_MUST_SUPPORT && dlen == 8U);
+	assert(w0 == 0x400f0000U && w1 == 0x8000U);
+
+	/* 4. Non-empty out-of-bounds or c_smem-only 0x0b -> -ENODATA */
+	env.send_hs2_calls = 0U;
+	layout.nc_smem[MTK_SMEM_USER_RAW_LWA].md_view_phy = 0x48000000U;
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -ENODATA);
+	assert((hs.unknowns.missing_feature_mask &
+		(1ULL << MTK_CCCI_FT_LWA_SMEM)) != 0ULL);
+	assert((hs.unknowns.missing_smem_user_mask &
+		(1ULL << MTK_SMEM_USER_RAW_LWA)) != 0ULL);
+	assert(!hs.hs2_sent && env.send_hs2_calls == 0U);
+
+	layout.nc_smem[MTK_SMEM_USER_RAW_LWA].valid = false;
+	layout.c_smem[MTK_SMEM_USER_RAW_LWA] = (struct mtk_md1_smem_entry_info){
+		.ap_phy = 0x8a0f0000ULL,
+		.md_view_phy = 0x480f0000U,
+		.size = 0x8000U,
+		.valid = true,
+	};
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -ENODATA);
+	assert(!hs.hs2_sent && env.send_hs2_calls == 0U);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -5088,6 +5220,8 @@ int main(int argc, char **argv)
 		test_ccism_scp_feature14();
 	} else if (strcmp(argv[1], "ccif_smem_feature2") == 0) {
 		test_ccif_smem_feature2();
+	} else if (strcmp(argv[1], "lwa_smem_feature25") == 0) {
+		test_lwa_smem_feature25();
 	} else {
 		return 2;
 	}
@@ -5226,6 +5360,9 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
 
     def test_hs_integration_ccif_smem_feature2(self):
         subprocess.run([str(self.bin_path), "ccif_smem_feature2"], check=True)
+
+    def test_hs_integration_lwa_smem_feature25(self):
+        subprocess.run([str(self.bin_path), "lwa_smem_feature25"], check=True)
 
 
 if __name__ == "__main__":

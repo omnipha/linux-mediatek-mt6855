@@ -1481,17 +1481,6 @@ static int mtk_md1_prepare_hs2_cfg(const struct mtk_ccci_hs1_info *hs1,
 	if (cfg->bank4_nc_md_phy == 0 || cfg->bank4_nc_size == 0)
 		unk->missing_nc_span = true;
 
-	/*
-	 * KingKong 11 nc_smem_layout omits SMEM_USER_RAW_LWA (0x0b) while MD1
-	 * HS1 advertises FT_LWA_SMEM (25) as OPTIONAL_SUPPORT; disable it so
-	 * negotiation yields NOT_SUPPORT instead of blocking HS2 TX.
-	 */
-	if (!cfg->smem[MTK_SMEM_USER_RAW_LWA].size &&
-	    hs1->features[MTK_CCCI_FT_LWA_SMEM].support_mask !=
-	    MTK_CCCI_FEAT_MUST_SUPPORT)
-		cfg->ap_features[MTK_CCCI_FT_LWA_SMEM].support_mask =
-			MTK_CCCI_FEAT_NOT_SUPPORT;
-
 	for (fid = 0; fid < MTK_CCCI_FEATURE_COUNT; fid++) {
 		int err = 0;
 		u8 mask = mtk_md1_negotiate_feat_mask(&hs1->features[fid],
@@ -1560,7 +1549,16 @@ static int mtk_md1_prepare_hs2_cfg(const struct mtk_ccci_hs1_info *hs1,
 							  MTK_SMEM_USER_RAW_USB);
 			break;
 		case MTK_CCCI_FT_LWA_SMEM:
-			if (!cfg->smem[MTK_SMEM_USER_RAW_LWA].size)
+			/*
+			 * GPL ccci_modem.c:1455,1891-1896 and stock
+			 * ccci_md_all.ko (0x7698, 0x8048->0x825c) negotiate
+			 * MUST_SUPPORT and pass {0, 0} (8 B) when 0x0b is
+			 * unmapped; validate bounds only when non-empty.
+			 */
+			if ((cfg->smem[MTK_SMEM_USER_RAW_LWA].size ||
+			     cfg->smem[MTK_SMEM_USER_RAW_LWA].md_view_phy) &&
+			    !mtk_md1_nc_smem_entry_valid(layout,
+							  MTK_SMEM_USER_RAW_LWA))
 				mtk_md1_flag_missing_smem(unk, fid,
 							  MTK_SMEM_USER_RAW_LWA);
 			break;

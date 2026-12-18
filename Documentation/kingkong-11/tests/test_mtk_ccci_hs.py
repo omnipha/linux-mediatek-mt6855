@@ -1351,6 +1351,71 @@ class TestMtkCcciHs(unittest.TestCase):
             rc, _ = build_with_feat2(FEAT_MUST_SUPPORT, 0, bad_phy, bad_sz)
             self.assertEqual(rc, -errno.EINVAL)
 
+    def test_hs2_lwa_smem_feature25_zero_and_mapped(self) -> None:
+        sram = (ctypes.c_uint8 * HS2_V2_1_PKT_SIZE)()
+        smem = (ctypes.c_uint8 * SMEM_RUNTIME_AP_SIZE)()
+        res = Hs2Result()
+
+        def build_with_feat25(
+            md_mask: int,
+            md_ver: int = 0,
+            lwa_phy: int = 0,
+            lwa_sz: int = 0,
+        ) -> tuple[int, dict[int, tuple[int, int, bytes]]]:
+            feats = make_gen97_md_features()
+            feats[FT_LWA_SMEM] = (md_mask, md_ver)
+            hs1_buf = make_hs1_full(feats)
+            hs1 = Hs1Info()
+            self.assertEqual(
+                self.lib.mtk_ccci_parse_hs1(
+                    (ctypes.c_uint8 * 240).from_buffer(hs1_buf), 240, ctypes.byref(hs1)
+                ),
+                0,
+            )
+            cfg = populate_synthetic_kk11_cfg(self.lib)
+            self.assertEqual(cfg.ap_features[FT_LWA_SMEM].support_mask, FEAT_MUST_SUPPORT)
+            cfg.smem[SMEM_USER_RAW_LWA].md_view_phy = lwa_phy
+            cfg.smem[SMEM_USER_RAW_LWA].size = lwa_sz
+            rc = self.lib.mtk_ccci_build_hs2(
+                ctypes.byref(hs1),
+                ctypes.byref(cfg),
+                sram,
+                len(sram),
+                smem,
+                len(smem),
+                ctypes.byref(res),
+            )
+            if rc != 0:
+                return rc, {}
+            return rc, decode_smem_tlvs(bytes(smem[: res.smem_len]), res.smem_len)
+
+        # Unmapped SMEM_USER_RAW_LWA (0, 0) emits MUST_SUPPORT + 8B zero payload
+        for md_mask in (FEAT_MUST_SUPPORT, FEAT_OPTIONAL_SUPPORT):
+            rc, tlvs = build_with_feat25(md_mask, 0, 0, 0)
+            self.assertEqual(rc, 0)
+            mask, ver, payload = tlvs[FT_LWA_SMEM]
+            self.assertEqual((mask, ver, len(payload)), (FEAT_MUST_SUPPORT, 0, 8))
+            self.assertEqual(struct.unpack_from("<II", payload, 0), (0, 0))
+            self.assertFalse(res.announced_smem_mask & (1 << SMEM_USER_RAW_LWA))
+
+        # Mapped SMEM_USER_RAW_LWA emits {md_view_phy, size} and marks announced bit
+        rc, tlvs = build_with_feat25(FEAT_OPTIONAL_SUPPORT, 0, 0x40100000, 0x00100000)
+        self.assertEqual(rc, 0)
+        mask, ver, payload = tlvs[FT_LWA_SMEM]
+        self.assertEqual((mask, ver, len(payload)), (FEAT_MUST_SUPPORT, 0, 8))
+        self.assertEqual(struct.unpack_from("<II", payload, 0), (0x40100000, 0x00100000))
+        self.assertTrue(res.announced_smem_mask & (1 << SMEM_USER_RAW_LWA))
+
+        # Optional version mismatch / unsupported -> NOT_SUPPORT / NOT_EXIST with 0B
+        for md_mask, md_ver, exp_mask in (
+            (FEAT_OPTIONAL_SUPPORT, 1, FEAT_NOT_SUPPORT),
+            (FEAT_NOT_SUPPORT, 0, FEAT_NOT_SUPPORT),
+            (FEAT_NOT_EXIST, 0, FEAT_NOT_EXIST),
+        ):
+            rc, tlvs = build_with_feat25(md_mask, md_ver, 0, 0)
+            self.assertEqual(rc, 0)
+            self.assertEqual(tlvs[FT_LWA_SMEM], (exp_mask, 0, b""))
+
     def test_hs3_check(self) -> None:
         hs3_pkt = make_ccci_hdr(0x1357, MSG_MD_NORMAL_BOOT, CH_CONTROL_RX, 9, False, 0x00010002)
         out = Hs3Info()
