@@ -240,7 +240,7 @@ class TestArgumentGating(unittest.TestCase):
             self.assertEqual(rc, 2, f"expected rc=2 for mode {bad!r}")
 
     def test_rejects_unbounded_observe_seconds(self) -> None:
-        for bad in ("0", "-5", "60.1", "120", "nan", "NaN", "inf", "-inf"):
+        for bad in ("0", "-5", "120.1", "240", "nan", "NaN", "inf", "-inf"):
             err = io.StringIO()
             with redirect_stderr(err):
                 rc = probe.main(
@@ -268,7 +268,7 @@ class TestArgumentGating(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             mod_dir, paths = _make_fake_env(Path(tmp))
             runner = FakeRunner()
-            for good in ("0.1", "60"):
+            for good in ("0.1", "120"):
                 out = io.StringIO()
                 with redirect_stdout(out), mock.patch.object(
                     probe.os, "uname", return_value=type("U", (), {"release": "7.3.8-gtest1234"})()
@@ -1625,7 +1625,7 @@ class TestStaticAndSubprocessBoundaries(unittest.TestCase):
             self.assertNotIn(forbidden, joined)
         self.assertNotIn("os.kill", src)
         self.assertIn("stdin=subprocess.DEVNULL", src)
-        self.assertIn("MAX_OBSERVE_SECONDS = 60.0", src)
+        self.assertIn("MAX_OBSERVE_SECONDS = 120.0", src)
         self.assertTrue(PREFLIGHT_DOC.is_file())
         doc = PREFLIGHT_DOC.read_text(encoding="utf-8")
         self.assertIn("infracfg_ao", doc)
@@ -1900,6 +1900,60 @@ class TestStaticAndSubprocessBoundaries(unittest.TestCase):
             )
             self.assertEqual(rc2, 1)
             self.assertTrue(summary2["teardown"]["wwan0at0_present_after"])
+
+    def test_parses_q4_fs_summary_and_new_at_helpers(self) -> None:
+        log = "\n".join(
+            [
+                "post-release (hs_rc=0 fsm=4 fail=0): boot0=0x5443000c (exp=0x5443000c, expected) boot1=0x53320000 irq=(964,0) wdt_irq=0 rchnum=0x00008013 ex=0",
+                "HS1 match=1 parsed=1 (data0=0xffffffff seq=0 feat_q=1) hs2_sent=1 (sram=172 smem=864) hs3=1 rpc=33 last_rpc=0x4014 rpc_unhandled=0 fs_seen=1 fs=896 fs_denied=11 last_fs=0x1022 fs_st=0 fs_unhandled=0 fs_pol_stop=0",
+                "HS3 verified: data0=0x00000000 ch=0 seq=1 assert=0 boot_ready_id=0x00000000",
+                "Q4 FS[35] DENIED: op=0x1007 class=sensitive:nvcfg status=-16",
+                "Q4 FS[57] DENIED: op=0x1022 class=sensitive:nvcfg status=-16",
+                "Q4 FS[58] DENIED: op=0x1022 class=sensitive:nvcfg status=-16",
+                "Q4 FS summary (teardown): total=2345 ok=1980 err=350 denied=15 unknown_drv=4 last_op=0x1005 last_st=0",
+            ]
+        )
+        parsed = probe.parse_kernel_log(log)
+        hs = parsed["handshake"]
+        self.assertEqual(hs["fs_count"], 2345)
+        self.assertEqual(hs["fs_ok"], 1980)
+        self.assertEqual(hs["fs_err"], 350)
+        self.assertEqual(hs["fs_denied"], 15)
+        self.assertEqual(hs["fs_unknown_drv"], 4)
+        self.assertEqual(hs["last_fs"], "0x1005")
+        self.assertEqual(hs["fs_st"], 0)
+        self.assertEqual(
+            hs["fs_denied_ops"],
+            [
+                {"op_hex": "0x1007", "class_label": "sensitive:nvcfg", "status": -16, "count": 1},
+                {"op_hex": "0x1022", "class_label": "sensitive:nvcfg", "status": -16, "count": 2},
+            ],
+        )
+        text = probe.format_summary_text(parsed)
+        self.assertIn("FS sequence (0): fs_seen=True fs=2345 denied=15 ok=1980 err=350 unknown_drv=4 last_op=0x1005 last_st=0", text)
+        self.assertIn("FS denied ops: 0x1007[sensitive:nvcfg]=-16x1, 0x1022[sensitive:nvcfg]=-16x2", text)
+
+        self.assertEqual(probe._classify_emm_reject_cause(15), "no_suitable_cells_in_ta")
+        self.assertEqual(probe._classify_emm_reject_cause(0), "none")
+        self.assertEqual(probe._classify_ceer_text("\r\n+CEER: PLMN not allowed\r\nOK\r\n"), "plmn_not_allowed")
+
+        cereg_4 = probe.parse_at_response_sanitized("AT+CEREG?", "\r\n+CEREG: 3,3,1,11\r\nOK\r\n")
+        self.assertEqual(cereg_4["reg_stat"], 3)
+        self.assertEqual(cereg_4["reg_reject_cause"], 11)
+        self.assertEqual(cereg_4["reg_reject_cause_class"], "plmn_not_allowed")
+
+        epbseh = probe.parse_at_response_sanitized("AT+EPBSEH?", '\r\n+EPBSEH: "00000001","000000a0","00","ff"\r\nOK\r\n')
+        self.assertEqual(epbseh["epbseh_masks"], ["00000001", "000000a0", "00", "ff"])
+
+        plmn = probe._extract_plmn_from_cops_numeric('\r\n+COPS: 0,2,"99901",7\r\nOK\r\n')
+        self.assertEqual(plmn, ("999", "01"))
+        xml_sample = (
+            '<apns count="2">'
+            '<apn carrier="FakeMVNO" mcc="999" mnc="01" apn="mvno.apn" type="default" mvno_type="spn" protocol="IP" />'
+            '<apn carrier="FakeMain" mcc="999" mnc="01" apn="main.internet" type="default,supl" protocol="IPV4V6" />'
+            "</apns>"
+        )
+        self.assertEqual(probe._select_default_apn_from_xml(xml_sample, "999", "01"), ("main.internet", "IPV4V6"))
 
 
 if __name__ == "__main__":

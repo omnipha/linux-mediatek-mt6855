@@ -7,7 +7,7 @@ one bounded, reversible live probe of mtk-md1-boot + DPMAIF v3 + WWAN netdev:
 
   1. Baseline capture (boot_id, uptime, loaded modules, interrupts, link state)
   2. Module load in exact dependency order
-  3. Bounded observation window (strictly <= 60 s) including Q5 AT/MIPC & data check
+  3. Bounded observation window (strictly <= 120 s) including Q5 AT/MIPC & data check
   4. Reverse module unload (always attempted, even on load/observation failure)
   5. Post-cycle verification (same boot_id, zero leftover modem modules/links/ports)
   6. Log parsing & sanitized summary emission (no paths/contents/IDs/cal data)
@@ -41,12 +41,13 @@ import struct
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 from typing import Callable, Iterable, Sequence
 
 sys.dont_write_bytecode = True
 
 SCHEMA_VERSION = 1
-MAX_OBSERVE_SECONDS = 60.0
+MAX_OBSERVE_SECONDS = 120.0
 DEFAULT_OBSERVE_SECONDS = 15.0
 DEFAULT_CMD_TIMEOUT_SECONDS = 10.0
 INSMOD_MD1_BOOT_TIMEOUT_SECONDS = 45.0
@@ -233,6 +234,13 @@ RE_HS_FAIL = re.compile(
 RE_Q4_FS = re.compile(
     r"Q4\s+FS\[(\d+)\]\s+RX/TX:\s*len=(\d+)\s+seq=(\d+)\s+op=(0x[0-9a-fA-F]+)\s+"
     r"status=(-?\d+)\s+reply_len=(\d+)\s+class=([^\s(]+)(\s+\(policy-denied\))?"
+)
+RE_Q4_FS_SUMMARY = re.compile(
+    r"Q4\s+FS\s+summary(?:\s*\([^)]*\))?:\s*total=(\d+)\s+ok=(\d+)\s+err=(\d+)\s+"
+    r"denied=(\d+)\s+unknown_drv=(\d+)\s+last_op=(0x[0-9a-fA-F]+)\s+last_st=(-?\d+)"
+)
+RE_Q4_FS_DENIED = re.compile(
+    r"Q4\s+FS\[(\d+)\]\s+DENIED:\s*op=(0x[0-9a-fA-F]+)\s+class=([^\s]+)\s+status=(-?\d+)"
 )
 RE_Q4_FS_ERR = re.compile(
     r"Q4\s+FS\s+op=(0x[0-9a-fA-F]+)\s+unsupported/err\s*\((-?\d+)\)"
@@ -985,7 +993,13 @@ def parse_kernel_log(log_text: str) -> dict[str, object]:
         "rpc_unhandled_ops": [],
         "fs_seen": None,
         "fs_count": None,
+        "fs_ok": None,
+        "fs_err": None,
         "fs_denied": None,
+        "fs_unknown_drv": None,
+        "fs_denied_ops": [],
+        "last_fs": None,
+        "fs_st": None,
         "fs_unhandled": None,
         "fs_pol_stop": None,
     }
@@ -1075,8 +1089,51 @@ def parse_kernel_log(log_text: str) -> dict[str, object]:
             hs_state["fs_seen"] = bool(int(m.group(13)))
             hs_state["fs_count"] = int(m.group(14))
             hs_state["fs_denied"] = int(m.group(15))
+            hs_state["last_fs"] = f"0x{int(m.group(16), 16):04x}"
+            hs_state["fs_st"] = int(m.group(17))
             hs_state["fs_unhandled"] = int(m.group(18))
             hs_state["fs_pol_stop"] = int(m.group(19))
+            continue
+
+        m = RE_Q4_FS_SUMMARY.search(line)
+        if m:
+            hs_state["fs_seen"] = True
+            hs_state["fs_count"] = int(m.group(1))
+            hs_state["fs_ok"] = int(m.group(2))
+            hs_state["fs_err"] = int(m.group(3))
+            hs_state["fs_denied"] = int(m.group(4))
+            hs_state["fs_unknown_drv"] = int(m.group(5))
+            hs_state["last_fs"] = f"0x{int(m.group(6), 16):04x}"
+            hs_state["fs_st"] = int(m.group(7))
+            continue
+
+        m = RE_Q4_FS_DENIED.search(line)
+        if m:
+            op_hex = f"0x{int(m.group(2), 16):04x}"
+            cls_lbl = _safe_class_label(m.group(3))
+            st_val = int(m.group(4))
+            denied_ops = hs_state["fs_denied_ops"]
+            assert isinstance(denied_ops, list)
+            matched = False
+            for ent in denied_ops:
+                if (
+                    isinstance(ent, dict)
+                    and ent.get("op_hex") == op_hex
+                    and ent.get("class_label") == cls_lbl
+                    and ent.get("status") == st_val
+                ):
+                    ent["count"] = int(ent["count"]) + 1
+                    matched = True
+                    break
+            if not matched:
+                denied_ops.append(
+                    {
+                        "op_hex": op_hex,
+                        "class_label": cls_lbl,
+                        "status": st_val,
+                        "count": 1,
+                    }
+                )
             continue
 
         m = RE_HS3_VERIFIED.search(line)
@@ -1311,6 +1368,76 @@ def parse_kernel_log(log_text: str) -> dict[str, object]:
     }
 
 
+_EMM_REJECT_CLASSES = {
+    0: "none",
+    2: "imsi_unknown_in_hlr",
+    3: "illegal_ms_or_ue",
+    5: "imei_not_accepted",
+    6: "illegal_me",
+    7: "eps_services_not_allowed",
+    8: "eps_and_non_eps_not_allowed",
+    9: "ue_identity_cannot_be_derived",
+    10: "implicitly_detached",
+    11: "plmn_not_allowed",
+    12: "ta_not_allowed",
+    13: "roaming_not_allowed_in_ta",
+    14: "eps_not_allowed_in_plmn",
+    15: "no_suitable_cells_in_ta",
+    16: "msc_temporarily_unreachable",
+    17: "network_failure",
+    18: "cs_domain_not_available",
+    19: "esm_failure",
+    22: "congestion",
+    25: "not_authorized_for_csg",
+    40: "no_eps_bearer_activated",
+}
+
+
+def _classify_emm_reject_cause(cause: int | None) -> str | None:
+    """Map numeric 3GPP EMM/GMM/5GMM reject cause to a sanitized class."""
+    if cause is None:
+        return None
+    if cause in _EMM_REJECT_CLASSES:
+        return _EMM_REJECT_CLASSES[cause]
+    if cause > 0:
+        return f"cause_{cause}"
+    return "none"
+
+
+def _classify_ceer_text(raw_text: str) -> str | None:
+    """Classify +CEER response into a fixed enum without retaining text."""
+    m = re.search(r"\+CEER:\s*(.+)", raw_text)
+    if not m:
+        return None
+    low = m.group(1).strip().lower()
+    if not low or low == "no error" or low == "0":
+        return "no_error"
+    for needle, label in (
+        ("imsi unknown", "imsi_unknown"),
+        ("illegal ms", "illegal_ms"),
+        ("illegal ue", "illegal_ms"),
+        ("illegal me", "illegal_me"),
+        ("plmn not allowed", "plmn_not_allowed"),
+        ("tracking area not allowed", "ta_not_allowed"),
+        ("location area not allowed", "ta_not_allowed"),
+        ("roaming not allowed", "roaming_not_allowed"),
+        ("eps services not allowed", "eps_not_allowed"),
+        ("no suitable cells", "no_suitable_cells"),
+        ("network failure", "network_failure"),
+        ("esm failure", "esm_failure"),
+        ("missing or unknown apn", "missing_or_unknown_apn"),
+        ("user authentication failed", "user_auth_failed"),
+        ("pdp type", "pdp_type_not_allowed"),
+        ("no eps bearer", "no_eps_bearer_activated"),
+    ):
+        if needle in low:
+            return label
+    num_m = re.search(r"\b(\d+)\b", low)
+    if num_m:
+        return _classify_emm_reject_cause(int(num_m.group(1)))
+    return "other_cause"
+
+
 def _classify_pin_state(raw_text: str, cme_err: int | None) -> tuple[bool, str]:
     """Classify +CPIN? status into a non-identifying enum."""
     m = re.search(r"\+CPIN:\s*([^\r\n]+)", raw_text)
@@ -1508,16 +1635,57 @@ def parse_at_response_sanitized(cmd_name: str, raw_text: str) -> dict[str, objec
     elif cmd_name in ("AT+CREG?", "AT+CEREG?", "AT+C5GREG?"):
         m = re.search(r"^\+C(?:|E|5G)REG:\s*(.+)$", raw_text.replace("\r", "\n"), re.MULTILINE)
         reg_stat = None
+        reg_act = None
         reject_cause = None
         if m:
             fields = _split_csv_fields(m.group(1))
             if len(fields) > 1 and fields[1].isdigit():
                 reg_stat = int(fields[1])
+            if len(fields) > 4 and fields[4].isdigit():
+                reg_act = int(fields[4])
             if len(fields) > 6 and fields[6].isdigit():
                 reject_cause = int(fields[6])
+            elif len(fields) == 4 and fields[3].isdigit():
+                reject_cause = int(fields[3])
         res["reg_stat"] = reg_stat
+        res["reg_act"] = reg_act
         res["registered"] = reg_stat in (1, 5)
         res["reg_reject_cause"] = reject_cause
+        res["reg_reject_cause_class"] = _classify_emm_reject_cause(reject_cause)
+    elif cmd_name == "AT+CEER":
+        res["ceer_cause_class"] = _classify_ceer_text(raw_text)
+    elif cmd_name == "AT+ERAT?":
+        m = re.search(r"\+ERAT:\s*([0-9,\s]+)", raw_text)
+        res["erat_values"] = (
+            [int(x.strip()) for x in m.group(1).split(",") if x.strip().isdigit()]
+            if m
+            else []
+        )
+    elif cmd_name == "AT+EPBSE?":
+        m = re.search(r"\+EPBSE:\s*([0-9,\s]+)", raw_text)
+        res["epbse_masks"] = (
+            [int(x.strip()) for x in m.group(1).split(",") if x.strip().isdigit()]
+            if m
+            else []
+        )
+    elif cmd_name == "AT+EPBSEH?":
+        m = re.search(r"\+EPBSEH:\s*(.+)$", raw_text.replace("\r", "\n"), re.MULTILINE)
+        masks: list[str] = []
+        if m:
+            for fld in _split_csv_fields(m.group(1)):
+                tok = _strip_quotes(fld)
+                if re.fullmatch(r"[0-9a-fA-F]{1,16}", tok):
+                    masks.append(tok.lower())
+        res["epbseh_masks"] = masks
+    elif cmd_name == "AT+EMBAND?":
+        m = re.search(r"\+EMBAND:\s*(.+)$", raw_text.replace("\r", "\n"), re.MULTILINE)
+        emasks: list[str] = []
+        if m:
+            for fld in _split_csv_fields(m.group(1)):
+                tok = _strip_quotes(fld)
+                if re.fullmatch(r"(?:0x)?[0-9a-fA-F]{1,16}", tok):
+                    emasks.append(tok.lower())
+        res["emband_masks"] = emasks
     elif cmd_name == "AT+CGATT?":
         m = re.search(r"\+CGATT:\s*(\d+)", raw_text)
         res["cgatt"] = int(m.group(1)) if m else None
@@ -1853,6 +2021,158 @@ def _read_sys_net_int(path: Path) -> int | None:
         return None
 
 
+def _extract_plmn_from_cops_numeric(raw_text: str) -> tuple[str, str] | None:
+    """Extract (mcc, mnc) from AT+COPS? in numeric format in memory only."""
+    m = re.search(r'^\+COPS:\s*\d+\s*,\s*2\s*,\s*"([0-9]{5,6})"', raw_text.replace("\r", "\n"), re.MULTILINE)
+    if not m:
+        return None
+    plmn = m.group(1)
+    return plmn[:3], plmn[3:]
+
+
+def _select_default_apn_from_xml(xml_text: str, mcc: str, mnc: str) -> tuple[str, str] | None:
+    """Select default APN and protocol for (mcc, mnc) from apns-conf XML."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+
+    best_non_mvno: tuple[str, str] | None = None
+    fallback_any: tuple[str, str] | None = None
+    for el in root:
+        if el.tag != "apn":
+            continue
+        attrib = el.attrib
+        if attrib.get("mcc") != mcc or attrib.get("mnc") != mnc:
+            continue
+        if attrib.get("carrier_enabled", "true").strip().lower() == "false":
+            continue
+        apn_val = attrib.get("apn", "").strip()
+        if not apn_val:
+            continue
+        types = {t.strip().lower() for t in attrib.get("type", "").split(",") if t.strip()}
+        if "default" not in types and "*" not in types:
+            continue
+        proto_raw = attrib.get("protocol", "IPV4V6").strip().upper()
+        proto = proto_raw if proto_raw in ("IP", "IPV6", "IPV4V6") else "IPV4V6"
+        cand = (apn_val, proto)
+        if not attrib.get("mvno_type", "").strip():
+            if best_non_mvno is None:
+                best_non_mvno = cand
+                break
+        elif fallback_any is None:
+            fallback_any = cand
+    return best_non_mvno or fallback_any
+
+
+def _find_super_system_a_extent(super_dev: Path) -> tuple[int, int] | None:
+    """Locate single-extent linear byte (offset, size) of system_a in super."""
+    try:
+        with super_dev.open("rb") as fh:
+            fh.seek(12288)
+            hdr = fh.read(256)
+            if len(hdr) < 128:
+                return None
+            magic, _maj, _min, hdr_sz = struct.unpack("<IHHI", hdr[:12])
+            if magic != 0x414C5030 or hdr_sz < 128 or hdr_sz > 4096:
+                return None
+            fh.seek(12288 + hdr_sz)
+            tbuf = fh.read(65536)
+    except OSError:
+        return None
+
+    p_off, p_cnt, p_esz = struct.unpack("<III", hdr[80:92])
+    e_off, e_cnt, e_esz = struct.unpack("<III", hdr[92:104])
+    if p_esz < 52 or e_esz < 24:
+        return None
+
+    for i in range(p_cnt):
+        start = p_off + i * p_esz
+        if start + 52 > len(tbuf):
+            break
+        ent = tbuf[start : start + p_esz]
+        name = ent[:36].split(b"\x00", 1)[0].decode("ascii", "ignore")
+        if name not in ("system_a", "system"):
+            continue
+        _attrs, first_ext, num_exts, _grp = struct.unpack("<IIII", ent[36:52])
+        if num_exts != 1 or first_ext >= e_cnt:
+            continue
+        estart = e_off + first_ext * e_esz
+        if estart + 24 > len(tbuf):
+            continue
+        num_sec, ttype, target_sec, _src = struct.unpack("<QIIQ", tbuf[estart : estart + 24])
+        if ttype == 0 and num_sec > 0:
+            return target_sec * 512, num_sec * 512
+    return None
+
+
+def _read_stock_apns_xml_from_super(
+    run_cmd: Callable[[Sequence[str], float], CmdResult],
+    super_dev: Path = Path("/dev/disk/by-partlabel/super"),
+) -> str | None:
+    """Read system/etc/apns-conf.xml read-only from stock super system_a."""
+    extent = _find_super_system_a_extent(super_dev)
+    if extent is None:
+        return None
+    off_b, sz_b = extent
+    losetup_bin = resolve_tool("losetup")
+    debugfs_bin = resolve_tool("debugfs")
+    loop_res = run_cmd(
+        [losetup_bin, "--find", "--show", "--read-only", "-o", str(off_b), "--sizelimit", str(sz_b), str(super_dev)],
+        DEFAULT_CMD_TIMEOUT_SECONDS,
+    )
+    if loop_res.returncode != 0:
+        return None
+    loop_dev = loop_res.stdout.strip().splitlines()[-1].strip()
+    if not loop_dev:
+        return None
+    try:
+        cat_res = run_cmd(
+            [debugfs_bin, "-R", "cat system/etc/apns-conf.xml", loop_dev],
+            DEFAULT_CMD_TIMEOUT_SECONDS,
+        )
+        if cat_res.returncode == 0 and "<apns" in cat_res.stdout:
+            return cat_res.stdout
+        return None
+    finally:
+        run_cmd([losetup_bin, "-d", loop_dev], DEFAULT_CMD_TIMEOUT_SECONDS)
+
+
+def _lookup_stock_default_apn(
+    *,
+    afd: int,
+    apns_conf_path: Path | None,
+    deadline: float,
+    monotonic_fn: Callable[[], float],
+    counters: dict[str, int],
+    run_cmd: Callable[[Sequence[str], float], CmdResult],
+) -> tuple[str, str] | None:
+    """Resolve default (apn, protocol) in memory using PLMN and stock apns-conf.xml."""
+    if monotonic_fn() + 2.0 >= deadline:
+        return None
+    _send_at_raw(afd, "AT+COPS=3,2", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
+    cops_raw, _ = _send_at_raw(afd, "AT+COPS?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
+    plmn = _extract_plmn_from_cops_numeric(cops_raw)
+    del cops_raw
+    if plmn is None:
+        return None
+    mcc, mnc = plmn
+
+    xml_text: str | None = None
+    if apns_conf_path is not None and apns_conf_path.is_file():
+        try:
+            xml_text = apns_conf_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            xml_text = None
+    else:
+        xml_text = _read_stock_apns_xml_from_super(run_cmd)
+    if not xml_text:
+        return None
+    chosen = _select_default_apn_from_xml(xml_text, mcc, mnc)
+    del xml_text, mcc, mnc
+    return chosen
+
+
 def probe_q5_wwan_channels(
     *,
     paths: SystemPaths,
@@ -1861,6 +2181,8 @@ def probe_q5_wwan_channels(
     run_cmd: Callable[[Sequence[str], float], CmdResult],
     monotonic_fn: Callable[[], float],
     sleep_fn: Callable[[float], None],
+    configured_apn: str | None = None,
+    apns_conf_path: Path | None = None,
 ) -> dict[str, object]:
     """Perform bounded, strictly sanitized Q5 AT/MIPC and SIM1/PDP checks."""
     out: dict[str, object] = {
@@ -1912,12 +2234,34 @@ def probe_q5_wwan_channels(
         "esims_after_cause": None,
         "esimpower_after": None,
         "esimpower_set_ok": None,
+        "cereg_mode_set_ok": False,
+        "edatasim_set_ok": False,
+        "edatasim_cme_err": None,
+        "egtype_set_ok": False,
+        "edallow_set_ok": False,
+        "edallow_cme_err": None,
+        "cgatt_set_ok": False,
+        "cgatt_set_error": False,
+        "cgatt_set_cme_err": None,
         "sim1_creg_stat": None,
+        "sim1_creg_act": None,
         "sim1_cereg_stat": None,
+        "sim1_cereg_act": None,
         "sim1_cereg_reject_cause": None,
+        "sim1_cereg_reject_cause_class": None,
         "sim1_c5greg_stat": None,
+        "sim1_c5greg_reject_cause": None,
         "sim1_cgatt": None,
         "sim1_registered": False,
+        "reg_poll_history": [],
+        "cops0_variation_tried": False,
+        "cops0_set_ok": None,
+        "cops0_cme_err": None,
+        "ceer_cause_class": None,
+        "erat_values": [],
+        "epbse_masks": [],
+        "epbseh_masks": [],
+        "emband_masks": [],
         "cops_after_mode": None,
         "cops_after_oper_present": False,
         "csq_after_rssi": None,
@@ -1926,6 +2270,8 @@ def probe_q5_wwan_channels(
         "cgdcont_defined_count": 0,
         "cgdcont_cid1_defined": False,
         "cgdcont_cid1_apn_configured": False,
+        "apn_configured_by_probe": False,
+        "apn_source": None,
         "cgdcont_cids": [],
         "wwan0_up_rc": None,
         "cgact_before_active_cids": [],
@@ -2071,6 +2417,27 @@ def probe_q5_wwan_channels(
                     }
                 out["ril_boot_seq"] = ril_boot_seq
 
+                # Enable extended registration reporting (+CEREG=3 / +CREG=2 / +C5GREG=3)
+                # so reject causes and AcT are available in ? responses.
+                _send_at_sanitized(
+                    afd, "AT+CREG=2", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                )
+                cereg_m = _send_at_sanitized(
+                    afd, "AT+CEREG=3", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                )
+                if not cereg_m.get("ok"):
+                    cereg_m = _send_at_sanitized(
+                        afd, "AT+CEREG=2", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                out["cereg_mode_set_ok"] = bool(cereg_m.get("ok"))
+                c5_m = _send_at_sanitized(
+                    afd, "AT+C5GREG=3", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                )
+                if not c5_m.get("ok"):
+                    _send_at_sanitized(
+                        afd, "AT+C5GREG=2", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+
                 # Step 2: test AT+CFUN=1 first, then stock MTK AT+EFUN=1 if RF stays 0.
                 if out["cfun_before"] in (0, 4, None) and monotonic_fn() + 4.0 < deadline:
                     cfun_set = _send_at_sanitized(
@@ -2111,38 +2478,88 @@ def probe_q5_wwan_channels(
                     out["cfun_after"] = out["cfun_before"]
                     out["efun_after"] = out["efun_before"]
 
-                # Step 3: SIM1 + registration + signal poll (reserve >= 12 s for PDP/traffic).
-                poll_until = min(deadline - 12.0, monotonic_fn() + 14.0)
+                # Wait up to 6 s for SIM1 CPIN READY before sending SIM-dependent data/attach AT commands.
+                sim_wait_until = min(deadline - 2.0, monotonic_fn() + 6.0)
+                while monotonic_fn() < sim_wait_until:
+                    cpin_pre = _send_at_sanitized(
+                        afd, "AT+CPIN?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    out["sim1_pin_ready"] = bool(cpin_pre.get("pin_ready"))
+                    out["sim1_pin_state"] = cpin_pre.get("pin_state")
+                    out["sim1_pin_cme_err"] = cpin_pre.get("cme_err")
+                    if out["sim1_pin_ready"]:
+                        break
+                    sleep_fn(min(1.0, max(0.0, sim_wait_until - monotonic_fn())))
+
+                # Stock RIL data allowance (AT+EDATASIM=1 / AT+EDALLOW=1 / AT+EGTYPE=4) + PS attach (AT+CGATT=1).
+                if monotonic_fn() + 2.0 < deadline:
+                    edatasim_res = _send_at_sanitized(
+                        afd, "AT+EDATASIM=1", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    out["edatasim_set_ok"] = bool(edatasim_res.get("ok"))
+                    out["edatasim_cme_err"] = edatasim_res.get("cme_err")
+                    edallow_res = _send_at_sanitized(
+                        afd, "AT+EDALLOW=1", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    out["edallow_set_ok"] = bool(edallow_res.get("ok"))
+                    out["edallow_cme_err"] = edallow_res.get("cme_err")
+                    egtype_res = _send_at_sanitized(
+                        afd, "AT+EGTYPE=4", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    out["egtype_set_ok"] = bool(egtype_res.get("ok"))
+
+                if monotonic_fn() + 2.0 < deadline:
+                    cgatt0 = _send_at_sanitized(
+                        afd, "AT+CGATT?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    out["sim1_cgatt"] = cgatt0.get("cgatt")
+                    if cgatt0.get("cgatt") != 1 and monotonic_fn() + 5.0 < deadline:
+                        cgatt_set = _send_at_sanitized(
+                            afd, "AT+CGATT=1", min(6.0, max(0.5, deadline - monotonic_fn())), monotonic_fn, counters
+                        )
+                        out["cgatt_set_ok"] = bool(cgatt_set.get("ok"))
+                        out["cgatt_set_error"] = bool(cgatt_set.get("error"))
+                        out["cgatt_set_cme_err"] = cgatt_set.get("cme_err")
+
+                # Step 3: SIM1 + 60-90 s registration + signal poll (5 s interval, reserve >= 12 s for PDP/traffic).
+                reserve_s = 2.0 if hs3_only else 12.0
+                reg_start = monotonic_fn()
+                poll_until = min(deadline - reserve_s, reg_start + 90.0)
                 tried_esimpower = False
+                cgatt_post_reg_tried = False
+                variation_tried = False
+                reg = False
+                reg_poll_history: list[dict[str, object]] = []
                 while True:
                     if monotonic_fn() + 0.5 >= deadline:
                         break
-                    cpin = _send_at_sanitized(
-                        afd, "AT+CPIN?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
-                    )
-                    out["sim1_pin_ready"] = bool(cpin.get("pin_ready"))
-                    out["sim1_pin_state"] = cpin.get("pin_state")
-                    out["sim1_pin_cme_err"] = cpin.get("cme_err")
-                    esims = _send_at_sanitized(
-                        afd, "AT+ESIMS", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
-                    )
-                    out["esims_after_inserted"] = esims.get("esims_inserted")
-                    out["esims_after_cause"] = esims.get("esims_cause")
-                    esimp = _send_at_sanitized(
-                        afd, "AT+ESIMPOWER?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
-                    )
-                    out["esimpower_after"] = esimp.get("esimpower")
-                    if (
-                        not tried_esimpower
-                        and out["esimpower_after"] == 0
-                        and not out["sim1_pin_ready"]
-                        and monotonic_fn() + 2.0 < deadline
-                    ):
-                        tried_esimpower = True
-                        epwr = _send_at_sanitized(
-                            afd, "AT+ESIMPOWER=1", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    if not out["sim1_pin_ready"] or not reg_poll_history:
+                        cpin = _send_at_sanitized(
+                            afd, "AT+CPIN?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                         )
-                        out["esimpower_set_ok"] = bool(epwr.get("ok"))
+                        out["sim1_pin_ready"] = bool(cpin.get("pin_ready"))
+                        out["sim1_pin_state"] = cpin.get("pin_state")
+                        out["sim1_pin_cme_err"] = cpin.get("cme_err")
+                        esims = _send_at_sanitized(
+                            afd, "AT+ESIMS", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        )
+                        out["esims_after_inserted"] = esims.get("esims_inserted")
+                        out["esims_after_cause"] = esims.get("esims_cause")
+                        esimp = _send_at_sanitized(
+                            afd, "AT+ESIMPOWER?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        )
+                        out["esimpower_after"] = esimp.get("esimpower")
+                        if (
+                            not tried_esimpower
+                            and out["esimpower_after"] == 0
+                            and not out["sim1_pin_ready"]
+                            and monotonic_fn() + 2.0 < deadline
+                        ):
+                            tried_esimpower = True
+                            epwr = _send_at_sanitized(
+                                afd, "AT+ESIMPOWER=1", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                            )
+                            out["esimpower_set_ok"] = bool(epwr.get("ok"))
 
                     creg = _send_at_sanitized(
                         afd, "AT+CREG?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
@@ -2156,10 +2573,20 @@ def probe_q5_wwan_channels(
                     cgatt = _send_at_sanitized(
                         afd, "AT+CGATT?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                     )
+                    csq_p = _send_at_sanitized(
+                        afd, "AT+CSQ", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    cops_p = _send_at_sanitized(
+                        afd, "AT+COPS?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
                     out["sim1_creg_stat"] = creg.get("reg_stat")
+                    out["sim1_creg_act"] = creg.get("reg_act")
                     out["sim1_cereg_stat"] = cereg.get("reg_stat")
+                    out["sim1_cereg_act"] = cereg.get("reg_act")
                     out["sim1_cereg_reject_cause"] = cereg.get("reg_reject_cause")
+                    out["sim1_cereg_reject_cause_class"] = cereg.get("reg_reject_cause_class")
                     out["sim1_c5greg_stat"] = c5greg.get("reg_stat")
+                    out["sim1_c5greg_reject_cause"] = c5greg.get("reg_reject_cause")
                     out["sim1_cgatt"] = cgatt.get("cgatt")
                     reg = bool(
                         creg.get("registered")
@@ -2167,9 +2594,87 @@ def probe_q5_wwan_channels(
                         or c5greg.get("registered")
                     )
                     out["sim1_registered"] = reg
-                    if (reg and out["sim1_cgatt"] == 1) or monotonic_fn() >= poll_until:
+                    reg_poll_history.append(
+                        {
+                            "t_s": round(max(0.0, monotonic_fn() - reg_start), 1),
+                            "creg_stat": creg.get("reg_stat"),
+                            "creg_act": creg.get("reg_act"),
+                            "cereg_stat": cereg.get("reg_stat"),
+                            "cereg_act": cereg.get("reg_act"),
+                            "cereg_reject_cause": cereg.get("reg_reject_cause"),
+                            "cereg_reject_cause_class": cereg.get("reg_reject_cause_class"),
+                            "c5greg_stat": c5greg.get("reg_stat"),
+                            "cgatt": cgatt.get("cgatt"),
+                            "csq_rssi": csq_p.get("csq_rssi"),
+                            "cops_oper_present": bool(cops_p.get("cops_oper_present")),
+                        }
+                    )
+                    if reg and out["sim1_cgatt"] == 1:
                         break
-                    sleep_fn(min(1.0, max(0.0, poll_until - monotonic_fn())))
+                    if reg and out["sim1_cgatt"] != 1 and not cgatt_post_reg_tried and monotonic_fn() + 5.0 < poll_until:
+                        cgatt_post_reg_tried = True
+                        cg_post = _send_at_sanitized(
+                            afd, "AT+CGATT=1", min(6.0, max(0.5, deadline - monotonic_fn())), monotonic_fn, counters
+                        )
+                        out["cgatt_set_ok"] = bool(cg_post.get("ok")) or bool(out["cgatt_set_ok"])
+                        out["cgatt_set_cme_err"] = cg_post.get("cme_err")
+                    if (
+                        not reg
+                        and not variation_tried
+                        and (monotonic_fn() - reg_start) >= 35.0
+                        and (poll_until - monotonic_fn()) >= 35.0
+                    ):
+                        variation_tried = True
+                        out["cops0_variation_tried"] = True
+                        erat_q = _send_at_sanitized(
+                            afd, "AT+ERAT?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        )
+                        out["erat_values"] = erat_q.get("erat_values") or []
+                        epbse_q = _send_at_sanitized(
+                            afd, "AT+EPBSE?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        )
+                        out["epbse_masks"] = epbse_q.get("epbse_masks") or []
+                        epbseh_q = _send_at_sanitized(
+                            afd, "AT+EPBSEH?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        )
+                        out["epbseh_masks"] = epbseh_q.get("epbseh_masks") or []
+                        emband_q = _send_at_sanitized(
+                            afd, "AT+EMBAND?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        )
+                        out["emband_masks"] = emband_q.get("emband_masks") or []
+                        cops0_timeout = min(35.0, max(5.0, poll_until - monotonic_fn() - 5.0))
+                        cops0_set = _send_at_sanitized(
+                            afd, "AT+COPS=0", cops0_timeout, monotonic_fn, counters
+                        )
+                        out["cops0_set_ok"] = bool(cops0_set.get("ok"))
+                        out["cops0_cme_err"] = cops0_set.get("cme_err")
+                    if monotonic_fn() >= poll_until:
+                        break
+                    sleep_fn(min(5.0, max(0.0, poll_until - monotonic_fn())))
+                out["reg_poll_history"] = reg_poll_history
+
+                if (
+                    not reg
+                    or out["sim1_cereg_stat"] == 3
+                    or (isinstance(out["sim1_cereg_reject_cause"], int) and out["sim1_cereg_reject_cause"] > 0)
+                ) and monotonic_fn() + 1.5 < deadline:
+                    ceer_q = _send_at_sanitized(
+                        afd, "AT+CEER", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    out["ceer_cause_class"] = ceer_q.get("ceer_cause_class")
+                    if not out["erat_values"] and monotonic_fn() + 1.5 < deadline:
+                        out["erat_values"] = _send_at_sanitized(
+                            afd, "AT+ERAT?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        ).get("erat_values") or []
+                        out["epbse_masks"] = _send_at_sanitized(
+                            afd, "AT+EPBSE?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        ).get("epbse_masks") or []
+                        out["epbseh_masks"] = _send_at_sanitized(
+                            afd, "AT+EPBSEH?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        ).get("epbseh_masks") or []
+                        out["emband_masks"] = _send_at_sanitized(
+                            afd, "AT+EMBAND?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        ).get("emband_masks") or []
 
                 cops1 = _send_at_sanitized(
                     afd, "AT+COPS?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
@@ -2186,7 +2691,8 @@ def probe_q5_wwan_channels(
                 )
                 out["cesq_after"] = cesq1.get("cesq_values")
 
-                # Step 4: PDP inspection + activation + real wwan0 traffic test.
+                # Step 4: CID 1 APN configuration (only if registered & attached),
+                # PDP activation + real wwan0 traffic test.
                 if not hs3_only and monotonic_fn() + 2.0 < deadline:
                     cgd = _send_at_sanitized(
                         afd, "AT+CGDCONT?", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
@@ -2195,6 +2701,58 @@ def probe_q5_wwan_channels(
                     out["cgdcont_cid1_defined"] = bool(cgd.get("cid1_defined"))
                     out["cgdcont_cid1_apn_configured"] = bool(cgd.get("cid1_apn_configured"))
                     out["cgdcont_cids"] = cgd.get("cids_summary") or []
+
+                    if (
+                        reg
+                        and out["sim1_cgatt"] == 1
+                        and not out["cgdcont_cid1_apn_configured"]
+                        and monotonic_fn() + 3.0 < deadline
+                    ):
+                        apn_tuple: tuple[str, str] | None = None
+                        apn_src: str | None = None
+                        if configured_apn and configured_apn.strip():
+                            apn_tuple = (configured_apn.strip(), "IPV4V6")
+                            apn_src = "configured"
+                        else:
+                            apn_tuple = _lookup_stock_default_apn(
+                                afd=afd,
+                                apns_conf_path=apns_conf_path,
+                                deadline=deadline,
+                                monotonic_fn=monotonic_fn,
+                                counters=counters,
+                                run_cmd=run_cmd,
+                            )
+                            if apn_tuple is not None:
+                                apn_src = "stock_apns_conf"
+
+                        if apn_tuple is not None:
+                            apn_val, apn_proto = apn_tuple
+                            set_cgd = _send_at_sanitized(
+                                afd,
+                                f'AT+CGDCONT=1,"{apn_proto}","{apn_val}"',
+                                min(2.0, max(0.1, deadline - monotonic_fn())),
+                                monotonic_fn,
+                                counters,
+                            )
+                            if not set_cgd.get("ok") and apn_proto != "IP" and monotonic_fn() + 2.0 < deadline:
+                                set_cgd = _send_at_sanitized(
+                                    afd,
+                                    f'AT+CGDCONT=1,"IP","{apn_val}"',
+                                    min(2.0, max(0.1, deadline - monotonic_fn())),
+                                    monotonic_fn,
+                                    counters,
+                                )
+                            del apn_val, apn_tuple
+                            out["apn_configured_by_probe"] = bool(set_cgd.get("ok"))
+                            if out["apn_configured_by_probe"]:
+                                out["apn_source"] = apn_src
+                            cgd2 = _send_at_sanitized(
+                                afd, "AT+CGDCONT?", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                            )
+                            out["cgdcont_defined_count"] = int(cgd2.get("defined_cid_count") or 0)
+                            out["cgdcont_cid1_defined"] = bool(cgd2.get("cid1_defined"))
+                            out["cgdcont_cid1_apn_configured"] = bool(cgd2.get("cid1_apn_configured"))
+                            out["cgdcont_cids"] = cgd2.get("cids_summary") or []
 
                     up_res = run_cmd(["ip", "link", "set", "dev", "wwan0", "up"], DEFAULT_CMD_TIMEOUT_SECONDS)
                     out["wwan0_up_rc"] = up_res.returncode
@@ -2206,7 +2764,12 @@ def probe_q5_wwan_channels(
                     )
                     out["cgact_before_active_cids"] = act_before.get("active_cids") or []
 
-                    if not act_before.get("cid1_active") and monotonic_fn() + 1.5 < deadline:
+                    if (
+                        not act_before.get("cid1_active")
+                        and reg
+                        and out["sim1_cgatt"] == 1
+                        and monotonic_fn() + 1.5 < deadline
+                    ):
                         act = _send_at_sanitized(
                             afd,
                             "AT+CGACT=1,1",
@@ -2346,10 +2909,25 @@ def format_summary_text(summary: dict[str, object]) -> str:
         ]
         lines.append(f"FS sequence ({len(fs_seq)}): " + " -> ".join(items))
     else:
+        extra_fs = ""
+        if hs.get("fs_ok") is not None:
+            extra_fs = (
+                f" ok={hs['fs_ok']} err={hs['fs_err']} "
+                f"unknown_drv={hs['fs_unknown_drv']} "
+                f"last_op={hs.get('last_fs')} last_st={hs.get('fs_st')}"
+            )
         lines.append(
             f"FS sequence (0): fs_seen={hs['fs_seen']} fs={hs['fs_count']} "
-            f"denied={hs['fs_denied']}"
+            f"denied={hs['fs_denied']}{extra_fs}"
         )
+        denied_ops = hs.get("fs_denied_ops") or []
+        if isinstance(denied_ops, list) and denied_ops:
+            d_items = [
+                f"{ent['op_hex']}[{ent['class_label']}]={ent['status']}x{ent['count']}"
+                for ent in denied_ops
+                if isinstance(ent, dict)
+            ]
+            lines.append("FS denied ops: " + ", ".join(d_items))
 
     lines.append(
         f"Exception: ccif_ex={exc['ccif_ex']} wdt_irq={exc['wdt_irq_count']} "
@@ -2382,7 +2960,11 @@ def format_summary_text(summary: dict[str, object]) -> str:
             f"cfun=({q5_probe.get('cfun_before')}->{q5_probe.get('cfun_after')}) "
             f"efun=({q5_probe.get('efun_before')}->{q5_probe.get('efun_after')}) "
             f"sim1_pin={q5_probe.get('sim1_pin_ready')}({q5_probe.get('sim1_pin_state')}) "
+            f"edatasim={q5_probe.get('edatasim_set_ok')} edallow={q5_probe.get('edallow_set_ok')} "
+            f"cgatt={q5_probe.get('sim1_cgatt')} "
+            f"cereg={q5_probe.get('sim1_cereg_stat')}(rej={q5_probe.get('sim1_cereg_reject_cause')}) "
             f"sim1_reg={q5_probe.get('sim1_registered')} "
+            f"apn_set={q5_probe.get('apn_configured_by_probe')}({q5_probe.get('apn_source')}) "
             f"pdp_up={q5_probe.get('wwan0_data_call_up')} "
             f"dns={q5_probe.get('dns_ok')} http={q5_probe.get('http_ok')} "
             f"wwan0_rx={q5_probe.get('wwan0_rx_bytes')}B"
@@ -2492,6 +3074,8 @@ def execute_live_cycle(
     module_dir: Path,
     evidence_dir: Path,
     allow_builtin_wwan: bool,
+    configured_apn: str | None = None,
+    apns_conf_path: Path | None = None,
     run_cmd: Callable[[Sequence[str], float], CmdResult] = default_run_cmd,
     paths: SystemPaths = SystemPaths(),
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -2602,6 +3186,8 @@ def execute_live_cycle(
                 run_cmd=run_cmd,
                 monotonic_fn=monotonic_fn,
                 sleep_fn=sleep_fn,
+                configured_apn=configured_apn,
+                apns_conf_path=apns_conf_path,
             )
             while True:
                 if not hs3_only:
@@ -2797,6 +3383,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional read-only log file to parse and print sanitized summary (only with --dry-run).",
     )
+    parser.add_argument(
+        "--apn",
+        default=None,
+        help="Optional explicit APN string for CID 1 (kept strictly in memory, never logged).",
+    )
+    parser.add_argument(
+        "--apns-conf",
+        type=Path,
+        default=None,
+        help="Optional read-only apns-conf.xml path (default: stock super system_a XML).",
+    )
     return parser
 
 
@@ -2893,6 +3490,8 @@ def main(
         module_dir=args.module_dir,
         evidence_dir=args.evidence_dir,
         allow_builtin_wwan=bool(args.allow_builtin_wwan),
+        configured_apn=args.apn,
+        apns_conf_path=args.apns_conf,
         run_cmd=run_cmd,
         paths=paths,
     )
