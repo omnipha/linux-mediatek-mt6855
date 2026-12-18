@@ -45,6 +45,7 @@ FS_OP_READ = 0x1003
 FS_OP_WRITE = 0x1004
 FS_OP_CLOSE = 0x1005
 FS_OP_GETFILESIZE = 0x1009
+FS_OP_GETDISKINFO = 0x100E
 
 FS_PATH_INVALID = 0
 FS_PATH_ALLOWED_RO = 1
@@ -54,10 +55,15 @@ FS_PATH_UNKNOWN_DRIVE = 3
 FS_NO_ERROR = 0
 FS_PARAM_ERROR = -2
 FS_INVALID_FILENAME = -3
+FS_DRIVE_NOT_FOUND = -4
 FS_ACCESS_DENIED = -16
 FS_PATH_NOT_FOUND = -19
 FS_READ_ONLY_ERROR = -45
 FS_PATH_OVER_LEN = -49
+
+FS_DI_BASIC_INFO = 0x00000001
+FS_DI_FREE_SPACE = 0x00000002
+FS_DISKINFO_SIZE = 84
 
 MSG_MD_INIT_START_BOOT = 0
 MSG_MD_NORMAL_BOOT = 0
@@ -336,6 +342,16 @@ class FsReq(ctypes.Structure):
         ("op_id", ctypes.c_uint32),
         ("argc", ctypes.c_uint32),
         ("args", RpcArg * 6),
+    ]
+
+
+class FsDiskFacts(ctypes.Structure):
+    _fields_ = [
+        ("drive_letter", ctypes.c_char),
+        ("write_protect", ctypes.c_bool),
+        ("block_size", ctypes.c_uint32),
+        ("total_blocks", ctypes.c_uint64),
+        ("free_blocks", ctypes.c_uint64),
     ]
 
 
@@ -659,6 +675,22 @@ def _compile_hs_library(tmpdir: Path) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_int),
     ]
     lib.mtk_ccci_fs_classify_wpath.restype = ctypes.c_int
+
+    lib.mtk_ccci_fs_classify_disk_name.argtypes = [
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_char),
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.mtk_ccci_fs_classify_disk_name.restype = ctypes.c_int
+
+    lib.mtk_ccci_fs_encode_disk_info.argtypes = [
+        ctypes.POINTER(FsDiskFacts),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    lib.mtk_ccci_fs_encode_disk_info.restype = ctypes.c_int
     return lib
 
 
@@ -1772,6 +1804,118 @@ class TestMtkCcciHs(unittest.TestCase):
             FS_PATH_INVALID,
         )
         self.assertEqual(fs_err.value, FS_INVALID_FILENAME)
+
+    def test_fs_getdiskinfo_classify_and_encode(self) -> None:
+        drv = ctypes.c_char(b"\x00")
+        root = ctypes.c_char_p(None)
+        fs_err = ctypes.c_int(0)
+
+        cases = [
+            ("T:\x00".encode("utf-16-le"), FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"T", b"/vendor/etc/mdota"),
+            ("T:\\\x00".encode("utf-16-le"), FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"T", b"/vendor/etc/mdota"),
+            ("W:\x00".encode("utf-16-le"), FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"W", b"/vendor/firmware"),
+            ("w:/\x00".encode("utf-16-le"), FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"W", b"/vendor/firmware"),
+            ("W:".encode("utf-16-le"), FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"W", b"/vendor/firmware"),
+            (b"T:\x00", FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"T", b"/vendor/etc/mdota"),
+            (b"W:\\\x00", FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"W", b"/vendor/firmware"),
+            (b"W:", FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"W", b"/vendor/firmware"),
+            ("Z:\x00".encode("utf-16-le"), FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b"\x00", None),
+            ("Z:\\\x00".encode("utf-16-le"), FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b"\x00", None),
+            (b"Z:\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b"\x00", None),
+            ("X:\x00".encode("utf-16-le"), FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b"\x00", None),
+            ("Y:\x00".encode("utf-16-le"), FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b"\x00", None),
+            ("V:\x00".encode("utf-16-le"), FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b"\x00", None),
+            ("U:\x00".encode("utf-16-le"), FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b"\x00", None),
+            ("S:\x00".encode("utf-16-le"), FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b"\x00", None),
+            ("C:\x00".encode("utf-16-le"), FS_PATH_UNKNOWN_DRIVE, FS_DRIVE_NOT_FOUND, b"\x00", None),
+            (b"D:\\\x00", FS_PATH_UNKNOWN_DRIVE, FS_DRIVE_NOT_FOUND, b"\x00", None),
+            ("T:\\sub\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_DRIVE_NOT_FOUND, b"\x00", None),
+            ("T:\\..\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_ACCESS_DENIED, b"\x00", None),
+            (b"nvram\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b"\x00", None),
+            (b"W", FS_PATH_INVALID, FS_DRIVE_NOT_FOUND, b"\x00", None),
+        ]
+        for raw, exp_cls, exp_err, exp_drv, exp_root in cases:
+            c_raw = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+            drv.value = b"\x00"
+            root.value = None
+            cls = self.lib.mtk_ccci_fs_classify_disk_name(
+                c_raw, len(raw), ctypes.byref(drv), ctypes.byref(root), ctypes.byref(fs_err)
+            )
+            self.assertEqual((raw, cls, fs_err.value, drv.value, root.value), (raw, exp_cls, exp_err, exp_drv, exp_root))
+
+        # Encode aggregate non-identifying FS_DiskInfo (84 bytes)
+        facts = FsDiskFacts(
+            drive_letter=b"W",
+            write_protect=True,
+            block_size=4096,
+            total_blocks=53627965,
+            free_blocks=42992189,
+        )
+        wire = (ctypes.c_uint8 * FS_DISKINFO_SIZE)()
+        self.assertEqual(
+            self.lib.mtk_ccci_fs_encode_disk_info(ctypes.byref(facts), wire, FS_DISKINFO_SIZE),
+            0,
+        )
+        raw_wire = bytes(wire)
+        self.assertEqual(len(raw_wire), 84)
+        self.assertEqual(raw_wire[0:24], b"\x00" * 24)
+        self.assertEqual(raw_wire[0x18], ord("W"))
+        self.assertEqual(raw_wire[0x19], 1)
+        self.assertEqual(raw_wire[0x1A:0x1C], b"\x00\x00")
+        words = struct.unpack_from("<14I", raw_wire, 0x1C)
+        # SerialNumber, firstPhysical, FATType, FATCount, MaxDirEntries == 0
+        self.assertEqual(words[0:5], (0, 0, 0, 0, 0))
+        # BytesPerSector=512, SectorsPerCluster=8
+        self.assertEqual(words[5:7], (512, 8))
+        # TotalClusters & FreeClusters quantized to 256-cluster size class
+        self.assertEqual(words[7], 53627965 & ~255)
+        self.assertEqual(words[8], 0)  # BadClusters
+        self.assertEqual(words[9], 42992189 & ~255)
+        self.assertEqual(words[10:14], (0, 0, 0, 0))
+
+        # Null facts -> 84 zero bytes; short buffer -> -ENOSPC
+        self.assertEqual(self.lib.mtk_ccci_fs_encode_disk_info(None, wire, FS_DISKINFO_SIZE), 0)
+        self.assertEqual(bytes(wire), b"\x00" * 84)
+        self.assertEqual(
+            self.lib.mtk_ccci_fs_encode_disk_info(ctypes.byref(facts), wire, 83),
+            -errno.ENOSPC,
+        )
+
+        # Round-trip 0x100E parse + 120B reply build
+        wdrv = "W:\\\x00".encode("utf-16-le")
+        req_pkt = (
+            make_ccci_hdr(0, 44, CH_FS_RX, 2, True, 0)
+            + struct.pack("<II", FS_OP_GETDISKINFO, 2)
+            + struct.pack("<I", len(wdrv))
+            + wdrv
+            + struct.pack("<II", 4, FS_DI_BASIC_INFO | FS_DI_FREE_SPACE)
+        )
+        req = FsReq()
+        self.assertEqual(
+            self.lib.mtk_ccci_fs_parse_req(
+                (ctypes.c_uint8 * len(req_pkt)).from_buffer_copy(req_pkt),
+                len(req_pkt),
+                ctypes.byref(req),
+            ),
+            0,
+        )
+        self.assertEqual((req.op_id, req.argc), (FS_OP_GETDISKINFO, 2))
+        self.assertEqual(self.lib.mtk_ccci_fs_encode_disk_info(ctypes.byref(facts), wire, FS_DISKINFO_SIZE), 0)
+        w_ret = (ctypes.c_uint8 * 4)(*struct.pack("<i", 0))
+        out_args = (RpcArg * 2)(RpcArg(4, w_ret), RpcArg(FS_DISKINFO_SIZE, wire))
+        rep_buf = (ctypes.c_uint8 * 512)()
+        rep_len = ctypes.c_size_t(0)
+        self.assertEqual(
+            self.lib.mtk_ccci_fs_build_reply(
+                ctypes.byref(req), 1, True, out_args, 2, rep_buf, len(rep_buf), ctypes.byref(rep_len)
+            ),
+            0,
+        )
+        # 24 + (4+4) + (4+84) = 120B
+        self.assertEqual(rep_len.value, 120)
+        self.assertEqual(struct.unpack_from("<IIII", rep_buf, 16), (FS_API_RESP_ID | FS_OP_GETDISKINFO, 2, 4, 0))
+        self.assertEqual(struct.unpack_from("<I", rep_buf, 32)[0], 84)
+        self.assertEqual(bytes(rep_buf[36:120]), bytes(wire))
 
 
 if __name__ == "__main__":

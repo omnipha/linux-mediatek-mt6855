@@ -627,6 +627,15 @@ int mtk_ccci_rpc_eint_attr_val(const struct mtk_ccci_rpc_sim_eint_attr *attr,
 #define MTK_CCCI_FS_SEEK_CUR		1U
 #define MTK_CCCI_FS_SEEK_END		2U
 
+/* FS_GetDiskInfo flags & wire layout (ccci_fsd.h:179-182,387-407) */
+#define MTK_CCCI_FS_DI_BASIC_INFO	0x00000001U
+#define MTK_CCCI_FS_DI_FREE_SPACE	0x00000002U
+#define MTK_CCCI_FS_DI_FAT_STATISTICS	0x00000004U
+#define MTK_CCCI_FS_DISKINFO_LABEL_LEN	24U
+#define MTK_CCCI_FS_DISKINFO_SIZE	84U
+#define MTK_CCCI_FS_DISK_SECTOR_BYTES	512U
+#define MTK_CCCI_FS_DISK_CLASS_CLUSTERS	256U
+
 #define MTK_CCCI_FS_NO_ERROR		0
 #define MTK_CCCI_FS_ERROR_RESERVED	(-1)
 #define MTK_CCCI_FS_PARAM_ERROR		(-2)
@@ -663,6 +672,14 @@ enum mtk_ccci_fs_path_class {
 	MTK_CCCI_FS_PATH_UNKNOWN_DRIVE,
 };
 
+struct mtk_ccci_fs_disk_facts {
+	char drive_letter;
+	bool write_protect;
+	u32 block_size;
+	u64 total_blocks;
+	u64 free_blocks;
+};
+
 int mtk_ccci_fs_parse_req(const void *buf, size_t len,
 			  struct mtk_ccci_fs_req *out);
 int mtk_ccci_fs_build_reply(const struct mtk_ccci_fs_req *req,
@@ -675,6 +692,13 @@ enum mtk_ccci_fs_path_class
 mtk_ccci_fs_classify_wpath(const u8 *utf16le, size_t byte_len,
 			   char *host_path_out, size_t host_cap,
 			   int *fs_err_out);
+enum mtk_ccci_fs_path_class
+mtk_ccci_fs_classify_disk_name(const u8 *raw, size_t byte_len,
+			       char *drive_letter_out,
+			       const char **host_root_out,
+			       int *fs_err_out);
+int mtk_ccci_fs_encode_disk_info(const struct mtk_ccci_fs_disk_facts *facts,
+				 void *out_buf, size_t out_cap);
 
 void mtk_ccci_hs_fsm_init(struct mtk_ccci_hs_fsm *fsm);
 int mtk_ccci_hs_fsm_step(struct mtk_ccci_hs_fsm *fsm,

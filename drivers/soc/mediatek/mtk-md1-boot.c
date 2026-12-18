@@ -22,6 +22,7 @@
 #include <linux/interrupt.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
+#include <linux/namei.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
@@ -31,6 +32,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/sizes.h>
 #include <linux/spinlock.h>
+#include <linux/statfs.h>
 #include <linux/time.h>
 #include <linux/timekeeping.h>
 #include <linux/unaligned.h>
@@ -270,6 +272,9 @@ struct mtk_md1_fs_env {
 		    u32 *read_bytes_out);
 	int (*close)(void *priv, u32 handle);
 	int (*close_all)(void *priv);
+	int (*get_disk_info)(void *priv, const char *host_root,
+			     char drive_letter, u32 flags,
+			     struct mtk_ccci_fs_disk_facts *facts_out);
 };
 
 struct mtk_md1_rpc_env {
@@ -1821,6 +1826,66 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 		out_args[0].data = words[0];
 		out_n = 1U;
 		break;
+	case MTK_CCCI_FS_OP_GETDISKINFO: {
+		u8 disk_info_wire[MTK_CCCI_FS_DISKINFO_SIZE];
+		struct mtk_ccci_fs_disk_facts facts;
+		const char *host_root = NULL;
+		enum mtk_ccci_fs_path_class pcls;
+		int path_err = MTK_CCCI_FS_PARAM_ERROR;
+		char drv_letter = '\0';
+
+		memset(disk_info_wire, 0, sizeof(disk_info_wire));
+		memset(&facts, 0, sizeof(facts));
+
+		/*
+		 * ccci_fsd.c:3943-3954: request passes [DriverName, Flag] and
+		 * reply always carries [RetVal (4 B), FS_DiskInfo (84 B)].
+		 * Only non-identifying T:/W: roots report aggregate size
+		 * class; sensitive or unrecognized drives get a documented
+		 * denial without accessing or logging paths.
+		 */
+		if (req->argc < 2U || req->args[1].len < 4U) {
+			fs_ret = MTK_CCCI_FS_PARAM_ERROR;
+			denied = true;
+		} else {
+			u32 di_flags = get_unaligned_le32(req->args[1].data);
+
+			pcls = mtk_ccci_fs_classify_disk_name(
+				req->args[0].data, req->args[0].len,
+				&drv_letter, &host_root, &path_err);
+			if (pcls != MTK_CCCI_FS_PATH_ALLOWED_RO) {
+				fs_ret = path_err;
+				denied = true;
+			} else {
+				if (allowed_path_out && allowed_path_cap > 0)
+					strscpy(allowed_path_out, host_root,
+						allowed_path_cap);
+				if (env && env->get_disk_info) {
+					fs_ret = env->get_disk_info(
+						env->priv, host_root,
+						drv_letter, di_flags, &facts);
+					if (fs_ret == MTK_CCCI_FS_NO_ERROR &&
+					    mtk_ccci_fs_encode_disk_info(
+						    &facts, disk_info_wire,
+						    sizeof(disk_info_wire)) != 0) {
+						fs_ret = MTK_CCCI_FS_GENERAL_FAILURE;
+						memset(disk_info_wire, 0,
+						       sizeof(disk_info_wire));
+					}
+				} else {
+					fs_ret = MTK_CCCI_FS_DRIVE_NOT_FOUND;
+				}
+			}
+		}
+
+		put_unaligned_le32((u32)fs_ret, words[0]);
+		out_args[0].len = 4U;
+		out_args[0].data = words[0];
+		out_args[1].len = MTK_CCCI_FS_DISKINFO_SIZE;
+		out_args[1].data = disk_info_wire;
+		out_n = 2U;
+		break;
+	}
 	case MTK_CCCI_FS_OP_WRITE:
 		denied = true;
 		fs_ret = MTK_CCCI_FS_READ_ONLY_ERROR;
@@ -3111,6 +3176,47 @@ static int mtk_md1_fs_close(void *priv, u32 handle)
 	return MTK_CCCI_FS_NO_ERROR;
 }
 
+static int mtk_md1_fs_get_disk_info(void *priv, const char *host_root,
+				    char drive_letter, u32 flags,
+				    struct mtk_ccci_fs_disk_facts *facts_out)
+{
+	struct mtk_md1_boot *ctx = priv;
+	struct path path;
+	struct kstatfs kst;
+	int err;
+
+	(void)flags;
+	if (!ctx || !host_root || !facts_out)
+		return MTK_CCCI_FS_PARAM_ERROR;
+
+	if (drive_letter != 'T' && drive_letter != 'W')
+		return MTK_CCCI_FS_ACCESS_DENIED;
+
+	err = kern_path(host_root, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &path);
+	if (err) {
+		if (err == -ENOENT || err == -ENOTDIR)
+			return MTK_CCCI_FS_DRIVE_NOT_FOUND;
+		if (err == -EACCES || err == -EPERM)
+			return MTK_CCCI_FS_ACCESS_DENIED;
+		return MTK_CCCI_FS_GENERAL_FAILURE;
+	}
+
+	err = vfs_statfs(&path, &kst);
+	path_put(&path);
+	if (err)
+		return MTK_CCCI_FS_GENERAL_FAILURE;
+
+	memset(facts_out, 0, sizeof(*facts_out));
+	facts_out->drive_letter = drive_letter;
+	facts_out->write_protect = true;
+	facts_out->block_size = kst.f_bsize > 0 ?
+		(u32)min_t(long, kst.f_bsize, U32_MAX) :
+		MTK_CCCI_FS_DISK_SECTOR_BYTES;
+	facts_out->total_blocks = kst.f_blocks;
+	facts_out->free_blocks = kst.f_bavail;
+	return MTK_CCCI_FS_NO_ERROR;
+}
+
 static int mtk_md1_ccif_poll_fs(void *priv, u32 *handled_out,
 				bool *policy_stop_out)
 {
@@ -3124,6 +3230,7 @@ static int mtk_md1_ccif_poll_fs(void *priv, u32 *handled_out,
 		.read = mtk_md1_fs_read,
 		.close = mtk_md1_fs_close,
 		.close_all = mtk_md1_fs_close_all_handles,
+		.get_disk_info = mtk_md1_fs_get_disk_info,
 	};
 	void *smem_va;
 	u32 q4_off = 0, q4_rx = 0, q4_tx = 0, q4_span;

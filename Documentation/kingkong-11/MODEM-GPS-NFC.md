@@ -615,6 +615,15 @@ Design points and **Unknowns**:
   - **`Q4` `op=0x100e` (`GETDISKINFO`, blocker):** MD1 accepted the `0x1001` reply and `~100 us` later sent `op=0x100e` (`MTK_CCCI_FS_OP_GETDISKINFO`), where `mtk_md1_dispatch_fs_req` returned `-95` (`-EOPNOTSUPP`, `fsm=3 WAIT_HS3`, `boot1=0x53320000`, `irq=(29,0)`, `rchnum=0x00008012`, `ex=0`). Clean MTCMOS OFF and reverse `rmmod`.
 - **Exact next measurement (`#96` remains OPEN):** Implement bounded `MTK_CCCI_FS_OP_GETDISKINFO` (`0x100e`, `ccci_fsd.c:3943-3954`) handling with host unit/integration tests before the next single `allow_md1_release=1` cycle to advance toward `MTK_CCCI_CTRL_HS3_READY`.
 
+### 12. Bounded `MTK_CCCI_FS_OP_GETDISKINFO` (`0x100e`) & Live `0x100e→0x1010→0x1001` Measurement (`2026-12-18`)
+
+- **GPL/AOSP `0x100e` derivation (`ccci_fsd.h:179-182,256,387-407`, `ccci_fsd.c:2835-2856,3943-3954`):** Added `mtk_ccci_fs_classify_disk_name()`, `mtk_ccci_fs_encode_disk_info()` (`84 B` `FS_DiskInfo` wire layout, `120 B` reply with `RetVal` + `FS_DiskInfo`), `MTK_CCCI_FS_OP_GETDISKINFO` dispatch in `mtk_md1_dispatch_fs_req()`, and `mtk_md1_fs_get_disk_info()` (`kern_path` + `vfs_statfs`). Only non-identifying RO roots `T:` (`/vendor/etc/mdota`) and `W:` (`/vendor/firmware`) report aggregate size-class geometry (`BytesPerSector=512`, `SectorsPerCluster`, 256-cluster quantized `TotalClusters`/`FreeClusters`, `WriteProtect=1`, `Label=0`, `SerialNumber=0`); sensitive drives (`Z:/X:/Y:/V:/U:/S:`) return `FS_ACCESS_DENIED (-16)` and unrecognized drives return `FS_DRIVE_NOT_FOUND (-4)` with 84 zero bytes and op/status-only logging.
+- **Host validation (`7.3.8-gbaaaa3604772`):** `checkpatch.pl` `0 errors, 0 warnings`; full suite `105/105` passed (`18.443 s`); `mtk-ccci-hs.ko` (`6fdba635...989d1`) and `mtk-md1-boot.ko` (`25f852e1...501a`) built with `LLVM=1 W=1` (`0` compiler warnings, matching `vermagic`).
+- **Measured live outcome (ONE cycle, `2026-12-18 00:26:46..00:26:52 UTC`, `boot_id=09d16dfd-b654-479d-89b9-769a9bc49c02`):**
+  - `HS1` + `HS2` + `26` `Q1` `CCCI_RPC` (`rpc_unhandled=0`) + `4` `Q4` `CCCI_FS` (`fs=4`, `fs_denied=3`, `fs_unhandled=0`): `0x1001` (`-16`) -> **`0x100e` (`GETDISKINFO`, `-16`)** -> `0x1010` (`GETATTRIBUTES`, `-12`) -> `0x1001` (`-16`).
+  - MD1 accepted `0x100e` without error or exception (`ex=0`, `0x0d nz=907 v5=0`), then remained quiet for `4.71 s` until `MD1_HS1_WAIT_MS` (`5000 ms`) expired (`hs_rc=-110 fsm=5 fail=2`, `irq=(31,0)`, `boot0=0x5443000c`, `boot1=0x53320000`, `hs3=0`). Clean MTCMOS OFF and reverse `rmmod`.
+- **Exact next measurement (`#96` remains OPEN):** Add path-classified `0x1010` (`GETATTRIBUTES`) handling for `T:`/`W:` vs sensitive drives and align the HS3 wait timeout with `MTK_CCCI_BOOT_TIMEOUT_MS` (`30000 ms`) + `FS_IN`/`FS_OUT` events before the next single `allow_md1_release=1` cycle.
+
 ---
 
 ## DPMAIF v3 and CCMNI data path (MT6855 / Gen97, issue #97) · `2026-12-17`
