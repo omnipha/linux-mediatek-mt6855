@@ -269,8 +269,11 @@ struct mtk_md1_lk_layout {
 	bool has_sbp_code;
 	u32 sbp_code;
 	u32 wm_id;
+	bool has_sib_tag;
 	bool has_sib_size;
 	u32 sib_size;
+	bool has_phy_cap_tag;
+	u32 phy_cap_size;
 	bool has_md_img_info;
 	u32 md_img_md_phy;
 	u32 md_img_size;
@@ -1134,14 +1137,19 @@ static int mtk_md1_parse_lk_layout_buf(const void *buf, size_t mem_size,
 			}
 		} else if (strncmp((const char *)hdr, "md1_sib_info",
 				   MD1_LK_TAG_NAME_MAX) == 0) {
+			out->has_sib_tag = true;
 			if (dsz >= 12U) {
 				u32 sib_sz = get_unaligned_le32(p + doff + 8U);
 
-				if (sib_sz) {
-					out->sib_size = sib_sz;
+				out->sib_size = sib_sz;
+				if (sib_sz)
 					out->has_sib_size = true;
-				}
 			}
+		} else if (strncmp((const char *)hdr, "md1_phy_cap",
+				   MD1_LK_TAG_NAME_MAX) == 0) {
+			out->has_phy_cap_tag = true;
+			if (dsz >= 4U)
+				out->phy_cap_size = get_unaligned_le32(p + doff);
 		}
 
 		if (noff <= pos)
@@ -3642,11 +3650,29 @@ static int mtk_md1_handle_q4_fs(struct mtk_md1_q4_fs_io *io,
 		*handled_out = handled;
 	return rc;
 }
+
+static int
+mtk_md1_format_phy_cap_indicators(const struct mtk_md1_lk_layout *layout,
+				  char *buf, size_t buf_sz)
+{
+	const struct mtk_md1_smem_entry_info *smem;
+
+	if (!layout || !buf || !buf_sz)
+		return -EINVAL;
+
+	smem = &layout->nc_smem[MTK_SMEM_USER_RAW_PHY_CAP];
+	return snprintf(buf, buf_sz,
+			"md1_sib_info=(tag=%d,nz=%d,size=%u) md1_phy_cap=(tag=%d,size=%u) smem_phy_cap=(valid=%d,size=%u)",
+			layout->has_sib_tag, layout->has_sib_size,
+			layout->sib_size, layout->has_phy_cap_tag,
+			layout->phy_cap_size, smem->valid, smem->size);
+}
 /* END_HOST_TESTABLE_HS_INTEGRATION_FUNCS */
 
 static int parse_lk_layout(struct device *dev, struct device_node *md_np,
 			   struct mtk_md1_lk_layout *layout)
 {
+	char phy_buf[160];
 	struct device_node *chosen;
 	const struct lk_modem_info_v2 *info;
 	const void *atag_boot;
@@ -3715,6 +3741,10 @@ static int parse_lk_layout(struct device *dev, struct device_node *md_np,
 		 layout->has_sbp_code, layout->sbp_code, layout->wm_id,
 		 layout->has_c2k_flags, layout->c2k_flags,
 		 layout->has_mtee_enabled, layout->mtee_enabled);
+
+	if (mtk_md1_format_phy_cap_indicators(layout, phy_buf,
+					      sizeof(phy_buf)) >= 0)
+		dev_info(dev, "MD1 PHY_CAPTURE indicators: %s\n", phy_buf);
 
 	return 0;
 }

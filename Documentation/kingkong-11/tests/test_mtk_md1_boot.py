@@ -5487,6 +5487,79 @@ static void test_lwa_smem_feature25(void)
 	assert(!hs.hs2_sent && env.send_hs2_calls == 0U);
 }
 
+static void put_le32_buf(u8 *dst, u32 v)
+{
+	dst[0] = (u8)(v & 0xffU);
+	dst[1] = (u8)((v >> 8) & 0xffU);
+	dst[2] = (u8)((v >> 16) & 0xffU);
+	dst[3] = (u8)((v >> 24) & 0xffU);
+}
+
+static void put_le64_buf(u8 *dst, u64 v)
+{
+	put_le32_buf(dst, (u32)(v & 0xffffffffULL));
+	put_le32_buf(dst + 4, (u32)(v >> 32));
+}
+
+static void test_phy_cap_indicators(void)
+{
+	u8 tag_buf[2048];
+	u8 *ent;
+	char msg[160];
+	struct mtk_md1_lk_layout layout;
+	struct mtk_ccci_hs2_cfg cfg;
+
+	/* 1. Absent md1_sib_info / md1_phy_cap / RAW_PHY_CAP slot */
+	build_synth_lk_tags(tag_buf, true, MTK_CCCI_SMEM_RUNTIME_TOTAL_SZ);
+	assert(mtk_md1_parse_lk_layout_buf(tag_buf, sizeof(tag_buf), 3U, &layout) == 0);
+	assert(!layout.has_sib_tag && !layout.has_sib_size && layout.sib_size == 0U);
+	assert(!layout.has_phy_cap_tag && layout.phy_cap_size == 0U);
+	assert(!layout.nc_smem[MTK_SMEM_USER_RAW_PHY_CAP].valid);
+	assert(mtk_md1_format_phy_cap_indicators(&layout, msg, sizeof(msg)) > 0);
+	assert(strcmp(msg,
+		      "md1_sib_info=(tag=0,nz=0,size=0) md1_phy_cap=(tag=0,size=0) smem_phy_cap=(valid=0,size=0)") == 0);
+
+	/* 2. Present zero-sized md1_sib_info and md1_phy_cap */
+	build_synth_lk_tags(tag_buf, true, MTK_CCCI_SMEM_RUNTIME_TOTAL_SZ);
+	put_lk_tag(tag_buf, 164U, "nc_smem_layout", 240U,
+		   10U * MD1_LK_SMEM_ENTRY_BYTES, 1280U);
+	memset(tag_buf + 1440U, 0, 24U);
+	put_lk_tag(tag_buf, 1280U, "md1_sib_info", 1440U, 16U, 1360U);
+	put_lk_tag(tag_buf, 1360U, "md1_phy_cap", 1460U, 4U, 0U);
+	assert(mtk_md1_parse_lk_layout_buf(tag_buf, sizeof(tag_buf), 5U, &layout) == 0);
+	assert(layout.has_sib_tag && !layout.has_sib_size && layout.sib_size == 0U);
+	assert(layout.has_phy_cap_tag && layout.phy_cap_size == 0U);
+	assert(mtk_md1_format_phy_cap_indicators(&layout, msg, sizeof(msg)) > 0);
+	assert(strcmp(msg,
+		      "md1_sib_info=(tag=1,nz=0,size=0) md1_phy_cap=(tag=1,size=0) smem_phy_cap=(valid=0,size=0)") == 0);
+
+	/* 3. Non-zero tags + RAW_PHY_CAP SMEM slot; sanitized output & unchanged HS2 FT */
+	build_synth_lk_tags(tag_buf, true, MTK_CCCI_SMEM_RUNTIME_TOTAL_SZ);
+	ent = tag_buf + 240U + 10U * MD1_LK_SMEM_ENTRY_BYTES;
+	put_smem_ent(ent, 0x8e0f8000ULL, MTK_SMEM_USER_RAW_PHY_CAP,
+		     0x100000U, 1U, 0xf8000U);
+	put_lk_tag(tag_buf, 164U, "nc_smem_layout", 240U,
+		   11U * MD1_LK_SMEM_ENTRY_BYTES, 1280U);
+	put_le64_buf(tag_buf + 1440U, 0x8f000000ULL);
+	put_le32_buf(tag_buf + 1448U, 0x1800000U);
+	put_lk_tag(tag_buf, 1280U, "md1_sib_info", 1440U, 16U, 1360U);
+	put_le32_buf(tag_buf + 1460U, 0x200000U);
+	put_lk_tag(tag_buf, 1360U, "md1_phy_cap", 1460U, 4U, 0U);
+	assert(mtk_md1_parse_lk_layout_buf(tag_buf, sizeof(tag_buf), 5U, &layout) == 0);
+	assert(layout.has_sib_tag && layout.has_sib_size && layout.sib_size == 0x1800000U);
+	assert(layout.has_phy_cap_tag && layout.phy_cap_size == 0x200000U);
+	assert(layout.nc_smem[MTK_SMEM_USER_RAW_PHY_CAP].valid);
+	assert(layout.nc_smem[MTK_SMEM_USER_RAW_PHY_CAP].size == 0x100000U);
+	assert(mtk_md1_format_phy_cap_indicators(&layout, msg, sizeof(msg)) > 0);
+	assert(strcmp(msg,
+		      "md1_sib_info=(tag=1,nz=1,size=25165824) md1_phy_cap=(tag=1,size=2097152) smem_phy_cap=(valid=1,size=1048576)") == 0);
+	assert(strstr(msg, "8f000000") == NULL && strstr(msg, "8e0f8000") == NULL);
+
+	mtk_ccci_hs2_cfg_init_gen97(&cfg);
+	assert(cfg.ap_features[MTK_CCCI_FT_MD_PHY_CAPTURE].support_mask ==
+	       MTK_CCCI_FEAT_NOT_SUPPORT);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -5533,6 +5606,8 @@ int main(int argc, char **argv)
 		test_ccif_smem_feature2();
 	} else if (strcmp(argv[1], "lwa_smem_feature25") == 0) {
 		test_lwa_smem_feature25();
+	} else if (strcmp(argv[1], "phy_cap_indicators") == 0) {
+		test_phy_cap_indicators();
 	} else {
 		return 2;
 	}
@@ -5674,6 +5749,9 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
 
     def test_hs_integration_lwa_smem_feature25(self):
         subprocess.run([str(self.bin_path), "lwa_smem_feature25"], check=True)
+
+    def test_hs_integration_phy_cap_indicators(self):
+        subprocess.run([str(self.bin_path), "phy_cap_indicators"], check=True)
 
 
 if __name__ == "__main__":
