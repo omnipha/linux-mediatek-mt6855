@@ -978,6 +978,17 @@ All gates below use `set`/`clr`/`sta` semantics (writing `1` to `clr_ofs` clears
   2. Boot a kernel containing `4f25cc23d` (`infracfg_ao` gates `12/22/25`, requiring a future owner-authorized reboot) with `wwan.ko` + `mtk-ccci-hs.ko` + `mtk-dpmaif-{desc,plat,net,data}.ko` + `mtk-md1-boot.ko` (`vermagic = 7.3.8-gbaaaa3604772` or matching kernel).
   3. Run one controlled `allow_md1_release=1 allow_dpmaif_probe=1` probe (without PDP attach or TX traffic) to verify `DPMAIF_PD_AP_CODA_VER`, `BAT_INIT`/`PIT_INIT` completion, `0` SPI `238` L2 error IRQs, `ip link show wwan0` (`ARPHRD_NONE`, `NOARP`, `mtu 1500`), and clean `rmmod` teardown before attempting AT/MIPC PDP attach (`#97`).
 
+### 14. Host-only live-probe harness & pre-flight checklist (`2026-12-18`, `#97`)
+
+> **Scope:** Host-only tooling and documentation (`Documentation/kingkong-11/kingkong-11-modem-probe`, `Documentation/kingkong-11/MODEM-LIVE-PROBE-PREFLIGHT.md`, `Documentation/kingkong-11/tests/test_modem_live_probe.py`) starting from `e2311d5886332e32472b2a165303e84e23eb66e8`. **Dry-run mode only executed on host; zero live modem/DPMAIF probe, zero `insmod`, zero `allow_md1_release=1` / `allow_dpmaif_probe=1`, zero MMIO/DMA/IRQ/NVRAM access, zero packet TX, and zero PDP attach** (`#96` and `#97` remain **OPEN**).
+
+- **Guarded harness ([`kingkong-11-modem-probe`](kingkong-11-modem-probe)):**
+  - Enforces `--dry-run` vs `--execute-live` with explicit guard flags (`--confirm-live-probe CONFIRM`, `--owner-decision`, `--allow-md1-release`, `--allow-dpmaif-probe`, `--sensitive-root-mode` token pass-through only, `--observe-seconds <= 60`), root UID for live mode, zero pre-loaded modem modules in `/proc/modules`, `wwan0` absence, `infracfg_ao` clock gates (`ifrao_cldmabclk`, `ifrao_dpmaif_main`, `ifrao_dpmaif_26m_set`, plus CCIF gates) in `clk_summary`, `vermagic` match against `uname -r`, and `modinfo -p mtk-md1-boot.ko` parameter verification.
+  - Orchestrates the single reversible cycle in fixed order (`baseline -> ordered insmod -> <=60 s read-only observation -> reverse rmmod -> post-cycle verification -> sanitized evidence summary`) with `DEVNULL` stdin and finite timeouts on every command.
+  - Parses kernel logs (`parse_kernel_log()` + `assert_sanitized_text()`) into a short summary covering handshake state, ordered `Q4` FS op/status sequence, exception status, DPMAIF probe result, and teardown status with **zero** paths, file contents, identifiers, or calibration data.
+- **Pre-flight checklist ([`MODEM-LIVE-PROBE-PREFLIGHT.md`](MODEM-LIVE-PROBE-PREFLIGHT.md)):** Documents the `#96` and reboot/probe owner decisions, `infracfg_ao` clock-gate prerequisites (`clk-mt6855-peri.c:504-603`, `mtk-dpmaif-plat.c:23-26`), build/`vermagic` rules, and exact PASS/FAIL criteria.
+- **Unit tests ([`tests/test_modem_live_probe.py`](tests/test_modem_live_probe.py)):** Synthetic host tests covering argument gating, precondition checks, log parsing & sanitization, reversible cycle orchestration, and mid-load reverse-unload recovery.
+
 ---
 
 ## 2026-12-17 · FM Radio USB-C Antenna Path & MT6631 WMT-FM Design (`#89`)

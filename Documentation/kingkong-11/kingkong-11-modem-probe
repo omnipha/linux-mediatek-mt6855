@@ -1,0 +1,1466 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""Guarded single-cycle live-probe harness for MT6855 / KingKong 11 (#97).
+
+Prepares and executes (only when every guard argument and precondition passes)
+one bounded, reversible live probe of mtk-md1-boot + DPMAIF v3 + WWAN netdev:
+
+  1. Baseline capture (boot_id, uptime, loaded modules, interrupts, link state)
+  2. Module load in exact dependency order
+  3. Bounded observation window (strictly <= 60 s; zero TX, zero PDP attach)
+  4. Reverse module unload (always attempted, even on load/observation failure)
+  5. Post-cycle verification (same boot_id, zero leftover modem modules/links)
+  6. Log parsing & sanitized summary emission (no paths/contents/IDs/cal data)
+
+Safety & privacy boundaries:
+  - Never reads, writes, serves, fabricates, caches, or logs NVRAM, NVDATA,
+    NVCFG, protect_f/protect_s, IMEI/IMSI/ICCID/serials, calibration, or SIM
+    data; only passes an already-authorized mode token through to the driver.
+  - Never touches md1img, EMI-MPU, /dev/mem, or modem storage partitions.
+  - Never reboots, flashes, kills processes, or runs PDP/carrier commands.
+  - Uses noninteractive stdin (DEVNULL) and finite timeouts on every command.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import sys
+import time
+from typing import Callable, Iterable, Sequence
+
+sys.dont_write_bytecode = True
+
+SCHEMA_VERSION = 1
+MAX_OBSERVE_SECONDS = 60.0
+DEFAULT_OBSERVE_SECONDS = 15.0
+DEFAULT_CMD_TIMEOUT_SECONDS = 10.0
+CONFIRM_TOKEN = "CONFIRM"
+DEFAULT_FS_MODE_PARAM = "sensitive_root_mode"
+
+# Dependency order derived from drivers/soc/mediatek/{Kconfig,Makefile} and
+# drivers/net/wwan/Makefile.
+MODULE_LOAD_ORDER = (
+    ("wwan", "wwan.ko"),
+    ("mtk_ccci_hs", "mtk-ccci-hs.ko"),
+    ("mtk_dpmaif_desc", "mtk-dpmaif-desc.ko"),
+    ("mtk_dpmaif_plat", "mtk-dpmaif-plat.ko"),
+    ("mtk_dpmaif_net", "mtk-dpmaif-net.ko"),
+    ("mtk_dpmaif_data", "mtk-dpmaif-data.ko"),
+    ("mtk_md1_boot", "mtk-md1-boot.ko"),
+)
+
+CONFLICT_MODULES = tuple(name for name, _ in MODULE_LOAD_ORDER) + (
+    "mtk_ccci_probe",
+)
+
+# Confirmed MT6855 INFRACFG_AO gates registered in clk-mt6855-peri.c (4f25cc23d).
+REQUIRED_DPMAIF_GATES = (
+    "ifrao_cldmabclk",      # index 12: infra-dpmaif-blk-clk
+    "ifrao_dpmaif_main",    # index 22: infra-dpmaif-clk
+    "ifrao_dpmaif_26m_set", # index 25: infra-dpmaif-rg-mmw-clk
+)
+
+REQUIRED_CCIF_GATES = (
+    "ifrao_ccif1_ap",
+    "ifrao_ccif1_md",
+    "ifrao_ccif_ap",
+    "ifrao_ccif_md",
+    "ifrao_ccif5_md",
+    "ifrao_ccif4_md",
+)
+
+# FSM & fail reason tables matching drivers/soc/mediatek/mtk-ccci-hs.h:300-333.
+FSM_STATE_NAMES = {
+    0: "GATED",
+    1: "WAIT_HS1",
+    2: "WAIT_HS2_TX",
+    3: "WAIT_HS3",
+    4: "READY",
+    5: "EXCEPTION",
+    6: "STOPPING",
+}
+
+FSM_FAIL_NAMES = {
+    0: "NONE",
+    1: "HS1_TIMEOUT",
+    2: "HS2_TIMEOUT",
+    3: "WDT",
+    4: "EE",
+    5: "EX_REC_OK_TIMEOUT",
+    6: "EX_PASS_TIMEOUT",
+    7: "INVALID_TRANSITION",
+}
+
+# CCCI_FS opcodes & status codes matching drivers/soc/mediatek/mtk-ccci-hs.h:579-662.
+FS_OP_NAMES = {
+    0x1001: "OPEN",
+    0x1002: "SEEK",
+    0x1003: "READ",
+    0x1004: "WRITE",
+    0x1005: "CLOSE",
+    0x1006: "CLOSEALL",
+    0x1007: "CREATEDIR",
+    0x1008: "REMOVEDIR",
+    0x1009: "GETFILESIZE",
+    0x100A: "GETFOLDERSIZE",
+    0x100B: "RENAME",
+    0x100C: "MOVE",
+    0x100D: "COUNT",
+    0x100E: "GETDISKINFO",
+    0x100F: "DELETE",
+    0x1010: "GETATTRIBUTES",
+    0x1011: "OPENHINT",
+    0x1012: "FINDFIRST",
+    0x1013: "FINDNEXT",
+    0x1014: "FINDCLOSE",
+    0x1015: "LOCKFAT",
+    0x1016: "UNLOCKALL",
+    0x1017: "SHUTDOWN",
+    0x1018: "XDELETE",
+    0x1019: "CLEARDISKFLAG",
+    0x101A: "GETDRIVE",
+    0x101B: "GETCLUSTERSIZE",
+    0x101C: "SETDISKFLAG",
+    0x101D: "OTP_WRITE",
+    0x101E: "OTP_READ",
+    0x101F: "OTP_QUERYLEN",
+    0x1020: "OTP_LOCK",
+    0x1021: "RESTORE",
+    0x1022: "CMPT_READ",
+    0x1023: "BIN_REGION_ACCESS",
+    0x1024: "CMPT_WRITE",
+    0x1025: "GETFILEDETAIL",
+}
+
+FS_STATUS_NAMES = {
+    0: "FS_NO_ERROR",
+    -1: "FS_ERROR_RESERVED",
+    -2: "FS_PARAM_ERROR",
+    -3: "FS_INVALID_FILENAME",
+    -4: "FS_DRIVE_NOT_FOUND",
+    -5: "FS_TOO_MANY_FILES",
+    -6: "FS_NO_MORE_FILES",
+    -9: "FS_FILE_NOT_FOUND",
+    -10: "FS_INVALID_FILE_HANDLE",
+    -12: "FS_UNSUPPORTED_FUNC",
+    -15: "FS_INVALID_FILE_POS",
+    -16: "FS_ACCESS_DENIED",
+    -18: "FS_GENERAL_FAILURE",
+    -19: "FS_PATH_NOT_FOUND",
+    -45: "FS_READ_ONLY_ERROR",
+    -49: "FS_PATH_OVER_LEN",
+}
+
+SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+SAFE_PARAM_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,31}$")
+SAFE_CLASS_RE = re.compile(r"^[a-z0-9:_-]{1,48}$")
+DISALLOWED_MODE_VALUES = frozenset({"none", "unset", "null", "auto", "default"})
+
+# Patterns that must never appear in sanitized output.
+FORBIDDEN_SUMMARY_PATTERNS = (
+    re.compile(r"[A-Za-z]:[/\\]"),
+    re.compile(r"/(?:mnt|vendor|data|dev/block|sys/firmware)/"),
+    re.compile(
+        r"(?<!sensitive:)\b(?:imei|imsi|iccid|serial|calibrat[a-z0-9_]*|"
+        r"mp0b[a-z0-9_]*|mp09[a-z0-9_]*|nvdata[a-z0-9_]*|nvcfg[a-z0-9_]*|"
+        r"protect_f[a-z0-9_]*|protect_s[a-z0-9_]*)\b",
+        re.IGNORECASE,
+    ),
+)
+
+# Log regexes derived directly from drivers/soc/mediatek/mtk-md1-boot.c.
+RE_POST_RELEASE = re.compile(
+    r"post-release\s*\(hs_rc=(-?\d+)\s+fsm=(\d+)\s+fail=(\d+)\):\s*"
+    r"boot0=(0x[0-9a-fA-F]+)\s*\(exp=(0x[0-9a-fA-F]+),\s*[^)]*\)\s*"
+    r"boot1=(0x[0-9a-fA-F]+)\s+irq=\((\d+),(\d+)\)\s+wdt_irq=(\d+)\s+"
+    r"rchnum=(0x[0-9a-fA-F]+)\s+ex=(\d+)"
+)
+RE_HS_LINE = re.compile(
+    r"HS1\s+match=(\d+)\s+parsed=(\d+)\s*\(data0=(0x[0-9a-fA-F]+)\s+"
+    r"seq=(\d+)\s+feat_q=(\d+)\)\s+hs2_sent=(\d+)\s*\(sram=(\d+)\s+smem=(\d+)\)\s+"
+    r"hs3=(\d+)\s+rpc=(\d+)\s+last_rpc=(0x[0-9a-fA-F]+)\s+rpc_unhandled=(-?\d+)\s+"
+    r"fs_seen=(\d+)\s+fs=(\d+)\s+fs_denied=(\d+)\s+last_fs=(0x[0-9a-fA-F]+)\s+"
+    r"fs_st=(-?\d+)\s+fs_unhandled=(-?\d+)\s+fs_pol_stop=(-?\d+)"
+)
+RE_HS3_VERIFIED = re.compile(
+    r"HS3\s+verified:\s*data0=(0x[0-9a-fA-F]+)\s+ch=(\d+)\s+seq=(\d+)\s+"
+    r"assert=(\d+)\s+boot_ready_id=(0x[0-9a-fA-F]+)"
+)
+RE_HS_FAIL = re.compile(
+    r"MD1\s+release/handshake\s+failed:\s*hs_rc=(-?\d+)\s*\(fsm=(\d+)\s+fail=(\d+)\)"
+)
+RE_Q4_FS = re.compile(
+    r"Q4\s+FS\[(\d+)\]\s+RX/TX:\s*len=(\d+)\s+seq=(\d+)\s+op=(0x[0-9a-fA-F]+)\s+"
+    r"status=(-?\d+)\s+reply_len=(\d+)\s+class=([^\s(]+)(\s+\(policy-denied\))?"
+)
+RE_Q4_FS_ERR = re.compile(
+    r"Q4\s+FS\s+op=(0x[0-9a-fA-F]+)\s+unsupported/err\s*\((-?\d+)\)"
+)
+RE_Q4_FS_IO_ERR = re.compile(
+    r"Q4\s+(?:FS\s+(?:RX\s+dequeue|RX\s+parse|TX\s+ring\s+enqueue)|CCIF\s+H2D_RINGQ4\s+trigger)\s+err=(-?\d+)"
+)
+RE_CCIF_EX = re.compile(
+    r"CCIF\s+exception\s+channel\s+raised\s+while\s+waiting\s+Q0\s*\(rchnum=(0x[0-9a-fA-F]+)"
+)
+RE_EX_OVERVIEW = re.compile(
+    r"MDSS\s+EX_OVERVIEW\s+v5:.*?\bcore=([^\s]+)\s+ex_type=(0x[0-9a-fA-F]+)\s+"
+    r"class=(\d+)\s+elm=(0x[0-9a-fA-F]+)\s+sys=\([^)]*\)\s+"
+    r"code=\((0x[0-9a-fA-F]+,0x[0-9a-fA-F]+,0x[0-9a-fA-F]+)\).*?"
+    r"\bline=(\d+)\s+offender=[^\s]*\s+file=([^\s]+)"
+)
+RE_DPMAIF_PROBE_OK = re.compile(
+    r"DPMAIF\s+v(\d+)\s+probe\s+setup\s+OK:\s*cap=(0x[0-9a-fA-F]+)\s+"
+    r"rst_ver=(\d+)\s+coda=(0x[0-9a-fA-F]+)\s+infra=(0x[0-9a-fA-F]+)\s+"
+    r"irq=\((-?\d+),(-?\d+)\)\s+bat=(\d+)\s+pit=(\d+)"
+)
+RE_DPMAIF_NET_OK = re.compile(
+    r"DPMAIF\s+WWAN\s+netdev\s*&\s*data\s+path\s+registered:\s*"
+    r"links=(\d+)\s+max_links=(\d+)\s+txq=(\d+)\s+depth=(\d+)\s+"
+    r"budget=(\d+)\s+mtu=(\d+\.\.\d+)"
+)
+RE_DPMAIF_DISABLED = re.compile(r"DPMAIF\s+probe\s+disabled\s*\(allow_dpmaif_probe=0\)")
+RE_DPMAIF_L2_ERR = re.compile(r"DPMAIF\s+L2\s+err\s+irq=(-?\d+)")
+RE_DPMAIF_TXQ_ERR = re.compile(r"DPMAIF\s+TXQ(\d+)\s+done\s+err=(-?\d+)")
+RE_MTCMOS_OFF = re.compile(r"MD1\s+MTCMOS\s+powered\s+OFF")
+RE_MTCMOS_ALREADY_OFF = re.compile(r"MD1\s+MTCMOS\s+already\s+OFF")
+RE_MTCMOS_TIMEOUT = re.compile(r"MD1\s+MTCMOS\s+disable\s+timeout")
+RE_FLIGHT_MODE_1 = re.compile(r"SMC\s+flight_mode\(1\):")
+RE_KERNEL_FAULT = re.compile(
+    r"(?:Unable to handle kernel|Internal error:\s*Oops|Oops:|BUG:|Kernel panic|SError Interrupt|EMI[_-]?MPU)",
+    re.IGNORECASE,
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class CmdResult:
+    """Result of running a noninteractive bounded subprocess."""
+
+    argv: tuple[str, ...]
+    returncode: int
+    stdout: str
+    stderr: str
+    timed_out: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class PreconditionResult:
+    """Single precondition verdict."""
+
+    name: str
+    passed: bool
+    detail: str
+    required_for_dry_run: bool = True
+
+
+@dataclasses.dataclass(frozen=True)
+class SystemPaths:
+    """Injectable OS file paths for isolated testing."""
+
+    boot_id: Path = Path("/proc/sys/kernel/random/boot_id")
+    uptime: Path = Path("/proc/uptime")
+    proc_modules: Path = Path("/proc/modules")
+    proc_interrupts: Path = Path("/proc/interrupts")
+    clk_summary: Path = Path("/sys/kernel/debug/clk/clk_summary")
+    sys_net: Path = Path("/sys/class/net")
+    sys_module_wwan: Path = Path("/sys/module/wwan")
+    dt_dpmaif: Path = Path("/sys/firmware/devicetree/base/soc/dpmaif@10014000")
+    dt_mddriver: Path = Path("/sys/firmware/devicetree/base/soc/mddriver")
+
+
+def resolve_tool(name: str) -> str:
+    """Resolve an administrative binary even when /sbin or /usr/sbin is off PATH."""
+    found = shutil.which(name)
+    if found:
+        return found
+    for prefix in ("/usr/sbin", "/sbin", "/usr/bin", "/bin"):
+        candidate = Path(prefix) / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return name
+
+
+def default_run_cmd(
+    argv: Sequence[str], timeout_s: float = DEFAULT_CMD_TIMEOUT_SECONDS
+) -> CmdResult:
+    """Run a command with DEVNULL stdin and an explicit finite timeout."""
+    resolved = [resolve_tool(argv[0]), *argv[1:]]
+    try:
+        proc = subprocess.run(
+            resolved,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        return CmdResult(
+            argv=tuple(resolved),
+            returncode=proc.returncode,
+            stdout=proc.stdout,
+            stderr=proc.stderr,
+            timed_out=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout if isinstance(exc.stdout, str) else ""
+        err = exc.stderr if isinstance(exc.stderr, str) else ""
+        return CmdResult(
+            argv=tuple(resolved),
+            returncode=124,
+            stdout=out,
+            stderr=f"{err}\ncommand timed out after {timeout_s:.1f}s".strip(),
+            timed_out=True,
+        )
+    except OSError as exc:
+        return CmdResult(
+            argv=tuple(resolved),
+            returncode=127,
+            stdout="",
+            stderr=str(exc),
+            timed_out=False,
+        )
+
+
+def validate_mode_token(value: str | None) -> str:
+    """Validate an authorized sensitive-root serving mode token (never a path)."""
+    if value is None:
+        raise ValueError("--sensitive-root-mode is required")
+    stripped = value.strip()
+    if not stripped or stripped.lower() in DISALLOWED_MODE_VALUES:
+        raise ValueError(
+            "--sensitive-root-mode must select an explicit serving mode "
+            "(not empty/none/auto)"
+        )
+    if not SAFE_TOKEN_RE.match(stripped):
+        raise ValueError(
+            "--sensitive-root-mode must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$ "
+            "(mode token only, never a path or content)"
+        )
+    return stripped
+
+
+def validate_param_name(value: str | None) -> str:
+    """Validate a Linux module parameter identifier."""
+    if not value or not SAFE_PARAM_RE.match(value):
+        raise ValueError(
+            "--fs-mode-param must be a valid C identifier (^[A-Za-z_][A-Za-z0-9_]{0,31}$)"
+        )
+    return value
+
+
+def validate_observe_seconds(value: float) -> float:
+    """Enforce bounded observation in (0, 60] seconds."""
+    if value <= 0.0 or value > MAX_OBSERVE_SECONDS:
+        raise ValueError(
+            f"--observe-seconds must be in (0, {int(MAX_OBSERVE_SECONDS)}], got {value}"
+        )
+    return float(value)
+
+
+def validate_owner_decision(value: str | None) -> str:
+    """Validate explicit owner decision reference token."""
+    if value is None:
+        raise ValueError("--owner-decision is required for live execution")
+    stripped = value.strip()
+    if not stripped or not SAFE_TOKEN_RE.match(stripped):
+        raise ValueError(
+            "--owner-decision must be a short reference token "
+            "(^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$)"
+        )
+    return stripped
+
+
+def read_text_ro(path: Path, max_bytes: int = 262144) -> str:
+    """Read UTF-8 text strictly with O_RDONLY."""
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        chunks: list[bytes] = []
+        remaining = max_bytes
+        while remaining > 0:
+            chunk = os.read(fd, min(4096, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    finally:
+        os.close(fd)
+
+
+def parse_loaded_modules(proc_modules_text: str) -> list[str]:
+    """Extract loaded module names from /proc/modules text."""
+    names: list[str] = []
+    for line in proc_modules_text.splitlines():
+        parts = line.split()
+        if parts:
+            names.append(parts[0])
+    return names
+
+
+def parse_modinfo_params(modinfo_p_output: str) -> set[str]:
+    """Extract module parameter names from `modinfo -p` output."""
+    params: set[str] = set()
+    for line in modinfo_p_output.splitlines():
+        match = re.match(r"^\s*(?:parm:\s*)?([A-Za-z0-9_]+)\s*:", line)
+        if match:
+            params.add(match.group(1))
+    return params
+
+
+def parse_clk_summary_names(clk_summary_text: str) -> set[str]:
+    """Extract clock names from /sys/kernel/debug/clk/clk_summary."""
+    names: set[str] = set()
+    for line in clk_summary_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("clock", "enable_cnt", "-")):
+            continue
+        first = stripped.split()[0]
+        if first:
+            names.add(first)
+    return names
+
+
+def parse_link_states(ip_link_output: str) -> dict[str, str]:
+    """Parse `ip -o link show` lines into {ifname: operstate}."""
+    links: dict[str, str] = {}
+    for line in ip_link_output.splitlines():
+        m_name = re.match(r"^\d+:\s+([^:@\s]+)", line)
+        if not m_name:
+            continue
+        m_state = re.search(r"\bstate\s+([A-Za-z0-9_-]+)", line)
+        links[m_name.group(1)] = m_state.group(1) if m_state else "UNKNOWN"
+    return links
+
+
+def filter_modem_interrupts(proc_interrupts_text: str) -> list[str]:
+    """Return non-identifying CCIF/DPMAIF/MD-WDT IRQ lines from /proc/interrupts."""
+    interesting = ("ccif", "dpmaif", "md-wdt", "md_wdt")
+    out: list[str] = []
+    for line in proc_interrupts_text.splitlines():
+        low = line.lower()
+        if any(tok in low for tok in interesting):
+            out.append(" ".join(line.split()))
+    return out
+
+
+def resolve_module_plan(
+    module_dir: Path,
+    allow_builtin_wwan: bool,
+    sys_module_wwan: Path,
+) -> tuple[list[tuple[str, Path | None]], list[str]]:
+    """Build ordered (module_name, ko_path_or_none) list and missing errors."""
+    plan: list[tuple[str, Path | None]] = []
+    errors: list[str] = []
+    for mod_name, ko_file in MODULE_LOAD_ORDER:
+        ko_path = module_dir / ko_file
+        if ko_path.is_file():
+            plan.append((mod_name, ko_path))
+        elif mod_name == "wwan" and allow_builtin_wwan and sys_module_wwan.is_dir():
+            plan.append((mod_name, None))
+        else:
+            errors.append(f"missing {ko_file} in {module_dir}")
+    return plan, errors
+
+
+def check_preconditions(
+    *,
+    execute_live: bool,
+    confirm_token: str | None,
+    owner_decision: str | None,
+    allow_md1_release: bool,
+    allow_dpmaif_probe: bool,
+    sensitive_root_mode: str,
+    fs_mode_param: str,
+    observe_seconds: float,
+    module_dir: Path | None,
+    allow_builtin_wwan: bool = False,
+    kernel_release: str | None = None,
+    geteuid_fn: Callable[[], int] = os.geteuid,
+    run_cmd: Callable[[Sequence[str], float], CmdResult] = default_run_cmd,
+    paths: SystemPaths = SystemPaths(),
+) -> list[PreconditionResult]:
+    """Run every non-destructive precondition check without touching hardware."""
+    results: list[PreconditionResult] = []
+    rel = kernel_release or os.uname().release
+
+    # 1. Explicit guard arguments
+    guards_ok = (
+        confirm_token == CONFIRM_TOKEN
+        and owner_decision is not None
+        and bool(SAFE_TOKEN_RE.match(owner_decision.strip()))
+        and allow_md1_release
+        and allow_dpmaif_probe
+    )
+    if execute_live:
+        results.append(
+            PreconditionResult(
+                name="guard_arguments",
+                passed=guards_ok,
+                detail=(
+                    "all live guard flags present"
+                    if guards_ok
+                    else "missing one or more live guards "
+                    "(--confirm-live-probe CONFIRM, --owner-decision, "
+                    "--allow-md1-release, --allow-dpmaif-probe)"
+                ),
+            )
+        )
+    else:
+        results.append(
+            PreconditionResult(
+                name="guard_arguments_dry_run",
+                passed=True,
+                detail=(
+                    f"sensitive_root_mode={sensitive_root_mode}, "
+                    f"observe_seconds={observe_seconds:.1f}s "
+                    f"(live_guards_armed={guards_ok})"
+                ),
+            )
+        )
+
+    # 2. Root privilege check (required for live insmod/rmmod/dmesg)
+    uid = geteuid_fn()
+    results.append(
+        PreconditionResult(
+            name="root_privilege",
+            passed=(uid == 0) if execute_live else True,
+            detail=f"euid={uid}" + (" (root required for --execute-live)" if uid != 0 else ""),
+            required_for_dry_run=False,
+        )
+    )
+
+    # 3. Loaded module conflict check
+    try:
+        loaded = set(parse_loaded_modules(read_text_ro(paths.proc_modules)))
+        conflicts = sorted(loaded.intersection(CONFLICT_MODULES))
+        results.append(
+            PreconditionResult(
+                name="no_modem_modules_loaded",
+                passed=(len(conflicts) == 0),
+                detail=(
+                    "none loaded"
+                    if not conflicts
+                    else f"already loaded: {', '.join(conflicts)}"
+                ),
+            )
+        )
+    except OSError as exc:
+        results.append(
+            PreconditionResult(
+                name="no_modem_modules_loaded",
+                passed=False,
+                detail=f"unable to read {paths.proc_modules}: {exc}",
+            )
+        )
+
+    # 4. wwan0 interface absence check
+    wwan0_exists = (paths.sys_net / "wwan0").exists()
+    results.append(
+        PreconditionResult(
+            name="wwan0_absent",
+            passed=not wwan0_exists,
+            detail="wwan0 not present" if not wwan0_exists else "wwan0 already exists",
+        )
+    )
+
+    # 5. Kernel infracfg_ao clock gates check
+    try:
+        clk_names = parse_clk_summary_names(read_text_ro(paths.clk_summary, max_bytes=1048576))
+        missing_dpmaif = [g for g in REQUIRED_DPMAIF_GATES if g not in clk_names]
+        missing_ccif = [g for g in REQUIRED_CCIF_GATES if g not in clk_names]
+        if not missing_dpmaif and not missing_ccif:
+            results.append(
+                PreconditionResult(
+                    name="infracfg_ao_clock_gates",
+                    passed=True,
+                    detail="all 3 DPMAIF + 6 CCIF infracfg_ao gates registered",
+                )
+            )
+        else:
+            missing = missing_dpmaif + missing_ccif
+            results.append(
+                PreconditionResult(
+                    name="infracfg_ao_clock_gates",
+                    passed=False,
+                    detail=(
+                        f"missing gates in clk_summary: {', '.join(missing)} "
+                        "(kernel lacks 4f25cc23d; reboot into updated kernel required)"
+                    ),
+                )
+            )
+    except OSError as exc:
+        results.append(
+            PreconditionResult(
+                name="infracfg_ao_clock_gates",
+                passed=False,
+                detail=f"cannot inspect {paths.clk_summary}: {exc}",
+            )
+        )
+
+    # 6. DT nodes check
+    dt_dpmaif_ok = paths.dt_dpmaif.is_dir()
+    dt_md_ok = paths.dt_mddriver.is_dir()
+    results.append(
+        PreconditionResult(
+            name="devicetree_nodes",
+            passed=dt_dpmaif_ok and dt_md_ok,
+            detail=(
+                f"dpmaif@10014000={'present' if dt_dpmaif_ok else 'missing'}, "
+                f"mddriver={'present' if dt_md_ok else 'missing'}"
+            ),
+        )
+    )
+
+    # 7. Module directory, dependency files, vermagic, and modinfo parameters
+    if module_dir is None or not module_dir.is_dir():
+        results.append(
+            PreconditionResult(
+                name="module_dir_and_vermagic",
+                passed=False,
+                detail=(
+                    "--module-dir missing or not a directory"
+                    if module_dir is None
+                    else f"module directory not found: {module_dir}"
+                ),
+            )
+        )
+        return results
+
+    plan, missing_errs = resolve_module_plan(
+        module_dir, allow_builtin_wwan, paths.sys_module_wwan
+    )
+    if missing_errs:
+        results.append(
+            PreconditionResult(
+                name="module_files_present",
+                passed=False,
+                detail="; ".join(missing_errs),
+            )
+        )
+        return results
+
+    results.append(
+        PreconditionResult(
+            name="module_files_present",
+            passed=True,
+            detail=f"{len(plan)} modules resolved in dependency order",
+        )
+    )
+
+    vermagic_failures: list[str] = []
+    boot_ko_path: Path | None = None
+    for mod_name, ko_path in plan:
+        if ko_path is None:
+            continue
+        if mod_name == "mtk_md1_boot":
+            boot_ko_path = ko_path
+        res = run_cmd(["modinfo", "-F", "vermagic", str(ko_path)], DEFAULT_CMD_TIMEOUT_SECONDS)
+        if res.returncode != 0 or not res.stdout.strip():
+            vermagic_failures.append(f"{ko_path.name}: modinfo failed ({res.stderr.strip()})")
+            continue
+        actual_rel = res.stdout.strip().split()[0]
+        if actual_rel != rel:
+            vermagic_failures.append(
+                f"{ko_path.name}: vermagic {actual_rel!r} != running {rel!r}"
+            )
+
+    results.append(
+        PreconditionResult(
+            name="module_vermagic_match",
+            passed=(len(vermagic_failures) == 0),
+            detail=(
+                f"all modules match {rel}"
+                if not vermagic_failures
+                else "; ".join(vermagic_failures)
+            ),
+        )
+    )
+
+    if boot_ko_path is not None:
+        param_res = run_cmd(["modinfo", "-p", str(boot_ko_path)], DEFAULT_CMD_TIMEOUT_SECONDS)
+        if param_res.returncode != 0:
+            results.append(
+                PreconditionResult(
+                    name="driver_guard_params",
+                    passed=False,
+                    detail=f"modinfo -p failed on {boot_ko_path.name}: {param_res.stderr.strip()}",
+                )
+            )
+        else:
+            params = parse_modinfo_params(param_res.stdout)
+            needed = {"allow_md1_release", "allow_dpmaif_probe", fs_mode_param}
+            absent = sorted(needed - params)
+            results.append(
+                PreconditionResult(
+                    name="driver_guard_params",
+                    passed=(len(absent) == 0),
+                    detail=(
+                        f"mtk-md1-boot exports {', '.join(sorted(needed))}"
+                        if not absent
+                        else f"mtk-md1-boot missing module params: {', '.join(absent)}"
+                    ),
+                )
+            )
+
+    return results
+
+
+def extract_new_dmesg_lines(before_text: str, after_text: str) -> list[str]:
+    """Return kernel log lines emitted after the baseline snapshot."""
+    before_lines = before_text.splitlines()
+    after_lines = after_text.splitlines()
+    if not before_lines:
+        return after_lines
+
+    max_k = min(len(before_lines), len(after_lines), 64)
+    for k in range(max_k, 0, -1):
+        suffix = before_lines[-k:]
+        for start in range(len(after_lines) - k, -1, -1):
+            if after_lines[start : start + k] == suffix:
+                return after_lines[start + k :]
+
+    last_line = before_lines[-1]
+    for idx in range(len(after_lines) - 1, -1, -1):
+        if after_lines[idx] == last_line:
+            return after_lines[idx + 1 :]
+
+    return after_lines
+
+
+def _safe_class_label(raw: str) -> str:
+    """Ensure FS path-class labels never carry filesystem paths."""
+    cleaned = raw.strip()
+    if SAFE_CLASS_RE.match(cleaned) and "/" not in cleaned and "\\" not in cleaned:
+        return cleaned
+    return "redacted"
+
+
+def parse_kernel_log(log_text: str) -> dict[str, object]:
+    """Extract sanitized handshake, FS, exception, DPMAIF, and teardown summary."""
+    hs_state: dict[str, object] = {
+        "stage_reached": "NONE",
+        "hs1_match": None,
+        "hs1_parsed": None,
+        "hs1_seq": None,
+        "hs1_feat_q": None,
+        "hs2_sent": None,
+        "hs2_sram_len": None,
+        "hs2_smem_len": None,
+        "hs3_verified": None,
+        "hs3_boot_ready_id": None,
+        "hs_rc": None,
+        "fsm_state": None,
+        "fsm_state_name": "UNKNOWN",
+        "fail_reason": None,
+        "fail_reason_name": "UNKNOWN",
+        "boot0": None,
+        "boot1": None,
+        "ccif_irq0": None,
+        "ccif_irq1": None,
+        "wdt_irq": None,
+        "rchnum": None,
+        "rpc_count": None,
+        "rpc_unhandled": None,
+        "fs_seen": None,
+        "fs_count": None,
+        "fs_denied": None,
+        "fs_unhandled": None,
+        "fs_pol_stop": None,
+    }
+    fs_sequence: list[dict[str, object]] = []
+    exception: dict[str, object] = {
+        "ccif_ex": False,
+        "wdt_irq_count": 0,
+        "ex_overview_v5": False,
+        "core": None,
+        "ex_type": None,
+        "code": None,
+        "line": None,
+        "file_basename": None,
+        "kernel_fault_lines": 0,
+    }
+    dpmaif: dict[str, object] = {
+        "status": "not_reached",
+        "ver": None,
+        "cap": None,
+        "hw_reset_ver": None,
+        "coda_ver": None,
+        "infra_ctrl_reg": None,
+        "irq": None,
+        "irq_aux": None,
+        "bat_entries": None,
+        "pit_entries": None,
+        "net_registered": False,
+        "wwan_links": None,
+        "wwan_max_links": None,
+        "wwan_txq": None,
+        "wwan_depth": None,
+        "wwan_budget": None,
+        "wwan_mtu": None,
+        "l2_err_count": 0,
+        "tx_done_err_count": 0,
+    }
+    teardown: dict[str, object] = {
+        "mtcmos_off": "not_observed",
+        "flight_mode_on": False,
+    }
+
+    for line in log_text.splitlines():
+        m = RE_POST_RELEASE.search(line)
+        if m:
+            fsm_id = int(m.group(2))
+            fail_id = int(m.group(3))
+            wdt = int(m.group(9))
+            ex_flag = int(m.group(11))
+            hs_state["hs_rc"] = int(m.group(1))
+            hs_state["fsm_state"] = fsm_id
+            hs_state["fsm_state_name"] = FSM_STATE_NAMES.get(fsm_id, f"STATE_{fsm_id}")
+            hs_state["fail_reason"] = fail_id
+            hs_state["fail_reason_name"] = FSM_FAIL_NAMES.get(fail_id, f"FAIL_{fail_id}")
+            hs_state["boot0"] = m.group(4)
+            hs_state["boot1"] = m.group(6)
+            hs_state["ccif_irq0"] = int(m.group(7))
+            hs_state["ccif_irq1"] = int(m.group(8))
+            hs_state["wdt_irq"] = wdt
+            hs_state["rchnum"] = m.group(10)
+            exception["wdt_irq_count"] = max(int(exception["wdt_irq_count"]), wdt)
+            if ex_flag:
+                exception["ccif_ex"] = True
+            continue
+
+        m = RE_HS_LINE.search(line)
+        if m:
+            hs_state["hs1_match"] = bool(int(m.group(1)))
+            hs_state["hs1_parsed"] = bool(int(m.group(2)))
+            hs_state["hs1_seq"] = int(m.group(4))
+            hs_state["hs1_feat_q"] = bool(int(m.group(5)))
+            hs_state["hs2_sent"] = bool(int(m.group(6)))
+            hs_state["hs2_sram_len"] = int(m.group(7))
+            hs_state["hs2_smem_len"] = int(m.group(8))
+            hs_state["hs3_verified"] = bool(int(m.group(9)))
+            hs_state["rpc_count"] = int(m.group(10))
+            hs_state["rpc_unhandled"] = int(m.group(12))
+            hs_state["fs_seen"] = bool(int(m.group(13)))
+            hs_state["fs_count"] = int(m.group(14))
+            hs_state["fs_denied"] = int(m.group(15))
+            hs_state["fs_unhandled"] = int(m.group(18))
+            hs_state["fs_pol_stop"] = int(m.group(19))
+            continue
+
+        m = RE_HS3_VERIFIED.search(line)
+        if m:
+            hs_state["hs3_verified"] = True
+            hs_state["hs3_boot_ready_id"] = m.group(5)
+            continue
+
+        m = RE_HS_FAIL.search(line)
+        if m and hs_state["hs_rc"] is None:
+            fsm_id = int(m.group(2))
+            fail_id = int(m.group(3))
+            hs_state["hs_rc"] = int(m.group(1))
+            hs_state["fsm_state"] = fsm_id
+            hs_state["fsm_state_name"] = FSM_STATE_NAMES.get(fsm_id, f"STATE_{fsm_id}")
+            hs_state["fail_reason"] = fail_id
+            hs_state["fail_reason_name"] = FSM_FAIL_NAMES.get(fail_id, f"FAIL_{fail_id}")
+            continue
+
+        m = RE_Q4_FS.search(line)
+        if m:
+            op_val = int(m.group(4), 16)
+            status_val = int(m.group(5))
+            fs_sequence.append(
+                {
+                    "idx": int(m.group(1)),
+                    "seq": int(m.group(3)),
+                    "op_hex": f"0x{op_val:04x}",
+                    "op_name": FS_OP_NAMES.get(op_val, "UNKNOWN_OP"),
+                    "status": status_val,
+                    "status_name": FS_STATUS_NAMES.get(status_val, f"STATUS_{status_val}"),
+                    "class_label": _safe_class_label(m.group(7)),
+                    "policy_denied": bool(m.group(8)),
+                }
+            )
+            continue
+
+        m = RE_Q4_FS_ERR.search(line)
+        if m:
+            op_val = int(m.group(1), 16)
+            err_val = int(m.group(2))
+            fs_sequence.append(
+                {
+                    "idx": len(fs_sequence) + 1,
+                    "seq": None,
+                    "op_hex": f"0x{op_val:04x}",
+                    "op_name": FS_OP_NAMES.get(op_val, "UNKNOWN_OP"),
+                    "status": err_val,
+                    "status_name": f"ERR_{err_val}",
+                    "class_label": "unsupported",
+                    "policy_denied": False,
+                }
+            )
+            continue
+
+        m = RE_Q4_FS_IO_ERR.search(line)
+        if m:
+            err_val = int(m.group(1))
+            fs_sequence.append(
+                {
+                    "idx": len(fs_sequence) + 1,
+                    "seq": None,
+                    "op_hex": "0x0000",
+                    "op_name": "FS_RING_IO_ERR",
+                    "status": err_val,
+                    "status_name": f"ERR_{err_val}",
+                    "class_label": "io-error",
+                    "policy_denied": False,
+                }
+            )
+            continue
+
+        if RE_CCIF_EX.search(line):
+            exception["ccif_ex"] = True
+            continue
+
+        m = RE_EX_OVERVIEW.search(line)
+        if m:
+            core_tok = m.group(1)
+            safe_core = core_tok if SAFE_TOKEN_RE.match(core_tok) else "UNKNOWN"
+            raw_file = m.group(7)
+            file_base = PurePosixPath(raw_file.replace("\\", "/")).name
+            if not re.match(r"^[A-Za-z0-9._-]{1,64}$", file_base):
+                file_base = "redacted"
+            exception["ex_overview_v5"] = True
+            exception["ccif_ex"] = True
+            exception["core"] = safe_core
+            exception["ex_type"] = m.group(2)
+            exception["code"] = m.group(5)
+            exception["line"] = int(m.group(6))
+            exception["file_basename"] = file_base
+            continue
+
+        if RE_DPMAIF_DISABLED.search(line):
+            if dpmaif["status"] == "not_reached":
+                dpmaif["status"] = "disabled"
+            continue
+
+        m = RE_DPMAIF_PROBE_OK.search(line)
+        if m:
+            dpmaif["status"] = "probe_ok"
+            dpmaif["ver"] = int(m.group(1))
+            dpmaif["cap"] = m.group(2)
+            dpmaif["hw_reset_ver"] = int(m.group(3))
+            dpmaif["coda_ver"] = m.group(4)
+            dpmaif["infra_ctrl_reg"] = m.group(5)
+            dpmaif["irq"] = int(m.group(6))
+            dpmaif["irq_aux"] = int(m.group(7))
+            dpmaif["bat_entries"] = int(m.group(8))
+            dpmaif["pit_entries"] = int(m.group(9))
+            continue
+
+        m = RE_DPMAIF_NET_OK.search(line)
+        if m:
+            dpmaif["status"] = "net_registered"
+            dpmaif["net_registered"] = True
+            dpmaif["wwan_links"] = int(m.group(1))
+            dpmaif["wwan_max_links"] = int(m.group(2))
+            dpmaif["wwan_txq"] = int(m.group(3))
+            dpmaif["wwan_depth"] = int(m.group(4))
+            dpmaif["wwan_budget"] = int(m.group(5))
+            dpmaif["wwan_mtu"] = m.group(6)
+            continue
+
+        if RE_DPMAIF_L2_ERR.search(line):
+            dpmaif["l2_err_count"] = int(dpmaif["l2_err_count"]) + 1
+            continue
+
+        if RE_DPMAIF_TXQ_ERR.search(line):
+            dpmaif["tx_done_err_count"] = int(dpmaif["tx_done_err_count"]) + 1
+            continue
+
+        if RE_MTCMOS_TIMEOUT.search(line):
+            teardown["mtcmos_off"] = "timeout"
+            continue
+
+        if RE_MTCMOS_OFF.search(line):
+            if teardown["mtcmos_off"] != "timeout":
+                teardown["mtcmos_off"] = "powered_off"
+            continue
+
+        if RE_MTCMOS_ALREADY_OFF.search(line):
+            if teardown["mtcmos_off"] == "not_observed":
+                teardown["mtcmos_off"] = "already_off"
+            continue
+
+        if RE_FLIGHT_MODE_1.search(line):
+            teardown["flight_mode_on"] = True
+            continue
+
+        if RE_KERNEL_FAULT.search(line):
+            exception["kernel_fault_lines"] = int(exception["kernel_fault_lines"]) + 1
+
+    if exception["ccif_ex"] or exception["ex_overview_v5"]:
+        hs_state["stage_reached"] = "EXCEPTION"
+    elif hs_state["hs3_verified"]:
+        hs_state["stage_reached"] = "HS3_READY"
+    elif hs_state["hs2_sent"]:
+        hs_state["stage_reached"] = "HS2"
+    elif hs_state["hs1_match"]:
+        hs_state["stage_reached"] = "HS1"
+    elif hs_state["hs_rc"] is not None:
+        hs_state["stage_reached"] = "PRE_HS1"
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "handshake": hs_state,
+        "fs_sequence": fs_sequence,
+        "exception": exception,
+        "dpmaif": dpmaif,
+        "teardown": teardown,
+    }
+
+
+def assert_sanitized_text(text: str) -> None:
+    """Fail closed if a summary contains any path, identifier, or cal pattern."""
+    for pat in FORBIDDEN_SUMMARY_PATTERNS:
+        m = pat.search(text)
+        if m:
+            raise ValueError(f"sanitization violation detected: {m.group(0)!r}")
+
+
+def format_summary_text(summary: dict[str, object]) -> str:
+    """Render a short, path-free, identifier-free evidence summary."""
+    hs = summary["handshake"]
+    fs_seq = summary["fs_sequence"]
+    exc = summary["exception"]
+    dpm = summary["dpmaif"]
+    td = summary["teardown"]
+    assert isinstance(hs, dict)
+    assert isinstance(fs_seq, list)
+    assert isinstance(exc, dict)
+    assert isinstance(dpm, dict)
+    assert isinstance(td, dict)
+
+    lines = [
+        f"Handshake: stage={hs['stage_reached']} hs_rc={hs['hs_rc']} "
+        f"fsm={hs['fsm_state_name']} fail={hs['fail_reason_name']} "
+        f"hs1={hs['hs1_match']}/{hs['hs1_parsed']} hs2={hs['hs2_sent']} "
+        f"hs3={hs['hs3_verified']} rpc={hs['rpc_count']}(unhandled={hs['rpc_unhandled']})",
+    ]
+
+    if fs_seq:
+        items = [
+            f"{item['idx']}:{item['op_hex']}({item['op_name']})->{item['status']}"
+            f"[{item['class_label']}]"
+            for item in fs_seq
+        ]
+        lines.append(f"FS sequence ({len(fs_seq)}): " + " -> ".join(items))
+    else:
+        lines.append(
+            f"FS sequence (0): fs_seen={hs['fs_seen']} fs={hs['fs_count']} "
+            f"denied={hs['fs_denied']}"
+        )
+
+    lines.append(
+        f"Exception: ccif_ex={exc['ccif_ex']} wdt_irq={exc['wdt_irq_count']} "
+        f"v5={exc['ex_overview_v5']} type={exc['ex_type']} code={exc['code']} "
+        f"src={exc['file_basename']}:{exc['line']} kernel_faults={exc['kernel_fault_lines']}"
+    )
+    lines.append(
+        f"DPMAIF: status={dpm['status']} ver={dpm['ver']} coda={dpm['coda_ver']} "
+        f"bat={dpm['bat_entries']} pit={dpm['pit_entries']} "
+        f"net_reg={dpm['net_registered']} l2_err={dpm['l2_err_count']} "
+        f"tx_err={dpm['tx_done_err_count']}"
+    )
+    lines.append(
+        f"Teardown: mtcmos={td['mtcmos_off']} flight_mode_1={td['flight_mode_on']} "
+        f"rmmod_ok={td.get('rmmod_ok')} remaining={td.get('modules_remaining')} "
+        f"wwan0_after={td.get('wwan0_present_after')} "
+        f"same_boot={td.get('same_boot_id')}"
+    )
+    text = "\n".join(lines) + "\n"
+    assert_sanitized_text(text)
+    return text
+
+
+def format_dry_run_plan(
+    *,
+    sensitive_root_mode: str,
+    fs_mode_param: str,
+    observe_seconds: float,
+    module_dir: Path | None,
+    allow_builtin_wwan: bool,
+    preconditions: list[PreconditionResult],
+) -> str:
+    """Format the exact execution plan and precondition verdicts without side effects."""
+    mod_dir_label = str(module_dir) if module_dir is not None else "<unset>"
+    load_steps = []
+    for idx, (mod_name, ko_file) in enumerate(MODULE_LOAD_ORDER, start=1):
+        if mod_name == "wwan" and allow_builtin_wwan:
+            load_steps.append(f"  2.{idx}. insmod {ko_file} (or skip if CONFIG_WWAN=y)")
+        elif mod_name == "mtk_md1_boot":
+            load_steps.append(
+                f"  2.{idx}. insmod {ko_file} allow_md1_release=1 "
+                f"allow_dpmaif_probe=1 {fs_mode_param}={sensitive_root_mode}"
+            )
+        else:
+            load_steps.append(f"  2.{idx}. insmod {ko_file}")
+
+    unload_steps = [
+        f"  4.{idx}. rmmod {mod_name}"
+        for idx, (mod_name, _) in enumerate(reversed(MODULE_LOAD_ORDER), start=1)
+    ]
+
+    lines = [
+        "DRY-RUN MODE: zero hardware calls, zero module loads, zero writes.",
+        f"Module directory: {mod_dir_label}",
+        f"Selected sensitive-root mode (pass-through only): {sensitive_root_mode}",
+        f"Observation cap: {observe_seconds:.1f} s (hard max {MAX_OBSERVE_SECONDS:.0f} s)",
+        "",
+        "Planned Single Reversible Cycle:",
+        "  1. Baseline capture: boot_id, uptime, /proc/modules, /proc/interrupts, "
+        "ip link state, dmesg baseline",
+        *load_steps,
+        f"  3. Bounded observation: <= {observe_seconds:.1f} s read-only poll "
+        "(wwan0 link state, interrupts, dmesg progress; no TX, no PDP attach)",
+        *unload_steps,
+        "  5. Post-cycle verification: same boot_id, 0 modem modules remaining, "
+        "wwan0 absent, dmesg diff",
+        "  6. Log parse & sanitized evidence output (no paths/contents/IDs/cal data)",
+        "",
+        "Precondition Checks:",
+    ]
+    for item in preconditions:
+        tag = "PASS" if item.passed else "FAIL"
+        lines.append(f"  [{tag}] {item.name}: {item.detail}")
+    return "\n".join(lines) + "\n"
+
+
+def capture_snapshot(
+    paths: SystemPaths,
+    run_cmd: Callable[[Sequence[str], float], CmdResult],
+) -> dict[str, object]:
+    """Capture non-identifying baseline or post-cycle system state."""
+    boot_id = read_text_ro(paths.boot_id).strip()
+    uptime_raw = read_text_ro(paths.uptime).strip().split()[0]
+    modules = parse_loaded_modules(read_text_ro(paths.proc_modules))
+    interrupts = filter_modem_interrupts(read_text_ro(paths.proc_interrupts))
+    ip_res = run_cmd(["ip", "-o", "link", "show"], DEFAULT_CMD_TIMEOUT_SECONDS)
+    links = parse_link_states(ip_res.stdout) if ip_res.returncode == 0 else {}
+    return {
+        "boot_id": boot_id,
+        "uptime_s": float(uptime_raw),
+        "modem_modules_loaded": [m for m in modules if m in CONFLICT_MODULES],
+        "total_modules_loaded": len(modules),
+        "modem_interrupts": interrupts,
+        "wwan0_present": "wwan0" in links or (paths.sys_net / "wwan0").exists(),
+        "wwan0_state": links.get("wwan0", "absent"),
+    }
+
+
+def execute_live_cycle(
+    *,
+    sensitive_root_mode: str,
+    fs_mode_param: str,
+    observe_seconds: float,
+    module_dir: Path,
+    evidence_dir: Path,
+    allow_builtin_wwan: bool,
+    run_cmd: Callable[[Sequence[str], float], CmdResult] = default_run_cmd,
+    paths: SystemPaths = SystemPaths(),
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> tuple[int, dict[str, object], str]:
+    """Run one reversible load -> bounded observe -> reverse unload cycle."""
+    import json
+
+    baseline = capture_snapshot(paths, run_cmd)
+    dmesg_before_res = run_cmd(["dmesg"], DEFAULT_CMD_TIMEOUT_SECONDS)
+    dmesg_before = dmesg_before_res.stdout if dmesg_before_res.returncode == 0 else ""
+
+    plan, missing_errs = resolve_module_plan(
+        module_dir, allow_builtin_wwan, paths.sys_module_wwan
+    )
+    if missing_errs:
+        raise RuntimeError("; ".join(missing_errs))
+
+    loaded_by_us: list[str] = []
+    load_errors: list[str] = []
+    unload_errors: list[str] = []
+    observed_wwan0_states: list[str] = []
+
+    try:
+        for mod_name, ko_path in plan:
+            if ko_path is None:
+                continue
+            argv = ["insmod", str(ko_path)]
+            if mod_name == "mtk_md1_boot":
+                argv.extend(
+                    [
+                        "allow_md1_release=1",
+                        "allow_dpmaif_probe=1",
+                        f"{fs_mode_param}={sensitive_root_mode}",
+                    ]
+                )
+            res = run_cmd(argv, DEFAULT_CMD_TIMEOUT_SECONDS)
+            if res.returncode != 0:
+                load_errors.append(
+                    f"insmod {ko_path.name} rc={res.returncode}: {res.stderr.strip()}"
+                )
+                break
+            loaded_by_us.append(mod_name)
+
+        if not load_errors:
+            deadline = monotonic_fn() + observe_seconds
+            while True:
+                ip_res = run_cmd(
+                    ["ip", "-o", "link", "show", "dev", "wwan0"],
+                    DEFAULT_CMD_TIMEOUT_SECONDS,
+                )
+                if ip_res.returncode == 0:
+                    st = parse_link_states(ip_res.stdout).get("wwan0", "UNKNOWN")
+                    if not observed_wwan0_states or observed_wwan0_states[-1] != st:
+                        observed_wwan0_states.append(st)
+                rem = deadline - monotonic_fn()
+                if rem <= 0:
+                    break
+                sleep_fn(min(1.0, rem))
+    finally:
+        for mod_name in reversed(loaded_by_us):
+            res = run_cmd(["rmmod", mod_name], DEFAULT_CMD_TIMEOUT_SECONDS)
+            if res.returncode != 0:
+                unload_errors.append(
+                    f"rmmod {mod_name} rc={res.returncode}: {res.stderr.strip()}"
+                )
+
+    post = capture_snapshot(paths, run_cmd)
+    dmesg_after_res = run_cmd(["dmesg"], DEFAULT_CMD_TIMEOUT_SECONDS)
+    dmesg_after = dmesg_after_res.stdout if dmesg_after_res.returncode == 0 else ""
+    new_lines = extract_new_dmesg_lines(dmesg_before, dmesg_after)
+
+    summary = parse_kernel_log("\n".join(new_lines))
+    teardown = summary["teardown"]
+    assert isinstance(teardown, dict)
+    teardown["rmmod_ok"] = len(unload_errors) == 0
+    teardown["modules_remaining"] = post["modem_modules_loaded"]
+    teardown["wwan0_present_after"] = post["wwan0_present"]
+    teardown["same_boot_id"] = baseline["boot_id"] == post["boot_id"]
+
+    summary["cycle"] = {
+        "utc": datetime.datetime.now(tz=datetime.timezone.utc).isoformat(timespec="seconds"),
+        "kernel_release": os.uname().release,
+        "sensitive_root_mode": sensitive_root_mode,
+        "observe_cap_s": observe_seconds,
+        "observed_wwan0_states": observed_wwan0_states,
+        "load_ok": len(load_errors) == 0,
+        "load_error_count": len(load_errors),
+        "unload_error_count": len(unload_errors),
+        "same_boot_id": baseline["boot_id"] == post["boot_id"],
+    }
+
+    summary_text = format_summary_text(summary)
+    json_text = json.dumps(summary, indent=2, sort_keys=True) + "\n"
+    assert_sanitized_text(json_text)
+
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.datetime.now(tz=datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    (evidence_dir / f"probe-summary-{stamp}.txt").write_text(summary_text, encoding="utf-8")
+    (evidence_dir / f"probe-summary-{stamp}.json").write_text(json_text, encoding="utf-8")
+
+    hs = summary["handshake"]
+    exc = summary["exception"]
+    dpm = summary["dpmaif"]
+    assert isinstance(hs, dict)
+    assert isinstance(exc, dict)
+    assert isinstance(dpm, dict)
+
+    overall_ok = (
+        len(load_errors) == 0
+        and len(unload_errors) == 0
+        and bool(teardown["same_boot_id"])
+        and not post["modem_modules_loaded"]
+        and not post["wwan0_present"]
+        and bool(hs["hs3_verified"])
+        and not bool(exc["ccif_ex"])
+        and int(exc["kernel_fault_lines"]) == 0
+        and dpm["status"] in ("probe_ok", "net_registered")
+        and int(dpm["l2_err_count"]) == 0
+        and int(dpm["tx_done_err_count"]) == 0
+    )
+    return (0 if overall_ok else 1), summary, summary_text
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construct the CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    mode_group = parser.add_mutually_exclusive_group(required=True)
+    mode_group.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Check all preconditions and print the exact plan without touching hardware.",
+    )
+    mode_group.add_argument(
+        "--execute-live",
+        action="store_true",
+        help="Execute one bounded reversible live probe (requires all guard args).",
+    )
+    parser.add_argument(
+        "--sensitive-root-mode",
+        required=True,
+        help="Explicitly authorized sensitive-root serving mode token passed through to driver.",
+    )
+    parser.add_argument(
+        "--fs-mode-param",
+        default=DEFAULT_FS_MODE_PARAM,
+        help=f"Module param name receiving --sensitive-root-mode (default: {DEFAULT_FS_MODE_PARAM}).",
+    )
+    parser.add_argument(
+        "--confirm-live-probe",
+        default=None,
+        help=f"Explicit confirmation token (must be {CONFIRM_TOKEN!r} for --execute-live).",
+    )
+    parser.add_argument(
+        "--owner-decision",
+        default=None,
+        help="Explicit #96 owner decision reference token (required for --execute-live).",
+    )
+    parser.add_argument(
+        "--allow-md1-release",
+        action="store_true",
+        help="Explicit guard confirming allow_md1_release=1 for this single cycle.",
+    )
+    parser.add_argument(
+        "--allow-dpmaif-probe",
+        action="store_true",
+        help="Explicit guard confirming allow_dpmaif_probe=1 for this single cycle.",
+    )
+    parser.add_argument(
+        "--module-dir",
+        type=Path,
+        default=None,
+        help="Directory containing built .ko modules matching running kernel vermagic.",
+    )
+    parser.add_argument(
+        "--allow-builtin-wwan",
+        action="store_true",
+        help="Permit CONFIG_WWAN=y built-in when wwan.ko is absent from --module-dir.",
+    )
+    parser.add_argument(
+        "--observe-seconds",
+        type=float,
+        default=DEFAULT_OBSERVE_SECONDS,
+        help=f"Bounded observation window in seconds, <= {int(MAX_OBSERVE_SECONDS)} (default: {int(DEFAULT_OBSERVE_SECONDS)}).",
+    )
+    parser.add_argument(
+        "--evidence-dir",
+        type=Path,
+        default=Path("./modem-probe-evidence"),
+        help="Output directory for sanitized summary files (used only by --execute-live).",
+    )
+    parser.add_argument(
+        "--parse-log",
+        type=Path,
+        default=None,
+        help="Optional read-only log file to parse and print sanitized summary (only with --dry-run).",
+    )
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    run_cmd: Callable[[Sequence[str], float], CmdResult] = default_run_cmd,
+    paths: SystemPaths = SystemPaths(),
+    geteuid_fn: Callable[[], int] = os.geteuid,
+) -> int:
+    """Entry point for dry-run, log parsing, or guarded single-cycle live probe."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        mode = validate_mode_token(args.sensitive_root_mode)
+        fs_param = validate_param_name(args.fs_mode_param)
+        observe_s = validate_observe_seconds(args.observe_seconds)
+        if args.execute_live:
+            if args.confirm_live_probe != CONFIRM_TOKEN:
+                raise ValueError(
+                    f"--confirm-live-probe must be {CONFIRM_TOKEN!r} for --execute-live"
+                )
+            validate_owner_decision(args.owner_decision)
+            if not args.allow_md1_release or not args.allow_dpmaif_probe:
+                raise ValueError(
+                    "--execute-live requires both --allow-md1-release and --allow-dpmaif-probe"
+                )
+            if args.module_dir is None:
+                raise ValueError("--execute-live requires --module-dir")
+            if args.parse_log is not None:
+                raise ValueError("--parse-log is only valid with --dry-run")
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    checks = check_preconditions(
+        execute_live=bool(args.execute_live),
+        confirm_token=args.confirm_live_probe,
+        owner_decision=args.owner_decision,
+        allow_md1_release=bool(args.allow_md1_release),
+        allow_dpmaif_probe=bool(args.allow_dpmaif_probe),
+        sensitive_root_mode=mode,
+        fs_mode_param=fs_param,
+        observe_seconds=observe_s,
+        module_dir=args.module_dir,
+        allow_builtin_wwan=bool(args.allow_builtin_wwan),
+        geteuid_fn=geteuid_fn,
+        run_cmd=run_cmd,
+        paths=paths,
+    )
+
+    if args.dry_run:
+        plan_text = format_dry_run_plan(
+            sensitive_root_mode=mode,
+            fs_mode_param=fs_param,
+            observe_seconds=observe_s,
+            module_dir=args.module_dir,
+            allow_builtin_wwan=bool(args.allow_builtin_wwan),
+            preconditions=checks,
+        )
+        print(plan_text, end="")
+        if args.parse_log is not None:
+            log_text = read_text_ro(args.parse_log, max_bytes=1048576)
+            parsed = parse_kernel_log(log_text)
+            print("\nParsed Log Summary:")
+            print(format_summary_text(parsed), end="")
+        relevant = [c for c in checks if c.required_for_dry_run]
+        return 0 if all(c.passed for c in relevant) else 1
+
+    failed = [c for c in checks if not c.passed]
+    if failed:
+        for item in failed:
+            print(f"PRECONDITION FAILED [{item.name}]: {item.detail}", file=sys.stderr)
+        return 1
+
+    rc, _summary, summary_text = execute_live_cycle(
+        sensitive_root_mode=mode,
+        fs_mode_param=fs_param,
+        observe_seconds=observe_s,
+        module_dir=args.module_dir,
+        evidence_dir=args.evidence_dir,
+        allow_builtin_wwan=bool(args.allow_builtin_wwan),
+        run_cmd=run_cmd,
+        paths=paths,
+    )
+    print(summary_text, end="")
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
