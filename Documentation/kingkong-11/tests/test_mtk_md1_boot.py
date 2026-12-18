@@ -5560,6 +5560,143 @@ static void test_phy_cap_indicators(void)
 	       MTK_CCCI_FEAT_NOT_SUPPORT);
 }
 
+static void test_q4_fs_rx_frag_poll_boundary(void)
+{
+	struct synth_real_env re;
+	struct mtk_md1_fs_env fs_env;
+	struct q4_frag_seq_track tr;
+	struct mtk_md1_q4_fs_io io;
+	struct mtk_ccci_fs_rx_slots *rx_slots;
+	u8 *smem_0x13 = calloc(1U, MTK_CCIF_GEN97_SMEM_TOTAL_SIZE);
+	u8 *rx_pkt_buf = calloc(1U, MTK_CCCI_FS_MAX_BUF_SIZE);
+	u8 *read_buf = calloc(1U, MTK_CCCI_FS_MAX_DATA_CHUNK);
+	u8 *reply_buf = calloc(1U, MTK_CCCI_FS_MAX_FULL_BUF_SIZE);
+	u8 *tx_frag_buf = calloc(1U, 20U + MTK_CCCI_FS_MAX_PKT_SIZE);
+	u8 *req_full = calloc(1U, MTK_CCCI_FS_MAX_FULL_BUF_SIZE);
+	u8 *pattern = calloc(1U, 5000U);
+	u8 cmptw[MTK_CCCI_FS_CMPTW_PARA_SIZE];
+	u8 tx_pkt[20U + MTK_CCCI_FS_MAX_PKT_SIZE];
+	u32 q4_off = 0U, q4_rx = 0U, q4_tx = 0U, q4_span, total = 0U;
+	u32 handled = 0U, handled_cnt = 0U, denied_cnt = 0U, i;
+	u16 tx_seq = 0U;
+	bool policy_stop = false;
+	size_t req_len, pkt_len;
+
+	rx_slots = calloc(1U, sizeof(*rx_slots));
+	assert(smem_0x13 && rx_slots && rx_pkt_buf && read_buf &&
+	       reply_buf && tx_frag_buf && req_full && pattern);
+	assert(mtk_ccci_ccism_ringbuf_init_gen97(
+		smem_0x13, MTK_CCIF_GEN97_SMEM_TOTAL_SIZE, false, &total) == 0);
+	assert(mtk_ccci_ccism_queue_geom_gen97(
+		MTK_CCCI_FS_Q_IDX, false, &q4_off, &q4_rx, &q4_tx) == 0);
+	q4_span = MTK_CCCI_RINGBUF_CTL_LEN + q4_rx + q4_tx;
+
+	memset(&re, 0, sizeof(re));
+	for (i = 0U; i < 5000U; i++)
+		pattern[i] = (u8)((i * 17U + 3U) & 0xffU);
+
+	memset(&fs_env, 0, sizeof(fs_env));
+	fs_env.priv = &re;
+	fs_env.allow_real_roots = true;
+	fs_env.open_file = synth_real_open_file;
+	fs_env.handle_class = synth_real_handle_class;
+	fs_env.get_size = synth_real_get_size;
+	fs_env.seek = synth_real_seek;
+	fs_env.read = synth_real_read;
+	fs_env.write = synth_real_write;
+	fs_env.close = synth_real_close;
+
+	memset(&tr, 0, sizeof(tr));
+	memset(&io, 0, sizeof(io));
+	io.priv = &tr;
+	io.q4_rb = smem_0x13 + q4_off;
+	io.q4_span = q4_span;
+	io.fs_env = &fs_env;
+	io.rx_slots = rx_slots;
+	io.rx_pkt_buf = rx_pkt_buf;
+	io.rx_pkt_cap = MTK_CCCI_FS_MAX_BUF_SIZE;
+	io.read_buf = read_buf;
+	io.read_cap = MTK_CCCI_FS_MAX_DATA_CHUNK;
+	io.reply_buf = reply_buf;
+	io.reply_cap = MTK_CCCI_FS_MAX_FULL_BUF_SIZE;
+	io.tx_frag_buf = tx_frag_buf;
+	io.tx_frag_cap = 20U + MTK_CCCI_FS_MAX_PKT_SIZE;
+	io.tx_seq_io = &tx_seq;
+	io.assert_bit = true;
+	io.handled_cnt_io = &handled_cnt;
+	io.denied_cnt_io = &denied_cnt;
+	io.max_poll_pkts = MD1_FS_MAX_POLL_PKTS;
+	io.max_denied_pkts = MD1_FS_MAX_DENIED_PKTS;
+	io.send_q4 = q4_frag_send_cb;
+	io.on_fs_done = q4_frag_done_cb;
+
+	/* Fill max_poll_pkts - 1 single-packet ops, then a 2-frag CMPT_WRITE */
+	for (i = 0U; i < MD1_FS_MAX_POLL_PKTS - 1U; i++) {
+		q4_write_fs_req(smem_0x13 + q4_off, MTK_CCCI_FS_OP_CLOSEALL,
+				(u16)i, NULL, 0U, NULL, 0U, NULL, 0U, 0U);
+	}
+
+	memset(cmptw, 0, sizeof(cmptw));
+	put_unaligned_le32(MTK_CCCI_FS_CMPT_OPEN | MTK_CCCI_FS_CMPT_WRITE |
+			   MTK_CCCI_FS_CMPT_CLOSE, cmptw + 0x00U);
+	put_unaligned_le32(MTK_CCCI_FS_CREATE_ALWAYS, cmptw + 0x0cU);
+	put_unaligned_le32(5000U, cmptw + 0x1cU);
+	put_unaligned_le32((u32)-1, cmptw + 0x20U);
+	req_len = build_cmpt_req_pkt(req_full, MTK_CCCI_FS_MAX_FULL_BUF_SIZE,
+				     MTK_CCCI_FS_OP_CMPT_WRITE, "Z:\\NVRAM\\BNDY",
+				     cmptw, sizeof(cmptw), pattern, 5000U, 3U,
+				     0U, (u16)(MD1_FS_MAX_POLL_PKTS - 1U), 4U);
+	{
+		u32 rx_off = 0U, data_len = (u32)(req_len - 20U);
+		u8 rx_frag[20U + MTK_CCCI_FS_MAX_PKT_SIZE];
+
+		while (rx_off < data_len) {
+			u32 rem = data_len - rx_off;
+			u32 chunk = rem > MTK_CCCI_FS_MAX_PKT_SIZE ?
+				    MTK_CCCI_FS_MAX_PKT_SIZE : rem;
+			bool again = rem > MTK_CCCI_FS_MAX_PKT_SIZE;
+			size_t flen = 20U + chunk;
+
+			memcpy(rx_frag, req_full, 20U);
+			write_ccci_hdr_le(rx_frag, again ? MTK_CCCI_FS_REQ_SEND_AGAIN : 0U,
+					  (u32)flen, MTK_CCCI_CH_FS_RX,
+					  (u16)(MD1_FS_MAX_POLL_PKTS - 1U), true, 4U);
+			memcpy(rx_frag + 20U, req_full + 20U + rx_off, chunk);
+			q4_push_rx_raw(smem_0x13 + q4_off, rx_frag, flen);
+			rx_off += chunk;
+		}
+	}
+
+	/* Batch 1 hits SEND_AGAIN on packet #16: must return 0, never -EAGAIN */
+	assert(mtk_md1_handle_q4_fs(&io, &handled, &policy_stop) == 0);
+	assert(handled == MD1_FS_MAX_POLL_PKTS - 1U);
+	assert(handled_cnt == MD1_FS_MAX_POLL_PKTS - 1U);
+	assert(io.err_stage == MTK_MD1_Q4_ERR_NONE);
+	assert(!policy_stop && re.data_len == 0U);
+
+	/* Batch 2 consumes final fragment and completes the CMPT_WRITE */
+	handled = 0U;
+	assert(mtk_md1_handle_q4_fs(&io, &handled, &policy_stop) == 0);
+	assert(handled == 1U && handled_cnt == MD1_FS_MAX_POLL_PKTS);
+	assert(io.err_stage == MTK_MD1_Q4_ERR_NONE && !policy_stop);
+	assert(re.data_len == 5000U);
+	assert(memcmp(re.data, pattern, 5000U) == 0);
+
+	for (i = 0U; i < MD1_FS_MAX_POLL_PKTS; i++) {
+		pkt_len = q4_pop_tx_pkt_wrap(smem_0x13 + q4_off, tx_pkt, sizeof(tx_pkt));
+		assert(pkt_len >= 32U);
+	}
+
+	free(smem_0x13);
+	free(rx_slots);
+	free(rx_pkt_buf);
+	free(read_buf);
+	free(reply_buf);
+	free(tx_frag_buf);
+	free(req_full);
+	free(pattern);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -5608,6 +5745,8 @@ int main(int argc, char **argv)
 		test_lwa_smem_feature25();
 	} else if (strcmp(argv[1], "phy_cap_indicators") == 0) {
 		test_phy_cap_indicators();
+	} else if (strcmp(argv[1], "q4_fs_rx_frag_poll_boundary") == 0) {
+		test_q4_fs_rx_frag_poll_boundary();
 	} else {
 		return 2;
 	}
@@ -5752,6 +5891,9 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
 
     def test_hs_integration_phy_cap_indicators(self):
         subprocess.run([str(self.bin_path), "phy_cap_indicators"], check=True)
+
+    def test_hs_integration_q4_fs_rx_frag_poll_boundary(self):
+        subprocess.run([str(self.bin_path), "q4_fs_rx_frag_poll_boundary"], check=True)
 
 
 if __name__ == "__main__":

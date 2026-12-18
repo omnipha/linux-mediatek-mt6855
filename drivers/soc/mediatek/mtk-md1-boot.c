@@ -3571,8 +3571,10 @@ static int mtk_md1_handle_q4_fs(struct mtk_md1_q4_fs_io *io,
 		io->fs_observed = true;
 		rc = mtk_ccci_fs_rx_feed(io->rx_slots, io->rx_pkt_buf, pkt_len,
 					 &full_req, &full_len);
-		if (rc == -EAGAIN)
+		if (rc == -EAGAIN) {
+			rc = 0;
 			continue;
+		}
 		if (rc) {
 			io->err_stage = MTK_MD1_Q4_ERR_REASSEMBLE;
 			io->err_len = pkt_len;
