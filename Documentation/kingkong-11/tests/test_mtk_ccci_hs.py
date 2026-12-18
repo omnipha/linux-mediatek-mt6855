@@ -153,6 +153,7 @@ SMEM_USER_RAW_AUDIO = 9
 SMEM_USER_RAW_LWA = 11
 SMEM_USER_RAW_MDCCCI_DBG = 12
 SMEM_USER_RAW_RUNTIME_DATA = 14
+SMEM_USER_CCISM_SCP = 16
 SMEM_USER_CCISM_MCU = 19
 SMEM_USER_CCISM_MCU_EXP = 20
 SMEM_USER_RAW_MD_CONSYS = 22
@@ -1170,6 +1171,85 @@ class TestMtkCcciHs(unittest.TestCase):
             ),
             -errno.EINVAL,
         )
+
+    def test_hs2_ccism_smem_feature14_negotiation_and_bounds(self) -> None:
+        sram = (ctypes.c_uint8 * HS2_V2_1_PKT_SIZE)()
+        smem = (ctypes.c_uint8 * SMEM_RUNTIME_AP_SIZE)()
+        res = Hs2Result()
+
+        def build_with_feat14(
+            md_mask: int,
+            md_ver: int = 0,
+            scp_phy: int = 0x40020000,
+            scp_sz: int = 0x8000,
+            ap_mask: int | None = None,
+        ) -> tuple[int, dict[int, tuple[int, int, bytes]]]:
+            feats = make_gen97_md_features()
+            feats[FT_CCISM_SMEM] = (md_mask, md_ver)
+            hs1_buf = make_hs1_full(feats)
+            hs1 = Hs1Info()
+            self.assertEqual(
+                self.lib.mtk_ccci_parse_hs1(
+                    (ctypes.c_uint8 * 240).from_buffer(hs1_buf), 240, ctypes.byref(hs1)
+                ),
+                0,
+            )
+            cfg = populate_synthetic_kk11_cfg(self.lib)
+            if ap_mask is None:
+                self.assertEqual(cfg.ap_features[FT_CCISM_SMEM].support_mask, FEAT_MUST_SUPPORT)
+            else:
+                cfg.ap_features[FT_CCISM_SMEM].support_mask = ap_mask
+            cfg.smem[SMEM_USER_CCISM_SCP].md_view_phy = scp_phy
+            cfg.smem[SMEM_USER_CCISM_SCP].size = scp_sz
+            rc = self.lib.mtk_ccci_build_hs2(
+                ctypes.byref(hs1),
+                ctypes.byref(cfg),
+                sram,
+                len(sram),
+                smem,
+                len(smem),
+                ctypes.byref(res),
+            )
+            if rc != 0:
+                return rc, {}
+            return rc, decode_smem_tlvs(bytes(smem[: res.smem_len]), res.smem_len)
+
+        # MD MUST_SUPPORT & OPTIONAL_SUPPORT (ver=0) negotiate MUST_SUPPORT with 8B LE payload
+        for md_mask in (FEAT_MUST_SUPPORT, FEAT_OPTIONAL_SUPPORT):
+            rc, tlvs = build_with_feat14(md_mask, 0, 0x40020000, 0x8000)
+            self.assertEqual(rc, 0)
+            mask, ver, payload = tlvs[FT_CCISM_SMEM]
+            self.assertEqual((mask, ver, len(payload)), (FEAT_MUST_SUPPORT, 0, 8))
+            self.assertEqual(struct.unpack_from("<II", payload, 0), (0x40020000, 0x8000))
+            self.assertTrue(res.announced_smem_mask & (1 << SMEM_USER_CCISM_SCP))
+
+        # Optional version mismatch yields NOT_SUPPORT with zero-length payload
+        rc, tlvs = build_with_feat14(FEAT_OPTIONAL_SUPPORT, 1, 0x40020000, 0x8000)
+        self.assertEqual(rc, 0)
+        self.assertEqual(tlvs[FT_CCISM_SMEM], (FEAT_NOT_SUPPORT, 0, b""))
+        self.assertFalse(res.announced_smem_mask & (1 << SMEM_USER_CCISM_SCP))
+
+        # Unsupported by modem (NOT_SUPPORT / NOT_EXIST) stays disabled with 0B payload
+        for md_mask, exp_mask in ((FEAT_NOT_SUPPORT, FEAT_NOT_SUPPORT), (FEAT_NOT_EXIST, FEAT_NOT_EXIST)):
+            rc, tlvs = build_with_feat14(md_mask, 0, 0, 0)
+            self.assertEqual(rc, 0)
+            self.assertEqual(tlvs[FT_CCISM_SMEM], (exp_mask, 0, b""))
+            self.assertFalse(res.announced_smem_mask & (1 << SMEM_USER_CCISM_SCP))
+
+        # Negotiation error when MD requires MUST_SUPPORT and AP disables it
+        rc, _ = build_with_feat14(FEAT_MUST_SUPPORT, 0, 0x40020000, 0x8000, ap_mask=FEAT_NOT_SUPPORT)
+        self.assertEqual(rc, -errno.EOPNOTSUPP)
+
+        # Missing, zero, overflowing, or out-of-bank4-NC region must fail instead of announcing
+        for bad_phy, bad_sz in (
+            (0, 0x8000),
+            (0x40020000, 0),
+            (0, 0),
+            (0xFFFFC000, 0x8000),
+            (0x48000000, 0x8000),
+        ):
+            rc, _ = build_with_feat14(FEAT_OPTIONAL_SUPPORT, 0, bad_phy, bad_sz)
+            self.assertEqual(rc, -errno.EINVAL)
 
     def test_hs3_check(self) -> None:
         hs3_pkt = make_ccci_hdr(0x1357, MSG_MD_NORMAL_BOOT, CH_CONTROL_RX, 9, False, 0x00010002)

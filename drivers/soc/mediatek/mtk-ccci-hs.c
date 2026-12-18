@@ -205,7 +205,7 @@ void mtk_ccci_hs2_cfg_init_gen97(struct mtk_ccci_hs2_cfg *cfg)
 	cfg->ap_features[MTK_CCCI_FT_MISC_CLIB_TIME].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
 	cfg->ap_features[MTK_CCCI_FT_MISC_C2K].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
 	cfg->ap_features[MTK_CCCI_FT_MD_IMAGE_START_MEM].support_mask = MTK_CCCI_FEAT_OPTIONAL_SUPPORT;
-	cfg->ap_features[MTK_CCCI_FT_CCISM_SMEM].support_mask = MTK_CCCI_FEAT_NOT_SUPPORT;
+	cfg->ap_features[MTK_CCCI_FT_CCISM_SMEM].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
 	cfg->ap_features[MTK_CCCI_FT_CCB_SMEM].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
 	cfg->ap_features[MTK_CCCI_FT_DHL_RAW_SMEM].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
 	cfg->ap_features[MTK_CCCI_FT_DT_NETD_SMEM].support_mask = MTK_CCCI_FEAT_MUST_SUPPORT;
@@ -325,9 +325,24 @@ static int append_feature_payload(u8 *smem_buf, size_t smem_cap, size_t *pos,
 		encode_shm_payload(cfg, MTK_SMEM_USER_CCISM_MCU, 0, payload, announced_mask);
 		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
 
-	case MTK_CCCI_FT_CCISM_SMEM:
-		encode_shm_payload(cfg, MTK_SMEM_USER_CCISM_SCP, 0, payload, announced_mask);
-		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+	case MTK_CCCI_FT_CCISM_SMEM: {
+		const struct mtk_ccci_smem_desc *scp =
+			&cfg->smem[MTK_SMEM_USER_CCISM_SCP];
+
+		if (!scp->md_view_phy || !scp->size ||
+		    scp->md_view_phy > ~(u32)0 - scp->size)
+			return -EINVAL;
+		if (cfg->bank4_nc_size > 0 &&
+		    (cfg->bank4_nc_md_phy > ~(u32)0 - cfg->bank4_nc_size ||
+		     scp->md_view_phy < cfg->bank4_nc_md_phy ||
+		     scp->md_view_phy + scp->size >
+		     cfg->bank4_nc_md_phy + cfg->bank4_nc_size))
+			return -EINVAL;
+		encode_shm_payload(cfg, MTK_SMEM_USER_CCISM_SCP, 0, payload,
+				   announced_mask);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask,
+				     ver, payload, 8);
+	}
 
 	case MTK_CCCI_FT_CCB_SMEM:
 		for (i = MTK_SMEM_USER_CCB_DHL; i <= MTK_SMEM_USER_CCB_META; i++) {

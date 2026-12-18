@@ -992,8 +992,12 @@ static int mtk_md1_parse_lk_layout_buf(const void *buf, size_t mem_size,
 
 				if (!valid)
 					continue;
-				if (md_off > 0xffffffffU - MTK_CCCI_MD_BANK4_NC_BASE)
+				if (ap_phy > ~(u64)0 - (u64)sz ||
+				    md_off > 0xffffffffU - MTK_CCCI_MD_BANK4_NC_BASE ||
+				    sz > 0xffffffffU - (MTK_CCCI_MD_BANK4_NC_BASE + md_off))
 					return -EFAULT;
+				if (!ap_phy || !sz)
+					continue;
 
 				out->has_nc_layout = true;
 				mtk_md1_record_smem_span(ap_phy, sz, &min_ap,
@@ -1367,6 +1371,36 @@ static void mtk_md1_flag_missing_smem(struct mtk_md1_hs2_unknowns *unk,
 		unk->missing_smem_user_mask |= (1ULL << (u32)uid);
 }
 
+static bool mtk_md1_nc_smem_entry_valid(const struct mtk_md1_lk_layout *layout,
+					enum mtk_ccci_smem_user_id uid)
+{
+	const struct mtk_md1_smem_entry_info *ent;
+	u64 nc_ap_end, ent_ap_end;
+
+	if (!layout || (u32)uid >= MTK_SMEM_USER_MAX)
+		return false;
+
+	ent = &layout->nc_smem[uid];
+	if (!ent->valid || !ent->ap_phy || !ent->md_view_phy || !ent->size)
+		return false;
+	if (ent->ap_phy > ~(u64)0 - (u64)ent->size ||
+	    layout->nc_ap_base > ~(u64)0 - (u64)layout->nc_total_size)
+		return false;
+
+	nc_ap_end = layout->nc_ap_base + (u64)layout->nc_total_size;
+	ent_ap_end = ent->ap_phy + (u64)ent->size;
+	if (ent->ap_phy < layout->nc_ap_base || ent_ap_end > nc_ap_end)
+		return false;
+	if (ent->md_view_phy < layout->nc_md_base ||
+	    ent->md_view_phy > ~(u32)0 - ent->size)
+		return false;
+	if ((u64)(ent->md_view_phy - layout->nc_md_base) + (u64)ent->size >
+	    MTK_CCCI_MD_BANK4_C_OFF_GEN97)
+		return false;
+
+	return true;
+}
+
 static int mtk_md1_prepare_hs2_cfg(const struct mtk_ccci_hs1_info *hs1,
 				   const struct mtk_md1_lk_layout *layout,
 				   struct mtk_ccci_hs2_cfg *cfg,
@@ -1487,7 +1521,9 @@ static int mtk_md1_prepare_hs2_cfg(const struct mtk_ccci_hs1_info *hs1,
 							  MTK_SMEM_USER_CCISM_MCU);
 			break;
 		case MTK_CCCI_FT_CCISM_SMEM:
-			if (!cfg->smem[MTK_SMEM_USER_CCISM_SCP].size)
+			if (!mtk_md1_nc_smem_entry_valid(layout,
+							 MTK_SMEM_USER_CCISM_SCP) ||
+			    !cfg->smem[MTK_SMEM_USER_CCISM_SCP].size)
 				mtk_md1_flag_missing_smem(unk, fid,
 							  MTK_SMEM_USER_CCISM_SCP);
 			break;
