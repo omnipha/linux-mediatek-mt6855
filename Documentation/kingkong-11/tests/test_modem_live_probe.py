@@ -945,7 +945,7 @@ class TestLogParsingAndSanitization(unittest.TestCase):
     def test_parses_post_hs3_ccif_exception_and_ee_overview(self) -> None:
         post_hs3_ee_log = "\n".join(
             [
-                "post-release (hs_rc=0 fsm=4 fail=0): boot0=0x5443000c (exp=0x5443000c, expected) boot1=0x53320000 irq=(964,0) wdt_irq=0 rchnum=0x00008013 ex=0",
+                "post-release (hs_rc=0 fsm=4 fail=0): boot0=0x5443000c (exp=0x5443000c, expected post-BROM status (HS1 stage)) boot1=0x53320000 irq=(964,0) wdt_irq=0 rchnum=0x00008013 ex=0",
                 "HS1 match=1 parsed=1 (data0=0xffffffff seq=0 feat_q=1) hs2_sent=1 (sram=172 smem=864) hs3=1 rpc=33 last_rpc=0x4014 rpc_unhandled=0 fs_seen=1 fs=900 fs_denied=11 last_fs=0x1007 fs_st=-19 fs_unhandled=0 fs_pol_stop=0",
                 "HS3 verified: data0=0x00000000 ch=0 seq=1 assert=0 boot_ready_id=0x00000000",
                 "Q5 CCIF port bind OK: q=5 off=0x860c8 span=0xa028 (at_rx_pkts=2 at_preopen=2 mipc_drops=0)",
@@ -957,6 +957,9 @@ class TestLogParsingAndSanitization(unittest.TestCase):
         )
         parsed = probe.parse_kernel_log(post_hs3_ee_log)
         self.assertEqual(parsed["handshake"]["stage_reached"], "EXCEPTION")
+        self.assertEqual(parsed["handshake"]["hs_rc"], 0)
+        self.assertEqual(parsed["handshake"]["fsm_state_name"], "READY")
+        self.assertEqual(parsed["handshake"]["fail_reason_name"], "NONE")
         self.assertTrue(parsed["exception"]["ccif_ex"])
         self.assertEqual(parsed["exception"]["ex_type"], "0x50")
         self.assertEqual(parsed["exception"]["line"], 1104)

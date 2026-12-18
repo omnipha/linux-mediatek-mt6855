@@ -5725,7 +5725,10 @@ static int mtk_md1_fs_open_file(void *priv, char drv_letter,
 	}
 
 	want_dir = !!(flags & MTK_CCCI_FS_OPEN_DIR);
-	want_ro = !writable_root || !!(flags & MTK_CCCI_FS_READ_ONLY);
+	want_ro = !writable_root ||
+		  ((flags & MTK_CCCI_FS_READ_ONLY) &&
+		   !(flags & (MTK_CCCI_FS_CREATE |
+			      MTK_CCCI_FS_CREATE_ALWAYS)));
 
 	if (want_dir) {
 		if (!writable_root ||
@@ -6809,6 +6812,48 @@ static void mtk_md1_q4_on_fs_done(void *priv, u32 handled_idx, size_t full_len,
 		 fs_status, reply_len,
 		 path_class ? path_class : "none",
 		 denied ? " (policy-denied)" : "");
+	if (req->op_id == MTK_CCCI_FS_OP_GETDRIVE && req->argc >= 3U &&
+	    req->args[0].len >= 4U && req->args[1].len >= 4U &&
+	    req->args[2].len >= 4U) {
+		dev_info(ctx->dev,
+			 "Q4 FS[%u] GETDRIVE args: type=0x%x serial=0x%x alt=0x%x status=%d\n",
+			 handled_idx,
+			 get_unaligned_le32(req->args[0].data),
+			 get_unaligned_le32(req->args[1].data),
+			 get_unaligned_le32(req->args[2].data),
+			 fs_status);
+	}
+	if (path_class && strcmp(path_class, "unknown-drive") == 0 &&
+	    req->argc >= 1U && req->args[0].len >= 2U) {
+		u8 drv_byte = req->args[0].data[0];
+
+		dev_info(ctx->dev,
+			 "Q4 FS[%u] unknown-drive: op=0x%04x drv=0x%02x status=%d\n",
+			 handled_idx, req->op_id, drv_byte, fs_status);
+	}
+	if (fs_status < 0 &&
+	    (req->op_id == MTK_CCCI_FS_OP_OPEN ||
+	     req->op_id == MTK_CCCI_FS_OP_OPENHINT) &&
+	    req->argc >= 2U && req->args[1].len >= 4U) {
+		dev_info(ctx->dev,
+			 "Q4 FS[%u] OPEN err: op=0x%04x flags=0x%08x class=%s status=%d\n",
+			 handled_idx, req->op_id,
+			 get_unaligned_le32(req->args[1].data),
+			 path_class ? path_class : "none", fs_status);
+	}
+	if (fs_status < 0 && req->op_id == MTK_CCCI_FS_OP_CMPT_READ &&
+	    req->argc >= 2U &&
+	    req->args[1].len >= MTK_CCCI_FS_CMPT_PARA_SIZE) {
+		const u8 *para = req->args[1].data;
+
+		dev_info(ctx->dev,
+			 "Q4 FS[%u] CMPT_READ err: opid=0x%x flag=0x%x len=%u class=%s status=%d\n",
+			 handled_idx,
+			 get_unaligned_le32(para + 0x00U),
+			 get_unaligned_le32(para + 0x0cU),
+			 get_unaligned_le32(para + 0x20U),
+			 path_class ? path_class : "none", fs_status);
+	}
 	if (tx_frags > 1U)
 		dev_info(ctx->dev,
 			 "Q4 FS[%u] TX_FRAG: op=0x%04x frags=%u tx_seq=%u..%u reply_len=%zu\n",
@@ -8534,6 +8579,8 @@ static void mtk_md1_post_hs3_work_fn(struct work_struct *work)
 			size_t q0_len = 0U;
 			int q0_rc;
 
+			int q0_kind;
+
 			rmb(); /* Observe post-HS3 Q0 writes */
 			q0_rc = mtk_ccci_q0_ringbuf_dequeue_ro(
 				ctx->ccism_va, MTK_CCIF_GEN97_Q0_TOTAL_SIZE,
@@ -8541,9 +8588,26 @@ static void mtk_md1_post_hs3_work_fn(struct work_struct *work)
 				sizeof(ctx->post_hs3_q0_buf), &q0_len);
 			if (q0_rc)
 				break;
-			mtk_md1_handle_ctrl_msg(&ctx->hs_ctx,
-						ctx->post_hs3_q0_buf, q0_len,
-						ktime_to_ms(ktime_get_boottime()));
+			q0_kind = mtk_md1_handle_ctrl_msg(
+				&ctx->hs_ctx, ctx->post_hs3_q0_buf, q0_len,
+				ktime_to_ms(ktime_get_boottime()));
+			if (q0_len >= MTK_CCCI_HDR_SIZE) {
+				u32 q0_w1 = get_unaligned_le32(
+					ctx->post_hs3_q0_buf + 0x04U);
+				u32 q0_w2 = get_unaligned_le32(
+					ctx->post_hs3_q0_buf + 0x08U);
+				u32 q0_w3 = get_unaligned_le32(
+					ctx->post_hs3_q0_buf + 0x0cU);
+
+				dev_info(ctx->dev,
+					 "Q0 post-HS3 ctrl: len=%zu rc=%d kind=%d ch=%u seq=%u msg=0x%08x resv=0x%08x\n",
+					 q0_len, q0_kind,
+					 ctx->hs_ctx.last_ctrl_kind,
+					 (u16)(q0_w2 & MTK_CCCI_HDR_CH_MASK),
+					 (u16)((q0_w2 & MTK_CCCI_HDR_SEQ_MASK) >>
+					       MTK_CCCI_HDR_SEQ_SHIFT),
+					 q0_w1, q0_w3);
+			}
 		}
 	}
 

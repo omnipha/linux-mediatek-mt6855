@@ -6379,6 +6379,21 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
             poll_fn.split("if (!is_rpc)", 1)[1].split("mtk_ccci_rpc_parse_req", 1)[0],
         )
 
+    def test_q4_fs_create_open_and_sanitized_diag_static(self):
+        src = DRV.read_text()
+        open_fn = src.split("static int mtk_md1_fs_open_file(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("!(flags & (MTK_CCCI_FS_CREATE |", open_fn)
+        self.assertIn("MTK_CCCI_FS_CREATE_ALWAYS))", open_fn)
+
+        done_fn = src.split("static void mtk_md1_q4_on_fs_done(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("Q4 FS[%u] GETDRIVE args: type=0x%x serial=0x%x alt=0x%x status=%d", done_fn)
+        self.assertIn("Q4 FS[%u] unknown-drive: op=0x%04x drv=0x%02x status=%d", done_fn)
+        self.assertIn("Q4 FS[%u] OPEN err: op=0x%04x flags=0x%08x class=%s status=%d", done_fn)
+        self.assertIn("Q4 FS[%u] CMPT_READ err: opid=0x%x flag=0x%x len=%u class=%s status=%d", done_fn)
+
+        hs3_fn = src.split("static void mtk_md1_post_hs3_work_fn(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("Q0 post-HS3 ctrl: len=%zu rc=%d kind=%d ch=%u seq=%u msg=0x%08x resv=0x%08x", hs3_fn)
+
 
 if __name__ == "__main__":
     unittest.main()

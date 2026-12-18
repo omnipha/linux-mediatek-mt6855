@@ -209,7 +209,7 @@ FORBIDDEN_SUMMARY_PATTERNS = (
 # Log regexes derived directly from drivers/soc/mediatek/mtk-md1-boot.c.
 RE_POST_RELEASE = re.compile(
     r"post-release\s*\(hs_rc=(-?\d+)\s+fsm=(\d+)\s+fail=(\d+)\):\s*"
-    r"boot0=(0x[0-9a-fA-F]+)\s*\(exp=(0x[0-9a-fA-F]+),\s*[^)]*\)\s*"
+    r"boot0=(0x[0-9a-fA-F]+)\s*\(exp=(0x[0-9a-fA-F]+),\s*(?:[^()]*|\([^()]*\))*\)\s*"
     r"boot1=(0x[0-9a-fA-F]+)\s+irq=\((\d+),(\d+)\)\s+wdt_irq=(\d+)\s+"
     r"rchnum=(0x[0-9a-fA-F]+)\s+ex=(\d+)"
 )
