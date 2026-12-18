@@ -1189,3 +1189,38 @@ All gates below use `set`/`clr`/`sta` semantics (writing `1` to `clr_ofs` clears
   1. `wmt_drv.ko` (`CFG_FUNC_FM_SUPPORT=1`) and `mtk_fm_stp_probe.ko` build with `0` warnings under `LLVM=1 W=1` and load/unload with `0` Oops, `0` SErrors, and `0` `[STP] <ASSERT>` panics (`power_on=0` performs zero hardware calls).
   2. `mtk_wcn_wmt_func_on(WMTDRV_TYPE_FM)` and `mtk_wcn_wmt_func_off(WMTDRV_TYPE_FM)` return non-zero (`MTK_WCN_BOOL_TRUE`) with `wlan0` SSH and `hci0` uninterrupted.
   3. `dmesg` records the `FM_TASK_INDX = 1` RX response to the read-only probe packet (or conclusively records whether `mt6631_pwrup_clock_on` + `mt6631_fm_v1_{patch,coeff}.bin` download are required before FM register `0x61` responds), unblocking the follow-up live RSSI antenna measurement (with vs. without USB-C analog headset) that settles `#89`'s **`[Unknown]`** antenna verdict.
+
+### 5. Step 1 Implementation, Host Verification & Scratch Build (`#89` — Implemented, Not Run)
+
+> **Status:** **Implemented, not run.** Host-only code, build switch, synthetic unit tests, and scratch `vermagic` build only. **Zero** live `insmod`, zero WMT/FM power-on, zero I2C/GPIO/sysfs writes, zero `/dev/mem` access, zero reboot/flash, and zero impact on live `wlan0` or `hci0`. **Any live WMT/FM test remains deferred until mobile data works; this host-only package neither authorizes nor schedules a live test.**
+
+- **Implemented files & GPL/stock citations:**
+  - [`scripts/build-mt6855-wifi.sh`](../../scripts/build-mt6855-wifi.sh): Added `WMT_FM_SUPPORT` (default `0`; default behavior unchanged). When `WMT_FM_SUPPORT=1`, enables `#define CFG_FUNC_FM_SUPPORT 1` (verifying `#define CFG_FUNC_FM_SUPPORT 0` is absent) in the scratch `wmt_drv/common_main/core/include/wmt_func.h` copy and builds `mtk_fm_stp_probe.ko` (`LLVM=1 W=1`) against `wmt_drv.symvers`.
+  - [`drivers/soc/mediatek/mtk_fm_stp_probe.h`](../../drivers/soc/mediatek/mtk_fm_stp_probe.h) & [`drivers/soc/mediatek/mtk_fm_stp_probe.c`](../../drivers/soc/mediatek/mtk_fm_stp_probe.c) (`CONFIG_MTK_FM_STP_PROBE`, `tristate`, `default n`, `depends on ARCH_MEDIATEK` in [`drivers/soc/mediatek/Kconfig`](../../drivers/soc/mediatek/Kconfig) and [`Makefile`](../../drivers/soc/mediatek/Makefile)):
+    - Module parameters: `power_on` (`bool`, default `0`), `host_reg` (`bool`, default `0`), `fm_reg` (`uint`, default `0x61`), `host_addr` (`uint`, default `0x8102600c`), `wait_ms` (`uint`, default `2000`, clamped `100..10000`).
+    - **`power_on=0` (default):** returns `0` immediately with zero allocations and zero WMT/STP/hardware calls.
+    - **`power_on=1` (code path only, never executed):** registers `mtk_wcn_wmt_msgcb_reg(WMTDRV_TYPE_FM, ...)` (`wmt_exp.h:109`, `wmt_exp.c:379-383`, `wmt_lib.c:2470-2485`) and `mtk_wcn_stp_register_event_cb(FM_TASK_INDX, ...)` (`stp_exp.h:46`, `stp_exp.c:225-236`), calls `mtk_wcn_wmt_func_on(WMTDRV_TYPE_FM)` (`wmt_exp.c:210-224`, `wmt_func.c:717-743`), verifies `mtk_wcn_stp_is_ready()` (`stp_exp.h:167`), validates and sends **exactly one** read-only STP register read (`[01 03 01 00 <reg8>]` from stock `fmradio_drv_mt6631_6635.ko` `fm_reg_read` `0x28708`, or `[01 18 04 00 <addr_le32>]` from `fm_host_reg_read` `0x28ef8`) via `mtk_wcn_stp_send_data()` (`stp_core.c:2595-2781`), drains `FM_TASK_INDX = 1` up to `wait_ms` (or early on `WMTRSTMSG_RESET_START`, `wmt_exp.h:266`), logs the raw RX hex (`raw_hex=[...]`) with zero tuning/audio/firmware staging, calls `mtk_wcn_wmt_func_off(WMTDRV_TYPE_FM)` (`wmt_exp.c:193-208`, `wmt_func.c:745-767`), and unwinds callbacks (`rcu_assign_pointer` + `synchronize_rcu()` + `cancel_work_sync()` + `kfree()`) on normal exit and every error path.
+    - **Read-only guarantee:** `mtk_fm_stp_validate_ro_packet()` allowlists only `0x03` (`len=5`) and `0x18` (`len=8`), rejecting `0x04` (`fm_reg_write` `0x28898`), `0x19` (`fm_host_reg_write` `0x290b0`), and all other opcodes with `-EPERM`; `ctx->tx_sent` blocks any second TX (`-EBUSY`).
+- **Exact command for the future live step (deferred until mobile data works; NOT authorized/scheduled now):**
+  1. Ensure non-Wi-Fi fallback access (`usb0` CDC-ECM or `ttyGS0`) before swapping `wmt_drv.ko`, and stage a matching-`vermagic` module set built with `WMT_FM_SUPPORT=1`.
+  2. Verify the default no-op first:
+     ```sh
+     sudo insmod mtk_fm_stp_probe.ko && sudo rmmod mtk_fm_stp_probe
+     ```
+  3. Execute the single bounded read-only FM register `0x61` probe (or pass `host_reg=1` for `0x8102600c`):
+     ```sh
+     sudo insmod mtk_fm_stp_probe.ko power_on=1 wait_ms=2000 && sudo rmmod mtk_fm_stp_probe
+     ```
+- **Pass / Fail criteria (unchanged from §4):**
+  - **Pass:**
+    1. `wmt_drv.ko` (`CFG_FUNC_FM_SUPPORT=1`) and `mtk_fm_stp_probe.ko` build with `0` warnings (`LLVM=1 W=1`) and load/unload with `0` Oops, `0` SErrors, and `0` `[STP] <ASSERT>` panics (`power_on=0` logs `no hardware action`).
+    2. `mtk_wcn_wmt_func_on(WMTDRV_TYPE_FM)` and `mtk_wcn_wmt_func_off(WMTDRV_TYPE_FM)` return non-zero (`MTK_WCN_BOOL_TRUE`) with `wlan0` SSH and `hci0` uninterrupted.
+    3. `dmesg` records the `FM_TASK_INDX = 1` RX reply (`raw_hex=[...]`) to the read-only probe packet (or conclusively records `rx_bytes=0 raw_hex=[none]` proving `mt6631_pwrup_clock_on` + `mt6631_fm_v1_{patch,coeff}.bin` download are required first).
+  - **Fail:** Any `Oops` / `SError` / `[STP] <ASSERT>` / CONNSYS whole-chip reset (`reset=1`), `mtk_wcn_wmt_func_on(WMTDRV_TYPE_FM)` or `mtk_wcn_stp_is_ready()` failure, `stp_send_data` failure, `wlan0`/`hci0` interruption, or incomplete `rmmod` unwind.
+- **Host verification & scratch build (`2026-12-18`, running kernel `7.3.8-gbaaaa3604772`):**
+  - `./scripts/checkpatch.pl --no-tree -f drivers/soc/mediatek/mtk_fm_stp_probe.{h,c}`: `0` errors, `0` warnings.
+  - [`tests/test_mtk_fm_stp_probe.py`](tests/test_mtk_fm_stp_probe.py): `8/8` passed (including `-Wall -Wextra -Werror` and `-fsanitize=address,undefined` checks for packet framing, exhaustive 256-opcode read-only gate, `power_on=0` no-op, `power_on=1` lifecycle, and every error unwind path); full host suite: `156/156` passed.
+  - Scratch build from `/proc/config.gz` (`--module CONFIG_MTK_FM_STP_PROBE`, `--set-str CONFIG_LOCALVERSION "-gbaaaa3604772"`, `--disable CONFIG_LOCALVERSION_AUTO`, `olddefconfig`, `LLVM=1 W=1 -j2 LOCALVERSION=`):
+    - `omnipha_mt6855_defconfig` + `olddefconfig` keeps `# CONFIG_MTK_FM_STP_PROBE is not set` and `# CONFIG_MEDIA_RADIO_SUPPORT is not set`; default `WMT_FM_SUPPORT=0` keeps scratch `wmt_func.h` byte-for-byte identical (`0` `wmt_func_fm*` symbols in `wmt_drv.ko`).
+    - `WMT_FM_SUPPORT=1` scratch `wmt_drv.ko` (`7,833,240 B`, SHA-256 `874753d1a1d4b87df66f7f600940d02dee9a3eb794c48133480d32c8888a7e8b`, `vermagic: 7.3.8-gbaaaa3604772 SMP preempt mod_unload aarch64`): `0` warnings in `wmt_func.c`/`wmt_core.c`; `llvm-nm` confirms `wmt_func_fm_ops`, `wmt_func_fm_on`, `wmt_func_fm_off`, `wmt_func_fm_ctrl` present.
+    - `mtk_fm_stp_probe.ko` (`263,824 B`, SHA-256 `1ed734287124573ad225d79d8b04191bd3df3dcf2f51bad720f03d2e6b5b68c6`, `vermagic: 7.3.8-gbaaaa3604772 SMP preempt mod_unload aarch64`, `depends: wmt_drv`): `0` compiler warnings, `0` modpost warnings.

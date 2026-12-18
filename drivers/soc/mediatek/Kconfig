@@ -140,6 +140,18 @@ config MTK_GNSS_STP_PROBE
 	  it powers on GPS for a bounded window, logs any received bytes,
 	  and powers GPS off cleanly.
 
+config MTK_FM_STP_PROBE
+	tristate "MediaTek MT6631 WMT/STP FM read-only diagnostic probe"
+	depends on ARCH_MEDIATEK
+	default n
+	help
+	  Diagnostic kernel module for WMTDRV_TYPE_FM / FM_TASK_INDX = 1
+	  against wmt_drv. With default power_on=0 it performs zero
+	  hardware or WMT/STP calls; when explicitly loaded with
+	  power_on=1 it registers callbacks, enables FM via WMT, checks
+	  STP readiness, sends one read-only STP register read, logs
+	  the raw reply, and powers FM off cleanly.
+
 config MTK_MD1_BOOT
 	tristate "MediaTek MT6855 MD1 power/release and CCIF HS1 bring-up"
 	depends on ARCH_MEDIATEK && ARM64

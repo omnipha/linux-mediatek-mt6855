@@ -16,6 +16,7 @@
 #   - wlan_drv_gen4m_6855.ko
 #   - hci_mtk_stp.ko
 #   - mtk_gnss_stp_probe.ko (when WMT_GPS_SUPPORT=1)
+#   - mtk_fm_stp_probe.ko (when WMT_FM_SUPPORT=1)
 
 set -euo pipefail
 
@@ -28,6 +29,7 @@ SCRATCH="${SCRATCH:-/tmp/mt6855-wifi-build}"
 JOBS="${JOBS:-$(nproc)}"
 WLAN_DBG_LEVEL="${WLAN_DBG_LEVEL:-0x03}"
 WMT_GPS_SUPPORT="${WMT_GPS_SUPPORT:-0}"
+WMT_FM_SUPPORT="${WMT_FM_SUPPORT:-0}"
 BUILD_WLAN="${BUILD_WLAN:-1}"
 
 [ -d "${BERYL_DIR}/drivers/wmt_drv" ] || {
@@ -65,6 +67,17 @@ if [ "${WMT_GPS_SUPPORT}" = "1" ]; then
 		echo "ERROR: expected CFG_FUNC_GPSL5_SUPPORT=0 in ${WMT_FUNC_H}" >&2
 		exit 1
 	}
+fi
+
+if [ "${WMT_FM_SUPPORT}" = "1" ]; then
+	echo "== Enabling CFG_FUNC_FM_SUPPORT=1 in wmt_drv =="
+	WMT_FUNC_H="${SCRATCH}/wifi_port/wmt_drv/common_main/core/include/wmt_func.h"
+	sed -i 's/^#define CFG_FUNC_FM_SUPPORT 0$/#define CFG_FUNC_FM_SUPPORT 1/' "${WMT_FUNC_H}"
+	if grep -q '^#define CFG_FUNC_FM_SUPPORT 0$' "${WMT_FUNC_H}" || \
+	   ! grep -q '^#define CFG_FUNC_FM_SUPPORT 1$' "${WMT_FUNC_H}"; then
+		echo "ERROR: failed to enable CFG_FUNC_FM_SUPPORT=1 in ${WMT_FUNC_H}" >&2
+		exit 1
+	fi
 fi
 
 # Strip any gcc-only -mstack-protector-guard flags incompatible with clang/per-task
@@ -149,6 +162,27 @@ if [ "${WMT_GPS_SUPPORT}" = "1" ] && [ -f "${GNSS_PROBE_SRC}" ]; then
 		exit 1
 	fi
 	cp -f "${SCRATCH}/wifi_port/mtk_gnss_stp_probe/mtk_gnss_stp_probe.ko" "${OUT_MOD_DIR}/"
+fi
+
+# Build our in-repo GPL FM STP diagnostic probe strictly with W=1 (0 warnings)
+# when WMT_FM_SUPPORT=1.
+FM_PROBE_SRC="${REPO_ROOT}/drivers/soc/mediatek/mtk_fm_stp_probe.c"
+FM_PROBE_HDR="${REPO_ROOT}/drivers/soc/mediatek/mtk_fm_stp_probe.h"
+if [ "${WMT_FM_SUPPORT}" = "1" ] && [ -f "${FM_PROBE_SRC}" ] && [ -f "${FM_PROBE_HDR}" ]; then
+	echo "--- Building mtk_fm_stp_probe (W=1) ---"
+	mkdir -p "${SCRATCH}/wifi_port/mtk_fm_stp_probe"
+	cp -f "${FM_PROBE_SRC}" "${FM_PROBE_HDR}" "${SCRATCH}/wifi_port/mtk_fm_stp_probe/"
+	printf '%s\n' '# SPDX-License-Identifier: GPL-2.0' 'obj-m += mtk_fm_stp_probe.o' \
+		>"${SCRATCH}/wifi_port/mtk_fm_stp_probe/Kbuild"
+	if ! make -j"${JOBS}" -C "${OUT_DIR}" ARCH=arm64 LLVM=1 W=1 \
+		M="${SCRATCH}/wifi_port/mtk_fm_stp_probe" \
+		KBUILD_EXTRA_SYMBOLS="${SCRATCH}/out/wmt_drv.symvers" \
+		modules </dev/null >"${SCRATCH}/out/build-mtk_fm_stp_probe.log" 2>&1; then
+		echo "BUILD FAILED: mtk_fm_stp_probe (log: ${SCRATCH}/out/build-mtk_fm_stp_probe.log)" >&2
+		cat "${SCRATCH}/out/build-mtk_fm_stp_probe.log" >&2
+		exit 1
+	fi
+	cp -f "${SCRATCH}/wifi_port/mtk_fm_stp_probe/mtk_fm_stp_probe.ko" "${OUT_MOD_DIR}/"
 fi
 
 cp -f "${SCRATCH}/out/btif_drv.ko" \
