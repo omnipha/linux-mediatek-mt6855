@@ -150,7 +150,10 @@ class TestMtkMd1Boot(unittest.TestCase):
         scratch_init_fn = src.split("mtk_md1_scratch_init(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("if (!allow_md1_release)", scratch_init_fn)
         self.assertIn("return -EPERM;", scratch_init_fn)
-        self.assertIn("if (!fs_scratch_roots)", scratch_init_fn)
+        self.assertIn("if (!fs_scratch_roots && !fs_real_roots)", scratch_init_fn)
+        poll_fs_fn = src.split("mtk_md1_ccif_poll_fs(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("fs_real_roots && ctx->real_roots_active", poll_fs_fn)
+        self.assertIn("ctx->scratch_fs : NULL", poll_fs_fn)
         unmap_fn = src.split("unmap_all_resources(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("mtk_md1_scratch_teardown", unmap_fn)
         exit_fn = src.split("mtk_md1_boot_exit(", 1)[1].split("\n}\n", 1)[0]
@@ -6093,6 +6096,249 @@ static void test_q1_non_rpc_classify_and_skip(void)
 	free(smem);
 }
 
+static void test_q_drive_scratch_alongside_real_roots(void)
+{
+	struct synth_scratch_alloc_tracker tr = { 0 };
+	struct mtk_ccci_scratch_mem_ops mops = {
+		synth_scratch_zalloc, synth_scratch_free, &tr
+	};
+	struct synth_real_env re;
+	struct mtk_md1_fs_env fs_env;
+	struct mtk_ccci_scratch_fs *sfs;
+	struct mtk_ccci_scratch_teardown_stats td_stats;
+	u8 cmpt[MTK_CCCI_FS_CMPT_PARA_SIZE];
+	u8 cmptw[MTK_CCCI_FS_CMPTW_PARA_SIZE];
+	u8 wp[256], wp2[256], fl[4], hword[4], offw[4], whw[4], lenw[4], attr[4], mask[4], maxc[4];
+	u8 rep_pkt[1024], cmpt_rep[MTK_CCCI_FS_MAX_FULL_BUF_SIZE], read_scratch[MTK_CCCI_FS_MAX_DATA_CHUNK];
+	static const u8 q_data[] = "Q_SCRATCH_PARITY_OK";
+	const char *pclass = NULL;
+	size_t wp_len, wp2_len, rep_len = 0U;
+	u16 tx_seq = 0U;
+	int fs_status = 0;
+	bool denied = false;
+	s32 q_h, z_h, q_find_h;
+
+	sfs = mtk_ccci_scratch_fs_create(&mops);
+	assert(sfs != NULL);
+
+	memset(&re, 0, sizeof(re));
+	memset(&fs_env, 0, sizeof(fs_env));
+	fs_env.priv = &re;
+	fs_env.scratch = sfs;
+	fs_env.allow_real_roots = true;
+	fs_env.open_file = synth_real_open_file;
+	fs_env.handle_class = synth_real_handle_class;
+	fs_env.get_size = synth_real_get_size;
+	fs_env.seek = synth_real_seek;
+	fs_env.read = synth_real_read;
+	fs_env.write = synth_real_write;
+	fs_env.close = synth_real_close;
+	fs_env.get_attributes = synth_real_get_attr;
+	fs_env.get_file_detail = synth_real_get_file_detail;
+	fs_env.get_disk_info = synth_real_get_disk_info;
+	fs_env.get_cluster_size = synth_real_get_cluster_size;
+	fs_env.mkdir = synth_real_mkdir;
+	fs_env.xdelete = synth_real_xdelete;
+	fs_env.find_first = synth_real_find_first;
+	fs_env.find_next = synth_real_find_next;
+	fs_env.find_close = synth_real_find_close;
+	fs_env.restore_file = synth_real_restore_file;
+
+	/* Q: CREATEDIR + OPEN + WRITE + SEEK + READ + CLOSE + FINDFIRST + GETDISKINFO + GETCLUSTERSIZE */
+	wp_len = encode_ascii_utf16le("Q:\\TEMP", wp, sizeof(wp));
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CREATEDIR,
+			wp, (u32)wp_len, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0 && strcmp(pclass, "scratch:q") == 0);
+
+	wp_len = encode_ascii_utf16le("Q:\\TEMP\\SUB", wp, sizeof(wp));
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CREATEDIR,
+			wp, (u32)wp_len, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0 && strcmp(pclass, "scratch:q") == 0);
+
+	wp_len = encode_ascii_utf16le("Q:\\TEMP\\SUB\\ITEM", wp, sizeof(wp));
+	put_unaligned_le32(MTK_CCCI_FS_CREATE_ALWAYS | MTK_CCCI_FS_COMMITTED, fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN,
+			wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status >= (s32)MTK_CCCI_FS_HANDLE_SCRATCH_BASE);
+	assert(strcmp(pclass, "scratch:q") == 0);
+	q_h = fs_status;
+
+	put_unaligned_le32((u32)q_h, hword);
+	put_unaligned_le32((u32)sizeof(q_data), lenw);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_WRITE,
+			hword, 4U, q_data, (u32)sizeof(q_data), lenw, 4U, NULL, 0U, 3U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0);
+
+	put_unaligned_le32(0U, offw);
+	put_unaligned_le32(MTK_CCCI_FS_SEEK_SET, whw);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_SEEK,
+			hword, 4U, offw, 4U, whw, 4U, NULL, 0U, 3U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0);
+
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_READ,
+			hword, 4U, lenw, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0);
+	assert(get_unaligned_le32(rep_pkt + 0x24U) == (u32)sizeof(q_data));
+	assert(memcmp(rep_pkt + 0x2cU, q_data, sizeof(q_data)) == 0);
+
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CLOSE,
+			hword, 4U, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0);
+
+	/* CMPT_WRITE and CMPT_READ work on Q: in allow_real_roots mode */
+	memset(cmptw, 0, sizeof(cmptw));
+	put_unaligned_le32(MTK_CCCI_FS_CMPT_OPEN | MTK_CCCI_FS_CMPT_WRITE |
+			   MTK_CCCI_FS_CMPT_CLOSE, cmptw + 0x00U);
+	put_unaligned_le32(MTK_CCCI_FS_CREATE_ALWAYS | MTK_CCCI_FS_COMMITTED, cmptw + 0x0cU);
+	put_unaligned_le32((u32)sizeof(q_data), cmptw + 0x1cU);
+	put_unaligned_le32(0xffffffffU, cmptw + 0x20U);
+	cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_WRITE,
+				"Q:\\TEMP\\SUB\\CMPT", cmptw, sizeof(cmptw),
+				q_data, sizeof(q_data), 3U, read_scratch, sizeof(read_scratch),
+				cmpt_rep, sizeof(cmpt_rep), &rep_len,
+				&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0 && strcmp(pclass, "scratch:q") == 0);
+
+	memset(cmpt, 0, sizeof(cmpt));
+	put_unaligned_le32(MTK_CCCI_FS_CMPT_OPEN | MTK_CCCI_FS_CMPT_GETFILESIZE |
+			   MTK_CCCI_FS_CMPT_READ | MTK_CCCI_FS_CMPT_CLOSE, cmpt + 0x00U);
+	put_unaligned_le32(MTK_CCCI_FS_READ_ONLY, cmpt + 0x0cU);
+	put_unaligned_le32((u32)sizeof(q_data), cmpt + 0x20U);
+	cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_READ,
+				"Q:\\TEMP\\SUB\\CMPT", cmpt, sizeof(cmpt),
+				NULL, 0U, 2U, read_scratch, sizeof(read_scratch),
+				cmpt_rep, sizeof(cmpt_rep), &rep_len,
+				&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0 && strcmp(pclass, "scratch:q") == 0);
+	assert(get_unaligned_le32(cmpt_rep + 0x28U) == (u32)sizeof(q_data));
+	assert(get_unaligned_le32(cmpt_rep + 0x30U) == (u32)sizeof(q_data));
+	assert(memcmp(cmpt_rep + 0x38U, q_data, sizeof(q_data)) == 0);
+
+	/* GETDISKINFO / GETCLUSTERSIZE / FINDFIRST / FINDNEXT / FINDCLOSE on Q: */
+	wp_len = encode_ascii_utf16le("Q:", wp, sizeof(wp));
+	put_unaligned_le32(MTK_CCCI_FS_DI_BASIC_INFO | MTK_CCCI_FS_DI_FREE_SPACE, fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETDISKINFO,
+			wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0 && strcmp(pclass, "scratch:q") == 0);
+
+	put_unaligned_le32((u32)'Q', fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETCLUSTERSIZE,
+			fl, 4U, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == (int)MTK_CCCI_SCRATCH_BLK_SIZE && strcmp(pclass, "scratch:q") == 0);
+
+	wp_len = encode_ascii_utf16le("Q:\\TEMP\\SUB\\*", wp, sizeof(wp));
+	attr[0] = 0U;
+	mask[0] = 0U;
+	put_unaligned_le32(64U, maxc);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_FINDFIRST,
+			wp, (u32)wp_len, attr, 1U, mask, 1U, maxc, 4U, 4U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status >= (s32)MTK_CCCI_FS_HANDLE_SCRATCH_BASE);
+	assert(strcmp(pclass, "scratch:q") == 0);
+	q_find_h = fs_status;
+	put_unaligned_le32((u32)q_find_h, hword);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_FINDCLOSE,
+			hword, 4U, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0);
+
+	/* Z: still routes through real callbacks alongside Q: scratch */
+	wp_len = encode_ascii_utf16le("Z:\\NVRAM\\MP0B_001", wp, sizeof(wp));
+	put_unaligned_le32(MTK_CCCI_FS_CREATE_ALWAYS | MTK_CCCI_FS_COMMITTED, fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN,
+			wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 10 && strcmp(pclass, "real:z") == 0);
+	z_h = fs_status;
+
+	put_unaligned_le32((u32)'Z', fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETCLUSTERSIZE,
+			fl, 4U, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 4096 && strcmp(pclass, "real:z") == 0);
+
+	/* S:/U: stay closed, R: stays unknown-drive, RESTORE on Q: and cross-root RENAME stay denied */
+	wp_len = encode_ascii_utf16le("S:\\nvcfg\\item", wp, sizeof(wp));
+	put_unaligned_le32(MTK_CCCI_FS_READ_ONLY, fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN,
+			wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(denied && fs_status == MTK_CCCI_FS_ACCESS_DENIED && strcmp(pclass, "sensitive:nvcfg") == 0);
+
+	wp_len = encode_ascii_utf16le("R:\\cacerts\\tls\\x", wp, sizeof(wp));
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN,
+			wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(denied && fs_status == MTK_CCCI_FS_PATH_NOT_FOUND && strcmp(pclass, "unknown-drive") == 0);
+
+	wp_len = encode_ascii_utf16le("Q:\\TEMP\\SUB\\ITEM", wp, sizeof(wp));
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_RESTORE,
+			wp, (u32)wp_len, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(denied && fs_status == MTK_CCCI_FS_ACCESS_DENIED);
+
+	wp2_len = encode_ascii_utf16le("Z:\\NVRAM\\CROSS", wp2, sizeof(wp2));
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_RENAME,
+			wp, (u32)wp_len, wp2, (u32)wp2_len, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(denied && fs_status == MTK_CCCI_FS_ACCESS_DENIED &&
+	       strcmp(pclass, "cross-root:write-op") == 0);
+
+	/* CLOSEALL closes real handle z_h + scratch handles cleanly */
+	put_unaligned_le32((u32)z_h, hword);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CLOSE,
+			hword, 4U, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CLOSEALL,
+			NULL, 0U, NULL, 0U, NULL, 0U, NULL, 0U, 0U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0);
+
+	/* DENY mode denies Q: without modifying scratch */
+	fs_env.allow_real_roots = false;
+	fs_env.scratch = NULL;
+	wp_len = encode_ascii_utf16le("Q:\\TEMP\\DENY", wp, sizeof(wp));
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN,
+			wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(denied && fs_status == MTK_CCCI_FS_ACCESS_DENIED &&
+	       strcmp(pclass, "sensitive:vendor-de") == 0);
+
+	memset(&td_stats, 0, sizeof(td_stats));
+	assert(mtk_ccci_scratch_fs_destroy(sfs, &td_stats) == 0);
+	assert(tr.live == 0);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -6147,6 +6393,8 @@ int main(int argc, char **argv)
 		test_q5_port_lifecycle();
 	} else if (strcmp(argv[1], "q1_non_rpc_demux") == 0) {
 		test_q1_non_rpc_classify_and_skip();
+	} else if (strcmp(argv[1], "q_drive_scratch_real") == 0) {
+		test_q_drive_scratch_alongside_real_roots();
 	} else {
 		return 2;
 	}
@@ -6393,6 +6641,9 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
 
         hs3_fn = src.split("static void mtk_md1_post_hs3_work_fn(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("Q0 post-HS3 ctrl: len=%zu rc=%d kind=%d ch=%u seq=%u msg=0x%08x resv=0x%08x", hs3_fn)
+
+    def test_hs_integration_q_drive_scratch_alongside_real_roots(self):
+        subprocess.run([str(self.bin_path), "q_drive_scratch_real"], check=True)
 
 
 if __name__ == "__main__":

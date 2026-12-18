@@ -2297,6 +2297,10 @@ static int mtk_md1_fs_dispatch_open(const struct mtk_ccci_fs_req *req,
 	if (pcls == MTK_CCCI_FS_PATH_SCRATCH) {
 		s32 hval = MTK_CCCI_FS_GENERAL_FAILURE;
 
+		if (!env || !env->scratch) {
+			*denied_io = true;
+			return MTK_CCCI_FS_ACCESS_DENIED;
+		}
 		mtk_ccci_scratch_open(env->scratch, drv_letter, host_path,
 				      flags, &hval);
 		return hval;
@@ -2387,7 +2391,16 @@ static int mtk_md1_fs_dispatch_mut(const struct mtk_ccci_fs_req *req,
 			}
 			return err_b;
 		}
+		if (cls_a != cls_b) {
+			*denied_io = true;
+			*pclass_label_io = "cross-root:write-op";
+			return MTK_CCCI_FS_ACCESS_DENIED;
+		}
 		if (cls_a == MTK_CCCI_FS_PATH_SCRATCH) {
+			if (!env || !env->scratch) {
+				*denied_io = true;
+				return MTK_CCCI_FS_ACCESS_DENIED;
+			}
 			if (req->op_id == MTK_CCCI_FS_OP_RENAME)
 				return mtk_ccci_scratch_rename(
 					env->scratch, drv_a, rel_a,
@@ -2430,6 +2443,10 @@ static int mtk_md1_fs_dispatch_mut(const struct mtk_ccci_fs_req *req,
 	}
 
 	if (cls_a == MTK_CCCI_FS_PATH_SCRATCH) {
+		if (!env || !env->scratch) {
+			*denied_io = true;
+			return MTK_CCCI_FS_ACCESS_DENIED;
+		}
 		if (req->op_id == MTK_CCCI_FS_OP_CREATEDIR)
 			return mtk_ccci_scratch_mkdir(env->scratch, drv_a,
 						      rel_a);
@@ -2464,8 +2481,9 @@ static int mtk_md1_fs_dispatch_mut(const struct mtk_ccci_fs_req *req,
 
 /*
  * Compact read/write (0x1022 / 0x1024) matching ccci_fsd.h:417-451 and
- * ccci_fsd.c:2905-3154,3727-3795, strictly confined to Z:/X:/Y:/V: when
- * fs_real_roots=1; all other path classes and modes stay denied/RO.
+ * ccci_fsd.c:2905-3154,3727-3795, strictly confined to Z:/X:/Y:/V: (real RW)
+ * and Q: (volatile scratch) when fs_real_roots=1; all other path classes and
+ * modes stay denied/RO.
  */
 static int mtk_md1_fs_dispatch_cmpt_read(const struct mtk_ccci_fs_req *req,
 					 const struct mtk_md1_fs_env *env,
@@ -2482,6 +2500,7 @@ static int mtk_md1_fs_dispatch_cmpt_read(const struct mtk_ccci_fs_req *req,
 	u32 opid_map, flag, whence, req_len, ret_bitmap = 0U;
 	s32 offset, handle = -1, pos_ret;
 	int path_err = MTK_CCCI_FS_PARAM_ERROR;
+	bool use_scratch = false;
 	int fs_ret, rc;
 	char drv_letter = '\0';
 
@@ -2511,10 +2530,16 @@ static int mtk_md1_fs_dispatch_cmpt_read(const struct mtk_ccci_fs_req *req,
 		req->args[0].data, req->args[0].len, MTK_CCCI_FS_ROOT_REAL,
 		false, &drv_letter, host_path, sizeof(host_path),
 		pclass_label_io, &path_err);
-	if (pcls != MTK_CCCI_FS_PATH_REAL_RW) {
+	use_scratch = (pcls == MTK_CCCI_FS_PATH_SCRATCH);
+	if (pcls != MTK_CCCI_FS_PATH_REAL_RW && !use_scratch) {
 		*denied_io = true;
 		fs_ret = (pcls == MTK_CCCI_FS_PATH_ALLOWED_RO) ?
 			 MTK_CCCI_FS_ACCESS_DENIED : path_err;
+		goto out_ret;
+	}
+	if (use_scratch && (!env || !env->scratch)) {
+		*denied_io = true;
+		fs_ret = MTK_CCCI_FS_ACCESS_DENIED;
 		goto out_ret;
 	}
 
@@ -2535,13 +2560,17 @@ static int mtk_md1_fs_dispatch_cmpt_read(const struct mtk_ccci_fs_req *req,
 		fs_ret = MTK_CCCI_FS_GENERAL_FAILURE;
 		goto out_ret;
 	}
-	if (!env || !env->open_file) {
-		fs_ret = MTK_CCCI_FS_FILE_NOT_FOUND;
-		goto out_ret;
+	if (use_scratch) {
+		rc = mtk_ccci_scratch_open(env->scratch, drv_letter, host_path,
+					   flag, &handle);
+	} else {
+		if (!env || !env->open_file) {
+			fs_ret = MTK_CCCI_FS_FILE_NOT_FOUND;
+			goto out_ret;
+		}
+		rc = env->open_file(env->priv, drv_letter, host_path, flag,
+				    true, *pclass_label_io, &handle);
 	}
-
-	rc = env->open_file(env->priv, drv_letter, host_path, flag, true,
-			    *pclass_label_io, &handle);
 	if (rc != 0 || handle < 0) {
 		fs_ret = (handle < 0) ? handle : MTK_CCCI_FS_GENERAL_FAILURE;
 		goto out_ret;
@@ -2549,9 +2578,14 @@ static int mtk_md1_fs_dispatch_cmpt_read(const struct mtk_ccci_fs_req *req,
 	ret_bitmap |= MTK_CCCI_FS_CMPT_OPEN;
 
 	if (opid_map & MTK_CCCI_FS_CMPT_GETFILESIZE) {
-		rc = env->get_size ?
-			env->get_size(env->priv, (u32)handle, file_size_out) :
-			MTK_CCCI_FS_INVALID_FILE_HANDLE;
+		if (use_scratch)
+			rc = mtk_ccci_scratch_get_size(env->scratch, (u32)handle,
+						       file_size_out);
+		else
+			rc = env->get_size ?
+				env->get_size(env->priv, (u32)handle,
+					      file_size_out) :
+				MTK_CCCI_FS_INVALID_FILE_HANDLE;
 		if (rc < 0) {
 			fs_ret = rc;
 			goto out_close;
@@ -2561,7 +2595,10 @@ static int mtk_md1_fs_dispatch_cmpt_read(const struct mtk_ccci_fs_req *req,
 
 	if (opid_map & MTK_CCCI_FS_CMPT_SEEK) {
 		pos_ret = MTK_CCCI_FS_INVALID_FILE_HANDLE;
-		if (env->seek)
+		if (use_scratch)
+			mtk_ccci_scratch_seek(env->scratch, (u32)handle, offset,
+					      whence, &pos_ret);
+		else if (env->seek)
 			env->seek(env->priv, (u32)handle, offset, whence,
 				  &pos_ret);
 		if (pos_ret < 0) {
@@ -2581,10 +2618,15 @@ static int mtk_md1_fs_dispatch_cmpt_read(const struct mtk_ccci_fs_req *req,
 			fs_ret = MTK_CCCI_FS_GENERAL_FAILURE;
 			goto out_close;
 		}
-		rc = env->read ?
-			env->read(env->priv, (u32)handle, read_scratch,
-				  req_len, act_read_out) :
-			MTK_CCCI_FS_INVALID_FILE_HANDLE;
+		if (use_scratch)
+			rc = mtk_ccci_scratch_read(env->scratch, (u32)handle,
+						   read_scratch, req_len,
+						   act_read_out);
+		else
+			rc = env->read ?
+				env->read(env->priv, (u32)handle, read_scratch,
+					  req_len, act_read_out) :
+				MTK_CCCI_FS_INVALID_FILE_HANDLE;
 		if (rc < 0 || *act_read_out > req_len) {
 			*act_read_out = 0U;
 			fs_ret = (rc < 0) ? rc : MTK_CCCI_FS_GENERAL_FAILURE;
@@ -2598,9 +2640,12 @@ static int mtk_md1_fs_dispatch_cmpt_read(const struct mtk_ccci_fs_req *req,
 		goto out_close;
 	}
 
-	rc = env->close ?
-		env->close(env->priv, (u32)handle) :
-		MTK_CCCI_FS_INVALID_FILE_HANDLE;
+	if (use_scratch)
+		rc = mtk_ccci_scratch_close(env->scratch, (u32)handle);
+	else
+		rc = env->close ?
+			env->close(env->priv, (u32)handle) :
+			MTK_CCCI_FS_INVALID_FILE_HANDLE;
 	if (rc < 0) {
 		fs_ret = rc;
 		goto out_ret;
@@ -2610,7 +2655,9 @@ static int mtk_md1_fs_dispatch_cmpt_read(const struct mtk_ccci_fs_req *req,
 	goto out_ret;
 
 out_close:
-	if (env->close)
+	if (use_scratch)
+		mtk_ccci_scratch_close(env->scratch, (u32)handle);
+	else if (env->close)
 		env->close(env->priv, (u32)handle);
 out_ret:
 	put_unaligned_le32(ret_bitmap, cmpt_ret_out);
@@ -2632,6 +2679,7 @@ static int mtk_md1_fs_dispatch_cmpt_write(const struct mtk_ccci_fs_req *req,
 	u32 opid_map, flag, whence, req_len, ret_bitmap = 0U;
 	s32 offset, in_handle, handle = -1, pos_ret;
 	int path_err = MTK_CCCI_FS_PARAM_ERROR;
+	bool use_scratch = false;
 	int fs_ret, rc;
 	char drv_letter = '\0';
 
@@ -2656,10 +2704,16 @@ static int mtk_md1_fs_dispatch_cmpt_write(const struct mtk_ccci_fs_req *req,
 		req->args[0].data, req->args[0].len, MTK_CCCI_FS_ROOT_REAL,
 		false, &drv_letter, host_path, sizeof(host_path),
 		pclass_label_io, &path_err);
-	if (pcls != MTK_CCCI_FS_PATH_REAL_RW) {
+	use_scratch = (pcls == MTK_CCCI_FS_PATH_SCRATCH);
+	if (pcls != MTK_CCCI_FS_PATH_REAL_RW && !use_scratch) {
 		*denied_io = true;
 		fs_ret = (pcls == MTK_CCCI_FS_PATH_ALLOWED_RO) ?
 			 MTK_CCCI_FS_READ_ONLY_ERROR : path_err;
+		goto out_ret;
+	}
+	if (use_scratch && (!env || !env->scratch)) {
+		*denied_io = true;
+		fs_ret = MTK_CCCI_FS_ACCESS_DENIED;
 		goto out_ret;
 	}
 
@@ -2694,12 +2748,18 @@ static int mtk_md1_fs_dispatch_cmpt_write(const struct mtk_ccci_fs_req *req,
 			fs_ret = MTK_CCCI_FS_PARAM_ERROR;
 			goto out_ret;
 		}
-		if (!env || !env->open_file) {
-			fs_ret = MTK_CCCI_FS_FILE_NOT_FOUND;
-			goto out_ret;
+		if (use_scratch) {
+			rc = mtk_ccci_scratch_open(env->scratch, drv_letter,
+						   host_path, flag, &handle);
+		} else {
+			if (!env || !env->open_file) {
+				fs_ret = MTK_CCCI_FS_FILE_NOT_FOUND;
+				goto out_ret;
+			}
+			rc = env->open_file(env->priv, drv_letter, host_path,
+					    flag, true, *pclass_label_io,
+					    &handle);
 		}
-		rc = env->open_file(env->priv, drv_letter, host_path, flag,
-				    true, *pclass_label_io, &handle);
 		if (rc != 0 || handle < 0) {
 			fs_ret = (handle < 0) ? handle :
 						MTK_CCCI_FS_GENERAL_FAILURE;
@@ -2708,13 +2768,21 @@ static int mtk_md1_fs_dispatch_cmpt_write(const struct mtk_ccci_fs_req *req,
 		*handle_ptr_out = handle;
 		ret_bitmap |= MTK_CCCI_FS_CMPT_OPEN;
 	} else {
+		if (use_scratch !=
+		    ((u32)in_handle >= MTK_CCCI_FS_HANDLE_SCRATCH_BASE)) {
+			fs_ret = MTK_CCCI_FS_INVALID_FILE_HANDLE;
+			goto out_ret;
+		}
 		handle = in_handle;
 		*handle_ptr_out = handle;
 	}
 
 	if (opid_map & MTK_CCCI_FS_CMPT_SEEK) {
 		pos_ret = MTK_CCCI_FS_INVALID_FILE_HANDLE;
-		if (env && env->seek)
+		if (use_scratch)
+			mtk_ccci_scratch_seek(env->scratch, (u32)handle, offset,
+					      whence, &pos_ret);
+		else if (env && env->seek)
 			env->seek(env->priv, (u32)handle, offset, whence,
 				  &pos_ret);
 		if (pos_ret < 0) {
@@ -2725,10 +2793,15 @@ static int mtk_md1_fs_dispatch_cmpt_write(const struct mtk_ccci_fs_req *req,
 	}
 
 	if (opid_map & MTK_CCCI_FS_CMPT_WRITE) {
-		rc = (env && env->write) ?
-			env->write(env->priv, (u32)handle, wdata, req_len,
-				   act_write_out) :
-			MTK_CCCI_FS_INVALID_FILE_HANDLE;
+		if (use_scratch)
+			rc = mtk_ccci_scratch_write(env->scratch, (u32)handle,
+						    wdata, req_len,
+						    act_write_out);
+		else
+			rc = (env && env->write) ?
+				env->write(env->priv, (u32)handle, wdata,
+					   req_len, act_write_out) :
+				MTK_CCCI_FS_INVALID_FILE_HANDLE;
 		if (rc < 0 || *act_write_out > req_len) {
 			*act_write_out = 0U;
 			fs_ret = (rc < 0) ? rc : MTK_CCCI_FS_GENERAL_FAILURE;
@@ -2738,9 +2811,12 @@ static int mtk_md1_fs_dispatch_cmpt_write(const struct mtk_ccci_fs_req *req,
 	}
 
 	if (opid_map & MTK_CCCI_FS_CMPT_CLOSE) {
-		rc = (env && env->close) ?
-			env->close(env->priv, (u32)handle) :
-			MTK_CCCI_FS_INVALID_FILE_HANDLE;
+		if (use_scratch)
+			rc = mtk_ccci_scratch_close(env->scratch, (u32)handle);
+		else
+			rc = (env && env->close) ?
+				env->close(env->priv, (u32)handle) :
+				MTK_CCCI_FS_INVALID_FILE_HANDLE;
 		if (rc < 0) {
 			fs_ret = rc;
 			goto out_ret;
@@ -2752,7 +2828,9 @@ static int mtk_md1_fs_dispatch_cmpt_write(const struct mtk_ccci_fs_req *req,
 	goto out_ret;
 
 out_close:
-	if (env && env->close)
+	if (use_scratch)
+		mtk_ccci_scratch_close(env->scratch, (u32)handle);
+	else if (env && env->close)
 		env->close(env->priv, (u32)handle);
 out_ret:
 	put_unaligned_le32(ret_bitmap, cmpt_ret_out);
@@ -2826,8 +2904,6 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 
 	allow_scratch = (env && env->scratch);
 	allow_real = (env && env->allow_real_roots);
-	if (allow_scratch && allow_real)
-		return -EINVAL;
 	root_mode = allow_real ? MTK_CCCI_FS_ROOT_REAL :
 		    (allow_scratch ? MTK_CCCI_FS_ROOT_SCRATCH :
 				     MTK_CCCI_FS_ROOT_DENY);
@@ -2842,10 +2918,11 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 	 * drivers/misc/mediatek/eemcs/eemcs_fs_ut.c:94-290,1149-1389 and
 	 * external/ccci_fsd/ccci_fsd.h:71-286,366-407, ccci_fsd.c:3724-4187.
 	 * Default (deny) denies all sensitive roots and mutating ops.
-	 * Scratch (fs_scratch_roots=1) serves Z:/X:/Y:/V:/U:/S: in RAM.
+	 * Scratch (fs_scratch_roots=1) serves Z:/X:/Y:/V:/U:/S:/Q: in RAM.
 	 * Real (fs_real_roots=1) serves confined Z:/X:/Y:/V: on mounted
-	 * /mnt/vendor/{nvdata,protect_f,protect_s} RW + RESTORE; OTP &
-	 * BIN_REGION_ACCESS remain denied in every mode.
+	 * /mnt/vendor/{nvdata,protect_f,protect_s} RW + RESTORE and serves Q:
+	 * (stock /data/vendor_de/md) in volatile RAM scratch; U:/S:/OTP/
+	 * BIN_REGION_ACCESS remain denied.
 	 */
 	switch (req->op_id) {
 	case MTK_CCCI_FS_OP_OPEN:
@@ -2882,8 +2959,14 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 			host_path, sizeof(host_path), &pclass_label, &denied);
 		if (fs_ret == MTK_CCCI_FS_NO_ERROR) {
 			if (pcls == MTK_CCCI_FS_PATH_SCRATCH) {
-				fs_ret = mtk_ccci_scratch_get_attr(
-					env->scratch, drv_letter, host_path);
+				if (allow_scratch) {
+					fs_ret = mtk_ccci_scratch_get_attr(
+						env->scratch, drv_letter,
+						host_path);
+				} else {
+					fs_ret = MTK_CCCI_FS_ACCESS_DENIED;
+					denied = true;
+				}
 			} else if (env && env->get_attributes) {
 				fs_ret = env->get_attributes(env->priv,
 							     host_path);
@@ -2919,9 +3002,14 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 			host_path, sizeof(host_path), &pclass_label, &denied);
 		if (fs_ret == MTK_CCCI_FS_NO_ERROR) {
 			if (pcls == MTK_CCCI_FS_PATH_SCRATCH) {
-				fs_ret = mtk_ccci_scratch_get_file_detail(
-					env->scratch, drv_letter, host_path,
-					&detail);
+				if (allow_scratch) {
+					fs_ret = mtk_ccci_scratch_get_file_detail(
+						env->scratch, drv_letter,
+						host_path, &detail);
+				} else {
+					fs_ret = MTK_CCCI_FS_ACCESS_DENIED;
+					denied = true;
+				}
 			} else if (env && env->get_file_detail) {
 				fs_ret = env->get_file_detail(
 					env->priv, host_path, &detail);
@@ -3152,15 +3240,21 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 				root_mode, &drv_letter, &host_root,
 				&pclass_label, &path_err);
 			if (pcls == MTK_CCCI_FS_PATH_SCRATCH) {
-				fs_ret = mtk_ccci_scratch_get_disk_info(
-					env->scratch, drv_letter, &facts);
-				if (fs_ret == MTK_CCCI_FS_NO_ERROR &&
-				    mtk_ccci_fs_encode_disk_info(
-					    &facts, disk_info_wire,
-					    sizeof(disk_info_wire)) != 0) {
-					fs_ret = MTK_CCCI_FS_GENERAL_FAILURE;
-					memset(disk_info_wire, 0,
-					       sizeof(disk_info_wire));
+				if (!allow_scratch) {
+					fs_ret = MTK_CCCI_FS_DRIVE_NOT_FOUND;
+					denied = true;
+				} else {
+					fs_ret = mtk_ccci_scratch_get_disk_info(
+						env->scratch, drv_letter,
+						&facts);
+					if (fs_ret == MTK_CCCI_FS_NO_ERROR &&
+					    mtk_ccci_fs_encode_disk_info(
+						    &facts, disk_info_wire,
+						    sizeof(disk_info_wire)) != 0) {
+						fs_ret = MTK_CCCI_FS_GENERAL_FAILURE;
+						memset(disk_info_wire, 0,
+						       sizeof(disk_info_wire));
+					}
 				}
 			} else if (pcls != MTK_CCCI_FS_PATH_ALLOWED_RO &&
 				   pcls != MTK_CCCI_FS_PATH_REAL_RW) {
@@ -3295,13 +3389,19 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 			if (pcls == MTK_CCCI_FS_PATH_SCRATCH) {
 				s32 hval = MTK_CCCI_FS_GENERAL_FAILURE;
 
-				mtk_ccci_scratch_find_first(
-					env->scratch, drv_letter, rel_pat,
-					attr, attr_mask, max_chars,
-					dos_entry, sizeof(dos_entry),
-					wname_buf, sizeof(wname_buf),
-					&wname_bytes, &hval);
-				fs_ret = hval;
+				if (!allow_scratch) {
+					fs_ret = MTK_CCCI_FS_ACCESS_DENIED;
+					denied = true;
+				} else {
+					mtk_ccci_scratch_find_first(
+						env->scratch, drv_letter,
+						rel_pat, attr, attr_mask,
+						max_chars, dos_entry,
+						sizeof(dos_entry), wname_buf,
+						sizeof(wname_buf),
+						&wname_bytes, &hval);
+					fs_ret = hval;
+				}
 			} else if (pcls == MTK_CCCI_FS_PATH_REAL_RW) {
 				s32 hval = MTK_CCCI_FS_GENERAL_FAILURE;
 
@@ -3459,28 +3559,29 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 			fs_ret = MTK_CCCI_FS_PARAM_ERROR;
 		} else {
 			u32 drv_idx = get_unaligned_le32(req->args[0].data);
-			const char *lbl = NULL;
+			char drv_c = (drv_idx <= 0x7fU) ? (char)drv_idx : '\0';
+			const char *real_lbl = (allow_real && drv_c) ?
+				mtk_ccci_real_drive_label(drv_c) : NULL;
+			const char *scratch_lbl = (allow_scratch && drv_c) ?
+				mtk_ccci_scratch_drive_label(drv_c) : NULL;
 
-			if (drv_idx <= 0x7fU)
-				lbl = allow_real ?
-				      mtk_ccci_real_drive_label((char)drv_idx) :
-				      mtk_ccci_scratch_drive_label((char)drv_idx);
-
-			if (lbl && allow_scratch) {
-				pclass_label = lbl;
-				fs_ret = (int)MTK_CCCI_SCRATCH_BLK_SIZE;
-			} else if (lbl && allow_real) {
-				char drv_c = (char)drv_idx;
-
+			if (real_lbl) {
 				if (drv_c >= 'a' && drv_c <= 'z')
 					drv_c = (char)(drv_c - ('a' - 'A'));
-				pclass_label = lbl;
+				pclass_label = real_lbl;
 				fs_ret = (env && env->get_cluster_size) ?
 					env->get_cluster_size(env->priv, drv_c,
 							      NULL) :
 					(int)MTK_CCCI_SCRATCH_BLK_SIZE;
+			} else if (scratch_lbl &&
+				   (!allow_real || drv_c == 'Q' ||
+				    drv_c == 'q')) {
+				pclass_label = scratch_lbl;
+				fs_ret = (int)MTK_CCCI_SCRATCH_BLK_SIZE;
 			} else if (drv_idx == 'U' || drv_idx == 'S' ||
-				   drv_idx == 'u' || drv_idx == 's') {
+				   drv_idx == 'u' || drv_idx == 's' ||
+				   (allow_real &&
+				    (drv_idx == 'Q' || drv_idx == 'q'))) {
 				denied = true;
 				pclass_label = "sensitive:cluster";
 				fs_ret = MTK_CCCI_FS_ACCESS_DENIED;
@@ -3543,7 +3644,8 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 				&pclass_label, &path_err);
 			if (pcls != MTK_CCCI_FS_PATH_REAL_RW) {
 				denied = true;
-				fs_ret = path_err;
+				fs_ret = (pcls == MTK_CCCI_FS_PATH_SCRATCH) ?
+					 MTK_CCCI_FS_ACCESS_DENIED : path_err;
 			} else if (env && env->restore_file) {
 				fs_ret = env->restore_file(env->priv,
 							   drv_letter,
@@ -5395,7 +5497,7 @@ static int mtk_md1_scratch_init(struct mtk_md1_boot *ctx)
 
 	if (!allow_md1_release)
 		return -EPERM;
-	if (!fs_scratch_roots)
+	if (!fs_scratch_roots && !fs_real_roots)
 		return 0;
 	if (ctx->scratch_fs)
 		return -EBUSY;
@@ -5415,7 +5517,9 @@ static int mtk_md1_scratch_init(struct mtk_md1_boot *ctx)
 	}
 
 	dev_info(ctx->dev,
-		 "CCCI FS scratch roots enabled (volatile in-memory RAM tree, max_bytes=%u, files=%u)\n",
+		 "CCCI FS scratch roots enabled (%s, max_bytes=%u, files=%u)\n",
+		 fs_real_roots ? "volatile Q: scratch alongside real roots" :
+				 "volatile in-memory RAM tree",
 		 MTK_CCCI_SCRATCH_MAX_TOTAL_BYTES, files);
 	return 0;
 }
@@ -6868,7 +6972,9 @@ static int mtk_md1_ccif_poll_fs(void *priv, u32 *handled_out,
 	const struct mtk_md1_smem_entry_info *ccism_smem;
 	const struct mtk_md1_fs_env fs_env = {
 		.priv = ctx,
-		.scratch = fs_scratch_roots ? ctx->scratch_fs : NULL,
+		.scratch = (fs_scratch_roots ||
+			    (fs_real_roots && ctx->real_roots_active)) ?
+			   ctx->scratch_fs : NULL,
 		.allow_real_roots = fs_real_roots && ctx->real_roots_active,
 		.open_ro = mtk_md1_fs_open_ro,
 		.open_file = mtk_md1_fs_open_file,

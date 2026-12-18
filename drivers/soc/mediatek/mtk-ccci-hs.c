@@ -2273,7 +2273,10 @@ static bool fs_has_dot_traversal(const char *path, size_t len)
 
 static const char *fs_sensitive_drive_label(char drv)
 {
-	/* Drive roots defined in ccci_fsd.h:33-60,333-335 and ccci_fsd.c:48-53 */
+	/*
+	 * Drive roots defined in ccci_fsd.h:33-60,333-335, ccci_fsd.c:48-53,
+	 * and stock /vendor/bin/ccci_fsd FsRootDir_MD1[9] (Q: /data/vendor_de/md).
+	 */
 	switch (drv) {
 	case 'Z':
 		return "sensitive:nvdata";
@@ -2287,6 +2290,8 @@ static const char *fs_sensitive_drive_label(char drv)
 		return "sensitive:mdlpm";
 	case 'S':
 		return "sensitive:nvcfg";
+	case 'Q':
+		return "sensitive:vendor-de";
 	default:
 		return NULL;
 	}
@@ -2294,6 +2299,8 @@ static const char *fs_sensitive_drive_label(char drv)
 
 const char *mtk_ccci_scratch_drive_label(char drv)
 {
+	if (drv >= 'a' && drv <= 'z')
+		drv = (char)(drv - ('a' - 'A'));
 	switch (drv) {
 	case 'Z':
 		return "scratch:z";
@@ -2307,6 +2314,8 @@ const char *mtk_ccci_scratch_drive_label(char drv)
 		return "scratch:u";
 	case 'S':
 		return "scratch:s";
+	case 'Q':
+		return "scratch:q";
 	default:
 		return NULL;
 	}
@@ -2374,8 +2383,10 @@ fs_classify_drive_prefix(const char *conv, size_t len, bool disk_only,
 		if (sens_lbl) {
 			const char *real_root = (mode == MTK_CCCI_FS_ROOT_REAL) ?
 				fs_real_drive_root(drv) : NULL;
-			bool allow_drive = (mode == MTK_CCCI_FS_ROOT_SCRATCH) ||
-					   (real_root != NULL);
+			bool use_scratch = (mode == MTK_CCCI_FS_ROOT_SCRATCH) ||
+					   (mode == MTK_CCCI_FS_ROOT_REAL &&
+					    drv == 'Q');
+			bool allow_drive = use_scratch || (real_root != NULL);
 
 			if (!allow_drive) {
 				if (class_label_out)
@@ -2402,16 +2413,15 @@ fs_classify_drive_prefix(const char *conv, size_t len, bool disk_only,
 			if (drv_out)
 				*drv_out = drv;
 			if (root_out)
-				*root_out = real_root;
+				*root_out = use_scratch ? NULL : real_root;
 			if (class_label_out)
-				*class_label_out = (mode == MTK_CCCI_FS_ROOT_REAL) ?
-					mtk_ccci_real_drive_label(drv) :
-					mtk_ccci_scratch_drive_label(drv);
+				*class_label_out = use_scratch ?
+					mtk_ccci_scratch_drive_label(drv) :
+					mtk_ccci_real_drive_label(drv);
 			if (fs_err_out)
 				*fs_err_out = MTK_CCCI_FS_NO_ERROR;
-			return (mode == MTK_CCCI_FS_ROOT_REAL) ?
-			       MTK_CCCI_FS_PATH_REAL_RW :
-			       MTK_CCCI_FS_PATH_SCRATCH;
+			return use_scratch ? MTK_CCCI_FS_PATH_SCRATCH :
+					     MTK_CCCI_FS_PATH_REAL_RW;
 		}
 	}
 
@@ -2873,7 +2883,7 @@ int mtk_ccci_fs_encode_file_detail(
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_fs_encode_file_detail);
 
-#define MTK_CCCI_SCRATCH_DRIVE_COUNT	6U
+#define MTK_CCCI_SCRATCH_DRIVE_COUNT	7U
 
 struct mtk_ccci_scratch_node {
 	char name[MTK_CCCI_SCRATCH_NAME_MAX];
@@ -2918,7 +2928,7 @@ struct mtk_ccci_scratch_fs {
 };
 
 static const char scratch_drive_letters[MTK_CCCI_SCRATCH_DRIVE_COUNT] = {
-	'Z', 'X', 'Y', 'V', 'U', 'S',
+	'Z', 'X', 'Y', 'V', 'U', 'S', 'Q',
 };
 
 static int scratch_drive_index(char drv)

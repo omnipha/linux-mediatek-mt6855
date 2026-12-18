@@ -2502,6 +2502,9 @@ class TestMtkCcciHs(unittest.TestCase):
             ("V:\\\\CMN\x00", FS_ROOT_REAL, FS_PATH_REAL_RW, FS_NO_ERROR, b"/mnt/vendor/nvdata/md_cmn/CMN"),
             ("S:\\\\NVCFG\x00", FS_ROOT_REAL, FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b""),
             ("U:\\\\MDLPM\x00", FS_ROOT_REAL, FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b""),
+            ("Q:\\\\TEMP\\\\SUB\x00", FS_ROOT_REAL, FS_PATH_SCRATCH, FS_NO_ERROR, b"TEMP/SUB"),
+            ("Q:\\\\TEMP\\\\SUB\x00", FS_ROOT_SCRATCH, FS_PATH_SCRATCH, FS_NO_ERROR, b"TEMP/SUB"),
+            ("Q:\\\\TEMP\\\\SUB\x00", FS_ROOT_DENY, FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b""),
             ("Z:\\NVRAM\\CAL\x00", FS_ROOT_DENY, FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b""),
             ("Z:\\..\\etc\\passwd\x00", FS_ROOT_REAL, FS_PATH_INVALID, FS_ACCESS_DENIED, b""),
             ("Z:\\NVRAM\\.\\x\x00", FS_ROOT_REAL, FS_PATH_INVALID, FS_ACCESS_DENIED, b""),
@@ -2531,6 +2534,7 @@ class TestMtkCcciHs(unittest.TestCase):
             ("V:\\md_cmn\\item\x00", b"V", b"scratch:v", b"md_cmn/item"),
             ("U:\\mdlpm.cfg\x00", b"U", b"scratch:u", b"mdlpm.cfg"),
             ("S:\\nvcfg\\item\x00", b"S", b"scratch:s", b"nvcfg/item"),
+            ("Q:\\temp\\item\x00", b"Q", b"scratch:q", b"temp/item"),
         ):
             raw = wpath.encode("utf-16-le")
             c_w = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
@@ -2553,6 +2557,24 @@ class TestMtkCcciHs(unittest.TestCase):
                 (cls_on, fs_err.value, drv.value, cls_lbl.value, host_buf.value),
                 (FS_PATH_SCRATCH, FS_NO_ERROR, exp_drv, exp_lbl, exp_rel),
             )
+
+        # Q: disk name + label normalization work in scratch/real and deny in DENY
+        q_raw = "Q:\x00".encode("utf-16-le")
+        c_q = (ctypes.c_uint8 * len(q_raw)).from_buffer_copy(q_raw)
+        for q_mode, exp_q_cls, exp_q_err, exp_q_lbl in (
+            (FS_ROOT_DENY, FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b"sensitive:vendor-de"),
+            (FS_ROOT_SCRATCH, FS_PATH_SCRATCH, FS_NO_ERROR, b"scratch:q"),
+            (FS_ROOT_REAL, FS_PATH_SCRATCH, FS_NO_ERROR, b"scratch:q"),
+        ):
+            cls_lbl.value = None
+            cls = self.lib.mtk_ccci_fs_classify_disk_name_root_mode(
+                c_q, len(q_raw), q_mode, ctypes.byref(drv), None,
+                ctypes.byref(cls_lbl), ctypes.byref(fs_err),
+            )
+            self.assertEqual((q_mode, cls, fs_err.value, cls_lbl.value), (q_mode, exp_q_cls, exp_q_err, exp_q_lbl))
+        self.lib.mtk_ccci_scratch_drive_label.restype = ctypes.c_char_p
+        self.assertEqual(self.lib.mtk_ccci_scratch_drive_label(ord(b"q")), b"scratch:q")
+        self.assertEqual(self.lib.mtk_ccci_scratch_drive_label(ord(b"R")), None)
 
         # T:/W: keep RO policy and traversal/drive-relative escapes stay denied even in scratch mode
         for bad_path, exp_cls, exp_err in (
@@ -2851,7 +2873,7 @@ static void test_create_oom_and_teardown_balance(void)
 {
     int fail_step;
 
-    for (fail_step = 1; fail_step <= 8; fail_step++) {
+    for (fail_step = 1; fail_step <= 9; fail_step++) {
         struct fi_alloc fa = { 0, 0, fail_step, PTHREAD_MUTEX_INITIALIZER };
         struct mtk_ccci_scratch_mem_ops ops = { fi_zalloc, fi_free, &fa };
         struct mtk_ccci_scratch_fs *sfs = mtk_ccci_scratch_fs_create(&ops);
@@ -2990,8 +3012,8 @@ static void test_limits_handles_and_error_unwinds(void)
 
     assert(mtk_ccci_scratch_xdelete(sfs, 'Z', "", MTK_CCCI_FS_FILE_TYPE | MTK_CCCI_FS_DIR_TYPE | MTK_CCCI_FS_RECURSIVE_TYPE) >= 16);
 
-    /* C. Node limit (256 total = 7 roots + 249 user nodes) */
-    for (i = 0; i < 249; i++) {
+    /* C. Node limit (256 total = 8 roots + 248 user nodes) */
+    for (i = 0; i < 248; i++) {
         snprintf(name, sizeof(name), "N_%03d", i);
         assert(mtk_ccci_scratch_open(sfs, 'X', name, MTK_CCCI_FS_CREATE, &h) == 0);
         assert(mtk_ccci_scratch_close(sfs, (u32)h) == 0);
@@ -3001,7 +3023,7 @@ static void test_limits_handles_and_error_unwinds(void)
     assert(mtk_ccci_scratch_move(sfs, 'X', "N_000", 'Y', "NEW_N", MTK_CCCI_FS_MOVE_COPY) == MTK_CCCI_FS_DISK_FULL);
     /* MOVE_COPY | MOVE_OVERWRITE replacing an existing node at MAX_NODES succeeds */
     assert(mtk_ccci_scratch_move(sfs, 'X', "N_000", 'X', "N_001", MTK_CCCI_FS_MOVE_COPY | MTK_CCCI_FS_MOVE_OVERWRITE) == 0);
-    assert(mtk_ccci_scratch_xdelete(sfs, 'X', "", MTK_CCCI_FS_FILE_TYPE | MTK_CCCI_FS_DIR_TYPE | MTK_CCCI_FS_RECURSIVE_TYPE) == 249);
+    assert(mtk_ccci_scratch_xdelete(sfs, 'X', "", MTK_CCCI_FS_FILE_TYPE | MTK_CCCI_FS_DIR_TYPE | MTK_CCCI_FS_RECURSIVE_TYPE) == 248);
 
     /* D. OOM fault injection on mkdir, open, write, move(COPY|OVERWRITE) */
     assert(mtk_ccci_scratch_open(sfs, 'Z', "SRC", MTK_CCCI_FS_CREATE, &h) == 0);
