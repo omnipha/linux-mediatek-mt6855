@@ -147,10 +147,11 @@ fi
 # Build our in-repo GPL GNSS STP diagnostic probe strictly with W=1 (0 warnings)
 # when WMT_GPS_SUPPORT=1.
 GNSS_PROBE_SRC="${REPO_ROOT}/drivers/soc/mediatek/mtk_gnss_stp_probe.c"
-if [ "${WMT_GPS_SUPPORT}" = "1" ] && [ -f "${GNSS_PROBE_SRC}" ]; then
+GNSS_PROBE_HDR="${REPO_ROOT}/drivers/soc/mediatek/mtk_gnss_stp_probe.h"
+if [ "${WMT_GPS_SUPPORT}" = "1" ] && [ -f "${GNSS_PROBE_SRC}" ] && [ -f "${GNSS_PROBE_HDR}" ]; then
 	echo "--- Building mtk_gnss_stp_probe (W=1) ---"
 	mkdir -p "${SCRATCH}/wifi_port/mtk_gnss_stp_probe"
-	cp -f "${GNSS_PROBE_SRC}" "${SCRATCH}/wifi_port/mtk_gnss_stp_probe/"
+	cp -f "${GNSS_PROBE_SRC}" "${GNSS_PROBE_HDR}" "${SCRATCH}/wifi_port/mtk_gnss_stp_probe/"
 	printf '%s\n' '# SPDX-License-Identifier: GPL-2.0' 'obj-m += mtk_gnss_stp_probe.o' \
 		>"${SCRATCH}/wifi_port/mtk_gnss_stp_probe/Kbuild"
 	if ! make -j"${JOBS}" -C "${OUT_DIR}" ARCH=arm64 LLVM=1 W=1 \

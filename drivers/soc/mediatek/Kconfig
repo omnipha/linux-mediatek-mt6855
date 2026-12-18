@@ -133,12 +133,13 @@ config MTK_GNSS_STP_PROBE
 	depends on ARCH_MEDIATEK
 	default n
 	help
-	  Diagnostic kernel module that registers the WMT GPS message
-	  and STP event callbacks (WMTDRV_TYPE_GPS / GPS_TASK_INDX = 2)
-	  against wmt_drv. With default power_on=0 it performs no
-	  hardware operations; when explicitly loaded with power_on=1
-	  it powers on GPS for a bounded window, logs any received bytes,
-	  and powers GPS off cleanly.
+	  Diagnostic kernel module for WMTDRV_TYPE_GPS / GPS_TASK_INDX = 2
+	  against wmt_drv. With default power_on=0 it performs zero
+	  allocations and zero hardware or WMT/STP calls; when explicitly
+	  loaded with power_on=1 it registers callbacks, powers on GPS,
+	  checks STP readiness, optionally sends one $PMTK000*32\r\n sync
+	  ping when send_sync=1, observes GPS_TASK_INDX for a bounded
+	  window, logs received bytes, and powers GPS off cleanly.
 
 config MTK_FM_STP_PROBE
 	tristate "MediaTek MT6631 WMT/STP FM read-only diagnostic probe"
