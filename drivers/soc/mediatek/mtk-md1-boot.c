@@ -7607,6 +7607,45 @@ err_put:
 	return ret;
 }
 
+static int mtk_md1_init_ccb_ctrl_smem(struct mtk_md1_boot *ctx)
+{
+	const struct mtk_md1_smem_entry_info *ccb_ctrl;
+	void *va;
+	u32 used_bytes = 0;
+	int ret;
+
+	if (!ctx->lk_layout_valid)
+		return -ENODATA;
+
+	ccb_ctrl = &ctx->lk_layout.nc_smem[MTK_SMEM_USER_RAW_CCB_CTRL];
+	if (!ccb_ctrl->valid || !ccb_ctrl->ap_phy ||
+	    ccb_ctrl->size < MTK_CCCI_CCB_CTRL_USED_SIZE) {
+		dev_err(ctx->dev,
+			"invalid SMEM_USER_RAW_CCB_CTRL (0x%02x): valid=%d phy=0x%llx sz=0x%x\n",
+			MTK_SMEM_USER_RAW_CCB_CTRL, ccb_ctrl->valid,
+			(unsigned long long)ccb_ctrl->ap_phy, ccb_ctrl->size);
+		return -ENODATA;
+	}
+
+	va = memremap((resource_size_t)ccb_ctrl->ap_phy, ccb_ctrl->size,
+		      MEMREMAP_WC);
+	if (!va)
+		return -ENOMEM;
+
+	ret = mtk_ccci_ccb_ctrl_init(va, ccb_ctrl->size, &used_bytes);
+	if (!ret)
+		wmb(); /* Publish CCB buffer_header descriptors before MD1 release */
+	memunmap(va);
+	if (ret)
+		return ret;
+
+	dev_info(ctx->dev,
+		 "CCB ctrl SMEM (0x%02x) init: %u/%u B (20 buffers, guard=0x%08x)\n",
+		 MTK_SMEM_USER_RAW_CCB_CTRL, used_bytes, ccb_ctrl->size,
+		 MTK_CCCI_CCB_GUARD_INIT);
+	return 0;
+}
+
 static void unmap_all_resources(struct mtk_md1_boot *ctx)
 {
 	mtk_md1_teardown_dpmaif(ctx);
@@ -7789,6 +7828,10 @@ static int mtk_md1_boot_probe(struct platform_device *pdev)
 		goto out_unmap;
 
 	ret = mtk_md1_init_ccism_and_dbg_smem(ctx);
+	if (ret)
+		goto out_unmap;
+
+	ret = mtk_md1_init_ccb_ctrl_smem(ctx);
 	if (ret)
 		goto out_unmap;
 

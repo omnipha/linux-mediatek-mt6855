@@ -654,6 +654,13 @@ def _compile_hs_library(tmpdir: Path) -> ctypes.CDLL:
     ]
     lib.mtk_ccci_ccism_ringbuf_init_gen97.restype = ctypes.c_int
 
+    lib.mtk_ccci_ccb_ctrl_init.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.mtk_ccci_ccb_ctrl_init.restype = ctypes.c_int
+
     lib.mtk_ccci_ringbuf_inspect_q.argtypes = [
         ctypes.c_void_p,
         ctypes.c_size_t,
@@ -1833,6 +1840,56 @@ class TestMtkCcciHs(unittest.TestCase):
             ),
             -errno.EINVAL,
         )
+
+    def test_ccb_ctrl_init_gen97(self) -> None:
+        # Stock SMEM_USER_RAW_CCB_CTRL (0x04): 0x1000 B total, 20 x 64 B entries
+        ccb_ctrl = (ctypes.c_uint8 * 0x1000)(*([0xFF] * 0x1000))
+        used = ctypes.c_uint32(0)
+        rc = self.lib.mtk_ccci_ccb_ctrl_init(ccb_ctrl, len(ccb_ctrl), ctypes.byref(used))
+        self.assertEqual(rc, 0)
+        self.assertEqual(used.value, 20 * 64)
+
+        expected = [
+            (1024, 1024, 32 * 1024, 32 * 1024),
+            (20 * 1024, 128, 120 * 1024, 128),
+            (512, 1024, 36 * 1024, 32 * 1024),
+            (512, 128, 32 * 1024, 128),
+            (512, 128, 32 * 1024, 128),
+            (512, 128, 128 * 1024, 128),
+            *[(128, 128, 128, 128) for _ in range(11)],
+            (128, 128, 640, 128),
+            (512, 1024, 16 * 1024, 16 * 1024),
+            (65 * 1024, 65 * 1024, 520 * 1024, 520 * 1024),
+        ]
+        raw = bytes(ccb_ctrl)
+        for idx, (dl_pg, ul_pg, dl_buf, ul_buf) in enumerate(expected):
+            words = struct.unpack_from("<16I", raw, idx * 64)
+            # DL half (+0x00..+0x1c): guard=0, alloc/free/read/write=0, page, buf, 0xeeff0011
+            self.assertEqual(words[0:5], (0, 0, 0, 0, 0))
+            self.assertEqual(words[5], dl_pg)
+            self.assertEqual(words[6], dl_buf)
+            self.assertEqual(words[7], 0xEEFF0011)
+            self.assertEqual(dl_buf % dl_pg, 0)
+            # UL half (+0x20..+0x3c)
+            self.assertEqual(words[8:13], (0, 0, 0, 0, 0))
+            self.assertEqual(words[13], ul_pg)
+            self.assertEqual(words[14], ul_buf)
+            self.assertEqual(words[15], 0xEEFF0011)
+            self.assertEqual(ul_buf % ul_pg, 0)
+
+        self.assertEqual(raw[20 * 64 :], b"\x00" * (0x1000 - 20 * 64))
+
+        # Bounds & NULL checks
+        self.assertEqual(
+            self.lib.mtk_ccci_ccb_ctrl_init(ccb_ctrl, 20 * 64 - 1, ctypes.byref(used)),
+            -errno.ENOSPC,
+        )
+        self.assertEqual(used.value, 0)
+        self.assertEqual(
+            self.lib.mtk_ccci_ccb_ctrl_init(None, 0x1000, ctypes.byref(used)),
+            -errno.EINVAL,
+        )
+        self.assertEqual(self.lib.mtk_ccci_ccb_ctrl_init(ccb_ctrl, 20 * 64, None), 0)
 
     def test_parse_ee_smem_seqerr_and_ex_overview_v5(self) -> None:
         dbg_0c = bytearray(0x800)

@@ -4416,6 +4416,71 @@ int mtk_ccci_scratch_find_close(struct mtk_ccci_scratch_fs *sfs, u32 handle)
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_scratch_find_close);
 
+struct mtk_ccci_ccb_buf_cfg {
+	u32 dl_page_size;
+	u32 ul_page_size;
+	u32 dl_buf_size;
+	u32 ul_buf_size;
+};
+
+static const struct mtk_ccci_ccb_buf_cfg gen97_ccb_cfgs[MTK_CCCI_CCB_CFG_COUNT] = {
+	/* SMEM_USER_CCB_DHL (entries 0..17, offset 0) */
+	{ 1024U, 1024U, 32U * 1024U, 32U * 1024U },
+	{ 20U * 1024U, 128U, 120U * 1024U, 128U },
+	{ 512U, 1024U, 36U * 1024U, 32U * 1024U },
+	{ 512U, 128U, 32U * 1024U, 128U },
+	{ 512U, 128U, 32U * 1024U, 128U },
+	{ 512U, 128U, 128U * 1024U, 128U },
+	{ 128U, 128U, 128U, 128U },
+	{ 128U, 128U, 128U, 128U },
+	{ 128U, 128U, 128U, 128U },
+	{ 128U, 128U, 128U, 128U },
+	{ 128U, 128U, 128U, 128U },
+	{ 128U, 128U, 128U, 128U },
+	{ 128U, 128U, 128U, 128U },
+	{ 128U, 128U, 128U, 128U },
+	{ 128U, 128U, 128U, 128U },
+	{ 128U, 128U, 128U, 128U },
+	{ 128U, 128U, 128U, 128U },
+	{ 128U, 128U, 640U, 128U },
+	/* SMEM_USER_CCB_MD_MONITOR (entry 18) */
+	{ 512U, 1024U, 16U * 1024U, 16U * 1024U },
+	/* SMEM_USER_CCB_META (entry 19) */
+	{ 65U * 1024U, 65U * 1024U, 520U * 1024U, 520U * 1024U },
+};
+
+int mtk_ccci_ccb_ctrl_init(void *ctrl_buf, size_t ctrl_cap, u32 *used_out)
+{
+	u32 i;
+
+	if (used_out)
+		*used_out = 0U;
+
+	if (!ctrl_buf)
+		return -EINVAL;
+	if (ctrl_cap < MTK_CCCI_CCB_CTRL_USED_SIZE)
+		return -ENOSPC;
+
+	memset(ctrl_buf, 0, ctrl_cap);
+	for (i = 0; i < MTK_CCCI_CCB_CFG_COUNT; i++) {
+		u8 *hdr = (u8 *)ctrl_buf + (size_t)i * MTK_CCCI_CCB_CTRL_HDR_SIZE;
+
+		/* Matches libccci_util.so ccci_ccb_init_users() (0x8360..0x83dc) */
+		put_le32_at(hdr, 0x14U, gen97_ccb_cfgs[i].dl_page_size);
+		put_le32_at(hdr, 0x18U, gen97_ccb_cfgs[i].dl_buf_size);
+		put_le32_at(hdr, 0x1cU, MTK_CCCI_CCB_GUARD_INIT);
+		put_le32_at(hdr, 0x34U, gen97_ccb_cfgs[i].ul_page_size);
+		put_le32_at(hdr, 0x38U, gen97_ccb_cfgs[i].ul_buf_size);
+		put_le32_at(hdr, 0x3cU, MTK_CCCI_CCB_GUARD_INIT);
+	}
+
+	if (used_out)
+		*used_out = MTK_CCCI_CCB_CTRL_USED_SIZE;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_ccb_ctrl_init);
+
 MODULE_AUTHOR("Omnipha");
 MODULE_DESCRIPTION("Pure MT6855 Gen97 CCCI HS1-HS3 handshake helpers");
 MODULE_LICENSE("GPL");

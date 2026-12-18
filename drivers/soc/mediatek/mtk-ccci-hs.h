@@ -379,6 +379,20 @@ struct mtk_ccci_hs_fsm {
 #define MTK_CCIF_GEN97_EXP_SMEM_TOTAL_SIZE 0x1E280U
 #define MTK_CCCI_CTRL_BUF_SIZE		2064U
 
+/*
+ * CCB SMEM_USER_RAW_CCB_CTRL (0x04) descriptor array, matching GPL
+ * eccci/port/port_smem.h:36-53 (struct buffer_header, 64 B/entry),
+ * port_smem.c:29-123 (ccb_configs[], 20 entries), stock ccci_md_all.ko
+ * (.data+0x1165c, ccb_configs_len=20), and /vendor/lib64/libccci_util.so
+ * ccci_ccb_init_users() (0x8228..0x83dc, called by ccci_mdinit at 0x2ac60
+ * before HS3 / READY).
+ */
+#define MTK_CCCI_CCB_CFG_COUNT		20U
+#define MTK_CCCI_CCB_CTRL_HDR_SIZE	64U
+#define MTK_CCCI_CCB_CTRL_USED_SIZE	\
+	(MTK_CCCI_CCB_CFG_COUNT * MTK_CCCI_CCB_CTRL_HDR_SIZE)
+#define MTK_CCCI_CCB_GUARD_INIT		0xEEFF0011U
+
 /* Exception SMEM offsets & Gen97 ex_overview_t v5 (ccci_common_config.h, mdee_dumper_v5.h) */
 #define MTK_CCCI_SMEM_OFF_SEQERR	0x34U
 #define MTK_CCCI_EE_OFF_CCIF_SRAM	0x3B8U
@@ -439,6 +453,7 @@ int mtk_ccci_ccism_queue_geom_gen97(u32 qno, bool is_exp, u32 *off_out,
 u32 mtk_ccci_ccism_ringbuf_total_size_gen97(bool is_exp);
 int mtk_ccci_ccism_ringbuf_init_gen97(void *smem_buf, size_t smem_cap,
 				      bool is_exp, u32 *total_bytes_out);
+int mtk_ccci_ccb_ctrl_init(void *ctrl_buf, size_t ctrl_cap, u32 *used_out);
 int mtk_ccci_q0_ringbuf_inspect(const void *buf, size_t len,
 				struct mtk_ccci_ringbuf_info *info);
 int mtk_ccci_ringbuf_inspect_q(const void *buf, size_t len,
