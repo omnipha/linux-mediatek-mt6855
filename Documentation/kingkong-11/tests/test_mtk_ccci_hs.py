@@ -2148,7 +2148,8 @@ class TestMtkCcciHs(unittest.TestCase):
             ("Z:\\..\\etc\\passwd\x00", FS_PATH_INVALID, FS_ACCESS_DENIED),
             ("Z:\\NVRAM\\.\\x\x00", FS_PATH_INVALID, FS_ACCESS_DENIED),
             ("Z:relative.bin\x00", FS_PATH_INVALID, FS_INVALID_FILENAME),
-            ("Z:\\NVRAM\\\\bad\x00", FS_PATH_INVALID, FS_INVALID_FILENAME),
+            ("Z:\\NVRAM\\\\..\\bad\x00", FS_PATH_INVALID, FS_ACCESS_DENIED),
+            ("Z:\\NVRAM\\\\item\x00", FS_PATH_SCRATCH, FS_NO_ERROR),
             ("R:\\unknown\\cfg.bin\x00", FS_PATH_UNKNOWN_DRIVE, FS_PATH_NOT_FOUND),
         ):
             raw = bad_path.encode("utf-16-le")
@@ -2306,14 +2307,11 @@ int main(void)
             ("Z:./a\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_ACCESS_DENIED, b"invalid:traversal"),
             ("T:./a\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_ACCESS_DENIED, b"invalid:traversal"),
             ("Z:\\foo..bar\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_ACCESS_DENIED, b"invalid:traversal"),
-            # Absolute / non-drive / leading double-slash escapes
+            # Absolute / non-drive escapes (double-slash subpaths & allow_root_only=False bare roots checked below)
             ("/etc/passwd\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_PATH_NOT_FOUND, b"invalid:syntax"),
             ("\\etc\\passwd\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_PATH_NOT_FOUND, b"invalid:syntax"),
-            ("Z://\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax"),
-            ("Z://foo\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax"),
-            ("Z:\\\\foo\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax"),
-            ("Z:\\a\\\\b\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax"),
-            ("Z:\\a\\b\\\\\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax"),
+            ("Z:\\\\.\\\\x\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_ACCESS_DENIED, b"invalid:traversal"),
+            ("Z:\\a\\\\..\\\\b\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_ACCESS_DENIED, b"invalid:traversal"),
             # Embedded NUL smuggling (non-zero payload after NUL)
             ("Z:\\NVRAM\\ok\x00\\..\\evil\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax"),
             ("Z:\\\x00a\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax"),
@@ -2335,7 +2333,7 @@ int main(void)
             )
             self.assertEqual((raw, cls, fs_err.value, cls_lbl.value), (raw, exp_cls, exp_err, exp_lbl))
 
-        # Trailing NUL padding (all-zero pad after NUL) remains accepted; over-small host_cap -> FS_PATH_OVER_LEN
+        # Trailing NUL padding (all-zero pad after NUL) & GPL ccci_fsd '//' collapsing remain accepted; over-small host_cap -> FS_PATH_OVER_LEN
         padded_ok = "Z:\\NVRAM\\item\x00\x00\x00".encode("utf-16-le")
         cls = self.lib.mtk_ccci_fs_classify_wpath_mode(
             (ctypes.c_uint8 * len(padded_ok)).from_buffer_copy(padded_ok),
@@ -2343,6 +2341,31 @@ int main(void)
             host_buf, 256, ctypes.byref(cls_lbl), ctypes.byref(fs_err)
         )
         self.assertEqual((cls, fs_err.value, host_buf.value), (FS_PATH_SCRATCH, FS_NO_ERROR, b"NVRAM/item"))
+
+        for root_only_raw in ("Z:\\\x00".encode("utf-16-le"), "Z://\x00".encode("utf-16-le"), "Z:\\\\\\\\\x00".encode("utf-16-le")):
+            host_buf.value = b""
+            cls_lbl.value = None
+            cls_ro = self.lib.mtk_ccci_fs_classify_wpath_mode(
+                (ctypes.c_uint8 * len(root_only_raw)).from_buffer_copy(root_only_raw),
+                len(root_only_raw), True, False, ctypes.byref(drv),
+                host_buf, 256, ctypes.byref(cls_lbl), ctypes.byref(fs_err)
+            )
+            self.assertEqual((root_only_raw, cls_ro, fs_err.value, cls_lbl.value), (root_only_raw, FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax"))
+
+        for norm_raw, exp_rel in (
+            ("Z://foo\x00".encode("utf-16-le"), b"foo"),
+            ("Z:\\\\foo\x00".encode("utf-16-le"), b"foo"),
+            ("Z:\\a\\\\b\x00".encode("utf-16-le"), b"a/b"),
+            ("Z:\\a\\b\\\\\x00".encode("utf-16-le"), b"a/b"),
+        ):
+            host_buf.value = b""
+            cls_lbl.value = None
+            cls_n = self.lib.mtk_ccci_fs_classify_wpath_mode(
+                (ctypes.c_uint8 * len(norm_raw)).from_buffer_copy(norm_raw),
+                len(norm_raw), True, False, ctypes.byref(drv),
+                host_buf, 256, ctypes.byref(cls_lbl), ctypes.byref(fs_err)
+            )
+            self.assertEqual((norm_raw, cls_n, fs_err.value, host_buf.value), (norm_raw, FS_PATH_SCRATCH, FS_NO_ERROR, exp_rel))
 
         small_buf = ctypes.create_string_buffer(8)
         cls_over = self.lib.mtk_ccci_fs_classify_wpath_mode(

@@ -2767,11 +2767,11 @@ static void test_q4_fs_scratch_fault_injection(void)
 	/* 1. Path escape attempts via Q4 wire packets */
 	{
 		static const char *const esc_paths[] = {
-			"Z://",
-			"Z://etc",
+			"Z",
+			"Z:\\\\..",
 			"Z:./a",
 			"T:./a",
-			"Z:\\NVRAM\\\\bad",
+			"Z:\\NVRAM\\\\..\\bad",
 			"/etc/passwd",
 			"Z:relative.bin",
 		};
@@ -3559,6 +3559,17 @@ static void test_q4_fs_cmpt_ops(void)
 	assert(get_unaligned_le32(rep_pkt + 0x20) == 0U);
 	assert(get_unaligned_le32(rep_pkt + 0x24) == 4U && get_unaligned_le32(rep_pkt + 0x28) == 13U);
 	assert(get_unaligned_le32(rep_pkt + 0x2c) == 4U && get_unaligned_le32(rep_pkt + 0x30) == 7U);
+	assert(get_unaligned_le32(rep_pkt + 0x34) == 7U && memcmp(rep_pkt + 0x38, "READ_NV", 7U) == 0);
+	assert(rep_len == 64U && re.open_calls == re.close_calls);
+
+	/* 1b. GPL ccci_fsd consecutive-backslash normalization in real:x */
+	cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_READ,
+				"X:\\\\NVRAM\\\\SHORT", cmpt, sizeof(cmpt),
+				NULL, 0U, 2U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+				rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+				&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0 && strcmp(pclass, "real:x") == 0);
+	assert(strcmp(re.last_host, "/mnt/vendor/protect_f/md/NVRAM/SHORT") == 0);
 	assert(get_unaligned_le32(rep_pkt + 0x34) == 7U && memcmp(rep_pkt + 0x38, "READ_NV", 7U) == 0);
 	assert(rep_len == 64U && re.open_calls == re.close_calls);
 

@@ -2244,15 +2244,41 @@ fs_classify_drive_prefix(const char *conv, size_t len, bool disk_only,
 	return MTK_CCCI_FS_PATH_ALLOWED_RO;
 }
 
-static bool fs_subpath_has_empty_component(const char *sub, size_t len)
+/*
+ * Normalize a drive subpath against GPL ccci_fsd semantics
+ * (external/ccci_fsd/ccci_fsd.c:266-302 FS_ConvWcsToCs and :821 snprintf):
+ * ccci_fsd converts '\\' -> '/' while preserving consecutive slashes for the
+ * kernel VFS to collapse inside the fixed root. Collapse leading, internal,
+ * and trailing '/' runs into a bounded relative subpath before joining with
+ * the confined host root.
+ */
+static bool fs_normalize_subpath(const char *sub, char *norm, size_t norm_cap,
+				 size_t *norm_len_out)
 {
-	size_t i;
+	size_t i = 0, out = 0;
 
-	for (i = 0; i < len; i++) {
-		if (sub[i] == '/' && i + 1U < len && sub[i + 1U] == '/')
-			return true;
+	if (!sub || !norm || norm_cap == 0U || !norm_len_out)
+		return false;
+
+	while (sub[i] == '/')
+		i++;
+
+	for (; sub[i] != '\0'; i++) {
+		char ch = sub[i];
+
+		if (ch == '/' && (out == 0U || norm[out - 1U] == '/'))
+			continue;
+		if (out + 1U >= norm_cap)
+			return false;
+		norm[out++] = ch;
 	}
-	return false;
+
+	if (out > 0U && norm[out - 1U] == '/')
+		out--;
+
+	norm[out] = '\0';
+	*norm_len_out = out;
+	return true;
 }
 
 static bool fs_copy_classified_subpath(const char *root, const char *sub,
@@ -2300,10 +2326,11 @@ mtk_ccci_fs_classify_wpath_root_mode(const u8 *utf16le, size_t byte_len,
 				     int *fs_err_out)
 {
 	char conv[MTK_CCCI_FS_PATH_MAX];
+	char norm[MTK_CCCI_FS_PATH_MAX];
 	const char *root = NULL;
 	const char *sub;
 	enum mtk_ccci_fs_path_class cls;
-	size_t out_len = 0, sub_len;
+	size_t out_len = 0, sub_len = 0;
 	char drv = '\0';
 
 	if (drive_letter_out)
@@ -2328,22 +2355,16 @@ mtk_ccci_fs_classify_wpath_root_mode(const u8 *utf16le, size_t byte_len,
 		return cls;
 
 	sub = conv + 2U;
-	if (sub[0] == '/')
-		sub++;
-	sub_len = strlen(sub);
+	if (!fs_normalize_subpath(sub, norm, sizeof(norm), &sub_len)) {
+		if (class_label_out)
+			*class_label_out = "invalid:syntax";
+		if (fs_err_out)
+			*fs_err_out = MTK_CCCI_FS_INVALID_FILENAME;
+		return MTK_CCCI_FS_PATH_INVALID;
+	}
 
 	if (cls == MTK_CCCI_FS_PATH_SCRATCH ||
 	    cls == MTK_CCCI_FS_PATH_REAL_RW) {
-		if (sub[0] == '/' ||
-		    (sub_len > 0U && fs_subpath_has_empty_component(sub, sub_len))) {
-			if (class_label_out)
-				*class_label_out = "invalid:syntax";
-			if (fs_err_out)
-				*fs_err_out = MTK_CCCI_FS_INVALID_FILENAME;
-			return MTK_CCCI_FS_PATH_INVALID;
-		}
-		if (sub_len > 0U && sub[sub_len - 1U] == '/')
-			sub_len--;
 		if (sub_len == 0U && !allow_root_only) {
 			if (class_label_out)
 				*class_label_out = "invalid:syntax";
@@ -2353,7 +2374,7 @@ mtk_ccci_fs_classify_wpath_root_mode(const u8 *utf16le, size_t byte_len,
 		}
 		if (!fs_copy_classified_subpath(
 			    cls == MTK_CCCI_FS_PATH_REAL_RW ? root : NULL,
-			    sub, sub_len, host_path_out, host_cap)) {
+			    norm, sub_len, host_path_out, host_cap)) {
 			if (class_label_out)
 				*class_label_out = "invalid:overlen";
 			if (fs_err_out)
@@ -2367,7 +2388,7 @@ mtk_ccci_fs_classify_wpath_root_mode(const u8 *utf16le, size_t byte_len,
 		return cls;
 	}
 
-	if (sub[0] == '\0' || sub[0] == '/') {
+	if (conv[2] != '/' || sub_len == 0U) {
 		if (class_label_out)
 			*class_label_out = "invalid:syntax";
 		if (fs_err_out)
@@ -2375,7 +2396,7 @@ mtk_ccci_fs_classify_wpath_root_mode(const u8 *utf16le, size_t byte_len,
 		return MTK_CCCI_FS_PATH_INVALID;
 	}
 
-	if (!fs_copy_classified_subpath(root, sub, sub_len,
+	if (!fs_copy_classified_subpath(root, norm, sub_len,
 					host_path_out, host_cap)) {
 		if (class_label_out)
 			*class_label_out = "invalid:overlen";
