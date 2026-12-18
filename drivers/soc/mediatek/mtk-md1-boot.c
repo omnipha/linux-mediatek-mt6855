@@ -319,6 +319,8 @@ struct mtk_md1_fs_env {
 	int (*close)(void *priv, u32 handle);
 	int (*close_all)(void *priv);
 	int (*get_attributes)(void *priv, const char *host_path);
+	int (*get_file_detail)(void *priv, const char *host_path,
+			       struct mtk_ccci_fs_file_detail *detail_out);
 	int (*get_disk_info)(void *priv, const char *host_root,
 			     char drive_letter, u32 flags,
 			     struct mtk_ccci_fs_disk_facts *facts_out);
@@ -2282,6 +2284,38 @@ out_ret:
 	return fs_ret;
 }
 
+static int mtk_md1_fs_dispatch_path_query(
+	const struct mtk_ccci_fs_req *req,
+	enum mtk_ccci_fs_root_mode root_mode,
+	enum mtk_ccci_fs_path_class *pcls_out, char *drv_out,
+	char *host_path_out, size_t host_cap,
+	const char **pclass_label_io, bool *denied_io)
+{
+	int path_err = MTK_CCCI_FS_PARAM_ERROR;
+	enum mtk_ccci_fs_path_class pcls;
+
+	if (req->argc < 1U || req->args[0].len < 2U) {
+		*pclass_label_io = "invalid:param";
+		*denied_io = true;
+		*pcls_out = MTK_CCCI_FS_PATH_INVALID;
+		return MTK_CCCI_FS_PARAM_ERROR;
+	}
+
+	pcls = mtk_ccci_fs_classify_wpath_root_mode(
+		req->args[0].data, req->args[0].len,
+		root_mode, root_mode != MTK_CCCI_FS_ROOT_DENY,
+		drv_out, host_path_out, host_cap,
+		pclass_label_io, &path_err);
+	*pcls_out = pcls;
+	if (pcls != MTK_CCCI_FS_PATH_SCRATCH &&
+	    pcls != MTK_CCCI_FS_PATH_ALLOWED_RO &&
+	    pcls != MTK_CCCI_FS_PATH_REAL_RW) {
+		*denied_io = true;
+		return path_err;
+	}
+	return MTK_CCCI_FS_NO_ERROR;
+}
+
 static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 				   const struct mtk_md1_fs_env *env,
 				   u16 tx_seq, bool assert_bit,
@@ -2359,8 +2393,7 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 		break;
 	case MTK_CCCI_FS_OP_GETATTRIBUTES: {
 		char host_path[MTK_CCCI_FS_PATH_MAX];
-		enum mtk_ccci_fs_path_class pcls;
-		int path_err = MTK_CCCI_FS_PARAM_ERROR;
+		enum mtk_ccci_fs_path_class pcls = MTK_CCCI_FS_PATH_INVALID;
 		char drv_letter = '\0';
 
 		/*
@@ -2368,23 +2401,13 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 		 * reply carries [RetVal (4 B)] containing FS_AttrReconv() bits
 		 * or a negative FS error code. Path policy matches OPEN.
 		 */
-		if (req->argc < 1U || req->args[0].len < 2U) {
-			fs_ret = MTK_CCCI_FS_PARAM_ERROR;
-			denied = true;
-			pclass_label = "invalid:param";
-		} else {
-			pcls = mtk_ccci_fs_classify_wpath_root_mode(
-				req->args[0].data, req->args[0].len,
-				root_mode, root_mode != MTK_CCCI_FS_ROOT_DENY,
-				&drv_letter, host_path, sizeof(host_path),
-				&pclass_label, &path_err);
+		fs_ret = mtk_md1_fs_dispatch_path_query(
+			req, root_mode, &pcls, &drv_letter,
+			host_path, sizeof(host_path), &pclass_label, &denied);
+		if (fs_ret == MTK_CCCI_FS_NO_ERROR) {
 			if (pcls == MTK_CCCI_FS_PATH_SCRATCH) {
 				fs_ret = mtk_ccci_scratch_get_attr(
 					env->scratch, drv_letter, host_path);
-			} else if (pcls != MTK_CCCI_FS_PATH_ALLOWED_RO &&
-				   pcls != MTK_CCCI_FS_PATH_REAL_RW) {
-				fs_ret = path_err;
-				denied = true;
 			} else if (env && env->get_attributes) {
 				fs_ret = env->get_attributes(env->priv,
 							     host_path);
@@ -2397,6 +2420,54 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 		out_args[0].len = 4U;
 		out_args[0].data = words[0];
 		out_n = 1U;
+		break;
+	}
+	case MTK_CCCI_FS_OP_GETFILEDETAIL: {
+		char host_path[MTK_CCCI_FS_PATH_MAX];
+		u8 file_detail_wire[MTK_CCCI_FS_FILE_DETAIL_SIZE];
+		struct mtk_ccci_fs_file_detail detail;
+		enum mtk_ccci_fs_path_class pcls = MTK_CCCI_FS_PATH_INVALID;
+		char drv_letter = '\0';
+
+		memset(file_detail_wire, 0, sizeof(file_detail_wire));
+		memset(&detail, 0, sizeof(detail));
+
+		/*
+		 * ccci_fsd.h:285,409-414 and ccci_fsd.c:179-198,2066-2109,
+		 * 4170-4179: request passes [FileName], reply carries
+		 * [RetVal (4 B), FS_FileDetail (24 B)] with {mtime, atime,
+		 * ctime} in LE64 seconds, confined read-only to allowed roots.
+		 */
+		fs_ret = mtk_md1_fs_dispatch_path_query(
+			req, root_mode, &pcls, &drv_letter,
+			host_path, sizeof(host_path), &pclass_label, &denied);
+		if (fs_ret == MTK_CCCI_FS_NO_ERROR) {
+			if (pcls == MTK_CCCI_FS_PATH_SCRATCH) {
+				fs_ret = mtk_ccci_scratch_get_file_detail(
+					env->scratch, drv_letter, host_path,
+					&detail);
+			} else if (env && env->get_file_detail) {
+				fs_ret = env->get_file_detail(
+					env->priv, host_path, &detail);
+			} else {
+				fs_ret = MTK_CCCI_FS_FILE_NOT_FOUND;
+			}
+			if (fs_ret == MTK_CCCI_FS_NO_ERROR &&
+			    mtk_ccci_fs_encode_file_detail(
+				    &detail, file_detail_wire,
+				    sizeof(file_detail_wire)) != 0) {
+				fs_ret = MTK_CCCI_FS_GENERAL_FAILURE;
+				memset(file_detail_wire, 0,
+				       sizeof(file_detail_wire));
+			}
+		}
+
+		put_unaligned_le32((u32)fs_ret, words[0]);
+		out_args[0].len = 4U;
+		out_args[0].data = words[0];
+		out_args[1].len = MTK_CCCI_FS_FILE_DETAIL_SIZE;
+		out_args[1].data = file_detail_wire;
+		out_n = 2U;
 		break;
 	}
 	case MTK_CCCI_FS_OP_GETFILESIZE: {
@@ -4936,9 +5007,11 @@ static int mtk_md1_fs_get_cluster_size(void *priv, char drv_letter,
 	return (int)min_t(long, kst.f_bsize, INT_MAX);
 }
 
-static int mtk_md1_fs_get_attributes(void *priv, const char *host_path)
+static int mtk_md1_fs_stat_confined(struct mtk_md1_boot *ctx,
+				    const char *host_path,
+				    umode_t *mode_out,
+				    struct mtk_ccci_fs_file_detail *detail_out)
 {
-	struct mtk_md1_boot *ctx = priv;
 	struct vfsmount *expected_mnt;
 	struct path path;
 	struct inode *inode;
@@ -4947,6 +5020,8 @@ static int mtk_md1_fs_get_attributes(void *priv, const char *host_path)
 
 	if (!ctx || !host_path)
 		return MTK_CCCI_FS_PARAM_ERROR;
+	if (detail_out)
+		memset(detail_out, 0, sizeof(*detail_out));
 
 	expected_mnt = mtk_md1_real_expected_mnt_from_path(ctx, host_path);
 	err = kern_path(host_path, 0, &path);
@@ -4964,14 +5039,46 @@ static int mtk_md1_fs_get_attributes(void *priv, const char *host_path)
 		return MTK_CCCI_FS_FILE_NOT_FOUND;
 	}
 	mode = inode->i_mode;
-	path_put(&path);
-
-	if (S_ISLNK(mode))
+	if (S_ISLNK(mode)) {
+		path_put(&path);
 		return MTK_CCCI_FS_FILE_NOT_FOUND;
-	if (!S_ISREG(mode) && !S_ISDIR(mode))
+	}
+	if (!S_ISREG(mode) && !S_ISDIR(mode)) {
+		path_put(&path);
 		return MTK_CCCI_FS_ACCESS_DENIED;
+	}
 
+	if (mode_out)
+		*mode_out = mode;
+	if (detail_out) {
+		detail_out->mtime = (u64)inode_get_mtime_sec(inode);
+		detail_out->atime = (u64)inode_get_atime_sec(inode);
+		detail_out->ctime = (u64)inode_get_ctime_sec(inode);
+	}
+	path_put(&path);
+	return MTK_CCCI_FS_NO_ERROR;
+}
+
+static int mtk_md1_fs_get_attributes(void *priv, const char *host_path)
+{
+	struct mtk_md1_boot *ctx = priv;
+	umode_t mode = 0;
+	int ret;
+
+	ret = mtk_md1_fs_stat_confined(ctx, host_path, &mode, NULL);
+	if (ret != MTK_CCCI_FS_NO_ERROR)
+		return ret;
 	return mtk_ccci_fs_attr_from_mode((u32)mode);
+}
+
+static int mtk_md1_fs_get_file_detail(void *priv, const char *host_path,
+				      struct mtk_ccci_fs_file_detail *detail_out)
+{
+	struct mtk_md1_boot *ctx = priv;
+
+	if (!detail_out)
+		return MTK_CCCI_FS_PARAM_ERROR;
+	return mtk_md1_fs_stat_confined(ctx, host_path, NULL, detail_out);
 }
 
 static int mtk_md1_fs_mkdir_real(void *priv, char drv_letter,
@@ -5713,6 +5820,7 @@ static int mtk_md1_ccif_poll_fs(void *priv, u32 *handled_out,
 		.close = mtk_md1_fs_close,
 		.close_all = mtk_md1_fs_close_all_handles,
 		.get_attributes = mtk_md1_fs_get_attributes,
+		.get_file_detail = mtk_md1_fs_get_file_detail,
 		.get_disk_info = mtk_md1_fs_get_disk_info,
 		.get_cluster_size = mtk_md1_fs_get_cluster_size,
 		.mkdir = mtk_md1_fs_mkdir_real,

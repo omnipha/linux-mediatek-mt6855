@@ -2640,6 +2640,32 @@ int mtk_ccci_fs_encode_disk_info(const struct mtk_ccci_fs_disk_facts *facts,
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_fs_encode_disk_info);
 
+int mtk_ccci_fs_encode_file_detail(
+	const struct mtk_ccci_fs_file_detail *detail,
+	void *out_buf, size_t out_cap)
+{
+	u8 *dst = out_buf;
+
+	if (!out_buf)
+		return -EINVAL;
+	if (out_cap < MTK_CCCI_FS_FILE_DETAIL_SIZE)
+		return -ENOSPC;
+
+	/*
+	 * FS_FileDetail (ccci_fsd.h:409-414, ccci_fsd.c:179-198):
+	 * three little-endian 64-bit timestamps {mtime, atime, ctime}.
+	 */
+	memset(dst, 0, MTK_CCCI_FS_FILE_DETAIL_SIZE);
+	if (!detail)
+		return 0;
+
+	put_unaligned_le64(detail->mtime, dst + 0x00U);
+	put_unaligned_le64(detail->atime, dst + 0x08U);
+	put_unaligned_le64(detail->ctime, dst + 0x10U);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_fs_encode_file_detail);
+
 #define MTK_CCCI_SCRATCH_DRIVE_COUNT	6U
 
 struct mtk_ccci_scratch_node {
@@ -4075,6 +4101,28 @@ int mtk_ccci_scratch_get_attr(struct mtk_ccci_scratch_fs *sfs, char drv,
 	return rc;
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_scratch_get_attr);
+
+int mtk_ccci_scratch_get_file_detail(
+	struct mtk_ccci_scratch_fs *sfs, char drv, const char *rel_path,
+	struct mtk_ccci_fs_file_detail *detail_out)
+{
+	struct mtk_ccci_scratch_node *node = NULL;
+	int rc;
+
+	if (!sfs || !rel_path || !detail_out)
+		return MTK_CCCI_FS_PARAM_ERROR;
+
+	memset(detail_out, 0, sizeof(*detail_out));
+
+	mutex_lock(&sfs->lock);
+	rc = scratch_resolve_path(sfs, drv, rel_path, false, &node, NULL,
+				  NULL, NULL);
+	mutex_unlock(&sfs->lock);
+	if (rc == MTK_CCCI_FS_NO_ERROR && !node)
+		return MTK_CCCI_FS_FILE_NOT_FOUND;
+	return rc;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_get_file_detail);
 
 int mtk_ccci_scratch_get_disk_info(struct mtk_ccci_scratch_fs *sfs, char drv,
 				   struct mtk_ccci_fs_disk_facts *facts_out)

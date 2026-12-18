@@ -648,6 +648,9 @@ int mtk_ccci_rpc_eint_attr_val(const struct mtk_ccci_rpc_sim_eint_attr *attr,
 #define MTK_CCCI_FS_DISK_SECTOR_BYTES	512U
 #define MTK_CCCI_FS_DISK_CLASS_CLUSTERS	256U
 
+/* FS_FileDetail wire layout (ccci_fsd.h:285,409-414) */
+#define MTK_CCCI_FS_FILE_DETAIL_SIZE	24U
+
 #define MTK_CCCI_FS_NO_ERROR		0
 #define MTK_CCCI_FS_ERROR_RESERVED	(-1)
 #define MTK_CCCI_FS_PARAM_ERROR		(-2)
@@ -748,6 +751,12 @@ struct mtk_ccci_fs_disk_facts {
 	u64 free_blocks;
 };
 
+struct mtk_ccci_fs_file_detail {
+	u64 mtime;
+	u64 atime;
+	u64 ctime;
+};
+
 struct mtk_ccci_scratch_mem_ops {
 	void *(*zalloc)(void *priv, size_t size);
 	void (*free_mem)(void *priv, void *ptr);
@@ -844,6 +853,9 @@ mtk_ccci_fs_classify_disk_name_root_mode(const u8 *raw, size_t byte_len,
 int mtk_ccci_fs_attr_from_mode(u32 mode);
 int mtk_ccci_fs_encode_disk_info(const struct mtk_ccci_fs_disk_facts *facts,
 				 void *out_buf, size_t out_cap);
+int mtk_ccci_fs_encode_file_detail(
+	const struct mtk_ccci_fs_file_detail *detail,
+	void *out_buf, size_t out_cap);
 bool mtk_ccci_fs_pat_match(const char *pat, const char *str);
 void mtk_ccci_fs_encode_dos_entry_raw(u32 mode, u64 size, u8 lfn_match,
 				      u8 *out_buf, size_t out_cap);
@@ -890,6 +902,9 @@ int mtk_ccci_scratch_move(struct mtk_ccci_scratch_fs *sfs, char src_drv,
 			  const char *dst_rel, u32 flags);
 int mtk_ccci_scratch_get_attr(struct mtk_ccci_scratch_fs *sfs, char drv,
 			      const char *rel_path);
+int mtk_ccci_scratch_get_file_detail(
+	struct mtk_ccci_scratch_fs *sfs, char drv, const char *rel_path,
+	struct mtk_ccci_fs_file_detail *detail_out);
 int mtk_ccci_scratch_get_disk_info(struct mtk_ccci_scratch_fs *sfs, char drv,
 				   struct mtk_ccci_fs_disk_facts *facts_out);
 int mtk_ccci_scratch_find_first(struct mtk_ccci_scratch_fs *sfs, char drv,

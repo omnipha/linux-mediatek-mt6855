@@ -338,6 +338,10 @@ static inline void put_unaligned_le32(uint32_t val, void *p)
 {
     memcpy(p, &val, sizeof(val));
 }
+static inline void put_unaligned_le64(uint64_t val, void *p)
+{
+    memcpy(p, &val, sizeof(val));
+}
 #endif
 """
 
@@ -2587,6 +2591,12 @@ static void test_q4_fs_scratch_roundtrip(void)
 			&rep_len, &fs_status, &denied, &pclass);
 	assert(fs_status == 0 && !denied);
 
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETFILEDETAIL, wp, (u32)wp_len,
+			NULL, 0U, NULL, 0U, NULL, 0U, 1U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	assert(fs_status == 0 && !denied && rep_len == 60U &&
+	       get_unaligned_le32(rep_pkt + 0x20U) == MTK_CCCI_FS_FILE_DETAIL_SIZE);
+
 	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CLOSE, hword, 4U,
 			NULL, 0U, NULL, 0U, NULL, 0U, 1U, rep_pkt, sizeof(rep_pkt),
 			&rep_len, &fs_status, &denied, &pclass);
@@ -2697,7 +2707,7 @@ static void test_q4_fs_scratch_roundtrip(void)
 		u32 bad_op;
 
 		for (bad_op = 0; bad_op < 2U; bad_op++) {
-			u32 op = bad_op == 0 ? MTK_CCCI_FS_OP_SHUTDOWN : MTK_CCCI_FS_OP_GETFILEDETAIL;
+			u32 op = bad_op == 0 ? MTK_CCCI_FS_OP_SHUTDOWN : 0x1099U;
 
 			write_ccci_hdr_le(unk_pkt, 0U, MTK_CCCI_FS_HDR_SIZE, MTK_CCCI_CH_FS_RX, 9U, false, 0U);
 			put_unaligned_le32(op, unk_pkt + 0x10);
@@ -2992,9 +3002,13 @@ struct synth_real_env {
 	u32 data_len;
 	u32 pos;
 	u32 attr_calls;
+	u32 detail_calls;
 	u32 find_idx;
 	u32 open_calls;
 	u32 close_calls;
+	u64 detail_mtime;
+	u64 detail_atime;
+	u64 detail_ctime;
 };
 
 static int synth_real_open_file(void *priv, char drv_letter,
@@ -3148,6 +3162,27 @@ static int synth_real_get_attr(void *priv, const char *host_path)
 	return 0;
 }
 
+static int synth_real_get_file_detail(void *priv, const char *host_path,
+				      struct mtk_ccci_fs_file_detail *detail_out)
+{
+	struct synth_real_env *re = priv;
+
+	re->detail_calls++;
+	snprintf(re->last_host, sizeof(re->last_host), "%s", host_path);
+	if (strcmp(host_path, "/mnt/vendor/nvdata/md/MISSING") == 0)
+		return MTK_CCCI_FS_FILE_NOT_FOUND;
+	if (strcmp(host_path, "/mnt/vendor/nvdata/md/NO_DIR/F") == 0)
+		return MTK_CCCI_FS_PATH_NOT_FOUND;
+	if (strcmp(host_path, "/mnt/vendor/nvdata/md/SYMLINK") == 0)
+		return MTK_CCCI_FS_FILE_NOT_FOUND;
+	if (strcmp(host_path, "/mnt/vendor/nvdata/md/MNT_ESC") == 0)
+		return MTK_CCCI_FS_ACCESS_DENIED;
+	detail_out->mtime = re->detail_mtime;
+	detail_out->atime = re->detail_atime;
+	detail_out->ctime = re->detail_ctime;
+	return MTK_CCCI_FS_NO_ERROR;
+}
+
 static int synth_real_mkdir(void *priv, char drv_letter, const char *host_path)
 {
 	struct synth_real_env *re = priv;
@@ -3257,6 +3292,7 @@ static void test_q4_fs_real_roundtrip(void)
 	fs_env.write = synth_real_write;
 	fs_env.close = synth_real_close;
 	fs_env.get_attributes = synth_real_get_attr;
+	fs_env.get_file_detail = synth_real_get_file_detail;
 	fs_env.get_disk_info = synth_real_get_disk_info;
 	fs_env.get_cluster_size = synth_real_get_cluster_size;
 	fs_env.mkdir = synth_real_mkdir;
@@ -4197,6 +4233,262 @@ static void test_q4_fs_tx_frag_seq_and_wrap(void)
 	free(pattern);
 }
 
+static void test_q4_fs_getfiledetail(void)
+{
+	struct synth_real_env re;
+	struct mtk_md1_fs_env fs_env;
+	u8 wp[700], rep_pkt[256];
+	u8 *smem_0x13, *rx_pkt_buf, *reply_buf, *tx_frag_buf;
+	struct mtk_ccci_fs_rx_slots *rx_slots;
+	struct mtk_md1_q4_fs_io io;
+	struct synth_fs_hs_env fenv;
+	const char *pclass = NULL;
+	size_t wp_len, rep_len = 0U;
+	u32 q4_rx, q4_tx, handled_cnt = 0U, denied_cnt = 0U, handled_now = 0U;
+	u16 tx_seq = 40U;
+	int fs_status = 0;
+	bool denied = false, pol_stop = false;
+	struct mtk_ccci_fs_req req;
+	u8 zero24[MTK_CCCI_FS_FILE_DETAIL_SIZE];
+
+	memset(zero24, 0, sizeof(zero24));
+	memset(&re, 0, sizeof(re));
+	re.detail_mtime = 0x000000017A8B9C0DULL;
+	re.detail_atime = 0x0000000211223344ULL;
+	re.detail_ctime = 0x0000000355667788ULL;
+
+	memset(&fs_env, 0, sizeof(fs_env));
+	fs_env.priv = &re;
+	fs_env.allow_real_roots = true;
+	fs_env.get_file_detail = synth_real_get_file_detail;
+
+	/* 1. Authorized real roots (Z:/X:/Y:/V: + double-backslash + root dir + T:/W: RO) */
+	{
+		static const struct {
+			const char *wpath;
+			const char *exp_host;
+			const char *exp_cls;
+		} ok_cases[6] = {
+			{ "Z:\\\\NVRAM\\\\MP0B_001", "/mnt/vendor/nvdata/md/NVRAM/MP0B_001", "real:z" },
+			{ "X:\\\\SUB\\\\ITEM", "/mnt/vendor/protect_f/md/SUB/ITEM", "real:x" },
+			{ "Y:\\\\SUB\\\\ITEM", "/mnt/vendor/protect_s/md/SUB/ITEM", "real:y" },
+			{ "V:\\\\CMN", "/mnt/vendor/nvdata/md_cmn/CMN", "real:v" },
+			{ "Z:\\", "/mnt/vendor/nvdata/md", "real:z" },
+			{ "W:\\modem.bin", "/vendor/firmware/modem.bin", "allowed-ro:firmware" },
+		};
+		u32 k;
+
+		for (k = 0U; k < 6U; k++) {
+			wp_len = encode_ascii_utf16le(ok_cases[k].wpath, wp, sizeof(wp));
+			q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETFILEDETAIL,
+					wp, (u32)wp_len, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+					rep_pkt, sizeof(rep_pkt), &rep_len,
+					&fs_status, &denied, &pclass);
+			assert(fs_status == MTK_CCCI_FS_NO_ERROR && !denied);
+			assert(strcmp(pclass, ok_cases[k].exp_cls) == 0);
+			assert(strcmp(re.last_host, ok_cases[k].exp_host) == 0);
+			assert(rep_len == 60U);
+			assert(get_unaligned_le32(rep_pkt + 0x10U) ==
+			       (MTK_CCCI_FS_API_RESP_ID | MTK_CCCI_FS_OP_GETFILEDETAIL));
+			assert(get_unaligned_le32(rep_pkt + 0x14U) == 2U);
+			assert(get_unaligned_le32(rep_pkt + 0x18U) == 4U);
+			assert(get_unaligned_le32(rep_pkt + 0x1cU) == 0U);
+			assert(get_unaligned_le32(rep_pkt + 0x20U) == MTK_CCCI_FS_FILE_DETAIL_SIZE);
+			assert(get_unaligned_le64(rep_pkt + 0x24U) == re.detail_mtime);
+			assert(get_unaligned_le64(rep_pkt + 0x2cU) == re.detail_atime);
+			assert(get_unaligned_le64(rep_pkt + 0x34U) == re.detail_ctime);
+		}
+	}
+
+	/* 2. Missing file (-9), missing parent (-19), symlink (-9), mount escape (-16) zero FS_FileDetail */
+	{
+		static const struct {
+			const char *wpath;
+			int exp_rc;
+		} err_cases[4] = {
+			{ "Z:\\MISSING", MTK_CCCI_FS_FILE_NOT_FOUND },
+			{ "Z:\\NO_DIR\\F", MTK_CCCI_FS_PATH_NOT_FOUND },
+			{ "Z:\\SYMLINK", MTK_CCCI_FS_FILE_NOT_FOUND },
+			{ "Z:\\MNT_ESC", MTK_CCCI_FS_ACCESS_DENIED },
+		};
+		u32 k;
+
+		for (k = 0U; k < 4U; k++) {
+			wp_len = encode_ascii_utf16le(err_cases[k].wpath, wp, sizeof(wp));
+			q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETFILEDETAIL,
+					wp, (u32)wp_len, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+					rep_pkt, sizeof(rep_pkt), &rep_len,
+					&fs_status, &denied, &pclass);
+			assert(fs_status == err_cases[k].exp_rc && !denied);
+			assert(rep_len == 60U);
+			assert((s32)get_unaligned_le32(rep_pkt + 0x1cU) == err_cases[k].exp_rc);
+			assert(get_unaligned_le32(rep_pkt + 0x20U) == MTK_CCCI_FS_FILE_DETAIL_SIZE);
+			assert(memcmp(rep_pkt + 0x24U, zero24, sizeof(zero24)) == 0);
+		}
+	}
+
+	/* 3. Denied roots (S:/U:/unknown), traversal escapes, embedded NUL, and bounds */
+	{
+		u32 before_calls = re.detail_calls;
+		static const struct {
+			const char *wpath;
+			int exp_rc;
+			const char *exp_cls;
+		} deny_cases[8] = {
+			{ "S:\\nvcfg\\item", MTK_CCCI_FS_ACCESS_DENIED, "sensitive:nvcfg" },
+			{ "U:\\mdlpm.cfg", MTK_CCCI_FS_ACCESS_DENIED, "sensitive:mdlpm" },
+			{ "R:\\outside", MTK_CCCI_FS_PATH_NOT_FOUND, "unknown-drive" },
+			{ "Z:\\..\\etc\\passwd", MTK_CCCI_FS_ACCESS_DENIED, "invalid:traversal" },
+			{ "X:\\SUB\\..\\..\\protect_f", MTK_CCCI_FS_ACCESS_DENIED, "invalid:traversal" },
+			{ "Y:./rel", MTK_CCCI_FS_ACCESS_DENIED, "invalid:traversal" },
+			{ "T:\\nvram\\secret", MTK_CCCI_FS_ACCESS_DENIED, "sensitive:token" },
+			{ "T:\\", MTK_CCCI_FS_INVALID_FILENAME, "invalid:syntax" },
+		};
+		u32 k;
+
+		for (k = 0U; k < 8U; k++) {
+			wp_len = encode_ascii_utf16le(deny_cases[k].wpath, wp, sizeof(wp));
+			q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETFILEDETAIL,
+					wp, (u32)wp_len, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+					rep_pkt, sizeof(rep_pkt), &rep_len,
+					&fs_status, &denied, &pclass);
+			assert(fs_status == deny_cases[k].exp_rc && denied);
+			assert(strcmp(pclass, deny_cases[k].exp_cls) == 0);
+			assert(rep_len == 60U);
+			assert(memcmp(rep_pkt + 0x24U, zero24, sizeof(zero24)) == 0);
+		}
+
+		/* Missing/short arg0, missing NUL, embedded NUL, and overlong path */
+		q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETFILEDETAIL,
+				NULL, 0U, NULL, 0U, NULL, 0U, NULL, 0U, 0U,
+				rep_pkt, sizeof(rep_pkt), &rep_len,
+				&fs_status, &denied, &pclass);
+		assert(fs_status == MTK_CCCI_FS_PARAM_ERROR && denied && rep_len == 60U);
+
+		q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETFILEDETAIL,
+				"Z", 1U, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+				rep_pkt, sizeof(rep_pkt), &rep_len,
+				&fs_status, &denied, &pclass);
+		assert(fs_status == MTK_CCCI_FS_PARAM_ERROR && denied && rep_len == 60U);
+
+		wp_len = encode_ascii_utf16le("Z:\\NVRAM\\A", wp, sizeof(wp));
+		/* Drop trailing UTF-16 NUL */
+		q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETFILEDETAIL,
+				wp, (u32)(wp_len - 2U), NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+				rep_pkt, sizeof(rep_pkt), &rep_len,
+				&fs_status, &denied, &pclass);
+		assert(fs_status == MTK_CCCI_FS_INVALID_FILENAME && denied && rep_len == 60U);
+
+		/* Embedded NUL smuggling: "Z:\A\0B\0" */
+		wp_len = encode_ascii_utf16le("Z:\\A_B", wp, sizeof(wp));
+		wp[6] = 0U;
+		wp[7] = 0U;
+		q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETFILEDETAIL,
+				wp, (u32)wp_len, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+				rep_pkt, sizeof(rep_pkt), &rep_len,
+				&fs_status, &denied, &pclass);
+		assert(fs_status == MTK_CCCI_FS_INVALID_FILENAME && denied && rep_len == 60U);
+
+		/* Overlong path (> MTK_CCCI_FS_PATH_MAX chars) */
+		memset(wp, 0, sizeof(wp));
+		wp[0] = (u8)'Z'; wp[2] = (u8)':'; wp[4] = (u8)'\\';
+		for (k = 3U; k < 270U; k++)
+			wp[k * 2U] = (u8)'A';
+		q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETFILEDETAIL,
+				wp, 271U * 2U, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+				rep_pkt, sizeof(rep_pkt), &rep_len,
+				&fs_status, &denied, &pclass);
+		assert(fs_status == MTK_CCCI_FS_INVALID_FILENAME && denied && rep_len == 60U);
+
+		/* Default deny mode (allow_real_roots=false) denies Z:/X:/Y:/V: */
+		fs_env.allow_real_roots = false;
+		wp_len = encode_ascii_utf16le("Z:\\NVRAM\\MP0B_001", wp, sizeof(wp));
+		q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETFILEDETAIL,
+				wp, (u32)wp_len, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+				rep_pkt, sizeof(rep_pkt), &rep_len,
+				&fs_status, &denied, &pclass);
+		assert(fs_status == MTK_CCCI_FS_ACCESS_DENIED && denied &&
+		       strcmp(pclass, "sensitive:nvdata") == 0);
+
+		/* Ensure none of the denied/invalid queries invoked VFS stat callback */
+		assert(re.detail_calls == before_calls);
+	}
+
+	/* 4. Q4 ring integration via mtk_md1_handle_q4_fs() */
+	fs_env.allow_real_roots = true;
+	smem_0x13 = calloc(1U, MTK_CCIF_GEN97_SMEM_TOTAL_SIZE);
+	rx_slots = calloc(1U, sizeof(*rx_slots));
+	rx_pkt_buf = calloc(1U, MTK_CCCI_FS_MAX_BUF_SIZE);
+	reply_buf = calloc(1U, MTK_CCCI_FS_MAX_FULL_BUF_SIZE);
+	tx_frag_buf = calloc(1U, 20U + MTK_CCCI_FS_MAX_PKT_SIZE);
+	assert(smem_0x13 && rx_slots && rx_pkt_buf && reply_buf && tx_frag_buf);
+
+	{
+		struct q4_frag_seq_track tr;
+		u32 q4_off = 0U, q4_span = 0U, total = 0U;
+		u8 req_pkt_raw[256], tx_pkt[256];
+		size_t req_len_raw, tx_len;
+
+		assert(mtk_ccci_ccism_ringbuf_init_gen97(
+			smem_0x13, MTK_CCIF_GEN97_SMEM_TOTAL_SIZE, false, &total) == 0);
+		assert(mtk_ccci_ccism_queue_geom_gen97(
+			MTK_CCCI_FS_Q_IDX, false, &q4_off, &q4_rx, &q4_tx) == 0);
+		q4_span = MTK_CCCI_RINGBUF_CTL_LEN + q4_rx + q4_tx;
+
+		memset(&tr, 0, sizeof(tr));
+		memset(&io, 0, sizeof(io));
+		io.priv = &tr;
+		io.q4_rb = smem_0x13 + q4_off;
+		io.q4_span = q4_span;
+		io.fs_env = &fs_env;
+		io.rx_slots = rx_slots;
+		io.rx_pkt_buf = rx_pkt_buf;
+		io.rx_pkt_cap = MTK_CCCI_FS_MAX_BUF_SIZE;
+		io.reply_buf = reply_buf;
+		io.reply_cap = MTK_CCCI_FS_MAX_FULL_BUF_SIZE;
+		io.tx_frag_buf = tx_frag_buf;
+		io.tx_frag_cap = 20U + MTK_CCCI_FS_MAX_PKT_SIZE;
+		io.tx_seq_io = &tx_seq;
+		io.handled_cnt_io = &handled_cnt;
+		io.denied_cnt_io = &denied_cnt;
+		io.max_poll_pkts = 4U;
+		io.max_denied_pkts = 4U;
+		io.send_q4 = q4_frag_send_cb;
+		io.on_fs_done = q4_frag_done_cb;
+
+		tx_seq = 40U;
+		req_len_raw = build_cmpt_req_pkt(
+			req_pkt_raw, sizeof(req_pkt_raw),
+			MTK_CCCI_FS_OP_GETFILEDETAIL, "Z:\\NVRAM\\MP0B_001",
+			NULL, 0U, NULL, 0U, 1U, 0U, 40U, 0U);
+		q4_push_rx_raw(smem_0x13 + q4_off, req_pkt_raw, req_len_raw);
+		assert(mtk_md1_handle_q4_fs(&io, &handled_now, &pol_stop) == 0);
+		assert(handled_now == 1U && !pol_stop && tx_seq == 41U);
+		assert(tr.send_calls == 1U && tr.done_calls == 1U);
+		assert(tr.last_frags == 1U && tr.last_first_seq == 40U &&
+		       tr.last_last_seq == 40U);
+
+		tx_len = q4_pop_tx_pkt_wrap(smem_0x13 + q4_off, tx_pkt, sizeof(tx_pkt));
+		assert(tx_len == 60U);
+		assert(((get_unaligned_le32(tx_pkt + 0x08U) & MTK_CCCI_HDR_SEQ_MASK) >>
+			MTK_CCCI_HDR_SEQ_SHIFT) == 40U);
+		assert(get_unaligned_le32(tx_pkt + 0x10U) ==
+		       (MTK_CCCI_FS_API_RESP_ID | MTK_CCCI_FS_OP_GETFILEDETAIL));
+		assert(get_unaligned_le32(tx_pkt + 0x1cU) == 0U);
+		assert(get_unaligned_le64(tx_pkt + 0x24U) == re.detail_mtime);
+		assert(get_unaligned_le64(tx_pkt + 0x2cU) == re.detail_atime);
+		assert(get_unaligned_le64(tx_pkt + 0x34U) == re.detail_ctime);
+	}
+	(void)req;
+	(void)fenv;
+
+	free(smem_0x13);
+	free(rx_slots);
+	free(rx_pkt_buf);
+	free(reply_buf);
+	free(tx_frag_buf);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -4231,6 +4523,8 @@ int main(int argc, char **argv)
 		test_q4_fs_cmpt_ops();
 	} else if (strcmp(argv[1], "q4_fs_tx_frag_seq_and_wrap") == 0) {
 		test_q4_fs_tx_frag_seq_and_wrap();
+	} else if (strcmp(argv[1], "q4_fs_getfiledetail") == 0) {
+		test_q4_fs_getfiledetail();
 	} else {
 		return 2;
 	}
@@ -4354,6 +4648,9 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
 
     def test_hs_integration_q4_fs_tx_frag_seq_and_wrap(self):
         subprocess.run([str(self.bin_path), "q4_fs_tx_frag_seq_and_wrap"], check=True)
+
+    def test_hs_integration_q4_fs_getfiledetail(self):
+        subprocess.run([str(self.bin_path), "q4_fs_getfiledetail"], check=True)
 
 
 if __name__ == "__main__":

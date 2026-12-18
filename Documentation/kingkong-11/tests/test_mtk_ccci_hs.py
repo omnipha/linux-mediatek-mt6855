@@ -47,6 +47,7 @@ FS_OP_CLOSE = 0x1005
 FS_OP_GETFILESIZE = 0x1009
 FS_OP_GETDISKINFO = 0x100E
 FS_OP_GETATTRIBUTES = 0x1010
+FS_OP_GETFILEDETAIL = 0x1025
 
 FS_ATTR_READ_ONLY = 0x01
 FS_ATTR_DIR = 0x10
@@ -85,6 +86,7 @@ FS_PATH_OVER_LEN = -49
 FS_DI_BASIC_INFO = 0x00000001
 FS_DI_FREE_SPACE = 0x00000002
 FS_DISKINFO_SIZE = 84
+FS_FILE_DETAIL_SIZE = 24
 
 MSG_MD_INIT_START_BOOT = 0
 MSG_MD_NORMAL_BOOT = 0
@@ -376,6 +378,14 @@ class FsDiskFacts(ctypes.Structure):
     ]
 
 
+class FsFileDetail(ctypes.Structure):
+    _fields_ = [
+        ("mtime", ctypes.c_uint64),
+        ("atime", ctypes.c_uint64),
+        ("ctime", ctypes.c_uint64),
+    ]
+
+
 class SimEintAttr(ctypes.Structure):
     _fields_ = [
         ("has_irq", ctypes.c_bool),
@@ -505,6 +515,10 @@ static inline uint32_t get_unaligned_le32(const void *p)
     return v;
 }
 static inline void put_unaligned_le32(uint32_t val, void *p)
+{
+    memcpy(p, &val, sizeof(val));
+}
+static inline void put_unaligned_le64(uint64_t val, void *p)
 {
     memcpy(p, &val, sizeof(val));
 }
@@ -804,6 +818,13 @@ def _compile_hs_library(tmpdir: Path) -> ctypes.CDLL:
         ctypes.c_size_t,
     ]
     lib.mtk_ccci_fs_encode_disk_info.restype = ctypes.c_int
+
+    lib.mtk_ccci_fs_encode_file_detail.argtypes = [
+        ctypes.POINTER(FsFileDetail),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    lib.mtk_ccci_fs_encode_file_detail.restype = ctypes.c_int
     return lib
 
 
@@ -2103,6 +2124,93 @@ class TestMtkCcciHs(unittest.TestCase):
             struct.unpack_from("<IIII", rep_buf, 16),
             (FS_API_RESP_ID | FS_OP_GETATTRIBUTES, 1, 4, FS_ACCESS_DENIED & 0xFFFFFFFF),
         )
+
+    def test_fs_getfiledetail_parse_encode_and_policy(self) -> None:
+        # 1. Encode bounds and little-endian 64-bit {mtime, atime, ctime} layout
+        detail = FsFileDetail(
+            mtime=0x000000017A8B9C0D,
+            atime=0x0000000211223344,
+            ctime=0x0000000355667788,
+        )
+        wire = (ctypes.c_uint8 * FS_FILE_DETAIL_SIZE)()
+        self.assertEqual(self.lib.mtk_ccci_fs_encode_file_detail(ctypes.byref(detail), None, FS_FILE_DETAIL_SIZE), -errno.EINVAL)
+        self.assertEqual(self.lib.mtk_ccci_fs_encode_file_detail(ctypes.byref(detail), wire, FS_FILE_DETAIL_SIZE - 1), -errno.ENOSPC)
+        ctypes.memset(wire, 0xAA, FS_FILE_DETAIL_SIZE)
+        self.assertEqual(self.lib.mtk_ccci_fs_encode_file_detail(None, wire, FS_FILE_DETAIL_SIZE), 0)
+        self.assertEqual(bytes(wire), b"\x00" * FS_FILE_DETAIL_SIZE)
+
+        self.assertEqual(self.lib.mtk_ccci_fs_encode_file_detail(ctypes.byref(detail), wire, FS_FILE_DETAIL_SIZE), 0)
+        self.assertEqual(
+            struct.unpack("<QQQ", bytes(wire)),
+            (0x000000017A8B9C0D, 0x0000000211223344, 0x0000000355667788),
+        )
+
+        # 2. Parse 0x1025 GETFILEDETAIL request and build 60B [RetVal(4B), FS_FileDetail(24B)] reply
+        wpath = "Z:\\\\NVRAM\\\\MP0B_001\x00".encode("utf-16-le")
+        padded_len = (len(wpath) + 3) & ~3
+        req_pkt = bytearray(24 + 4 + padded_len)
+        req_pkt[0:16] = make_ccci_hdr(0, len(req_pkt), CH_FS_RX, 41, True, 3)
+        struct.pack_into("<III", req_pkt, 16, FS_OP_GETFILEDETAIL, 1, len(wpath))
+        req_pkt[28 : 28 + len(wpath)] = wpath
+
+        req = FsReq()
+        self.assertEqual(
+            self.lib.mtk_ccci_fs_parse_req(
+                (ctypes.c_uint8 * len(req_pkt)).from_buffer_copy(req_pkt),
+                len(req_pkt),
+                ctypes.byref(req),
+            ),
+            0,
+        )
+        self.assertEqual((req.op_id, req.argc, req.args[0].len), (FS_OP_GETFILEDETAIL, 1, len(wpath)))
+
+        w_ret = (ctypes.c_uint8 * 4)(*struct.pack("<i", 0))
+        out_args = (RpcArg * 2)(RpcArg(4, w_ret), RpcArg(FS_FILE_DETAIL_SIZE, wire))
+        rep_buf = (ctypes.c_uint8 * 128)()
+        rep_len = ctypes.c_size_t(0)
+        self.assertEqual(
+            self.lib.mtk_ccci_fs_build_reply(
+                ctypes.byref(req), 41, True, out_args, 2, rep_buf, len(rep_buf), ctypes.byref(rep_len)
+            ),
+            0,
+        )
+        # 16 (CCCI hdr) + 8 (op_id + argc) + 8 (arg0 len+val) + 28 (arg1 len+24B) = 60B
+        self.assertEqual(rep_len.value, 60)
+        self.assertEqual(
+            struct.unpack_from("<IIIII", rep_buf, 16),
+            (FS_API_RESP_ID | FS_OP_GETFILEDETAIL, 2, 4, 0, FS_FILE_DETAIL_SIZE),
+        )
+        self.assertEqual(
+            struct.unpack_from("<QQQ", rep_buf, 36),
+            (0x000000017A8B9C0D, 0x0000000211223344, 0x0000000355667788),
+        )
+
+        # 3. Root confinement & escape policy under FS_ROOT_REAL vs FS_ROOT_DENY
+        host_buf = ctypes.create_string_buffer(256)
+        cls_lbl = ctypes.c_char_p(None)
+        fs_err = ctypes.c_int(0)
+        drv = ctypes.c_char(b"\x00")
+        for wpath_str, mode, exp_cls, exp_err, exp_host in (
+            ("Z:\\\\NVRAM\\\\CAL\x00", FS_ROOT_REAL, FS_PATH_REAL_RW, FS_NO_ERROR, b"/mnt/vendor/nvdata/md/NVRAM/CAL"),
+            ("X:\\\\SUB\\\\ITEM\x00", FS_ROOT_REAL, FS_PATH_REAL_RW, FS_NO_ERROR, b"/mnt/vendor/protect_f/md/SUB/ITEM"),
+            ("Y:\\\\SUB\\\\ITEM\x00", FS_ROOT_REAL, FS_PATH_REAL_RW, FS_NO_ERROR, b"/mnt/vendor/protect_s/md/SUB/ITEM"),
+            ("V:\\\\CMN\x00", FS_ROOT_REAL, FS_PATH_REAL_RW, FS_NO_ERROR, b"/mnt/vendor/nvdata/md_cmn/CMN"),
+            ("S:\\\\NVCFG\x00", FS_ROOT_REAL, FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b""),
+            ("U:\\\\MDLPM\x00", FS_ROOT_REAL, FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b""),
+            ("Z:\\NVRAM\\CAL\x00", FS_ROOT_DENY, FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b""),
+            ("Z:\\..\\etc\\passwd\x00", FS_ROOT_REAL, FS_PATH_INVALID, FS_ACCESS_DENIED, b""),
+            ("Z:\\NVRAM\\.\\x\x00", FS_ROOT_REAL, FS_PATH_INVALID, FS_ACCESS_DENIED, b""),
+            ("C:\\outside\x00", FS_ROOT_REAL, FS_PATH_UNKNOWN_DRIVE, FS_PATH_NOT_FOUND, b""),
+        ):
+            raw = wpath_str.encode("utf-16-le")
+            c_w = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+            host_buf.value = b""
+            cls_lbl.value = None
+            cls = self.lib.mtk_ccci_fs_classify_wpath_root_mode(
+                c_w, len(raw), mode, mode != FS_ROOT_DENY,
+                ctypes.byref(drv), host_buf, 256, ctypes.byref(cls_lbl), ctypes.byref(fs_err),
+            )
+            self.assertEqual((wpath_str, mode, cls, fs_err.value, host_buf.value), (wpath_str, mode, exp_cls, exp_err, exp_host))
 
     def test_fs_scratch_classification_and_in_memory_roundtrip(self) -> None:
         # 1. Mode classifier: default off matches old policy; opt-in classifies Z/X/Y/V/U/S
