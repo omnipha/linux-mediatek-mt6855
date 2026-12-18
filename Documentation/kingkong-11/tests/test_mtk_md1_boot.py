@@ -3979,6 +3979,26 @@ static void test_q4_fs_real_roundtrip(void)
 		assert(get_unaligned_le32(rep_pkt + 0x28) == (u32)sizeof(cmpt_payload));
 		assert(get_unaligned_le32(rep_pkt + 0x30) == (u32)sizeof(cmpt_payload));
 		assert(memcmp(rep_pkt + 0x38, cmpt_payload, sizeof(cmpt_payload)) == 0);
+
+		/* CMPT_READ on T: (allowed-ro:mdota) allowed RO, denied on write flags */
+		wp_len = encode_ascii_utf16le("T:\\test.mcfota", wp, sizeof(wp));
+		fs_env.open_file = NULL;
+		q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_READ,
+				wp, (u32)wp_len, cmpt_para, sizeof(cmpt_para),
+				NULL, 0U, NULL, 0U, 2U,
+				rep_pkt, sizeof(rep_pkt), &rep_len,
+				&fs_status, &denied, &pclass);
+		assert(!denied && fs_status == MTK_CCCI_FS_FILE_NOT_FOUND);
+		assert(strcmp(pclass, "allowed-ro:mdota") == 0);
+
+		put_unaligned_le32(0U, cmpt_para + 0x0cU);
+		q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_READ,
+				wp, (u32)wp_len, cmpt_para, sizeof(cmpt_para),
+				NULL, 0U, NULL, 0U, 2U,
+				rep_pkt, sizeof(rep_pkt), &rep_len,
+				&fs_status, &denied, &pclass);
+		assert(denied && fs_status == MTK_CCCI_FS_ACCESS_DENIED);
+		assert(strcmp(pclass, "allowed-ro:write-flag") == 0);
 	}
 	(void)req_buf;
 	(void)off;
@@ -4276,9 +4296,11 @@ static void test_q4_fs_cmpt_ops(void)
 
 	/* 5. Confinement & escape rejection in both allow_real_roots=true and false */
 	{
-		static const char *const bad_paths[] = {
+		static const char *const ro_paths[] = {
 			"T:\\config\\mcfg.xml",
 			"W:\\mt6855.bin",
+		};
+		static const char *const bad_paths[] = {
 			"U:\\mdlpm.cfg",
 			"S:\\nvcfg\\a",
 			"Z:\\..\\etc\\passwd",
@@ -4290,13 +4312,9 @@ static void test_q4_fs_cmpt_ops(void)
 			MTK_CCCI_FS_ACCESS_DENIED,
 			MTK_CCCI_FS_ACCESS_DENIED,
 			MTK_CCCI_FS_ACCESS_DENIED,
-			MTK_CCCI_FS_ACCESS_DENIED,
-			MTK_CCCI_FS_ACCESS_DENIED,
 			MTK_CCCI_FS_PATH_NOT_FOUND,
 		};
 		static const int exp_write_err[] = {
-			MTK_CCCI_FS_READ_ONLY_ERROR,
-			MTK_CCCI_FS_READ_ONLY_ERROR,
 			MTK_CCCI_FS_ACCESS_DENIED,
 			MTK_CCCI_FS_ACCESS_DENIED,
 			MTK_CCCI_FS_ACCESS_DENIED,
@@ -4306,6 +4324,31 @@ static void test_q4_fs_cmpt_ops(void)
 
 		put_unaligned_le32(8U, cmpt + 0x20U);
 		put_unaligned_le32(8U, cmptw + 0x1cU);
+		for (i = 0; i < (u32)(sizeof(ro_paths) / sizeof(ro_paths[0])); i++) {
+			put_unaligned_le32(MTK_CCCI_FS_READ_ONLY, cmpt + 0x0cU);
+			cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_READ,
+						ro_paths[i], cmpt, sizeof(cmpt),
+						NULL, 0U, 2U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+						rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+						&fs_status, &denied, &pclass);
+			assert(!denied && fs_status == 0);
+
+			put_unaligned_le32(0U, cmpt + 0x0cU);
+			cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_READ,
+						ro_paths[i], cmpt, sizeof(cmpt),
+						NULL, 0U, 2U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+						rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+						&fs_status, &denied, &pclass);
+			assert(denied && fs_status == MTK_CCCI_FS_ACCESS_DENIED);
+
+			cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_WRITE,
+						ro_paths[i], cmptw, sizeof(cmptw),
+						big_data, 8U, 3U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+						rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+						&fs_status, &denied, &pclass);
+			assert(denied && fs_status == MTK_CCCI_FS_READ_ONLY_ERROR);
+		}
+		put_unaligned_le32(MTK_CCCI_FS_READ_ONLY, cmpt + 0x0cU);
 		for (i = 0; i < (u32)(sizeof(bad_paths) / sizeof(bad_paths[0])); i++) {
 			cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_READ,
 						bad_paths[i], cmpt, sizeof(cmpt),
@@ -6750,6 +6793,27 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
         rest_fn = src.split("static int restore_md_regulator_uv(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("regulator_set_voltage(reg, target_uv, target_uv)", rest_fn)
         self.assertIn("regulator_sync_voltage(reg)", rest_fn)
+
+    def test_q4_fs_quiet_per_op_and_summary_static(self):
+        src = DRV.read_text()
+        done_fn = src.split("static void mtk_md1_q4_on_fs_done(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("if (denied && ctx->fs_denied_cnt <= 40U)", done_fn)
+        self.assertIn("Q4 FS[%u] DENIED: op=0x%04x class=%s status=%d", done_fn)
+        self.assertIn("dev_dbg(ctx->dev,", done_fn)
+        self.assertIn("ctx->fs_ok_cnt++", done_fn)
+        self.assertIn("ctx->fs_err_cnt++", done_fn)
+        self.assertIn("ctx->fs_unknown_drv_cnt++", done_fn)
+        sum_fn = src.split("static void mtk_md1_log_fs_summary(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn(
+            "Q4 FS summary (%s): total=%u ok=%u err=%u denied=%u unknown_drv=%u last_op=0x%04x last_st=%d",
+            sum_fn,
+        )
+        rm_fn = src.split("static void mtk_md1_boot_remove(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("mtk_md1_log_fs_summary(ctx, \"teardown\")", rm_fn)
+        self.assertLess(
+            rm_fn.index("mtk_md1_teardown_q5_ports(ctx)"),
+            rm_fn.index("mtk_md1_log_fs_summary(ctx, \"teardown\")"),
+        )
 
 
 if __name__ == "__main__":

@@ -601,8 +601,12 @@ struct mtk_md1_boot {
 	u16 fs_tx_seq;
 	u32 fs_handled_cnt;
 	u32 fs_denied_cnt;
+	u32 fs_ok_cnt;
+	u32 fs_err_cnt;
+	u32 fs_unknown_drv_cnt;
 	bool fs_observed;
 	bool fs_logged;
+	bool fs_summary_logged;
 	u8 rpc_req_buf[MTK_CCCI_RPC_MAX_BUF_SIZE];
 	u8 rpc_reply_buf[MTK_CCCI_RPC_MAX_BUF_SIZE];
 	u8 fs_rx_pkt_buf[MTK_CCCI_FS_MAX_BUF_SIZE];
@@ -2511,7 +2515,7 @@ static int mtk_md1_fs_dispatch_cmpt_read(const struct mtk_ccci_fs_req *req,
 	u32 opid_map, flag, whence, req_len, ret_bitmap = 0U;
 	s32 offset, handle = -1, pos_ret;
 	int path_err = MTK_CCCI_FS_PARAM_ERROR;
-	bool use_scratch = false;
+	bool use_scratch = false, use_allowed_ro = false;
 	int fs_ret, rc;
 	char drv_letter = '\0';
 
@@ -2542,10 +2546,11 @@ static int mtk_md1_fs_dispatch_cmpt_read(const struct mtk_ccci_fs_req *req,
 		false, &drv_letter, host_path, sizeof(host_path),
 		pclass_label_io, &path_err);
 	use_scratch = (pcls == MTK_CCCI_FS_PATH_SCRATCH);
-	if (pcls != MTK_CCCI_FS_PATH_REAL_RW && !use_scratch) {
+	use_allowed_ro = (pcls == MTK_CCCI_FS_PATH_ALLOWED_RO);
+	if (pcls != MTK_CCCI_FS_PATH_REAL_RW && !use_scratch &&
+	    !use_allowed_ro) {
 		*denied_io = true;
-		fs_ret = (pcls == MTK_CCCI_FS_PATH_ALLOWED_RO) ?
-			 MTK_CCCI_FS_ACCESS_DENIED : path_err;
+		fs_ret = path_err;
 		goto out_ret;
 	}
 	if (use_scratch && (!env || !env->scratch)) {
@@ -2555,8 +2560,13 @@ static int mtk_md1_fs_dispatch_cmpt_read(const struct mtk_ccci_fs_req *req,
 	}
 
 	if (req->argc < 2U || req->args[1].len < MTK_CCCI_FS_CMPT_PARA_SIZE) {
-		*pclass_label_io = "invalid:param";
-		fs_ret = MTK_CCCI_FS_PARAM_ERROR;
+		if (use_allowed_ro) {
+			*denied_io = true;
+			fs_ret = MTK_CCCI_FS_ACCESS_DENIED;
+		} else {
+			*pclass_label_io = "invalid:param";
+			fs_ret = MTK_CCCI_FS_PARAM_ERROR;
+		}
 		goto out_ret;
 	}
 
@@ -2567,6 +2577,16 @@ static int mtk_md1_fs_dispatch_cmpt_read(const struct mtk_ccci_fs_req *req,
 	whence = get_unaligned_le32(para + 0x18U);
 	req_len = get_unaligned_le32(para + 0x20U);
 
+	if (use_allowed_ro &&
+	    (!(flag & MTK_CCCI_FS_READ_ONLY) ||
+	     (flag & (MTK_CCCI_FS_CREATE | MTK_CCCI_FS_CREATE_ALWAYS |
+		      MTK_CCCI_FS_OPEN_DIR)))) {
+		*denied_io = true;
+		*pclass_label_io = "allowed-ro:write-flag";
+		fs_ret = MTK_CCCI_FS_ACCESS_DENIED;
+		goto out_ret;
+	}
+
 	if (!(opid_map & MTK_CCCI_FS_CMPT_OPEN)) {
 		fs_ret = MTK_CCCI_FS_GENERAL_FAILURE;
 		goto out_ret;
@@ -2574,13 +2594,19 @@ static int mtk_md1_fs_dispatch_cmpt_read(const struct mtk_ccci_fs_req *req,
 	if (use_scratch) {
 		rc = mtk_ccci_scratch_open(env->scratch, drv_letter, host_path,
 					   flag, &handle);
+	} else if (use_allowed_ro && (!env || !env->open_file)) {
+		if (!env || !env->open_ro) {
+			fs_ret = MTK_CCCI_FS_FILE_NOT_FOUND;
+			goto out_ret;
+		}
+		rc = env->open_ro(env->priv, host_path, flag, &handle);
 	} else {
 		if (!env || !env->open_file) {
 			fs_ret = MTK_CCCI_FS_FILE_NOT_FOUND;
 			goto out_ret;
 		}
 		rc = env->open_file(env->priv, drv_letter, host_path, flag,
-				    true, *pclass_label_io, &handle);
+				    !use_allowed_ro, *pclass_label_io, &handle);
 	}
 	if (rc != 0 || handle < 0) {
 		fs_ret = (handle < 0) ? handle : MTK_CCCI_FS_GENERAL_FAILURE;
@@ -5030,12 +5056,27 @@ static void mtk_md1_inspect_ccism_queues_ro(struct mtk_md1_boot *ctx,
 	memunmap(va);
 }
 
+static void mtk_md1_log_fs_summary(struct mtk_md1_boot *ctx, const char *stage)
+{
+	if (!ctx || (!ctx->fs_observed && ctx->fs_handled_cnt == 0U))
+		return;
+
+	dev_info(ctx->dev,
+		 "Q4 FS summary (%s): total=%u ok=%u err=%u denied=%u unknown_drv=%u last_op=0x%04x last_st=%d\n",
+		 stage, ctx->fs_handled_cnt, ctx->fs_ok_cnt, ctx->fs_err_cnt,
+		 ctx->fs_denied_cnt, ctx->fs_unknown_drv_cnt,
+		 ctx->hs_ctx.last_fs_op, ctx->hs_ctx.last_fs_status);
+	ctx->fs_summary_logged = true;
+}
+
 static void mtk_md1_dump_ee_and_queues(struct mtk_md1_boot *ctx, const char *tag)
 {
 	const struct mtk_md1_smem_entry_info *dbg_0c;
 	const struct mtk_md1_smem_entry_info *dbg_0d;
 	struct mtk_ccci_ee_dbg_info ee;
 	void *va_0c = NULL, *va_0d = NULL;
+
+	mtk_md1_log_fs_summary(ctx, tag);
 
 	dbg_0c = &ctx->lk_layout.nc_smem[MTK_SMEM_USER_RAW_MDCCCI_DBG];
 	dbg_0d = &ctx->lk_layout.nc_smem[MTK_SMEM_USER_RAW_MDSS_DBG];
@@ -7118,59 +7159,71 @@ static void mtk_md1_q4_on_fs_done(void *priv, u32 handled_idx, size_t full_len,
 {
 	struct mtk_md1_boot *ctx = priv;
 
-	dev_info(ctx->dev,
-		 "Q4 FS[%u] RX/TX: len=%zu seq=%u op=0x%04x status=%d reply_len=%zu class=%s%s\n",
-		 handled_idx, full_len, req->seq_num, req->op_id,
-		 fs_status, reply_len,
-		 path_class ? path_class : "none",
-		 denied ? " (policy-denied)" : "");
+	if (fs_status >= 0)
+		ctx->fs_ok_cnt++;
+	else if (!denied)
+		ctx->fs_err_cnt++;
+	if (path_class && strcmp(path_class, "unknown-drive") == 0)
+		ctx->fs_unknown_drv_cnt++;
+	if (denied && ctx->fs_denied_cnt <= 40U)
+		dev_info(ctx->dev,
+			 "Q4 FS[%u] DENIED: op=0x%04x class=%s status=%d\n",
+			 handled_idx, req->op_id,
+			 path_class ? path_class : "none", fs_status);
+
+	dev_dbg(ctx->dev,
+		"Q4 FS[%u] RX/TX: len=%zu seq=%u op=0x%04x status=%d reply_len=%zu class=%s%s\n",
+		handled_idx, full_len, req->seq_num, req->op_id,
+		fs_status, reply_len,
+		path_class ? path_class : "none",
+		denied ? " (policy-denied)" : "");
 	if (req->op_id == MTK_CCCI_FS_OP_GETDRIVE && req->argc >= 3U &&
 	    req->args[0].len >= 4U && req->args[1].len >= 4U &&
 	    req->args[2].len >= 4U) {
-		dev_info(ctx->dev,
-			 "Q4 FS[%u] GETDRIVE args: type=0x%x serial=0x%x alt=0x%x status=%d\n",
-			 handled_idx,
-			 get_unaligned_le32(req->args[0].data),
-			 get_unaligned_le32(req->args[1].data),
-			 get_unaligned_le32(req->args[2].data),
-			 fs_status);
+		dev_dbg(ctx->dev,
+			"Q4 FS[%u] GETDRIVE args: type=0x%x serial=0x%x alt=0x%x status=%d\n",
+			handled_idx,
+			get_unaligned_le32(req->args[0].data),
+			get_unaligned_le32(req->args[1].data),
+			get_unaligned_le32(req->args[2].data),
+			fs_status);
 	}
 	if (path_class && strcmp(path_class, "unknown-drive") == 0 &&
 	    req->argc >= 1U && req->args[0].len >= 2U) {
 		u8 drv_byte = req->args[0].data[0];
 
-		dev_info(ctx->dev,
-			 "Q4 FS[%u] unknown-drive: op=0x%04x drv=0x%02x status=%d\n",
-			 handled_idx, req->op_id, drv_byte, fs_status);
+		dev_dbg(ctx->dev,
+			"Q4 FS[%u] unknown-drive: op=0x%04x drv=0x%02x status=%d\n",
+			handled_idx, req->op_id, drv_byte, fs_status);
 	}
 	if (fs_status < 0 &&
 	    (req->op_id == MTK_CCCI_FS_OP_OPEN ||
 	     req->op_id == MTK_CCCI_FS_OP_OPENHINT) &&
 	    req->argc >= 2U && req->args[1].len >= 4U) {
-		dev_info(ctx->dev,
-			 "Q4 FS[%u] OPEN err: op=0x%04x flags=0x%08x class=%s status=%d\n",
-			 handled_idx, req->op_id,
-			 get_unaligned_le32(req->args[1].data),
-			 path_class ? path_class : "none", fs_status);
+		dev_dbg(ctx->dev,
+			"Q4 FS[%u] OPEN err: op=0x%04x flags=0x%08x class=%s status=%d\n",
+			handled_idx, req->op_id,
+			get_unaligned_le32(req->args[1].data),
+			path_class ? path_class : "none", fs_status);
 	}
 	if (fs_status < 0 && req->op_id == MTK_CCCI_FS_OP_CMPT_READ &&
 	    req->argc >= 2U &&
 	    req->args[1].len >= MTK_CCCI_FS_CMPT_PARA_SIZE) {
 		const u8 *para = req->args[1].data;
 
-		dev_info(ctx->dev,
-			 "Q4 FS[%u] CMPT_READ err: opid=0x%x flag=0x%x len=%u class=%s status=%d\n",
-			 handled_idx,
-			 get_unaligned_le32(para + 0x00U),
-			 get_unaligned_le32(para + 0x0cU),
-			 get_unaligned_le32(para + 0x20U),
-			 path_class ? path_class : "none", fs_status);
+		dev_dbg(ctx->dev,
+			"Q4 FS[%u] CMPT_READ err: opid=0x%x flag=0x%x len=%u class=%s status=%d\n",
+			handled_idx,
+			get_unaligned_le32(para + 0x00U),
+			get_unaligned_le32(para + 0x0cU),
+			get_unaligned_le32(para + 0x20U),
+			path_class ? path_class : "none", fs_status);
 	}
 	if (tx_frags > 1U)
-		dev_info(ctx->dev,
-			 "Q4 FS[%u] TX_FRAG: op=0x%04x frags=%u tx_seq=%u..%u reply_len=%zu\n",
-			 handled_idx, req->op_id, tx_frags,
-			 first_tx_seq, last_tx_seq, reply_len);
+		dev_dbg(ctx->dev,
+			"Q4 FS[%u] TX_FRAG: op=0x%04x frags=%u tx_seq=%u..%u reply_len=%zu\n",
+			handled_idx, req->op_id, tx_frags,
+			first_tx_seq, last_tx_seq, reply_len);
 }
 
 static int mtk_md1_ccif_poll_fs(void *priv, u32 *handled_out,
@@ -7621,8 +7674,12 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 	ctx->fs_tx_seq = 0;
 	ctx->fs_handled_cnt = 0;
 	ctx->fs_denied_cnt = 0;
+	ctx->fs_ok_cnt = 0;
+	ctx->fs_err_cnt = 0;
+	ctx->fs_unknown_drv_cnt = 0;
 	ctx->fs_observed = false;
 	ctx->fs_logged = false;
+	ctx->fs_summary_logged = false;
 
 	/* md_cd_let_md_go: BL31 writes 1 to MD boot_slave 0x20000024 */
 	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, CCCI_SMC_OP_MD1_CTRL,
@@ -8913,14 +8970,14 @@ static void mtk_md1_post_hs3_work_fn(struct work_struct *work)
 				u32 q0_w3 = get_unaligned_le32(
 					ctx->post_hs3_q0_buf + 0x0cU);
 
-				dev_info(ctx->dev,
-					 "Q0 post-HS3 ctrl: len=%zu rc=%d kind=%d ch=%u seq=%u msg=0x%08x resv=0x%08x\n",
-					 q0_len, q0_kind,
-					 ctx->hs_ctx.last_ctrl_kind,
-					 (u16)(q0_w2 & MTK_CCCI_HDR_CH_MASK),
-					 (u16)((q0_w2 & MTK_CCCI_HDR_SEQ_MASK) >>
-					       MTK_CCCI_HDR_SEQ_SHIFT),
-					 q0_w1, q0_w3);
+				dev_info_ratelimited(ctx->dev,
+						     "Q0 post-HS3 ctrl: len=%zu rc=%d kind=%d ch=%u seq=%u msg=0x%08x resv=0x%08x\n",
+						     q0_len, q0_kind,
+						     ctx->hs_ctx.last_ctrl_kind,
+						     (u16)(q0_w2 & MTK_CCCI_HDR_CH_MASK),
+						     (u16)((q0_w2 & MTK_CCCI_HDR_SEQ_MASK) >>
+							   MTK_CCCI_HDR_SEQ_SHIFT),
+						     q0_w1, q0_w3);
 			}
 		}
 	}
@@ -9122,6 +9179,8 @@ err_teardown:
 static void unmap_all_resources(struct mtk_md1_boot *ctx)
 {
 	mtk_md1_teardown_q5_ports(ctx);
+	if (!ctx->fs_summary_logged)
+		mtk_md1_log_fs_summary(ctx, "unmap");
 	mtk_md1_teardown_dpmaif(ctx);
 	mtk_md1_amms_drdi_teardown(ctx);
 	mtk_md1_fs_close_all_handles(ctx);
@@ -9399,6 +9458,7 @@ static void mtk_md1_boot_remove(struct platform_device *pdev)
 
 	if (ctx) {
 		mtk_md1_teardown_q5_ports(ctx);
+		mtk_md1_log_fs_summary(ctx, "teardown");
 		md1_power_off_hw(ctx);
 		unmap_all_resources(ctx);
 	}
