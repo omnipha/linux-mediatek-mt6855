@@ -531,6 +531,36 @@ enum mtk_ccci_ctrl_msg_kind mtk_ccci_classify_ctrl_msg(const void *buf, size_t l
 #define MTK_CCCI_ERR_SIM_EINT_QUERY_TYPE	(-12)
 #define MTK_CCCI_ERR_SIM_EINT_QUERY_STRING	(-11)
 
+/*
+ * MTK_CCCI_RPC_OP_AMMS_DRDI_CTRL (0x4014) request/reply layout derived from
+ * beryl-u-oss port_rpc.c:1320-1378,1461 and stock ccci_rpcd disassembly
+ * (ccci_rpc_amms_drdi_ctl / amms_cmd_init_handler / amms_cmd_drdi_copy_handler).
+ */
+#define MTK_CCCI_RPC_AMMS_DRDI_REQ_SIZE		188U
+#define MTK_CCCI_RPC_AMMS_DRDI_RESP_SIZE	8U
+#define MTK_CCCI_RPC_AMMS_DRDI_MAX_SETS		15U
+#define MTK_CCCI_RPC_AMMS_DRDI_SMEM_SIZE	(64U * 1024U)
+#define MTK_CCCI_RPC_AMMS_DRDI_CMD_INIT		1U
+#define MTK_CCCI_RPC_AMMS_DRDI_CMD_COPY		2U
+#define MTK_CCCI_RPC_AMMS_DRDI_INIT_VER		3U
+#define MTK_CCCI_RPC_AMMS_DRDI_COPY_LAST	1U
+#define MTK_CCCI_RPC_AMMS_DRDI_STAT_OK		0x00U
+#define MTK_CCCI_RPC_AMMS_DRDI_STAT_RANGE_ERR	0xFEU
+#define MTK_CCCI_RPC_AMMS_DRDI_STAT_FAIL	0xFFU
+
+struct mtk_ccci_amms_drdi_state {
+	bool ready;
+	u32 drdi_img_size;
+	u32 smem_size;
+	u32 total_sets;
+	int copy_state;
+};
+
+struct mtk_ccci_amms_drdi_copy_ops {
+	void *priv;
+	int (*copy_slice)(void *priv, u32 src_off, u32 dst_off, u32 len);
+};
+
 struct mtk_ccci_rpc_arg {
 	u32 len;
 	const u8 *data;
@@ -573,6 +603,11 @@ int mtk_ccci_rpc_build_reply(const struct mtk_ccci_rpc_req *req,
 const char *mtk_ccci_rpc_map_gpio_name(const char *md_name, size_t len);
 int mtk_ccci_rpc_eint_attr_val(const struct mtk_ccci_rpc_sim_eint_attr *attr,
 			       u32 query_type, int *val_out);
+int mtk_ccci_rpc_handle_amms_drdi(const u8 *req_buf, size_t req_len,
+				  struct mtk_ccci_amms_drdi_state *state,
+				  const struct mtk_ccci_amms_drdi_copy_ops *ops,
+				  u8 resp_buf[MTK_CCCI_RPC_AMMS_DRDI_RESP_SIZE],
+				  s32 *ret_val_out);
 
 /*
  * CCCI_FS wire protocol constants and helpers (Q4 mapped via

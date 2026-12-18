@@ -1722,6 +1722,162 @@ int mtk_ccci_rpc_eint_attr_val(const struct mtk_ccci_rpc_sim_eint_attr *attr,
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_rpc_eint_attr_val);
 
+static int amms_drdi_handle_init(const u8 *req_buf,
+				 struct mtk_ccci_amms_drdi_state *state,
+				 u8 resp_buf[MTK_CCCI_RPC_AMMS_DRDI_RESP_SIZE],
+				 s32 *ret_val_out)
+{
+	u8 seq_id = req_buf[1];
+	u8 ver = req_buf[4];
+	u8 total_num = req_buf[5];
+	u32 i;
+
+	if (!state || !state->ready || !state->drdi_img_size) {
+		resp_buf[0] = MTK_CCCI_RPC_AMMS_DRDI_STAT_FAIL;
+		resp_buf[4] = MTK_CCCI_RPC_AMMS_DRDI_INIT_VER;
+		resp_buf[6] = MTK_CCCI_RPC_AMMS_DRDI_STAT_FAIL;
+		*ret_val_out = -1;
+		return 0;
+	}
+
+	resp_buf[1] = seq_id;
+	if (ver != MTK_CCCI_RPC_AMMS_DRDI_INIT_VER ||
+	    total_num > MTK_CCCI_RPC_AMMS_DRDI_MAX_SETS) {
+		resp_buf[0] = MTK_CCCI_RPC_AMMS_DRDI_STAT_FAIL;
+		resp_buf[4] = MTK_CCCI_RPC_AMMS_DRDI_INIT_VER;
+		resp_buf[6] = MTK_CCCI_RPC_AMMS_DRDI_STAT_FAIL;
+		*ret_val_out = -1;
+		return 0;
+	}
+
+	resp_buf[4] = MTK_CCCI_RPC_AMMS_DRDI_INIT_VER;
+	state->total_sets = total_num;
+	for (i = 0; i < total_num; i++) {
+		u32 start_addr = get_unaligned_le32(req_buf + 8U + i * 8U);
+		u32 size = get_unaligned_le32(req_buf + 8U + i * 8U + 4U);
+
+		if ((u64)start_addr + (u64)size > (u64)state->drdi_img_size) {
+			resp_buf[0] = MTK_CCCI_RPC_AMMS_DRDI_STAT_RANGE_ERR;
+			resp_buf[6] = MTK_CCCI_RPC_AMMS_DRDI_STAT_FAIL;
+			*ret_val_out = -1;
+			return 0;
+		}
+	}
+
+	resp_buf[0] = MTK_CCCI_RPC_AMMS_DRDI_STAT_OK;
+	resp_buf[5] = (state->copy_state == 1) ?
+		MTK_CCCI_RPC_AMMS_DRDI_STAT_FAIL : 0U;
+	resp_buf[6] = MTK_CCCI_RPC_AMMS_DRDI_STAT_OK;
+	*ret_val_out = 0;
+	return 0;
+}
+
+static int amms_drdi_handle_copy(const u8 *req_buf,
+				 struct mtk_ccci_amms_drdi_state *state,
+				 const struct mtk_ccci_amms_drdi_copy_ops *ops,
+				 u8 resp_buf[MTK_CCCI_RPC_AMMS_DRDI_RESP_SIZE],
+				 s32 *ret_val_out)
+{
+	u8 seq_id = req_buf[1];
+	u8 is_last = req_buf[4];
+	u32 total_sets;
+	u32 i;
+
+	if (!state || !state->ready || !state->drdi_img_size ||
+	    !state->smem_size) {
+		resp_buf[0] = MTK_CCCI_RPC_AMMS_DRDI_STAT_FAIL;
+		*ret_val_out = -1;
+		return 0;
+	}
+
+	resp_buf[1] = seq_id;
+	total_sets = state->total_sets < MTK_CCCI_RPC_AMMS_DRDI_MAX_SETS ?
+		state->total_sets : MTK_CCCI_RPC_AMMS_DRDI_MAX_SETS;
+
+	for (i = 0; i < total_sets; i++) {
+		size_t off = 8U + (size_t)i * 12U;
+		u32 src_off = get_unaligned_le32(req_buf + off);
+		u32 dst_off = get_unaligned_le32(req_buf + off + 4U);
+		u32 len = get_unaligned_le32(req_buf + off + 8U);
+
+		if (len == 0U)
+			continue;
+		if (len > state->smem_size ||
+		    (u64)src_off + (u64)len > (u64)state->drdi_img_size ||
+		    (u64)dst_off + (u64)len > (u64)state->smem_size) {
+			state->copy_state = -1;
+			resp_buf[0] = MTK_CCCI_RPC_AMMS_DRDI_STAT_FAIL;
+			*ret_val_out = -1;
+			return 0;
+		}
+	}
+
+	if (state->copy_state == 1) {
+		resp_buf[0] = MTK_CCCI_RPC_AMMS_DRDI_STAT_OK;
+		*ret_val_out = 0;
+		return 0;
+	}
+
+	resp_buf[4] = (is_last == MTK_CCCI_RPC_AMMS_DRDI_COPY_LAST) ?
+		0U : MTK_CCCI_RPC_AMMS_DRDI_STAT_FAIL;
+
+	for (i = 0; i < total_sets; i++) {
+		size_t off = 8U + (size_t)i * 12U;
+		u32 src_off = get_unaligned_le32(req_buf + off);
+		u32 dst_off = get_unaligned_le32(req_buf + off + 4U);
+		u32 len = get_unaligned_le32(req_buf + off + 8U);
+
+		if (len == 0U)
+			continue;
+		if (!ops || !ops->copy_slice ||
+		    ops->copy_slice(ops->priv, src_off, dst_off, len) != 0) {
+			state->copy_state = -1;
+			resp_buf[0] = MTK_CCCI_RPC_AMMS_DRDI_STAT_FAIL;
+			*ret_val_out = -1;
+			return 0;
+		}
+		state->copy_state =
+			(is_last == MTK_CCCI_RPC_AMMS_DRDI_COPY_LAST) ? 1 : 0;
+	}
+
+	resp_buf[0] = (state->copy_state == -1) ?
+		MTK_CCCI_RPC_AMMS_DRDI_STAT_FAIL :
+		MTK_CCCI_RPC_AMMS_DRDI_STAT_OK;
+	*ret_val_out = 0;
+	return 0;
+}
+
+int mtk_ccci_rpc_handle_amms_drdi(const u8 *req_buf, size_t req_len,
+				  struct mtk_ccci_amms_drdi_state *state,
+				  const struct mtk_ccci_amms_drdi_copy_ops *ops,
+				  u8 resp_buf[MTK_CCCI_RPC_AMMS_DRDI_RESP_SIZE],
+				  s32 *ret_val_out)
+{
+	if (!req_buf || !resp_buf || !ret_val_out)
+		return -EINVAL;
+
+	memset(resp_buf, 0, MTK_CCCI_RPC_AMMS_DRDI_RESP_SIZE);
+	if (req_len != MTK_CCCI_RPC_AMMS_DRDI_REQ_SIZE) {
+		*ret_val_out = -1;
+		return 0;
+	}
+
+	switch (req_buf[0]) {
+	case MTK_CCCI_RPC_AMMS_DRDI_CMD_INIT:
+		return amms_drdi_handle_init(req_buf, state, resp_buf,
+					     ret_val_out);
+	case MTK_CCCI_RPC_AMMS_DRDI_CMD_COPY:
+		return amms_drdi_handle_copy(req_buf, state, ops, resp_buf,
+					     ret_val_out);
+	default:
+		resp_buf[0] = MTK_CCCI_RPC_AMMS_DRDI_STAT_FAIL;
+		resp_buf[1] = req_buf[1];
+		*ret_val_out = -1;
+		return 0;
+	}
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_rpc_handle_amms_drdi);
+
 static int fs_parse_req_limit(const void *buf, size_t len, size_t max_buf_len,
 			      struct mtk_ccci_fs_req *out)
 {

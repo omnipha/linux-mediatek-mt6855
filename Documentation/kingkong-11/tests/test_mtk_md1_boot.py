@@ -1572,7 +1572,12 @@ struct synth_rpc_hs_env {
 	u32 poll_calls;
 	u32 step;
 	bool inject_unsupported;
+	u32 unsupported_op;
 	bool inject_fs_peek;
+	struct mtk_ccci_amms_drdi_state drdi_state;
+	u8 drdi_img[4096];
+	u8 drdi_smem[MTK_CCCI_RPC_AMMS_DRDI_SMEM_SIZE];
+	u32 drdi_copy_calls;
 };
 
 static int synth_rpc_lookup_gpio(void *priv, const char *name, size_t len,
@@ -1650,6 +1655,34 @@ static int synth_rpc_get_trng(void *priv, u32 *rnd_out)
 	return 0;
 }
 
+static int synth_rpc_copy_drdi_slice(void *priv, u32 src_off, u32 dst_off,
+				     u32 len)
+{
+	struct synth_rpc_hs_env *renv = priv;
+
+	renv->drdi_copy_calls++;
+	if ((size_t)src_off + len > sizeof(renv->drdi_img) ||
+	    (size_t)dst_off + len > sizeof(renv->drdi_smem))
+		return -EINVAL;
+	memcpy(renv->drdi_smem + dst_off, renv->drdi_img + src_off, len);
+	return 0;
+}
+
+static int synth_rpc_handle_amms_drdi(
+	void *priv, const u8 *req_buf, size_t req_len,
+	u8 resp_buf[MTK_CCCI_RPC_AMMS_DRDI_RESP_SIZE], s32 *ret_val_out)
+{
+	struct synth_rpc_hs_env *renv = priv;
+	const struct mtk_ccci_amms_drdi_copy_ops copy_ops = {
+		.priv = renv,
+		.copy_slice = synth_rpc_copy_drdi_slice,
+	};
+
+	return mtk_ccci_rpc_handle_amms_drdi(req_buf, req_len,
+					     &renv->drdi_state, &copy_ops,
+					     resp_buf, ret_val_out);
+}
+
 static void q1_write_rpc_req(u8 *q1_buf, u32 op_id, u16 seq,
 			     const u8 *a0, u32 a0_len,
 			     const u8 *a1, u32 a1_len,
@@ -1690,7 +1723,8 @@ static void q1_write_rpc_req(u8 *q1_buf, u32 op_id, u16 seq,
 	}
 }
 
-static int synth_poll_rpc(void *priv, u32 *handled_out, bool *fs_seen_out)
+static int synth_poll_rpc(void *priv, u32 *handled_out, bool *fs_seen_out,
+			  u32 *unhandled_op_out)
 {
 	struct synth_rpc_hs_env *renv = priv;
 	const struct mtk_md1_rpc_env rpc_env = {
@@ -1700,11 +1734,14 @@ static int synth_poll_rpc(void *priv, u32 *handled_out, bool *fs_seen_out)
 		.lookup_eint_attr = synth_rpc_lookup_eint,
 		.query_dtsi_u32 = synth_rpc_query_dtsi,
 		.get_trng_u32 = synth_rpc_get_trng,
+		.handle_amms_drdi = synth_rpc_handle_amms_drdi,
 	};
 	u8 req_buf[MTK_CCCI_RPC_MAX_BUF_SIZE];
 	u8 rep_buf[MTK_CCCI_RPC_MAX_BUF_SIZE];
 	u32 handled = 0;
 
+	if (unhandled_op_out)
+		*unhandled_op_out = 0U;
 	renv->poll_calls++;
 	for (;;) {
 		struct mtk_ccci_rpc_req req;
@@ -1725,8 +1762,11 @@ static int synth_poll_rpc(void *priv, u32 *handled_out, bool *fs_seen_out)
 		rc = mtk_md1_dispatch_rpc_req(&req, &rpc_env, &renv->tx_seq,
 					      true, rep_buf, sizeof(rep_buf),
 					      &rep_len, &redact);
-		if (rc)
+		if (rc) {
+			if (rc == -EOPNOTSUPP && unhandled_op_out)
+				*unhandled_op_out = req.op_id;
 			return rc;
+		}
 		if (req.op_id == MTK_CCCI_RPC_OP_TRNG)
 			assert(redact);
 		rc = mtk_ccci_ringbuf_enqueue_tx(renv->smem_0x13 + renv->q1_off,
@@ -1779,8 +1819,10 @@ static int synth_rpc_wait_ctrl(void *priv, void *buf, size_t cap,
 
 		if (renv->inject_unsupported) {
 			const u8 prop[] = "ro.vendor.md.test";
+			u32 op = renv->unsupported_op ? renv->unsupported_op :
+				 MTK_CCCI_RPC_OP_QUERY_AP_SYS_PROP;
 
-			q1_write_rpc_req(q1_buf, MTK_CCCI_RPC_OP_QUERY_AP_SYS_PROP, 1U,
+			q1_write_rpc_req(q1_buf, op, 1U,
 					 prop, sizeof(prop), NULL, 0, NULL, 0, 1U);
 			renv->step = 1U;
 			return -EAGAIN;
@@ -1789,14 +1831,36 @@ static int synth_rpc_wait_ctrl(void *priv, void *buf, size_t cap,
 		{
 			const u8 eint_name[] = "MD1_SIM1_HOT_PLUG_EINT";
 			u8 nlen[4], qtype[4], trng_arg[4];
+			u8 drdi_init[MTK_CCCI_RPC_AMMS_DRDI_REQ_SIZE];
+			u8 drdi_copy[MTK_CCCI_RPC_AMMS_DRDI_REQ_SIZE];
 
 			put_unaligned_le32(sizeof(eint_name), nlen);
 			put_unaligned_le32(MTK_CCCI_SIM_EINT_DEBOUNCE, qtype);
 			put_unaligned_le32(MTK_CCCI_RPC_TRNG_MAGIC, trng_arg);
+			memset(drdi_init, 0, sizeof(drdi_init));
+			drdi_init[0] = MTK_CCCI_RPC_AMMS_DRDI_CMD_INIT;
+			drdi_init[1] = 4U;
+			drdi_init[4] = MTK_CCCI_RPC_AMMS_DRDI_INIT_VER;
+			drdi_init[5] = 1U;
+			put_unaligned_le32(0x100U, drdi_init + 8U);
+			put_unaligned_le32(0x80U, drdi_init + 12U);
+
+			memset(drdi_copy, 0, sizeof(drdi_copy));
+			drdi_copy[0] = MTK_CCCI_RPC_AMMS_DRDI_CMD_COPY;
+			drdi_copy[1] = 5U;
+			drdi_copy[4] = MTK_CCCI_RPC_AMMS_DRDI_COPY_LAST;
+			put_unaligned_le32(0x100U, drdi_copy + 8U);
+			put_unaligned_le32(0x20U, drdi_copy + 12U);
+			put_unaligned_le32(0x80U, drdi_copy + 16U);
+
 			q1_write_rpc_req(q1_buf, MTK_CCCI_RPC_OP_GET_EINT_ATTR, 1U,
 					 eint_name, sizeof(eint_name), nlen, 4U, qtype, 4U, 3U);
 			q1_write_rpc_req(q1_buf, MTK_CCCI_RPC_OP_TRNG, 2U,
 					 trng_arg, 4U, NULL, 0, NULL, 0, 1U);
+			q1_write_rpc_req(q1_buf, MTK_CCCI_RPC_OP_AMMS_DRDI_CTRL, 3U,
+					 drdi_init, sizeof(drdi_init), NULL, 0, NULL, 0, 1U);
+			q1_write_rpc_req(q1_buf, MTK_CCCI_RPC_OP_AMMS_DRDI_CTRL, 4U,
+					 drdi_copy, sizeof(drdi_copy), NULL, 0, NULL, 0, 1U);
 		}
 		renv->step = 1U;
 		return -EAGAIN;
@@ -1853,6 +1917,16 @@ static void test_q1_rpc_to_hs3(void)
 						 &total_bytes) == 0);
 
 	memset(&renv, 0, sizeof(renv));
+	renv.drdi_state.ready = true;
+	renv.drdi_state.drdi_img_size = sizeof(renv.drdi_img);
+	renv.drdi_state.smem_size = sizeof(renv.drdi_smem);
+	renv.drdi_state.copy_state = -1;
+	{
+		size_t k;
+
+		for (k = 0; k < sizeof(renv.drdi_img); k++)
+			renv.drdi_img[k] = (u8)((k ^ 0x5aU) & 0xffU);
+	}
 	assert(mtk_ccci_ccism_queue_geom_gen97(MTK_CCCI_RPC_Q_IDX, false,
 					       &renv.q1_off, &q1_rx, &q1_tx) == 0);
 	assert(mtk_ccci_ccism_queue_geom_gen97(MTK_CCCI_FS_Q_IDX, false,
@@ -1885,27 +1959,52 @@ static void test_q1_rpc_to_hs3(void)
 
 	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == 0);
 	assert(hs.hs3_verified && hs.fsm.state == MTK_CCCI_HS_READY);
-	assert(hs.rpc_handled_cnt == 3U && renv.tx_seq == 3U);
+	assert(hs.rpc_handled_cnt == 5U && renv.tx_seq == 5U);
 	assert(!hs.rpc_unhandled && !hs.fs_req_observed);
+	assert(renv.drdi_copy_calls == 1U);
+	assert(memcmp(renv.drdi_smem + 0x20U, renv.drdi_img + 0x100U, 0x80U) == 0);
 
-	/* Unsupported opcode (0x400F) aborts cleanly with -EOPNOTSUPP */
-	assert(mtk_ccci_ccism_ringbuf_init_gen97(smem_0x13, 0xB4400U, false,
-						 &total_bytes) == 0);
-	renv.step = 0U;
-	renv.tx_seq = 0U;
-	renv.q0_cursor = MTK_CCCI_RB_CURSOR_INIT;
-	renv.inject_unsupported = true;
+	/* Unsupported opcodes abort cleanly and record numeric op key only */
 	{
-		const u8 gname[] = "GPIO_SIM1_HOT_PLUG";
-		u8 glen[4];
+		static const u32 unimpl_ops[] = {
+			MTK_CCCI_RPC_OP_GET_ADC_NUM,
+			MTK_CCCI_RPC_OP_GET_ADC_VAL,
+			MTK_CCCI_RPC_OP_GET_RF_CLK_BUF,
+			MTK_CCCI_RPC_OP_GET_GPIO_ADC,
+			MTK_CCCI_RPC_OP_USIM2NFC,
+			MTK_CCCI_RPC_OP_DSP_EMI_MPU,
+			MTK_CCCI_RPC_OP_QUERY_AP_SYS_PROP,
+			MTK_CCCI_RPC_OP_SAR_TABLE_IDX,
+			MTK_CCCI_RPC_OP_EFUSE_BLOWING,
+			MTK_CCCI_RPC_OP_SAVE_MD_CAPID,
+			0x4099U,
+		};
+		size_t u_idx;
 
-		put_unaligned_le32(sizeof(gname), glen);
-		q1_write_rpc_req(smem_0x13 + renv.q1_off,
-				 MTK_CCCI_RPC_OP_GET_GPIO_NUM, 0U,
-				 gname, sizeof(gname), glen, 4U, NULL, 0, 2U);
+		for (u_idx = 0; u_idx < sizeof(unimpl_ops) / sizeof(unimpl_ops[0]); u_idx++) {
+			assert(mtk_ccci_ccism_ringbuf_init_gen97(smem_0x13, 0xB4400U, false,
+								 &total_bytes) == 0);
+			renv.step = 0U;
+			renv.tx_seq = 0U;
+			renv.q0_cursor = MTK_CCCI_RB_CURSOR_INIT;
+			renv.inject_unsupported = true;
+			renv.unsupported_op = unimpl_ops[u_idx];
+			{
+				const u8 gname[] = "GPIO_SIM1_HOT_PLUG";
+				u8 glen[4];
+
+				put_unaligned_le32(sizeof(gname), glen);
+				q1_write_rpc_req(smem_0x13 + renv.q1_off,
+						 MTK_CCCI_RPC_OP_GET_GPIO_NUM, 0U,
+						 gname, sizeof(gname), glen, 4U, NULL, 0, 2U);
+			}
+			assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -EOPNOTSUPP);
+			assert(hs.rpc_unhandled && hs.rpc_handled_cnt == 1U);
+			assert(hs.last_rpc_op == unimpl_ops[u_idx]);
+			assert(hs.rpc_unhandled_op_cnt == 1U);
+			assert(hs.rpc_unhandled_ops[0] == unimpl_ops[u_idx]);
+		}
 	}
-	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -EOPNOTSUPP);
-	assert(hs.rpc_unhandled && hs.rpc_handled_cnt == 1U);
 
 	free(smem_0x13);
 }
@@ -5894,6 +5993,26 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
 
     def test_hs_integration_q4_fs_rx_frag_poll_boundary(self):
         subprocess.run([str(self.bin_path), "q4_fs_rx_frag_poll_boundary"], check=True)
+
+    def test_q1_rpc_unhandled_op_drift_guard_static(self):
+        src = DRV.read_text()
+        self.assertIn("mtk_md1_record_unhandled_rpc_op", src)
+        self.assertIn("rpc_unhandled_ops", src)
+        self.assertIn(
+            'Q1 RPC op=0x%04x unsupported/err (%d); stopping without guessing',
+            src,
+        )
+        # Ensure unhandled Q1 RPC logs only numeric op/status keys, never payload dumps
+        m = re.search(
+            r"if\s*\(rc\)\s*\{\s*if\s*\(rc\s*==\s*-EOPNOTSUPP.*?break;\s*\}",
+            src,
+            re.S,
+        )
+        self.assertIsNotNone(m)
+        block = m.group(0)
+        self.assertIn("*unhandled_op_out = req.op_id", block)
+        self.assertNotIn("arg_name", block)
+        self.assertNotIn("rpc_req_buf", block)
 
 
 if __name__ == "__main__":

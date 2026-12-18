@@ -230,6 +230,9 @@ RE_Q4_FS = re.compile(
 RE_Q4_FS_ERR = re.compile(
     r"Q4\s+FS\s+op=(0x[0-9a-fA-F]+)\s+unsupported/err\s*\((-?\d+)\)"
 )
+RE_Q1_RPC_ERR = re.compile(
+    r"Q1\s+RPC\s+op=(0x[0-9a-fA-F]+)\s+unsupported/err\s*\((-?\d+)\)"
+)
 RE_Q4_FS_IO_ERR = re.compile(
     r"Q4\s+(?:FS\s+(?:RX\s+dequeue|RX\s+parse|TX\s+ring\s+enqueue)|CCIF\s+H2D_RINGQ4\s+trigger)\s+err=(-?\d+)"
 )
@@ -952,7 +955,9 @@ def parse_kernel_log(log_text: str) -> dict[str, object]:
         "wdt_irq": None,
         "rchnum": None,
         "rpc_count": None,
+        "last_rpc": None,
         "rpc_unhandled": None,
+        "rpc_unhandled_ops": [],
         "fs_seen": None,
         "fs_count": None,
         "fs_denied": None,
@@ -1031,6 +1036,7 @@ def parse_kernel_log(log_text: str) -> dict[str, object]:
             hs_state["hs2_smem_len"] = int(m.group(8))
             hs_state["hs3_verified"] = bool(int(m.group(9)))
             hs_state["rpc_count"] = int(m.group(10))
+            hs_state["last_rpc"] = f"0x{int(m.group(11), 16):04x}"
             hs_state["rpc_unhandled"] = int(m.group(12))
             hs_state["fs_seen"] = bool(int(m.group(13)))
             hs_state["fs_count"] = int(m.group(14))
@@ -1054,6 +1060,16 @@ def parse_kernel_log(log_text: str) -> dict[str, object]:
             hs_state["fsm_state_name"] = FSM_STATE_NAMES.get(fsm_id, f"STATE_{fsm_id}")
             hs_state["fail_reason"] = fail_id
             hs_state["fail_reason_name"] = FSM_FAIL_NAMES.get(fail_id, f"FAIL_{fail_id}")
+            continue
+
+        m = RE_Q1_RPC_ERR.search(line)
+        if m:
+            op_val = int(m.group(1), 16)
+            err_val = int(m.group(2))
+            op_hex = f"0x{op_val:04x}"
+            unhandled_ops = hs_state["rpc_unhandled_ops"]
+            assert isinstance(unhandled_ops, list)
+            unhandled_ops.append({"op_hex": op_hex, "err": err_val})
             continue
 
         m = RE_Q4_FS.search(line)
@@ -1232,11 +1248,21 @@ def format_summary_text(summary: dict[str, object]) -> str:
     assert isinstance(dpm, dict)
     assert isinstance(td, dict)
 
+    unhandled_ops = hs.get("rpc_unhandled_ops") or []
+    unhandled_suffix = ""
+    if isinstance(unhandled_ops, list) and unhandled_ops:
+        keys = ",".join(
+            f"{item['op_hex']}:{item['err']}"
+            for item in unhandled_ops
+            if isinstance(item, dict)
+        )
+        unhandled_suffix = f" unhandled_ops=[{keys}]"
+
     lines = [
         f"Handshake: stage={hs['stage_reached']} hs_rc={hs['hs_rc']} "
         f"fsm={hs['fsm_state_name']} fail={hs['fail_reason_name']} "
         f"hs1={hs['hs1_match']}/{hs['hs1_parsed']} hs2={hs['hs2_sent']} "
-        f"hs3={hs['hs3_verified']} rpc={hs['rpc_count']}(unhandled={hs['rpc_unhandled']})",
+        f"hs3={hs['hs3_verified']} rpc={hs['rpc_count']}(unhandled={hs['rpc_unhandled']}{unhandled_suffix})",
     ]
 
     if fs_seq:

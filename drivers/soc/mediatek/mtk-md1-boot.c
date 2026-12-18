@@ -308,6 +308,8 @@ struct mtk_md1_hs2_unknowns {
 	bool missing_mtee_enabled;
 };
 
+#define MTK_MD1_MAX_UNHANDLED_RPC_OPS	16U
+
 struct mtk_md1_hs_ctx {
 	struct mtk_ccci_hs_fsm fsm;
 	struct mtk_ccci_hs1_info hs1;
@@ -327,6 +329,8 @@ struct mtk_md1_hs_ctx {
 	bool hs3_verified;
 	u32 rpc_handled_cnt;
 	u32 last_rpc_op;
+	u32 rpc_unhandled_ops[MTK_MD1_MAX_UNHANDLED_RPC_OPS];
+	u32 rpc_unhandled_op_cnt;
 	bool fs_req_observed;
 	bool rpc_unhandled;
 	u32 fs_handled_cnt;
@@ -397,6 +401,9 @@ struct mtk_md1_rpc_env {
 				u32 type, int *val_out);
 	int (*query_dtsi_u32)(void *priv, const char *name, u32 *val_out);
 	int (*get_trng_u32)(void *priv, u32 *rnd_out);
+	int (*handle_amms_drdi)(void *priv, const u8 *req_buf, size_t req_len,
+				u8 resp_buf[MTK_CCCI_RPC_AMMS_DRDI_RESP_SIZE],
+				s32 *ret_val_out);
 };
 
 struct mtk_md1_ccif_ops {
@@ -409,7 +416,8 @@ struct mtk_md1_ccif_ops {
 	int (*send_hs2)(void *priv, const struct mtk_md1_lk_layout *layout,
 			const void *sram_pkt, size_t sram_len,
 			const void *smem_tlv, size_t smem_len);
-	int (*poll_rpc)(void *priv, u32 *handled_out, bool *fs_seen_out);
+	int (*poll_rpc)(void *priv, u32 *handled_out, bool *fs_seen_out,
+			u32 *unhandled_op_out);
 	int (*poll_fs)(void *priv, u32 *handled_out, bool *policy_stop_out);
 	int (*wait_ctrl_msg)(void *priv, void *buf, size_t cap, size_t *out_len,
 			     u32 timeout_ms);
@@ -539,6 +547,10 @@ struct mtk_md1_boot {
 	bool real_roots_active;
 	u8 hs1_buf[MTK_CCCI_HS1_FULL_SIZE];
 	bool hs1_captured;
+
+	struct mtk_ccci_amms_drdi_state amms_drdi_state;
+	struct file *amms_drdi_filp;
+	u64 amms_drdi_img_off;
 
 	struct device_node *dpmaif_np;
 	struct platform_device *dpmaif_pdev;
@@ -1720,6 +1732,27 @@ static int mtk_md1_handle_ctrl_msg(struct mtk_md1_hs_ctx *hs,
 	}
 }
 
+static void mtk_md1_record_unhandled_rpc_op(struct mtk_md1_hs_ctx *hs,
+					    u32 op_id)
+{
+	u32 i;
+
+	if (!hs)
+		return;
+
+	hs->rpc_unhandled = true;
+	if (!op_id)
+		return;
+
+	hs->last_rpc_op = op_id;
+	for (i = 0; i < hs->rpc_unhandled_op_cnt; i++) {
+		if (hs->rpc_unhandled_ops[i] == op_id)
+			return;
+	}
+	if (hs->rpc_unhandled_op_cnt < MTK_MD1_MAX_UNHANDLED_RPC_OPS)
+		hs->rpc_unhandled_ops[hs->rpc_unhandled_op_cnt++] = op_id;
+}
+
 static int mtk_md1_run_hs_sequence(struct mtk_md1_hs_ctx *hs,
 				   const struct mtk_md1_lk_layout *layout,
 				   const struct mtk_md1_ccif_ops *ops,
@@ -1813,15 +1846,18 @@ static int mtk_md1_run_hs_sequence(struct mtk_md1_hs_ctx *hs,
 
 		if (ops->poll_rpc) {
 			u32 rpc_cnt = 0;
+			u32 unhandled_op = 0;
 			bool fs_seen = false;
 
-			ret = ops->poll_rpc(ops->priv, &rpc_cnt, &fs_seen);
+			ret = ops->poll_rpc(ops->priv, &rpc_cnt, &fs_seen,
+					    &unhandled_op);
 			hs->rpc_handled_cnt += rpc_cnt;
 			if (fs_seen)
 				hs->fs_req_observed = true;
 			if (ret) {
 				if (ret == -EOPNOTSUPP)
-					hs->rpc_unhandled = true;
+					mtk_md1_record_unhandled_rpc_op(
+						hs, unhandled_op);
 				return ret;
 			}
 		}
@@ -1911,6 +1947,7 @@ static int mtk_md1_dispatch_rpc_req(const struct mtk_ccci_rpc_req *req,
 	struct mtk_ccci_rpc_arg out_args[MTK_CCCI_RPC_MAX_ARG_NUM];
 	u8 words[3][4];
 	u8 dtsi_out[MTK_CCCI_RPC_DTSI_OUT_SIZE];
+	u8 drdi_resp[MTK_CCCI_RPC_AMMS_DRDI_RESP_SIZE];
 	u32 out_n = 0;
 	int ret;
 
@@ -2107,6 +2144,30 @@ static int mtk_md1_dispatch_rpc_req(const struct mtk_ccci_rpc_req *req,
 		out_n = req->para_num;
 		for (i = 0; i < out_n && i < MTK_CCCI_RPC_MAX_ARG_NUM; i++)
 			out_args[i] = req->args[i];
+		break;
+	}
+	case MTK_CCCI_RPC_OP_AMMS_DRDI_CTRL: {
+		s32 drdi_ret = -1;
+
+		memset(drdi_resp, 0, sizeof(drdi_resp));
+		if (!env || !env->handle_amms_drdi)
+			return -EOPNOTSUPP;
+		if (req->para_num == 1U &&
+		    req->args[0].len == MTK_CCCI_RPC_AMMS_DRDI_REQ_SIZE &&
+		    req->args[0].data) {
+			ret = env->handle_amms_drdi(env->priv,
+						    req->args[0].data,
+						    req->args[0].len,
+						    drdi_resp, &drdi_ret);
+			if (ret)
+				return ret;
+		}
+		put_unaligned_le32((u32)drdi_ret, words[0]);
+		out_args[0].len = 4U;
+		out_args[0].data = words[0];
+		out_args[1].len = sizeof(drdi_resp);
+		out_args[1].data = drdi_resp;
+		out_n = 2U;
 		break;
 	}
 	case MTK_CCCI_RPC_OP_IT:
@@ -4744,6 +4805,204 @@ static int mtk_md1_rpc_get_trng_u32(void *priv, u32 *rnd_out)
 	return 0;
 }
 
+#define MD1_MKIMG_MAGIC			0x58881688U
+#define MD1_MKIMG_EXT_MAGIC		0x58891689U
+#define MD1_MKIMG_HDR_SIZE		512U
+#define MD1_MKIMG_MAX_ENTRIES		64U
+
+static int mtk_md1_read_exact(struct file *filp, void *buf, size_t len,
+			      loff_t pos)
+{
+	size_t done = 0;
+
+	while (done < len) {
+		ssize_t n = kernel_read(filp, (u8 *)buf + done, len - done,
+					&pos);
+
+		if (n <= 0)
+			return n < 0 ? (int)n : -EIO;
+		done += (size_t)n;
+	}
+	return 0;
+}
+
+static void mtk_md1_amms_drdi_teardown(struct mtk_md1_boot *ctx)
+{
+	if (ctx->amms_drdi_filp) {
+		filp_close(ctx->amms_drdi_filp, NULL);
+		ctx->amms_drdi_filp = NULL;
+	}
+	ctx->amms_drdi_img_off = 0;
+	memset(&ctx->amms_drdi_state, 0, sizeof(ctx->amms_drdi_state));
+	ctx->amms_drdi_state.copy_state = -1;
+}
+
+static void mtk_md1_amms_drdi_prepare(struct mtk_md1_boot *ctx)
+{
+	static const char * const md1img_paths[] = {
+		"/dev/disk/by-partlabel/md1img_a",
+		"/dev/disk/by-partlabel/md1img",
+	};
+	const struct mtk_md1_smem_entry_info *drdi_smem;
+	struct file *filp = NULL;
+	u8 hdr[MD1_MKIMG_HDR_SIZE];
+	loff_t off = 0;
+	u32 idx;
+
+	mtk_md1_amms_drdi_teardown(ctx);
+	if (!ctx->lk_layout.has_nc_layout)
+		return;
+
+	drdi_smem = &ctx->lk_layout.nc_smem[MTK_SMEM_USER_MD_DRDI];
+	if (!drdi_smem->valid || !drdi_smem->ap_phy ||
+	    drdi_smem->size < PAGE_SIZE) {
+		dev_warn(ctx->dev,
+			 "AMMS DRDI SMEM (0x%02x) unavailable (valid=%d sz=0x%x)\n",
+			 MTK_SMEM_USER_MD_DRDI, drdi_smem->valid,
+			 drdi_smem->size);
+		return;
+	}
+
+	for (idx = 0; idx < ARRAY_SIZE(md1img_paths); idx++) {
+		filp = filp_open(md1img_paths[idx], O_RDONLY, 0);
+		if (!IS_ERR(filp))
+			break;
+		filp = NULL;
+	}
+	if (!filp) {
+		dev_warn(ctx->dev, "AMMS DRDI: md1img read-only open failed\n");
+		return;
+	}
+	if (!S_ISBLK(file_inode(filp)->i_mode)) {
+		dev_warn(ctx->dev, "AMMS DRDI: md1img node is not a block dev\n");
+		filp_close(filp, NULL);
+		return;
+	}
+
+	for (idx = 0; idx < MD1_MKIMG_MAX_ENTRIES; idx++) {
+		u32 magic, dsize, ext_magic, hdr_sz, align;
+		u64 step;
+		char cname[33];
+
+		if (mtk_md1_read_exact(filp, hdr, sizeof(hdr), off) != 0)
+			break;
+		magic = get_unaligned_le32(hdr);
+		if (magic != MD1_MKIMG_MAGIC)
+			break;
+		dsize = get_unaligned_le32(hdr + 0x04);
+		memcpy(cname, hdr + 0x08, 32);
+		cname[32] = '\0';
+
+		hdr_sz = MD1_MKIMG_HDR_SIZE;
+		align = 16U;
+		ext_magic = get_unaligned_le32(hdr + 0x30);
+		if (ext_magic == MD1_MKIMG_EXT_MAGIC) {
+			u32 ext_hdr_sz = get_unaligned_le32(hdr + 0x34);
+			u32 ext_align = get_unaligned_le32(hdr + 0x40);
+
+			if (ext_hdr_sz >= MD1_MKIMG_HDR_SIZE)
+				hdr_sz = ext_hdr_sz;
+			if (ext_align >= 1U && is_power_of_2(ext_align))
+				align = ext_align;
+		}
+
+		if (strcmp(cname, "md1drdi") == 0) {
+			ctx->amms_drdi_filp = filp;
+			ctx->amms_drdi_img_off = (u64)off + (u64)hdr_sz;
+			ctx->amms_drdi_state.drdi_img_size = dsize;
+			ctx->amms_drdi_state.smem_size = drdi_smem->size;
+			ctx->amms_drdi_state.copy_state = -1;
+			ctx->amms_drdi_state.ready = true;
+			dev_info(ctx->dev,
+				 "AMMS DRDI ready: img_off=0x%llx img_sz=0x%x smem_sz=0x%x\n",
+				 (unsigned long long)ctx->amms_drdi_img_off,
+				 dsize, drdi_smem->size);
+			return;
+		}
+
+		step = (u64)hdr_sz +
+			(((u64)dsize + (u64)align - 1ULL) & ~((u64)align - 1ULL));
+		if (step < MD1_MKIMG_HDR_SIZE)
+			break;
+		off += (loff_t)step;
+	}
+
+	dev_warn(ctx->dev, "AMMS DRDI: md1drdi sub-image not found\n");
+	filp_close(filp, NULL);
+}
+
+static int mtk_md1_amms_drdi_copy_slice(void *priv, u32 src_off, u32 dst_off,
+					u32 len)
+{
+	struct mtk_md1_boot *ctx = priv;
+	const struct mtk_md1_smem_entry_info *drdi_smem;
+	void *smem_va;
+	u8 *bounce;
+	int rc;
+
+	if (!ctx || !ctx->amms_drdi_filp || !ctx->amms_drdi_state.ready ||
+	    len == 0U)
+		return -EINVAL;
+
+	drdi_smem = &ctx->lk_layout.nc_smem[MTK_SMEM_USER_MD_DRDI];
+	if (!drdi_smem->valid || !drdi_smem->ap_phy ||
+	    len > drdi_smem->size ||
+	    (u64)src_off + (u64)len > (u64)ctx->amms_drdi_state.drdi_img_size ||
+	    (u64)dst_off + (u64)len > (u64)drdi_smem->size)
+		return -EINVAL;
+
+	bounce = kmalloc(len, GFP_KERNEL);
+	if (!bounce)
+		return -ENOMEM;
+
+	rc = mtk_md1_read_exact(ctx->amms_drdi_filp, bounce, len,
+				(loff_t)(ctx->amms_drdi_img_off + src_off));
+	if (rc) {
+		kfree(bounce);
+		return rc;
+	}
+
+	smem_va = memremap((resource_size_t)drdi_smem->ap_phy,
+			   drdi_smem->size, MEMREMAP_WC);
+	if (!smem_va) {
+		kfree(bounce);
+		return -ENOMEM;
+	}
+
+	memcpy((u8 *)smem_va + dst_off, bounce, len);
+	wmb(); /* Publish copied DRDI slice before replying to MD1 */
+	memunmap(smem_va);
+	kfree(bounce);
+	return 0;
+}
+
+static int mtk_md1_rpc_handle_amms_drdi(
+	void *priv, const u8 *req_buf, size_t req_len,
+	u8 resp_buf[MTK_CCCI_RPC_AMMS_DRDI_RESP_SIZE], s32 *ret_val_out)
+{
+	struct mtk_md1_boot *ctx = priv;
+	const struct mtk_ccci_amms_drdi_copy_ops copy_ops = {
+		.priv = ctx,
+		.copy_slice = mtk_md1_amms_drdi_copy_slice,
+	};
+	int rc;
+
+	if (!ctx)
+		return -EINVAL;
+
+	rc = mtk_ccci_rpc_handle_amms_drdi(req_buf, req_len,
+					   &ctx->amms_drdi_state, &copy_ops,
+					   resp_buf, ret_val_out);
+	if (rc == 0)
+		dev_info(ctx->dev,
+			 "Q1 RPC AMMS_DRDI_CTRL: cmd=%u seq=%u ver=%u sets=%u ret=%d st=0x%02x cstat=0x%02x istat=0x%02x\n",
+			 req_len > 0 ? req_buf[0] : 0U,
+			 req_len > 1 ? req_buf[1] : 0U,
+			 resp_buf[4], ctx->amms_drdi_state.total_sets,
+			 *ret_val_out, resp_buf[0], resp_buf[5], resp_buf[6]);
+	return rc;
+}
+
 static int mtk_md1_ccif_send_q(struct mtk_md1_boot *ctx, u32 ccif_ch)
 {
 	u32 busy_val;
@@ -6382,7 +6641,7 @@ static int mtk_md1_ccif_poll_fs(void *priv, u32 *handled_out,
 }
 
 static int mtk_md1_ccif_poll_rpc(void *priv, u32 *handled_out,
-				 bool *fs_seen_out)
+				 bool *fs_seen_out, u32 *unhandled_op_out)
 {
 	struct mtk_md1_boot *ctx = priv;
 	const struct mtk_md1_smem_entry_info *ccism_smem;
@@ -6393,6 +6652,7 @@ static int mtk_md1_ccif_poll_rpc(void *priv, u32 *handled_out,
 		.lookup_eint_attr = mtk_md1_rpc_lookup_eint_attr,
 		.query_dtsi_u32 = mtk_md1_rpc_query_dtsi_u32,
 		.get_trng_u32 = mtk_md1_rpc_get_trng_u32,
+		.handle_amms_drdi = mtk_md1_rpc_handle_amms_drdi,
 	};
 	void *smem_va;
 	u32 q1_off = 0, q1_rx = 0, q1_tx = 0, q1_span;
@@ -6403,6 +6663,8 @@ static int mtk_md1_ccif_poll_rpc(void *priv, u32 *handled_out,
 		*handled_out = 0;
 	if (fs_seen_out)
 		*fs_seen_out = false;
+	if (unhandled_op_out)
+		*unhandled_op_out = 0;
 
 	if (!allow_md1_release)
 		return -EPERM;
@@ -6487,6 +6749,8 @@ static int mtk_md1_ccif_poll_rpc(void *priv, u32 *handled_out,
 					      sizeof(ctx->rpc_reply_buf),
 					      &reply_len, &redact_val);
 		if (rc) {
+			if (rc == -EOPNOTSUPP && unhandled_op_out)
+				*unhandled_op_out = req.op_id;
 			dev_warn(ctx->dev,
 				 "Q1 RPC op=0x%04x unsupported/err (%d); stopping without guessing\n",
 				 req.op_id, rc);
@@ -7649,6 +7913,7 @@ static int mtk_md1_init_ccb_ctrl_smem(struct mtk_md1_boot *ctx)
 static void unmap_all_resources(struct mtk_md1_boot *ctx)
 {
 	mtk_md1_teardown_dpmaif(ctx);
+	mtk_md1_amms_drdi_teardown(ctx);
 	mtk_md1_fs_close_all_handles(ctx);
 	mtk_md1_scratch_teardown(ctx);
 	mtk_md1_real_roots_teardown(ctx);
@@ -7842,6 +8107,8 @@ static int mtk_md1_boot_probe(struct platform_device *pdev)
 	ret = mtk_md1_real_roots_init(ctx);
 	if (ret)
 		goto out_unmap;
+
+	mtk_md1_amms_drdi_prepare(ctx);
 
 	/*
 	 * Start DPMAIF HW, rings, BAT/FRG pool population, and IRQ before MD1

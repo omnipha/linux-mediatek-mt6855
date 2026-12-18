@@ -3511,6 +3511,185 @@ int main(void)
             )
             subprocess.run([str(test_bin)], check=True)
 
+    def test_rpc_amms_drdi_ctrl_layout_and_bounds(self) -> None:
+        cc = _find_compiler()
+        if cc is None:
+            self.skipTest("No host C compiler found")
+        c_src = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <string.h>
+#include "mtk-ccci-hs.h"
+
+static void put_le32(u8 *p, u32 v)
+{
+    p[0] = (u8)(v & 0xffU);
+    p[1] = (u8)((v >> 8) & 0xffU);
+    p[2] = (u8)((v >> 16) & 0xffU);
+    p[3] = (u8)((v >> 24) & 0xffU);
+}
+
+struct mock_drdi_ctx {
+    u8 img[4096];
+    u8 smem[MTK_CCCI_RPC_AMMS_DRDI_SMEM_SIZE];
+    u32 calls;
+    int force_err;
+};
+
+static int mock_copy_slice(void *priv, u32 src_off, u32 dst_off, u32 len)
+{
+    struct mock_drdi_ctx *ctx = priv;
+
+    ctx->calls++;
+    if (ctx->force_err)
+        return ctx->force_err;
+    if ((size_t)src_off + len > sizeof(ctx->img) ||
+        (size_t)dst_off + len > sizeof(ctx->smem))
+        return -EINVAL;
+    memcpy(ctx->smem + dst_off, ctx->img + src_off, len);
+    return 0;
+}
+
+int main(void)
+{
+    struct mock_drdi_ctx ctx;
+    struct mtk_ccci_amms_drdi_state st;
+    struct mtk_ccci_amms_drdi_copy_ops ops = {
+        .priv = &ctx,
+        .copy_slice = mock_copy_slice,
+    };
+    u8 req[MTK_CCCI_RPC_AMMS_DRDI_REQ_SIZE];
+    u8 resp[MTK_CCCI_RPC_AMMS_DRDI_RESP_SIZE];
+    s32 ret_val = 99;
+    size_t i;
+
+    memset(&ctx, 0, sizeof(ctx));
+    for (i = 0; i < sizeof(ctx.img); i++)
+        ctx.img[i] = (u8)((i * 7U + 3U) & 0xffU);
+    memset(&st, 0, sizeof(st));
+    st.copy_state = -1;
+
+    /* 1. Invalid req/resp args or wrong length */
+    assert(mtk_ccci_rpc_handle_amms_drdi(NULL, 188U, &st, &ops, resp, &ret_val) == -EINVAL);
+    memset(req, 0, sizeof(req));
+    assert(mtk_ccci_rpc_handle_amms_drdi(req, 187U, &st, &ops, resp, &ret_val) == 0);
+    assert(ret_val == -1);
+    for (i = 0; i < sizeof(resp); i++)
+        assert(resp[i] == 0U);
+
+    /* 2. Not ready -> status=0xff, ver=3, info_stat=0xff, ret=-1 */
+    req[0] = MTK_CCCI_RPC_AMMS_DRDI_CMD_INIT;
+    req[1] = 7U;
+    req[4] = MTK_CCCI_RPC_AMMS_DRDI_INIT_VER;
+    req[5] = 1U;
+    assert(mtk_ccci_rpc_handle_amms_drdi(req, sizeof(req), &st, &ops, resp, &ret_val) == 0);
+    assert(ret_val == -1 && resp[0] == 0xffU && resp[4] == 3U && resp[6] == 0xffU);
+
+    st.ready = true;
+    st.drdi_img_size = sizeof(ctx.img);
+    st.smem_size = sizeof(ctx.smem);
+
+    /* 3. Bad version / >15 sets / out-of-range set */
+    req[4] = 2U;
+    assert(mtk_ccci_rpc_handle_amms_drdi(req, sizeof(req), &st, &ops, resp, &ret_val) == 0);
+    assert(ret_val == -1 && resp[0] == 0xffU && resp[1] == 7U && resp[4] == 3U && resp[6] == 0xffU);
+
+    req[4] = 3U;
+    req[5] = 16U;
+    assert(mtk_ccci_rpc_handle_amms_drdi(req, sizeof(req), &st, &ops, resp, &ret_val) == 0);
+    assert(ret_val == -1 && resp[0] == 0xffU && resp[6] == 0xffU);
+
+    req[5] = 1U;
+    put_le32(req + 8U, 4000U);
+    put_le32(req + 12U, 200U);
+    assert(mtk_ccci_rpc_handle_amms_drdi(req, sizeof(req), &st, &ops, resp, &ret_val) == 0);
+    assert(ret_val == -1 && resp[0] == 0xfeU && resp[6] == 0xffU);
+
+    /* 4. Valid CMD_INIT before any copy -> copy_stat=0x00 */
+    req[5] = 2U;
+    put_le32(req + 8U, 0x100U);
+    put_le32(req + 12U, 0x200U);
+    put_le32(req + 16U, 0x400U);
+    put_le32(req + 20U, 0x100U);
+    assert(mtk_ccci_rpc_handle_amms_drdi(req, sizeof(req), &st, &ops, resp, &ret_val) == 0);
+    assert(ret_val == 0 && resp[0] == 0U && resp[1] == 7U &&
+           resp[4] == 3U && resp[5] == 0U && resp[6] == 0U);
+    assert(st.total_sets == 2U);
+
+    /* 5. Valid CMD_COPY (2 sets, len=0x200 and len=0x80, is_last=1) */
+    memset(req, 0, sizeof(req));
+    req[0] = MTK_CCCI_RPC_AMMS_DRDI_CMD_COPY;
+    req[1] = 8U;
+    req[4] = MTK_CCCI_RPC_AMMS_DRDI_COPY_LAST;
+    put_le32(req + 8U, 0x100U);
+    put_le32(req + 12U, 0x40U);
+    put_le32(req + 16U, 0x200U);
+    put_le32(req + 20U, 0x400U);
+    put_le32(req + 24U, 0x300U);
+    put_le32(req + 28U, 0x80U);
+    assert(mtk_ccci_rpc_handle_amms_drdi(req, sizeof(req), &st, &ops, resp, &ret_val) == 0);
+    assert(ret_val == 0 && resp[0] == 0U && resp[1] == 8U && resp[4] == 0U);
+    assert(ctx.calls == 2U);
+    assert(memcmp(ctx.smem + 0x40U, ctx.img + 0x100U, 0x200U) == 0);
+    assert(memcmp(ctx.smem + 0x300U, ctx.img + 0x400U, 0x80U) == 0);
+
+    /* 6. Repeat CMD_COPY is skipped (already copied), CMD_INIT reports copy_stat=0xff */
+    assert(mtk_ccci_rpc_handle_amms_drdi(req, sizeof(req), &st, &ops, resp, &ret_val) == 0);
+    assert(ret_val == 0 && resp[0] == 0U && ctx.calls == 2U);
+
+    memset(req, 0, sizeof(req));
+    req[0] = MTK_CCCI_RPC_AMMS_DRDI_CMD_INIT;
+    req[1] = 9U;
+    req[4] = MTK_CCCI_RPC_AMMS_DRDI_INIT_VER;
+    req[5] = 1U;
+    assert(mtk_ccci_rpc_handle_amms_drdi(req, sizeof(req), &st, &ops, resp, &ret_val) == 0);
+    assert(ret_val == 0 && resp[5] == 0xffU);
+
+    /* 7. Unknown cmd + OOB copy reset */
+    st.copy_state = -1;
+    memset(req, 0, sizeof(req));
+    req[0] = 9U;
+    req[1] = 10U;
+    assert(mtk_ccci_rpc_handle_amms_drdi(req, sizeof(req), &st, &ops, resp, &ret_val) == 0);
+    assert(ret_val == -1 && resp[0] == 0xffU && resp[1] == 10U);
+
+    memset(req, 0, sizeof(req));
+    req[0] = MTK_CCCI_RPC_AMMS_DRDI_CMD_COPY;
+    req[1] = 11U;
+    req[4] = 1U;
+    put_le32(req + 8U, 0xF00U);
+    put_le32(req + 12U, 0U);
+    put_le32(req + 16U, 0x200U);
+    assert(mtk_ccci_rpc_handle_amms_drdi(req, sizeof(req), &st, &ops, resp, &ret_val) == 0);
+    assert(ret_val == -1 && resp[0] == 0xffU && ctx.calls == 2U);
+
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            inc_dir = td / "include"
+            src_dir = td / "src"
+            src_dir.mkdir(parents=True)
+            _write_shims(inc_dir)
+            shutil.copy2(HS_C, src_dir / "mtk-ccci-hs.c")
+            shutil.copy2(HS_H, src_dir / "mtk-ccci-hs.h")
+            test_c = src_dir / "test_amms_drdi.c"
+            test_bin = td / "test_amms_drdi"
+            test_c.write_text(c_src)
+            subprocess.run(
+                [
+                    cc, "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined",
+                    f"-I{inc_dir}", f"-I{src_dir}",
+                    str(test_c), str(src_dir / "mtk-ccci-hs.c"),
+                    "-o", str(test_bin),
+                ],
+                check=True,
+            )
+            subprocess.run([str(test_bin)], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()

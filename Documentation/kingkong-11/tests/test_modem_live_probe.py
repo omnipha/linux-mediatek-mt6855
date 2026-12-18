@@ -1650,6 +1650,22 @@ class TestStaticAndSubprocessBoundaries(unittest.TestCase):
         self.assertFalse(res_err.timed_out)
         self.assertIn("no such binary", res_err.stderr)
 
+    def test_parses_q1_rpc_unhandled_op_numeric_only(self) -> None:
+        log = "\n".join(
+            [
+                "Q1 RPC op=0x400f unsupported/err (-95); stopping without guessing",
+                "post-release (hs_rc=-95 fsm=3 fail=0): boot0=0x5443000c (exp=0x5443000c, expected) boot1=0x53320000 irq=(476,0) wdt_irq=0 rchnum=0x00008012 ex=0",
+                "HS1 match=1 parsed=1 (data0=0xffffffff seq=0 feat_q=1) hs2_sent=1 (sram=172 smem=864) hs3=0 rpc=28 last_rpc=0x400f rpc_unhandled=1 fs_seen=1 fs=407 fs_denied=11 last_fs=0x1022 fs_st=0 fs_unhandled=0 fs_pol_stop=0",
+            ]
+        )
+        parsed = probe.parse_kernel_log(log)
+        hs = parsed["handshake"]
+        self.assertEqual(hs["last_rpc"], "0x400f")
+        self.assertEqual(hs["rpc_unhandled"], 1)
+        self.assertEqual(hs["rpc_unhandled_ops"], [{"op_hex": "0x400f", "err": -95}])
+        summary_text = probe.format_summary_text(parsed)
+        self.assertIn("unhandled=1 unhandled_ops=[0x400f:-95]", summary_text)
+
 
 if __name__ == "__main__":
     unittest.main()
