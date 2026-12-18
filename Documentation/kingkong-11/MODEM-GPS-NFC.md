@@ -834,6 +834,36 @@ All gates below use `set`/`clr`/`sta` semantics (writing `1` to `clr_ofs` clears
 - **Host tests (`Documentation/kingkong-11/tests/test_mt6855_infracfg_ao_clks.py`):** Verifies from source text that all 9 gates plus index `0` appear with the expected indices/offsets/shifts (and no speculative gates), checks global clock-name uniqueness across `clk-mt6855-peri.c` and `mt6855*.dts*`, and compiles/executes the extracted C gate table with `-Wall -Wextra -Werror`.
 - **First live step now unblocked (pending `#94` reboot root-cause, `#96` HS3 pass, and explicit owner authorization):** Booting a kernel with this `clk-mt6855-peri.c` update allows DT consumers (`dpmaif@10014000`, `ccifdriver@10209000`) and a read/init-only `mtk-dpmaif-probe` module to resolve `devm_clk_get()` for `"infra-dpmaif-clk"`, `"infra-dpmaif-blk-clk"`, and `"infra-dpmaif-rg-mmw-clk"` (`12/22/25`) and inspect `/sys/kernel/debug/clk/clk_summary` + read `DPMAIF_PD_AP_CODA_VER` (`0x1022d46c`) after confirming the live KK11 DT `clocks` indices and `hw_reset_ver`.
 
+### 11. Bounded DPMAIF v3 platform-probe resource setup & guarded integration (`2026-12-18`, `#97`)
+
+> **Scope:** Read-only live stock DT inspection (`/sys/firmware/devicetree/base/soc/dpmaif@10014000`), GPL-derived platform-probe/doorbell/reset implementation (`drivers/soc/mediatek/mtk-dpmaif-plat.[ch]`), guarded integration into `drivers/soc/mediatek/mtk-md1-boot.c`, synthetic host verification, and `LLVM=1 W=1` module build only. **Zero live modem/MMIO/DMA/IRQ probe, zero `allow_md1_release=1`, zero `allow_dpmaif_probe=1`, zero `wwan` netdev registration, and zero PDP attach** (`#96` HS3 remains blocked on `sensitive:nvdata`/`protect-f` owner policy; `#97` remains **OPEN**).
+
+#### Measured KingKong 11 `dpmaif@10014000` DT properties (`7.3.8-gbaaaa3604772`, read-only sysfs)
+
+| DT Property | Measured Value on `KINGKONG_11` | Classification & Notes |
+|---|---|---|
+| `compatible` | `"mediatek,dpmaif"` | **Measured** (`/sys/firmware/devicetree/base/soc/dpmaif@10014000`) |
+| `reg[0..3]` | `0x10014000`, `0x1022d000`, `0x1022c000`, `0x1022e000` (`0x1000` each) | **Measured** (matches `ccci_hif_dpmaif_v3.c:4145-4184`) |
+| `interrupts` | `<0 0xee 4 0>`, `<0 0x103 4 0>` (SPI `238` + SPI `259`, `IRQ_TYPE_LEVEL_HIGH`) | **Measured** (`SPI 238` claimed via `of_irq_get(0)`; `SPI 259` routing remains **Unknown**) |
+| `clocks` & `clock-names` | `<&infracfg_ao 22>` `"infra-dpmaif-clk"`, `<&infracfg_ao 12>` `"infra-dpmaif-blk-clk"`, `<&infracfg_ao 25>` `"infra-dpmaif-rg-mmw-clk"` (`phandle 3 = /syscon@10001000`) | **Measured** (settles §10 `infracfg_ao` clock index inference) |
+| `mediatek,dpmaif_ver` / `dpmaif_cap` | `3` / `0x4` (`DPMAIF_CAP_PIT_DEG` only; `LRO=0`, `2RXQ=0`) | **Measured** (`ccci_hif_dpmaif_comm.h:24-26`, differs from beryl `0x4a`) |
+| `hw_reset_ver` | `1` (requires `mediatek,infracfg` `0x1020e000` `0xF50/0xF54 BIT(22)` + `infracfg_ao` `0x130/0x134 BIT(0)`) | **Measured** (settles §10 unknown; matches `ccci_hif_dpmaif_v3.c:3771-3849,4041-4055`) |
+| `dl_bat_entry_size` / `net_spd_ver` | `0x2000` (`8192`) / `7`, `interconnect-names = "icc-mdspd-bw"` | **Measured** (`dl_pit_entry_size = 16384` per `ccci_hif_dpmaif_v3.c:4070`) |
+
+#### GPL-derived lifecycle, register offsets, and bounds (`MiCode/Xiaomi_Kernel_OpenSource` `beryl-u-oss`)
+
+- **Resource setup (`mtk-dpmaif-plat.[ch]`, `CONFIG_MTK_DPMAIF_PLAT`, `default n`, `depends on MTK_DPMAIF_DESC`):**
+  - Validates `dpmaif_ver == 3`, `hw_reset_ver` (`0` or `1`), `dl_bat_entry_size` (`[2, 0xFFFF]`, fallback `16384`), `dl_pit_entry_size == 2 * bat <= 0x3FFFF`, `ul_drb_entry_size` (`[2, 0x7FFF]` so `entries * 2 <= 0xFFFF`), `rxq_num == 1`, `txq_num` (`1..4`), and 32 MiB-aligned `md_bank0_base` within 34-bit MD remap span (`ccci_hif_dpmaif_v3.c:4018-4076`, `dpmaif_arch_v3.h:166,171,188,253`).
+  - Acquires 3 clocks, maps `reg[0..3]` + `infracfg_ao` (`+ infracfg` when `hw_reset_ver == 1`), allocates bounded DMA rings (`PIT` cacheable `16 B * 16384 = 256 KiB` per `ccci_hif_dpmaif_v3.c:2965-2996`, coherent `BAT` / `FRG` `8 B * 8192 = 64 KiB` per `dpmaif_bat_v3.c:351-378`, `4 x DRB` `8 B * 2048 = 16 KiB` per `ccci_hif_dpmaif_v3.c:3114-3134`), and requests `SPI 238` with `IRQF_NO_AUTOEN`.
+  - Executes `INFRA_DPMAIF_CTRL_REG` (`0xC00`: set `BIT(12)`, clear `BIT(13)`, `ccci_hif_dpmaif_v3.c:3297-3308`), clock enable (`ccci_hif_dpmaif_comm.c:75-108`), infra bus enable `0x0208 BIT(15)` (`ccci_hif_dpmaif_v3.c:3353-3367`), `CODA_VER` read (`pd_misc+0x6C`), SRAM clear (`pd_misc+0x94 BIT(0)`, bounded poll), `AP_MISC_CG_EN = 0x7F` (`pd_misc+0x68`), 8-register MD Bank0/1/4 bus remap (`ao_misc_sram+0x0C..0x28`, `dpmaif_drv_v3.c:810-888`), L1 mask (`ao_ul+0x8C`, `BIT(9,10,15,16)`), `DL_RESERVE_RW = 0xFF` (`pd_dl+0xA8`), UL/DL L2 IRQ init (`ao_ul+0x80..0x9C`, `pd_misc+0x00,0x50,0x60`), RX PIT/BAT/FRG init (`dpmaif_drv_v3.c:364-778`, `dpmaif_bat_v3.c:1023-1064`), TX DRB base/word-size (`4096` words) & ARB0 (`ao_ul_sram+0x10..0x48`, `ao_ul+0x1C`), `OVERWRITE_CFG` SRAM sync + `AO_UL_INIT_SET`/`AO_DL_INIT_SET` (`dpmaif_drv_v3.c:792-808`), and IRQ enable.
+  - Exposes bounded doorbell & status helpers (`mtk_dpmaif_plat_add_dl_bat`, `add_dl_pit`, `add_ul_drb`, `read_dl_bat_ridx`, `read_dl_pit_widx`, `read_ul_drb_ridx`, `handle_irq`) with ring space checks, 8-byte DRB word conversion, and `-ETIMEDOUT` bounded register polls.
+  - Reverses everything on any allocation/mapping/IRQ/timeout failure or `mtk_dpmaif_plat_teardown()` (`disable_irq`, L2 mask, UL/DL idle quiesce, `free_irq`, DMA free, clock disable, `hw_reset` v0/v1, `unmap_mmio`, `put_clks`).
+- **Guarded integration (`drivers/soc/mediatek/mtk-md1-boot.c`):**
+  - `CONFIG_MTK_MD1_BOOT` remains `default n` (`select MTK_DPMAIF_DESC`, `select MTK_DPMAIF_PLAT`).
+  - Both `allow_md1_release=0` and `allow_dpmaif_probe=0` default to disabled (`0`). `mtk_md1_setup_dpmaif()` immediately returns `-EPERM` if either guard is `0`, runs only after `release_md1_and_verify_hs1()` returns `0` (`HS3` ready), uses `of_clk_get_by_name(dpmaif_np, ...)` and `of_find_device_by_node(dpmaif_np)` (`DMA_BIT_MASK(36)`), and `unmap_all_resources()` runs `mtk_md1_teardown_dpmaif()` before unmapping `infracfg_ao`/`infracfg`.
+- **Remaining unknowns (unmeasured until live run):** live `DPMAIF_PD_AP_CODA_VER` value, `SPI 259` role, `NRL2_DPMAIF_DL_PIT_INIT` vs `DL_DLQPIT_INIT` on KK11 `ccci_dpmaif.ko`, and `AT+CGACT=1,1` vs vendor AT/MIPC `ccmni0` binding.
+- **Exact next code step after this commit:** No new DPMAIF netdev (`wwan_register_ops` / `wwan0`) or NAPI/PDP code until (1) the owner resolves `#96` `sensitive:nvdata`/`protect-f` access so `HS3` completes, (2) a kernel containing `4f25cc23d` (`infracfg_ao` gates `12/22/25`) is booted (requiring a future owner-authorized reboot), and (3) one controlled `allow_md1_release=1 allow_dpmaif_probe=1` run verifies `DPMAIF_PD_AP_CODA_VER`, `BAT_INIT`/`PIT_INIT` clear `BIT(31)`, and `0` SPI `238` error IRQs. Only after that measurement passes should `wwan_register_ops()` (`wwan0`) + NAPI RX/TX data path be implemented.
+
 ---
 
 ## 2026-12-17 · FM Radio USB-C Antenna Path & MT6631 WMT-FM Design (`#89`)

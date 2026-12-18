@@ -12,8 +12,10 @@
 
 #include <linux/arm-smccc.h>
 #include <linux/bits.h>
+#include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/fs.h>
 #include <linux/gpio/consumer.h>
 #include <linux/gpio/driver.h>
@@ -31,6 +33,7 @@
 #include <linux/random.h>
 #include <linux/regulator/consumer.h>
 #include <linux/sizes.h>
+#include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/statfs.h>
 #include <linux/time.h>
@@ -39,6 +42,7 @@
 #include <linux/wait.h>
 
 #include "mtk-ccci-hs.h"
+#include "mtk-dpmaif-plat.h"
 
 #define DRV_NAME			"mtk-md1-boot"
 
@@ -51,6 +55,11 @@ static bool allow_md1_release;
 module_param(allow_md1_release, bool, 0444);
 MODULE_PARM_DESC(allow_md1_release,
 		 "Allow MD1 power/clock/CCIF-reset/BL31-release sequence in probe (default 0: disabled)");
+
+static bool allow_dpmaif_probe;
+module_param(allow_dpmaif_probe, bool, 0444);
+MODULE_PARM_DESC(allow_dpmaif_probe,
+		 "Allow bounded DPMAIF v3 resource setup after HS3 (default 0: disabled)");
 
 /* Expected MT6855 / Gen97 DT identity and LK tag format */
 #define MT6855_MD_GEN_97		0x1899
@@ -363,6 +372,15 @@ struct mtk_md1_boot {
 	struct mtk_md1_fs_handle fs_handles[MD1_FS_MAX_HANDLES];
 	u8 hs1_buf[MTK_CCCI_HS1_FULL_SIZE];
 	bool hs1_captured;
+
+	struct device_node *dpmaif_np;
+	struct platform_device *dpmaif_pdev;
+	void __iomem *dpmaif_wins[MTK_DPMAIF_REG_WIN_COUNT];
+	struct clk *dpmaif_clks[MTK_DPMAIF_NUM_CLKS];
+	int dpmaif_irq;
+	int dpmaif_irq_aux;
+	struct mtk_dpmaif_plat_state dpmaif;
+	bool dpmaif_active;
 };
 
 static struct platform_device *mtk_md1_boot_pdev;
@@ -3856,8 +3874,368 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 	return 0;
 }
 
+static irqreturn_t mtk_md1_dpmaif_irq_handler(int irq, void *data)
+{
+	struct mtk_md1_boot *ctx = data;
+	struct mtk_dpmaif_irq_snapshot snap;
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctx->lock, flags);
+	if (ctx->dpmaif_active && ctx->dpmaif.hw_initialized &&
+	    mtk_dpmaif_plat_handle_irq(&ctx->dpmaif, &snap) == 0 &&
+	    (snap.ul_err || snap.dl_err))
+		dev_warn_ratelimited(ctx->dev,
+				     "DPMAIF L2 err irq=%d ul=0x%08x/0x%08x dl=0x%08x/0x%08x\n",
+				     irq, snap.ul_isr, snap.ul_mask,
+				     snap.dl_isr, snap.dl_mask);
+	spin_unlock_irqrestore(&ctx->lock, flags);
+	return IRQ_HANDLED;
+}
+
+static int mtk_md1_dpmaif_get_clks(void *priv)
+{
+	struct mtk_md1_boot *ctx = priv;
+	size_t n_clks = 0, i;
+	const char *const *names = mtk_dpmaif_plat_clk_names(&n_clks);
+
+	if (n_clks > ARRAY_SIZE(ctx->dpmaif_clks))
+		return -EINVAL;
+
+	for (i = 0; i < n_clks; i++) {
+		struct clk *clk = of_clk_get_by_name(ctx->dpmaif_np, names[i]);
+
+		if (IS_ERR(clk)) {
+			while (i > 0) {
+				i--;
+				clk_put(ctx->dpmaif_clks[i]);
+				ctx->dpmaif_clks[i] = NULL;
+			}
+			return PTR_ERR(clk);
+		}
+		ctx->dpmaif_clks[i] = clk;
+	}
+	return 0;
+}
+
+static void mtk_md1_dpmaif_put_clks(void *priv)
+{
+	struct mtk_md1_boot *ctx = priv;
+	size_t i;
+
+	for (i = ARRAY_SIZE(ctx->dpmaif_clks); i > 0; i--) {
+		size_t idx = i - 1;
+
+		if (ctx->dpmaif_clks[idx]) {
+			clk_put(ctx->dpmaif_clks[idx]);
+			ctx->dpmaif_clks[idx] = NULL;
+		}
+	}
+}
+
+static int mtk_md1_dpmaif_enable_clks(void *priv)
+{
+	struct mtk_md1_boot *ctx = priv;
+	size_t i;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(ctx->dpmaif_clks); i++) {
+		ret = clk_prepare_enable(ctx->dpmaif_clks[i]);
+		if (ret) {
+			while (i > 0) {
+				i--;
+				clk_disable_unprepare(ctx->dpmaif_clks[i]);
+			}
+			return ret;
+		}
+	}
+	return 0;
+}
+
+static void mtk_md1_dpmaif_disable_clks(void *priv)
+{
+	struct mtk_md1_boot *ctx = priv;
+	size_t i;
+
+	for (i = ARRAY_SIZE(ctx->dpmaif_clks); i > 0; i--) {
+		size_t idx = i - 1;
+
+		if (ctx->dpmaif_clks[idx])
+			clk_disable_unprepare(ctx->dpmaif_clks[idx]);
+	}
+}
+
+static void mtk_md1_dpmaif_unmap_mmio(void *priv)
+{
+	struct mtk_md1_boot *ctx = priv;
+	size_t i;
+
+	for (i = ARRAY_SIZE(ctx->dpmaif_wins); i > 0; i--) {
+		size_t idx = i - 1;
+
+		if (ctx->dpmaif_wins[idx]) {
+			iounmap(ctx->dpmaif_wins[idx]);
+			ctx->dpmaif_wins[idx] = NULL;
+		}
+	}
+}
+
+static int mtk_md1_dpmaif_map_mmio(void *priv, bool need_reset_pd)
+{
+	struct mtk_md1_boot *ctx = priv;
+	size_t i;
+
+	if (!ctx->infracfg_ao || (need_reset_pd && !ctx->infracfg))
+		return -ENODEV;
+
+	for (i = 0; i < ARRAY_SIZE(ctx->dpmaif_wins); i++) {
+		ctx->dpmaif_wins[i] = of_iomap(ctx->dpmaif_np, (int)i);
+		if (!ctx->dpmaif_wins[i]) {
+			mtk_md1_dpmaif_unmap_mmio(ctx);
+			return -ENOMEM;
+		}
+	}
+	return 0;
+}
+
+static int mtk_md1_dpmaif_request_irq(void *priv)
+{
+	struct mtk_md1_boot *ctx = priv;
+	int ret;
+
+	ctx->dpmaif_irq = of_irq_get(ctx->dpmaif_np, 0);
+	if (ctx->dpmaif_irq <= 0) {
+		ctx->dpmaif_irq = 0;
+		return -ENODEV;
+	}
+
+	ctx->dpmaif_irq_aux = of_irq_get(ctx->dpmaif_np, 1);
+	if (ctx->dpmaif_irq_aux <= 0)
+		ctx->dpmaif_irq_aux = 0;
+
+	ret = request_irq(ctx->dpmaif_irq, mtk_md1_dpmaif_irq_handler,
+			  IRQF_NO_AUTOEN, "mtk-dpmaif", ctx);
+	if (ret) {
+		ctx->dpmaif_irq = 0;
+		ctx->dpmaif_irq_aux = 0;
+		return ret;
+	}
+
+	return 0;
+}
+
+static void mtk_md1_dpmaif_free_irq(void *priv)
+{
+	struct mtk_md1_boot *ctx = priv;
+
+	if (ctx->dpmaif_irq > 0) {
+		free_irq(ctx->dpmaif_irq, ctx);
+		ctx->dpmaif_irq = 0;
+	}
+	ctx->dpmaif_irq_aux = 0;
+}
+
+static void mtk_md1_dpmaif_enable_irq(void *priv)
+{
+	struct mtk_md1_boot *ctx = priv;
+
+	if (ctx->dpmaif_irq > 0)
+		enable_irq(ctx->dpmaif_irq);
+}
+
+static void mtk_md1_dpmaif_disable_irq(void *priv)
+{
+	struct mtk_md1_boot *ctx = priv;
+
+	if (ctx->dpmaif_irq > 0)
+		disable_irq(ctx->dpmaif_irq);
+}
+
+static int mtk_md1_dpmaif_dma_alloc(void *priv, size_t size, bool cacheable,
+				    struct mtk_dpmaif_dma_buf *buf)
+{
+	struct mtk_md1_boot *ctx = priv;
+	struct device *dma_dev = &ctx->dpmaif_pdev->dev;
+	dma_addr_t dma_handle;
+	void *va;
+
+	if (cacheable) {
+		va = kmalloc(size, GFP_KERNEL);
+		if (!va)
+			return -ENOMEM;
+		dma_handle = dma_map_single(dma_dev, va, size, DMA_TO_DEVICE);
+		if (dma_mapping_error(dma_dev, dma_handle)) {
+			kfree(va);
+			return -ENOMEM;
+		}
+	} else {
+		va = dma_alloc_coherent(dma_dev, size, &dma_handle, GFP_KERNEL);
+		if (!va)
+			return -ENOMEM;
+	}
+
+	buf->va = va;
+	buf->dma_addr = (u64)dma_handle;
+	buf->size = size;
+	buf->cacheable = cacheable;
+	return 0;
+}
+
+static void mtk_md1_dpmaif_dma_free(void *priv, struct mtk_dpmaif_dma_buf *buf)
+{
+	struct mtk_md1_boot *ctx = priv;
+	struct device *dma_dev = &ctx->dpmaif_pdev->dev;
+
+	if (!buf || !buf->va)
+		return;
+
+	if (buf->cacheable) {
+		dma_unmap_single(dma_dev, (dma_addr_t)buf->dma_addr, buf->size,
+				 DMA_TO_DEVICE);
+		kfree(buf->va);
+	} else {
+		dma_free_coherent(dma_dev, buf->size, buf->va,
+				  (dma_addr_t)buf->dma_addr);
+	}
+}
+
+static void __iomem *mtk_md1_dpmaif_win_base(struct mtk_md1_boot *ctx,
+					     enum mtk_dpmaif_mmio_win win)
+{
+	if (win < MTK_DPMAIF_REG_WIN_COUNT)
+		return ctx->dpmaif_wins[win];
+	if (win == MTK_DPMAIF_WIN_INFRACFG_AO)
+		return ctx->infracfg_ao;
+	if (win == MTK_DPMAIF_WIN_INFRACFG)
+		return ctx->infracfg;
+	return NULL;
+}
+
+static u32 mtk_md1_dpmaif_read32(void *priv, enum mtk_dpmaif_mmio_win win,
+				 u32 off)
+{
+	void __iomem *base = mtk_md1_dpmaif_win_base(priv, win);
+
+	return base ? readl(base + off) : 0U;
+}
+
+static void mtk_md1_dpmaif_write32(void *priv, enum mtk_dpmaif_mmio_win win,
+				   u32 off, u32 val)
+{
+	void __iomem *base = mtk_md1_dpmaif_win_base(priv, win);
+
+	if (base) {
+		writel(val, base + off);
+		mb(); /* Preserve MMIO ordering across DPMAIF/INFRA windows */
+	}
+}
+
+static void mtk_md1_dpmaif_udelay(void *priv, unsigned int usecs)
+{
+	(void)priv;
+	udelay(usecs);
+}
+
+static void mtk_md1_teardown_dpmaif(struct mtk_md1_boot *ctx)
+{
+	if (ctx->dpmaif_active) {
+		mtk_dpmaif_plat_teardown(&ctx->dpmaif);
+		ctx->dpmaif_active = false;
+	}
+	if (ctx->dpmaif_pdev) {
+		put_device(&ctx->dpmaif_pdev->dev);
+		ctx->dpmaif_pdev = NULL;
+	}
+	if (ctx->dpmaif_np) {
+		of_node_put(ctx->dpmaif_np);
+		ctx->dpmaif_np = NULL;
+	}
+}
+
+static int mtk_md1_setup_dpmaif(struct mtk_md1_boot *ctx)
+{
+	struct mtk_dpmaif_plat_cfg cfg;
+	struct mtk_dpmaif_plat_ops ops = {
+		.priv = ctx,
+		.get_clks = mtk_md1_dpmaif_get_clks,
+		.put_clks = mtk_md1_dpmaif_put_clks,
+		.enable_clks = mtk_md1_dpmaif_enable_clks,
+		.disable_clks = mtk_md1_dpmaif_disable_clks,
+		.map_mmio = mtk_md1_dpmaif_map_mmio,
+		.unmap_mmio = mtk_md1_dpmaif_unmap_mmio,
+		.request_irq = mtk_md1_dpmaif_request_irq,
+		.free_irq = mtk_md1_dpmaif_free_irq,
+		.enable_irq = mtk_md1_dpmaif_enable_irq,
+		.disable_irq = mtk_md1_dpmaif_disable_irq,
+		.dma_alloc = mtk_md1_dpmaif_dma_alloc,
+		.dma_free = mtk_md1_dpmaif_dma_free,
+		.read32 = mtk_md1_dpmaif_read32,
+		.write32 = mtk_md1_dpmaif_write32,
+		.udelay = mtk_md1_dpmaif_udelay,
+	};
+	int ret;
+
+	if (!allow_md1_release || !allow_dpmaif_probe)
+		return -EPERM;
+
+	if (!ctx->lk_layout.has_md_bank0_base)
+		return -ENODATA;
+
+	ctx->dpmaif_np = of_find_compatible_node(NULL, NULL, "mediatek,dpmaif");
+	if (!ctx->dpmaif_np)
+		return -ENODEV;
+
+	ctx->dpmaif_pdev = of_find_device_by_node(ctx->dpmaif_np);
+	if (!ctx->dpmaif_pdev) {
+		ret = -ENODEV;
+		goto err_put;
+	}
+
+	ret = dma_set_mask_and_coherent(&ctx->dpmaif_pdev->dev,
+					DMA_BIT_MASK(MTK_DPMAIF_DMA_MASK_BITS));
+	if (ret)
+		goto err_put;
+
+	mtk_dpmaif_plat_cfg_init_defaults(&cfg);
+	cfg.md_bank0_base = ctx->lk_layout.md_bank0_base;
+	of_property_read_u32(ctx->dpmaif_np, "mediatek,dpmaif_ver",
+			     &cfg.dpmaif_ver);
+	of_property_read_u32(ctx->dpmaif_np, "mediatek,dpmaif_cap",
+			     &cfg.dpmaif_cap);
+	of_property_read_u32(ctx->dpmaif_np, "hw_reset_ver",
+			     &cfg.hw_reset_ver);
+	of_property_read_u32(ctx->dpmaif_np, "net_spd_ver", &cfg.net_spd_ver);
+	if (of_property_read_u32(ctx->dpmaif_np, "dl_bat_entry_size",
+				 &cfg.dl_bat_entry_size))
+		cfg.dl_bat_entry_size = MTK_DPMAIF_FALLBACK_BAT_ENTRIES;
+	cfg.dl_pit_entry_size = cfg.dl_bat_entry_size * 2U;
+
+	ctx->dpmaif_active = true;
+	ret = mtk_dpmaif_plat_probe_setup(&ctx->dpmaif, &cfg, &ops);
+	if (ret) {
+		ctx->dpmaif_active = false;
+		goto err_put;
+	}
+
+	dev_info(ctx->dev,
+		 "DPMAIF v%u probe setup OK: cap=0x%x rst_ver=%u coda=0x%08x infra=0x%08x irq=(%d,%d) bat=%u pit=%u sta=(0x%x,0x%x,0x%x) l2=(0x%x/0x%x,0x%x/0x%x)\n",
+		 cfg.dpmaif_ver, cfg.dpmaif_cap, cfg.hw_reset_ver,
+		 ctx->dpmaif.coda_ver, ctx->dpmaif.infra_ctrl_reg,
+		 ctx->dpmaif_irq, ctx->dpmaif_irq_aux,
+		 cfg.dl_bat_entry_size, cfg.dl_pit_entry_size,
+		 ctx->dpmaif.bat_sta2, ctx->dpmaif.frg_sta2,
+		 ctx->dpmaif.pit_sta3,
+		 ctx->dpmaif.ul_l2_isr, ctx->dpmaif.ul_l2_mask,
+		 ctx->dpmaif.dl_l2_isr, ctx->dpmaif.dl_l2_mask);
+	return 0;
+
+err_put:
+	mtk_md1_teardown_dpmaif(ctx);
+	return ret;
+}
+
 static void unmap_all_resources(struct mtk_md1_boot *ctx)
 {
+	mtk_md1_teardown_dpmaif(ctx);
 	mtk_md1_fs_close_all_handles(ctx);
 	if (ctx->wdt_irq > 0 && ctx->wdt_irq_requested) {
 		free_irq(ctx->wdt_irq, ctx);
@@ -4035,6 +4413,17 @@ static int mtk_md1_boot_probe(struct platform_device *pdev)
 	if (ret) {
 		md1_power_off_hw(ctx);
 		goto out_unmap;
+	}
+
+	if (allow_dpmaif_probe) {
+		ret = mtk_md1_setup_dpmaif(ctx);
+		if (ret) {
+			md1_power_off_hw(ctx);
+			goto out_unmap;
+		}
+	} else {
+		dev_info(ctx->dev,
+			 "DPMAIF probe disabled (allow_dpmaif_probe=0); HS3 ready without DPMAIF setup\n");
 	}
 	goto out_put_nodes;
 

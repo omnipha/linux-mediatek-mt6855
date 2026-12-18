@@ -113,6 +113,14 @@ class TestMtkMd1Boot(unittest.TestCase):
         self.assertIn("mtk_ccci_ccism_ringbuf_init_gen97", src)
         self.assertIn("mtk_ccci_parse_ee_smem", src)
 
+        self.assertIn("static bool allow_dpmaif_probe;", src)
+        self.assertIn("module_param(allow_dpmaif_probe, bool, 0444);", src)
+        dpmaif_setup_pos = probe_body.find("mtk_md1_setup_dpmaif")
+        self.assertGreater(dpmaif_setup_pos, prev)
+        dpmaif_fn = src.split("mtk_md1_setup_dpmaif(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("if (!allow_md1_release || !allow_dpmaif_probe)", dpmaif_fn)
+        self.assertIn("return -EPERM;", dpmaif_fn)
+
     def test_c_boot_status_helpers(self):
         src = DRV.read_text()
         macros = "\n".join(

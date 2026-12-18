@@ -144,6 +144,8 @@ config MTK_MD1_BOOT
 	tristate "MediaTek MT6855 MD1 power/release and CCIF HS1 bring-up"
 	depends on ARCH_MEDIATEK && ARM64
 	select MTK_CCCI_HS
+	select MTK_DPMAIF_DESC
+	select MTK_DPMAIF_PLAT
 	default n
 	help
 	  Performs the missing MD1 modem power, clock/srclken_o1, CCIF
@@ -172,5 +174,14 @@ config MTK_DPMAIF_DESC
 	  Pure, hardware-free helpers for MT6855 Gen97 DPMAIF v3 DL BAT/PIT
 	  and UL DRB descriptors, ring index wrap and full/empty arithmetic,
 	  CCMNI channel mapping, and TX/RX packet validation.
+
+config MTK_DPMAIF_PLAT
+	tristate "MediaTek MT6855 DPMAIF v3 platform resource and probe helpers"
+	depends on MTK_DPMAIF_DESC
+	default n
+	help
+	  Bounded DPMAIF v3 platform-probe resource setup, clock/reset/IRQ
+	  lifecycle, and descriptor/doorbell plumbing for MT6855 / Gen97,
+	  without registering WWAN netdevs or running a live modem probe.
 
 endmenu
