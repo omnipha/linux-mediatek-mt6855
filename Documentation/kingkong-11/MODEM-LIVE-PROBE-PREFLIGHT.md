@@ -1,12 +1,12 @@
 # Cubot KingKong 11 · MT6855 Modem & DPMAIF v3 Live-Probe Pre-Flight Checklist (`#96` / `#97`)
 
-> **Scope & Status:** Host-side preparation only (starting at `e2311d5886332e32472b2a165303e84e23eb66e8`).
+> **Scope & Status:** Host-side pre-flight checklist (synced at `b90cb79a80fb7c12048bfdaf15dc0361559b501e`).
 > Live execution is **BLOCKED** until all owner decisions and kernel prerequisites below are satisfied.
 > Do **not** run `--execute-live`, `insmod` with `allow_md1_release=1` / `allow_dpmaif_probe=1`, PDP attach, or RF TX without completing every check below.
 
 - Harness script: [`kingkong-11-modem-probe`](kingkong-11-modem-probe)
 - Host test suite: [`tests/test_modem_live_probe.py`](tests/test_modem_live_probe.py)
-- Background & measurements: [`MODEM-GPS-NFC.md`](MODEM-GPS-NFC.md) · [`STATUS.md`](STATUS.md)
+- Consolidated status table, go-live runbook & unknowns: [`MODEM-GPS-NFC.md`](MODEM-GPS-NFC.md#consolidated-cellular-modem-bring-up-status--go-live-runbook-90-94-96-97) · [`STATUS.md`](STATUS.md)
 
 Every statement below separates **`[Measured]`**, **`[Inferred]`**, and **`[Unknown]`** facts with exact `file:line` citations.
 
@@ -18,9 +18,9 @@ None of the live modem/DPMAIF steps may run until these owner decisions are expl
 
 | # | Decision | Current State | Exact Reference |
 |---|---|---|---|
-| 1 | **`#96` Sensitive-root serving policy (`Z:` / `X:`)** | **BLOCKED (awaiting owner `YES/NO`)** — live MD1 (`MOLY.NR15.R3.MP.V207`) asserts at `nvram_drval_fat.c:1104` (`code=-16`, `hs_rc=-71`) when `Z:` (`sensitive:nvdata`) returns `FS_ACCESS_DENIED (-16)`. Choose **Option (a)** (implemented & inert behind `fs_scratch_roots=0`: fresh, empty volatile kernfs-style RAM scratch tree in `mtk-ccci-hs.[ch]`, `OP_RESTORE`/`OTP_*` denied, zero real partition access, offline/no RF TX — recommended first; unrun pending YES), **Option (b)** (confined on-device access to real `nvdata`/`protect_f`/`protect_s` with verified backups and zero logging/export — needed later for SIM1 RF calibration & mobile data), or **Option (c)** (permanently halt modem bring-up). | [`MODEM-GPS-NFC.md:633-725`](MODEM-GPS-NFC.md#L633-L725), issue `#96` |
-| 2 | **Kernel build & reboot with `infracfg_ao` gates (`4f25cc23d`)** | **PENDING OWNER GO** — running kernel `7.3.8-gbaaaa3604772` was built before `4f25cc23d` and lacks the `infracfg_ao` DPMAIF/CCIF clock gates. Flashing/booting an updated kernel requires explicit owner reboot authorization and verified A/B Preloader fallback (`AGENTS.md`). | [`MODEM-GPS-NFC.md:904-908,976-979`](MODEM-GPS-NFC.md#L904-L908), `AGENTS.md` |
-| 3 | **Single-cycle `#97` live-probe authorization** | **PENDING OWNER GO** — explicit approval for one reversible `allow_md1_release=1 allow_dpmaif_probe=1` cycle with `--observe-seconds <= 60` (still **no** PDP attach, **no** carrier config, **no** packet TX) passing the selected `#96` sensitive-root mode token through to the driver. | [`drivers/soc/mediatek/mtk-md1-boot.c:60-68`](../../drivers/soc/mediatek/mtk-md1-boot.c#L60-L68), issue `#97` |
+| 1 | **`#96` Sensitive-root serving policy (`Z:` / `X:`)** | **BLOCKED (awaiting owner `YES/NO`)** — live MD1 (`MOLY.NR15.R3.MP.V207`) asserts at `nvram_drval_fat.c:1104` (`code=-16`, `hs_rc=-71`) when `Z:` (`sensitive:nvdata`) returns `FS_ACCESS_DENIED (-16)`. **Option (a)** (implemented & inert behind `fs_scratch_roots=0`: fresh, empty volatile kernfs-style RAM slab tree in `mtk-ccci-hs.[ch]`, `OP_RESTORE`/`OTP_*` denied, zero real partition access, offline/no RF TX — needed first for `#96` HS3 + `#97` Step 1 probe; unrun pending `YES`); **Option (b)** (confined on-device access to real `nvdata`/`protect_f`/`protect_s` with verified backups and zero logging/export — needed if Option (a) fails HS3 and later for SIM1 PDP attach / RF calibration / mobile data); **Option (c)** (permanently halt modem bring-up). | [`MODEM-GPS-NFC.md:659-742`](MODEM-GPS-NFC.md#L659-L742), issue `#96` |
+| 2 | **Kernel build & reboot with `infracfg_ao` gates (`4f25cc23d`)** | **PENDING OWNER GO (owner-level updater only)** — running kernel `7.3.8-gbaaaa3604772` (`baaaa3604772`) is **44 commits behind** `4f25cc23d` (`git merge-base --is-ancestor 4f25cc23d baaaa3604772` = false) and lacks the `infracfg_ao` DPMAIF/CCIF clock gates. Only the **owner** flashes/reboots via [`kingkong-11-kernel-update`](kingkong-11-kernel-update) (`worker` and `supervisor` never flash/reboot), after verifying A/B Preloader (`0e8d:2000`) fallback (`AGENTS.md`). | [`MODEM-GPS-NFC.md:904-908`](MODEM-GPS-NFC.md#L904-L908), [`ROOTFS.md:236-270`](ROOTFS.md#L236-L270), `AGENTS.md` |
+| 3 | **Single-cycle `#97` live-probe authorization** | **PENDING OWNER GO** — explicit approval for one reversible `allow_md1_release=1 allow_dpmaif_probe=1` cycle with `--observe-seconds <= 60` (still **no** PDP attach, **no** carrier config, **no** packet TX) passing the selected `#96` sensitive-root mode token (`scratch` → `fs_scratch_roots=1`) through to the driver. | [`drivers/soc/mediatek/mtk-md1-boot.c:61-81`](../../drivers/soc/mediatek/mtk-md1-boot.c#L61-L81), issue `#97` |
 
 ---
 
@@ -28,7 +28,7 @@ None of the live modem/DPMAIF steps may run until these owner decisions are expl
 
 - **`[Measured]` Live DT consumer bindings (`KINGKONG_11` `/sys/firmware/devicetree/base/soc/dpmaif@10014000`):**
   - `clocks` / `clock-names` require `<&infracfg_ao 22>` (`"infra-dpmaif-clk"`), `<&infracfg_ao 12>` (`"infra-dpmaif-blk-clk"`), and `<&infracfg_ao 25>` (`"infra-dpmaif-rg-mmw-clk"`), with `hw_reset_ver = 1` ([`MODEM-GPS-NFC.md:916-924`](MODEM-GPS-NFC.md#L916-L924)).
-- **`[Measured]` Driver clock resolution (`drivers/soc/mediatek/mtk-dpmaif-plat.c:23-26`, `drivers/soc/mediatek/mtk-md1-boot.c:4050-4090,4637-4640`):**
+- **`[Measured]` Driver clock resolution (`drivers/soc/mediatek/mtk-dpmaif-plat.c:23-27,812,839`, `drivers/soc/mediatek/mtk-md1-boot.c:4430-4453,5117-5181`):**
   - `mtk_dpmaif_plat_probe_setup()` calls `ops->get_clks()` (`of_clk_get_by_name(dpmaif_np, ...)` for those 3 names) and `ops->enable_clks()` before `INFRA_DPMAIF_CTRL_REG` (`0x10001c00`) and `DPMAIF_PD_AP_CODA_VER` reads. If any of the 3 clocks is absent from `infracfg_ao`'s `of_clk_hw_onecell_get` provider, `mtk_md1_setup_dpmaif()` fails cleanly before probing hardware.
 - **`[Measured]` Kernel source registration (`drivers/clk/mediatek/clk-mt6855-peri.c:504-603`, commit `4f25cc23d`):**
   - `clk_mt6855_infracfg_ao_probe()` registers index `0` (`ifrao_therm`, fixed `26 MHz` stub) plus `9` `mtk_clk_gate_ops_setclr` gates over `0x10001000`:
@@ -65,32 +65,45 @@ None of the live modem/DPMAIF steps may run until these owner decisions are expl
 - [ ] `md1img_a/b`, EMI-MPU, `/dev/mem`, and carrier/PDP settings remain completely untouched.
 - [ ] Pre-flight `--dry-run` exits `0` with every precondition `[PASS]`:
   ```sh
-  ./Documentation/kingkong-11/kingkong-11-modem-probe \
+  sudo ./Documentation/kingkong-11/kingkong-11-modem-probe \
     --dry-run \
     --sensitive-root-mode scratch \
     --module-dir <path-to-vermagic-matched-ko-dir> \
-    --observe-seconds 15
+    --observe-seconds 15 </dev/null
   ```
 
-### 3.3 Single Reversible Execution Order (Reference Only — Blocked Here)
-When authorized, `--execute-live` requires **all** explicit guards (`--confirm-live-probe CONFIRM`, `--owner-decision <ref>`, `--sensitive-root-mode <mode>`, `--allow-md1-release`, `--allow-dpmaif-probe`, `--module-dir <dir>`, `--observe-seconds <= 60`, running as root) and executes in fixed order:
+### 3.3 Single Reversible Execution Order & Post-Cycle Wipe (Reference Only — Blocked Here)
+When authorized, `--execute-live` requires **all** explicit guards (`--confirm-live-probe CONFIRM`, `--owner-decision <ref>`, `--sensitive-root-mode <mode>`, `--allow-md1-release`, `--allow-dpmaif-probe`, `--module-dir <dir>`, `--observe-seconds <= 60`, running as root):
+```sh
+sudo ./Documentation/kingkong-11/kingkong-11-modem-probe \
+  --execute-live \
+  --confirm-live-probe CONFIRM \
+  --owner-decision <issue-96-decision-token> \
+  --sensitive-root-mode scratch \
+  --allow-md1-release \
+  --allow-dpmaif-probe \
+  --module-dir <path-to-vermagic-matched-ko-dir> \
+  --observe-seconds 15 \
+  --evidence-dir ./modem-probe-evidence </dev/null
+```
+Execution order:
 1. **Baseline capture:** `boot_id`, `uptime`, `/proc/modules`, `/proc/interrupts` (`ccif`/`dpmaif`/`md-wdt`), `ip -o link show`, `dmesg` baseline.
-2. **Ordered `insmod`:** `wwan.ko` (if modular) → `mtk-ccci-hs.ko` → `mtk-dpmaif-desc.ko` → `mtk-dpmaif-plat.ko` → `mtk-dpmaif-net.ko` → `mtk-dpmaif-data.ko` → `mtk-md1-boot.ko allow_md1_release=1 allow_dpmaif_probe=1 <fs_mode_param>=<mode>`.
+2. **Ordered `insmod`:** `wwan.ko` (if modular) → `mtk-ccci-hs.ko` → `mtk-dpmaif-desc.ko` → `mtk-dpmaif-plat.ko` → `mtk-dpmaif-net.ko` → `mtk-dpmaif-data.ko` → `mtk-md1-boot.ko allow_md1_release=1 allow_dpmaif_probe=1 <fs_mode_param>=<mode>` (`fs_scratch_roots=1` for `scratch`).
 3. **Bounded observation (`<= 60 s`):** Read-only polling of `wwan0` link state; zero TX, zero PDP attach, zero AT/SIM queries.
-4. **Reverse `rmmod` (always runs, even on load/observation failure):** `mtk_md1_boot` (`mtk-md1-boot.c:4931-4939` calls `md1_power_off_hw` + `unmap_all_resources` -> `mtk_md1_teardown_dpmaif` at `:4503-4522`) → `mtk_dpmaif_data` → `mtk_dpmaif_net` → `mtk_dpmaif_plat` → `mtk_dpmaif_desc` → `mtk_ccci_hs` → `wwan`.
-5. **Post-cycle verification:** Confirm `boot_id` unchanged, `0` modem modules in `/proc/modules`, `wwan0` absent.
-6. **Log parsing & sanitized evidence output:** Extract handshake state, ordered FS op/status sequence, exception status, DPMAIF probe result, and teardown status with **zero** paths, contents, identifiers, or calibration data.
+4. **Reverse `rmmod` (always runs, even on load/observation failure):** `mtk_md1_boot` (`mtk-md1-boot.c:5421-5429` calls `md1_power_off_hw` + `unmap_all_resources` → `mtk_md1_teardown_dpmaif` at `:4988-5007` and `mtk_md1_scratch_teardown` at `:5204`) → `mtk_dpmaif_data` → `mtk_dpmaif_net` → `mtk_dpmaif_plat` → `mtk_dpmaif_desc` → `mtk_ccci_hs` → `wwan`.
+5. **Post-cycle verification:** Confirm `boot_id` unchanged, `0` modem modules in `/proc/modules`, `0` leftover `ccif`/`dpmaif`/`md-wdt` IRQs in `/proc/interrupts`, `wwan0` absent.
+6. **Log parsing, sanitized evidence output & wipe:** Extract handshake state, ordered FS op/status sequence, exception status, DPMAIF probe result, and teardown status with **zero** paths, contents, identifiers, or calibration data (`assert_sanitized_text()`). Confirm `0` scratch files/mounts on disk (`alloc_balance == 0` in `mtk_md1_boot_exit()` `:5469-5475`), discard any temporary raw `dmesg` captures, and leave `main`/stashes clean.
 
 ---
 
-## 4. Exact Pass / Fail Criteria
+## 4. Exact Pass / Fail Criteria & Abort Rules
 
 | Stage | **PASS** Criteria (All Required) | **FAIL** Criteria (Any Triggers Failure & Immediate Teardown) |
 |---|---|---|
-| **Pre-flight** | All preconditions `[PASS]`; `vermagic == uname -r`; all 3 DPMAIF `infracfg_ao` gates present; `0` modem modules preloaded; `--sensitive-root-mode` and `--owner-decision` provided. | Any missing guard argument, `vermagic` mismatch, missing clock gate, already-loaded modem module, or missing `.ko`. Refuses before touching hardware. |
-| **HS1–HS3 (`#96`)** | `HS1 match=1 parsed=1`, `hs2_sent=1`, `hs3=1` (`hs_rc=0`, `fsm=4` `READY`, `fail=0`, `mtk-md1-boot.c:3810,3832,3845`); `rpc_unhandled=0`; `fs_unhandled=0`; `fs_pol_stop=0`; `ex=0`, `wdt_irq=0`. | `hs_rc != 0`, `hs3=0`, `ex=1`, `wdt_irq > 0`, `CCIF exception channel raised`, `MDSS EX_OVERVIEW v5`, or any `Q4 FS` unsupported/ring error (`mtk-md1-boot.c:3418-3460`). |
-| **DPMAIF v3 & `wwan0` (`#97` Step 1)** | `DPMAIF v3 probe setup OK:` logged (`mtk-md1-boot.c:4698-4708`) with valid `coda_ver != 0`, `bat=8192`, `pit=16384`, `BAT_INIT`/`PIT_INIT` clear `BIT(31)` (no `-ETIMEDOUT`); `DPMAIF WWAN netdev & data path registered:` (`mtk-md1-boot.c:4624-4628`) and `wwan0` observed via `ip link`; `0` `DPMAIF L2 err` (`:3906`) and `0` `DPMAIF TXQ* done err` (`:4466`). | `insmod` fails (`-EPERM`, `-ENODEV`, `-ETIMEDOUT`, `-ENOMEM`, `-EPROTO`), `DPMAIF L2 err > 0`, `DPMAIF TXQ* done err > 0`, or any kernel `Oops` / `BUG` / `SError` / `EMI-MPU` fault. |
-| **Teardown & Stability** | `MD1 MTCMOS powered OFF` (or `already OFF`) + `SMC flight_mode(1)` logged (`mtk-md1-boot.c:2299,2370,2373`); every `rmmod` exits `0`; post-cycle `/proc/modules` has `0` modem modules; `wwan0` absent; `boot_id` identical to baseline. | Any `rmmod` non-zero exit, `MD1 MTCMOS disable timeout`, leftover modem module or `wwan0`, or unexpected reboot (`boot_id` changed). |
+| **Pre-flight** | All preconditions `[PASS]`; `vermagic == uname -r`; all 3 DPMAIF + 6 CCIF `infracfg_ao` gates present; `0` modem modules preloaded; `--sensitive-root-mode` and `--owner-decision` provided. | Any missing guard argument, `vermagic` mismatch, missing clock gate, already-loaded modem module, or missing `.ko`. Refuses before touching hardware. |
+| **HS1–HS3 (`#96`)** | `HS1 match=1 parsed=1`, `hs2_sent=1`, `hs3=1` (`HS3 verified:`, `hs_rc=0`, `fsm=4` `READY`, `fail=0`, `mtk-md1-boot.c:4294-4333`); `rpc_unhandled=0`; `fs_unhandled=0`; `fs_pol_stop=0`; `ex=0`, `wdt_irq=0`. | `hs_rc != 0`, `hs3=0`, `ex=1`, `wdt_irq > 0`, `CCIF exception channel raised` (`:4168`), `MDSS EX_OVERVIEW v5` (`:3276`), `MD1 release/handshake failed` (`:4362`), or any `Q4 FS` unsupported/ring error (`:3927`). |
+| **DPMAIF v3 & `wwan0` (`#97` Step 1)** | `DPMAIF v3 probe setup OK:` logged (`mtk-md1-boot.c:5183-5192`) with non-zero `coda=`, `bat=8192`, `pit=16384`, `BAT_INIT`/`PIT_INIT` clear `BIT(31)` (no `-ETIMEDOUT`); `DPMAIF WWAN netdev & data path registered:` (`mtk-md1-boot.c:5109-5113`) and `wwan0` observed via `ip link`; `0` `DPMAIF L2 err` (`:4391`) and `0` `DPMAIF TXQ* done err` (`:4951`). | `insmod` fails (`-EPERM`, `-ENODEV`, `-ETIMEDOUT`, `-ENOMEM`, `-EPROTO`), `DPMAIF probe disabled` (`:5405`), `DPMAIF L2 err` (`:4391`), `DPMAIF TXQ* done err` (`:4951`), or any kernel `Oops` / `BUG` / `kernel BUG at` / `SError` / `EMI-MPU` fault. |
+| **Teardown & Stability** | `MD1 MTCMOS powered OFF` (or `already OFF`) + `SMC flight_mode(1)` logged (`mtk-md1-boot.c:2695,2766-2770`); every `rmmod` exits `0`; zero `scratch FS teardown incomplete` (`:5471`); post-cycle `/proc/modules` has `0` modem modules; `wwan0` absent; `boot_id` identical to baseline. | Any `rmmod` non-zero exit, `MD1 MTCMOS disable timeout` (`:2758`), scratch leak warning (`:5471`), leftover modem module or `wwan0`, or unexpected reboot (`boot_id` changed — **abort and capture `/sys/fs/pstore/dmesg-ramoops-0` on the very first boot before another crash overwrites `ramoops`**). |
 
 ---
 
