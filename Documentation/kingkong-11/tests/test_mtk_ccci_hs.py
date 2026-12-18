@@ -2211,6 +2211,7 @@ class TestMtkCcciHs(unittest.TestCase):
         host_buf = ctypes.create_string_buffer(256)
         fs_err = ctypes.c_int(0)
         for wpath, exp_cls, exp_err, exp_host in (
+            ("R:\\cacerts\\tls\\cert.pem\x00", FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"/vendor/etc/md/cacerts/tls/cert.pem"),
             ("T:\\mddb_info.txt\x00", FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"/vendor/etc/mdota/mddb_info.txt"),
             ("W:\\mt6855_cfg.bin\x00", FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"/vendor/firmware/mt6855_cfg.bin"),
             ("W:\\WIFI_NVRAM.bin\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b""),
@@ -2223,7 +2224,7 @@ class TestMtkCcciHs(unittest.TestCase):
             ("S:\\sec_test\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b""),
             ("T:\\..\\nvdata\\secret\x00", FS_PATH_INVALID, FS_ACCESS_DENIED, b""),
             ("W:\\.\\file.bin\x00", FS_PATH_INVALID, FS_ACCESS_DENIED, b""),
-            ("R:\\other\\cfg.bin\x00", FS_PATH_UNKNOWN_DRIVE, FS_PATH_NOT_FOUND, b""),
+            ("P:\\other\\cfg.bin\x00", FS_PATH_UNKNOWN_DRIVE, FS_PATH_NOT_FOUND, b""),
             ("T:\\cfg", FS_PATH_INVALID, FS_INVALID_FILENAME, b""),
         ):
             raw = wpath.encode("utf-16-le")
@@ -2250,6 +2251,8 @@ class TestMtkCcciHs(unittest.TestCase):
         fs_err = ctypes.c_int(0)
 
         cases = [
+            ("R:\x00".encode("utf-16-le"), FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"R", b"/vendor/etc/md"),
+            ("r:\\\x00".encode("utf-16-le"), FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"R", b"/vendor/etc/md"),
             ("T:\x00".encode("utf-16-le"), FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"T", b"/vendor/etc/mdota"),
             ("T:\\\x00".encode("utf-16-le"), FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"T", b"/vendor/etc/mdota"),
             ("W:\x00".encode("utf-16-le"), FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"W", b"/vendor/firmware"),
@@ -2370,6 +2373,7 @@ class TestMtkCcciHs(unittest.TestCase):
         cls_lbl = ctypes.c_char_p(None)
         fs_err = ctypes.c_int(0)
         cases = [
+            ("R:\\cacerts\\tls\\x\x00", FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"allowed-ro:md", b"/vendor/etc/md/cacerts/tls/x"),
             ("T:\\config\\mcfg.xml\x00", FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"allowed-ro:mdota", b"/vendor/etc/mdota/config/mcfg.xml"),
             ("W:\\WMT_SOC.cfg\x00", FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"allowed-ro:firmware", b"/vendor/firmware/WMT_SOC.cfg"),
             ("Z:\\NVRAM\\NVD_IMEI\\MP0B_001\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b"sensitive:nvdata", b""),
@@ -2380,7 +2384,7 @@ class TestMtkCcciHs(unittest.TestCase):
             ("S:\\nvcfg\\item\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b"sensitive:nvcfg", b""),
             ("W:\\WIFI_NVRAM.bin\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b"sensitive:token", b""),
             ("T:\\..\\nvdata\\x\x00", FS_PATH_INVALID, FS_ACCESS_DENIED, b"invalid:traversal", b""),
-            ("R:\\unknown\\cfg.bin\x00", FS_PATH_UNKNOWN_DRIVE, FS_PATH_NOT_FOUND, b"unknown-drive", b""),
+            ("P:\\unknown\\cfg.bin\x00", FS_PATH_UNKNOWN_DRIVE, FS_PATH_NOT_FOUND, b"unknown-drive", b""),
             ("T:\\cfg", FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax", b""),
         ]
         for wpath, exp_cls, exp_err, exp_lbl, exp_host in cases:
@@ -2585,7 +2589,8 @@ class TestMtkCcciHs(unittest.TestCase):
             ("Z:relative.bin\x00", FS_PATH_INVALID, FS_INVALID_FILENAME),
             ("Z:\\NVRAM\\\\..\\bad\x00", FS_PATH_INVALID, FS_ACCESS_DENIED),
             ("Z:\\NVRAM\\\\item\x00", FS_PATH_SCRATCH, FS_NO_ERROR),
-            ("R:\\unknown\\cfg.bin\x00", FS_PATH_UNKNOWN_DRIVE, FS_PATH_NOT_FOUND),
+            ("R:\\cacerts\\tls\\x\x00", FS_PATH_ALLOWED_RO, FS_NO_ERROR),
+            ("P:\\unknown\\cfg.bin\x00", FS_PATH_UNKNOWN_DRIVE, FS_PATH_NOT_FOUND),
         ):
             raw = bad_path.encode("utf-16-le")
             c_w = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)

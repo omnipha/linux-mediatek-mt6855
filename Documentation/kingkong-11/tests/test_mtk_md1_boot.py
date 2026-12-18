@@ -2543,7 +2543,7 @@ static int synth_fs_wait_ctrl(void *priv, void *buf, size_t cap,
 				"S:\\nvcfg\\item",
 				"W:\\WIFI_NVRAM.bin",
 				"T:\\..\\nvdata\\x",
-				"R:\\other\\cfg.bin",
+				"P:\\other\\cfg.bin",
 			};
 			u8 wp[128], fl[4], d1[8];
 			size_t wp_len;
@@ -4283,7 +4283,7 @@ static void test_q4_fs_cmpt_ops(void)
 			"S:\\nvcfg\\a",
 			"Z:\\..\\etc\\passwd",
 			"Z:\\.\\a",
-			"R:\\other\\cfg",
+			"P:\\other\\cfg",
 		};
 		static const int exp_read_err[] = {
 			MTK_CCCI_FS_ACCESS_DENIED,
@@ -4817,7 +4817,7 @@ static void test_q4_fs_getfiledetail(void)
 		} deny_cases[8] = {
 			{ "S:\\nvcfg\\item", MTK_CCCI_FS_ACCESS_DENIED, "sensitive:nvcfg" },
 			{ "U:\\mdlpm.cfg", MTK_CCCI_FS_ACCESS_DENIED, "sensitive:mdlpm" },
-			{ "R:\\outside", MTK_CCCI_FS_PATH_NOT_FOUND, "unknown-drive" },
+			{ "P:\\outside", MTK_CCCI_FS_PATH_NOT_FOUND, "unknown-drive" },
 			{ "Z:\\..\\etc\\passwd", MTK_CCCI_FS_ACCESS_DENIED, "invalid:traversal" },
 			{ "X:\\SUB\\..\\..\\protect_f", MTK_CCCI_FS_ACCESS_DENIED, "invalid:traversal" },
 			{ "Y:./rel", MTK_CCCI_FS_ACCESS_DENIED, "invalid:traversal" },
@@ -6279,7 +6279,7 @@ static void test_q_drive_scratch_alongside_real_roots(void)
 			&fs_status, &denied, &pclass);
 	assert(!denied && fs_status == 4096 && strcmp(pclass, "real:z") == 0);
 
-	/* S:/U: stay closed, R: stays unknown-drive, RESTORE on Q: and cross-root RENAME stay denied */
+	/* S:/U: stay closed, P: stays unknown-drive, R: is allowed-ro:md with FINDFIRST, RESTORE on Q: and cross-root RENAME stay denied */
 	wp_len = encode_ascii_utf16le("S:\\nvcfg\\item", wp, sizeof(wp));
 	put_unaligned_le32(MTK_CCCI_FS_READ_ONLY, fl);
 	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN,
@@ -6288,12 +6288,53 @@ static void test_q_drive_scratch_alongside_real_roots(void)
 			&fs_status, &denied, &pclass);
 	assert(denied && fs_status == MTK_CCCI_FS_ACCESS_DENIED && strcmp(pclass, "sensitive:nvcfg") == 0);
 
-	wp_len = encode_ascii_utf16le("R:\\cacerts\\tls\\x", wp, sizeof(wp));
+	wp_len = encode_ascii_utf16le("P:\\unknown\\x", wp, sizeof(wp));
 	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN,
 			wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
 			rep_pkt, sizeof(rep_pkt), &rep_len,
 			&fs_status, &denied, &pclass);
 	assert(denied && fs_status == MTK_CCCI_FS_PATH_NOT_FOUND && strcmp(pclass, "unknown-drive") == 0);
+
+	wp_len = encode_ascii_utf16le("R:\\cacerts\\tls\\*", wp, sizeof(wp));
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_FINDFIRST,
+			wp, (u32)wp_len, attr, 1U, mask, 1U, maxc, 4U, 4U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 20 && strcmp(pclass, "allowed-ro:md") == 0);
+	put_unaligned_le32((u32)fs_status, hword);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_FINDNEXT,
+			hword, 4U, maxc, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_NO_MORE_FILES);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_FINDCLOSE,
+			hword, 4U, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(fs_status == 0);
+
+	wp_len = encode_ascii_utf16le("R:\\cacerts\\tls\\x", wp, sizeof(wp));
+	put_unaligned_le32(MTK_CCCI_FS_CREATE, fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN,
+			wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(denied && fs_status == MTK_CCCI_FS_ACCESS_DENIED && strcmp(pclass, "allowed-ro:write-flag") == 0);
+
+	wp_len = encode_ascii_utf16le("R:", wp, sizeof(wp));
+	put_unaligned_le32(MTK_CCCI_FS_DI_BASIC_INFO | MTK_CCCI_FS_DI_FREE_SPACE, fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETDISKINFO,
+			wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0 && strcmp(pclass, "allowed-ro:md") == 0);
+
+	put_unaligned_le32((u32)'R', fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETCLUSTERSIZE,
+			fl, 4U, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == MTK_CCCI_FS_UNSUPPORTED_FUNC && strcmp(pclass, "unsupported") == 0);
 
 	wp_len = encode_ascii_utf16le("Q:\\TEMP\\SUB\\ITEM", wp, sizeof(wp));
 	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_RESTORE,

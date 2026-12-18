@@ -3402,7 +3402,8 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 						&wname_bytes, &hval);
 					fs_ret = hval;
 				}
-			} else if (pcls == MTK_CCCI_FS_PATH_REAL_RW) {
+			} else if (pcls == MTK_CCCI_FS_PATH_REAL_RW ||
+				   pcls == MTK_CCCI_FS_PATH_ALLOWED_RO) {
 				s32 hval = MTK_CCCI_FS_GENERAL_FAILURE;
 
 				if (env && env->find_first) {
@@ -3417,10 +3418,6 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 				} else {
 					fs_ret = MTK_CCCI_FS_FILE_NOT_FOUND;
 				}
-			} else if (pcls == MTK_CCCI_FS_PATH_ALLOWED_RO) {
-				fs_ret = MTK_CCCI_FS_ACCESS_DENIED;
-				denied = true;
-				pclass_label = "allowed-ro:find-denied";
 			} else {
 				fs_ret = path_err;
 				denied = true;
@@ -3585,7 +3582,9 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 				denied = true;
 				pclass_label = "sensitive:cluster";
 				fs_ret = MTK_CCCI_FS_ACCESS_DENIED;
-			} else if (drv_idx == 'T' || drv_idx == 'W') {
+			} else if (drv_idx == 'R' || drv_idx == 'T' ||
+				   drv_idx == 'W' || drv_idx == 'r' ||
+				   drv_idx == 't' || drv_idx == 'w') {
 				pclass_label = "unsupported";
 				fs_ret = MTK_CCCI_FS_UNSUPPORTED_FUNC;
 			} else {
@@ -6073,7 +6072,8 @@ static int mtk_md1_fs_get_disk_info(void *priv, const char *host_root,
 
 	is_real = ctx->real_roots_active &&
 		  mtk_ccci_real_drive_label(drive_letter) != NULL;
-	if (!is_real && drive_letter != 'T' && drive_letter != 'W')
+	if (!is_real && drive_letter != 'R' && drive_letter != 'T' &&
+	    drive_letter != 'W')
 		return MTK_CCCI_FS_ACCESS_DENIED;
 	if (is_real) {
 		expected_mnt = mtk_md1_real_expected_mnt(ctx, drive_letter);
@@ -6663,25 +6663,65 @@ static bool mtk_md1_find_actor(struct dir_context *dctx, const char *name,
 	return true;
 }
 
+static bool mtk_md1_is_allowed_ro_drive(char drv)
+{
+	if (drv >= 'a' && drv <= 'z')
+		drv = (char)(drv - ('a' - 'A'));
+	return drv == 'R' || drv == 'T' || drv == 'W';
+}
+
+static bool mtk_md1_allowed_ro_prefix_ok(char drv, const char *host_path)
+{
+	const char *root;
+	size_t rlen;
+
+	if (!host_path)
+		return false;
+	if (drv >= 'a' && drv <= 'z')
+		drv = (char)(drv - ('a' - 'A'));
+	switch (drv) {
+	case 'R':
+		root = "/vendor/etc/md";
+		break;
+	case 'T':
+		root = "/vendor/etc/mdota";
+		break;
+	case 'W':
+		root = "/vendor/firmware";
+		break;
+	default:
+		return false;
+	}
+	rlen = strlen(root);
+	return strncmp(host_path, root, rlen) == 0 &&
+	       (host_path[rlen] == '/' || host_path[rlen] == '\0');
+}
+
 static int mtk_md1_real_scan_next(struct mtk_md1_boot *ctx,
 				  struct mtk_md1_fs_handle *h, u32 max_chars,
 				  u8 *dos_entry_out, size_t dos_entry_cap,
 				  u8 *wname_out, size_t wname_cap,
 				  size_t *wname_bytes_out)
 {
-	struct vfsmount *expected_mnt;
+	struct vfsmount *expected_mnt = NULL;
 	struct qstr qname;
 	struct dentry *child;
 	struct inode *cinode;
+	bool is_ro_drv;
 	u32 tries;
 
 	*wname_bytes_out = 0U;
 	if (dos_entry_out && dos_entry_cap >= MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE)
 		memset(dos_entry_out, 0, MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE);
 
-	expected_mnt = mtk_md1_real_expected_mnt(ctx, h->drv_letter);
-	if (!expected_mnt || !h->filp || h->filp->f_path.mnt != expected_mnt)
+	if (!ctx || !h || !h->filp)
 		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+	is_ro_drv = mtk_md1_is_allowed_ro_drive(h->drv_letter);
+	if (!is_ro_drv) {
+		expected_mnt = mtk_md1_real_expected_mnt(ctx, h->drv_letter);
+		if (!expected_mnt || h->filp->f_path.mnt != expected_mnt)
+			return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+	}
 
 	for (tries = 0U; tries < 512U; tries++) {
 		struct mtk_md1_find_scan_ctx scan = {
@@ -6714,6 +6754,10 @@ static int mtk_md1_real_scan_next(struct mtk_md1_boot *ctx,
 			continue;
 		}
 		cmode = cinode->i_mode;
+		if (S_ISLNK(cmode) || (!S_ISREG(cmode) && !S_ISDIR(cmode))) {
+			dput(child);
+			continue;
+		}
 		csize = S_ISDIR(cmode) ? 0ULL : (u64)i_size_read(cinode);
 		dput(child);
 
@@ -6742,10 +6786,11 @@ static int mtk_md1_fs_find_first_real(void *priv, char drv_letter,
 				      const char *class_label, s32 *handle_out)
 {
 	struct mtk_md1_boot *ctx = priv;
-	struct vfsmount *expected_mnt;
+	struct vfsmount *expected_mnt = NULL;
 	char dir_path[MTK_CCCI_FS_PATH_MAX];
 	const char *pat = NULL;
 	struct file *dir_filp;
+	bool is_ro_drv;
 	u32 i, free_idx = 0U;
 	size_t pat_len;
 	int rc;
@@ -6755,10 +6800,18 @@ static int mtk_md1_fs_find_first_real(void *priv, char drv_letter,
 	*wname_bytes_out = 0U;
 	*handle_out = MTK_CCCI_FS_PARAM_ERROR;
 
-	expected_mnt = mtk_md1_real_expected_mnt(ctx, drv_letter);
-	if (!expected_mnt) {
-		*handle_out = MTK_CCCI_FS_ACCESS_DENIED;
-		return 0;
+	is_ro_drv = mtk_md1_is_allowed_ro_drive(drv_letter);
+	if (is_ro_drv) {
+		if (!mtk_md1_allowed_ro_prefix_ok(drv_letter, host_pattern)) {
+			*handle_out = MTK_CCCI_FS_ACCESS_DENIED;
+			return 0;
+		}
+	} else {
+		expected_mnt = mtk_md1_real_expected_mnt(ctx, drv_letter);
+		if (!expected_mnt) {
+			*handle_out = MTK_CCCI_FS_ACCESS_DENIED;
+			return 0;
+		}
 	}
 
 	if (mtk_md1_split_parent_leaf(host_pattern, dir_path, sizeof(dir_path),
@@ -6791,7 +6844,7 @@ static int mtk_md1_fs_find_first_real(void *priv, char drv_letter,
 						      true);
 		return 0;
 	}
-	if (dir_filp->f_path.mnt != expected_mnt) {
+	if (expected_mnt && dir_filp->f_path.mnt != expected_mnt) {
 		filp_close(dir_filp, NULL);
 		*handle_out = MTK_CCCI_FS_ACCESS_DENIED;
 		return 0;

@@ -2452,9 +2452,15 @@ fs_classify_drive_prefix(const char *conv, size_t len, bool disk_only,
 
 	/*
 	 * Non-identifying read-only configuration/firmware roots designated in
-	 * ccci_fsd.h:36,59,333,335 and ccci_fsd.c:48,52.
+	 * ccci_fsd.h:36,59,333,335, ccci_fsd.c:48,52, and stock KINGKONG_11
+	 * /vendor/bin/ccci_fsd FsRootDir_MD1[8] (R: -> /vendor/etc/md).
 	 */
-	if (drv == 'T') {
+	if (drv == 'R') {
+		if (root_out)
+			*root_out = "/vendor/etc/md";
+		if (class_label_out)
+			*class_label_out = "allowed-ro:md";
+	} else if (drv == 'T') {
 		if (root_out)
 			*root_out = "/vendor/etc/mdota";
 		if (class_label_out)
