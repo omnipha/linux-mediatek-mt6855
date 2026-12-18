@@ -3523,35 +3523,6 @@ static const struct mtk_ccci_scratch_mem_ops mtk_md1_scratch_mem_ops = {
 	.priv = NULL,
 };
 
-static int mtk_md1_scratch_init(struct mtk_md1_boot *ctx)
-{
-	u32 files = 0, dirs = 0, handles = 0;
-	size_t bytes = 0;
-
-	if (!allow_md1_release)
-		return -EPERM;
-	if (!fs_scratch_roots)
-		return 0;
-
-	ctx->scratch_fs = mtk_ccci_scratch_fs_create(&mtk_md1_scratch_mem_ops);
-	if (!ctx->scratch_fs)
-		return -ENOMEM;
-
-	atomic_inc(&mtk_md1_scratch_instances);
-	mtk_ccci_scratch_fs_stats(ctx->scratch_fs, &files, &dirs, &bytes,
-				  &handles);
-	if (files != 0U || dirs != 0U || bytes != 0U || handles != 0U) {
-		WARN(1, DRV_NAME ": scratch FS did not start empty (%u,%u,%zu,%u)\n",
-		     files, dirs, bytes, handles);
-		return -EFAULT;
-	}
-
-	dev_info(ctx->dev,
-		 "CCCI FS scratch roots enabled (volatile in-memory RAM tree, max_bytes=%u, files=%u)\n",
-		 MTK_CCCI_SCRATCH_MAX_TOTAL_BYTES, files);
-	return 0;
-}
-
 static void mtk_md1_scratch_teardown(struct mtk_md1_boot *ctx)
 {
 	struct mtk_ccci_scratch_teardown_stats stats;
@@ -3576,6 +3547,38 @@ static void mtk_md1_scratch_teardown(struct mtk_md1_boot *ctx)
 		 "CCCI FS scratch roots discarded (freed_nodes=%u freed_files=%u freed_bytes=%zu closed_handles=%u)\n",
 		 stats.freed_nodes, stats.freed_files, stats.freed_bytes,
 		 stats.closed_handles);
+}
+
+static int mtk_md1_scratch_init(struct mtk_md1_boot *ctx)
+{
+	u32 files = 0, dirs = 0, handles = 0;
+	size_t bytes = 0;
+
+	if (!allow_md1_release)
+		return -EPERM;
+	if (!fs_scratch_roots)
+		return 0;
+	if (ctx->scratch_fs)
+		return -EBUSY;
+
+	ctx->scratch_fs = mtk_ccci_scratch_fs_create(&mtk_md1_scratch_mem_ops);
+	if (!ctx->scratch_fs)
+		return -ENOMEM;
+
+	atomic_inc(&mtk_md1_scratch_instances);
+	mtk_ccci_scratch_fs_stats(ctx->scratch_fs, &files, &dirs, &bytes,
+				  &handles);
+	if (files != 0U || dirs != 0U || bytes != 0U || handles != 0U) {
+		WARN(1, DRV_NAME ": scratch FS did not start empty (%u,%u,%zu,%u)\n",
+		     files, dirs, bytes, handles);
+		mtk_md1_scratch_teardown(ctx);
+		return -EFAULT;
+	}
+
+	dev_info(ctx->dev,
+		 "CCCI FS scratch roots enabled (volatile in-memory RAM tree, max_bytes=%u, files=%u)\n",
+		 MTK_CCCI_SCRATCH_MAX_TOTAL_BYTES, files);
+	return 0;
 }
 
 static int mtk_md1_fs_close_all_handles(void *priv)

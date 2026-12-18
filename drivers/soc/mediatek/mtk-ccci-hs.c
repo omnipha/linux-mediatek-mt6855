@@ -11,6 +11,7 @@
 #include <linux/errno.h>
 #include <linux/export.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/unaligned.h>
@@ -1782,6 +1783,12 @@ static bool fs_decode_utf16le_ascii(const u8 *utf16le, size_t byte_len,
 		u16 wc = get_unaligned_le16(utf16le + i * 2U);
 
 		if (wc == 0U) {
+			size_t j;
+
+			for (j = i + 1U; j < nchars; j++) {
+				if (get_unaligned_le16(utf16le + j * 2U) != 0U)
+					return false;
+			}
 			nul_found = true;
 			break;
 		}
@@ -1812,8 +1819,15 @@ static bool fs_decode_ascii(const u8 *raw, size_t byte_len, char *out,
 	for (i = 0; i < byte_len; i++) {
 		u8 ch = raw[i];
 
-		if (ch == 0U)
+		if (ch == 0U) {
+			size_t j;
+
+			for (j = i + 1U; j < byte_len; j++) {
+				if (raw[j] != 0U)
+					return false;
+			}
 			break;
+		}
 		if (ch < 0x20U || ch > 0x7eU)
 			return false;
 		if (len + 1U >= out_cap)
@@ -1832,6 +1846,10 @@ static bool fs_decode_ascii(const u8 *raw, size_t byte_len, char *out,
 static bool fs_has_dot_traversal(const char *path, size_t len)
 {
 	size_t i;
+
+	if (len >= 3U && path[1] == ':' && path[2] == '.' &&
+	    (len == 3U || path[3] == '/'))
+		return true;
 
 	for (i = 0; i < len; i++) {
 		if (path[i] == '.' && i + 1U < len && path[i + 1U] == '.')
@@ -2048,7 +2066,8 @@ mtk_ccci_fs_classify_wpath_mode(const u8 *utf16le, size_t byte_len,
 	sub_len = strlen(sub);
 
 	if (cls == MTK_CCCI_FS_PATH_SCRATCH) {
-		if (sub_len > 0U && fs_subpath_has_empty_component(sub, sub_len)) {
+		if (sub[0] == '/' ||
+		    (sub_len > 0U && fs_subpath_has_empty_component(sub, sub_len))) {
 			if (class_label_out)
 				*class_label_out = "invalid:syntax";
 			if (fs_err_out)
@@ -2322,6 +2341,7 @@ struct mtk_ccci_scratch_handle {
 };
 
 struct mtk_ccci_scratch_fs {
+	struct mutex lock;
 	struct mtk_ccci_scratch_mem_ops mem;
 	struct mtk_ccci_scratch_node *root;
 	struct mtk_ccci_scratch_node *drives[MTK_CCCI_SCRATCH_DRIVE_COUNT];
@@ -2418,16 +2438,13 @@ scratch_find_child(struct mtk_ccci_scratch_node *dir, const char *name,
 }
 
 static struct mtk_ccci_scratch_node *
-scratch_alloc_node(struct mtk_ccci_scratch_fs *sfs,
-		   struct mtk_ccci_scratch_node *parent,
-		   const char *name, size_t name_len,
-		   char drv_letter, bool is_dir, bool is_drive_root)
+scratch_alloc_node_raw(struct mtk_ccci_scratch_fs *sfs,
+		       const char *name, size_t name_len,
+		       char drv_letter, bool is_dir, bool is_drive_root)
 {
 	struct mtk_ccci_scratch_node *node;
 
 	if (name_len == 0U || name_len >= MTK_CCCI_SCRATCH_NAME_MAX)
-		return NULL;
-	if (sfs->node_count >= MTK_CCCI_SCRATCH_MAX_NODES)
 		return NULL;
 
 	node = scratch_zalloc(sfs, sizeof(*node));
@@ -2440,6 +2457,25 @@ scratch_alloc_node(struct mtk_ccci_scratch_fs *sfs,
 	node->is_dir = is_dir;
 	node->is_drive_root = is_drive_root;
 	node->mode = is_dir ? 0040755U : 0100644U;
+	return node;
+}
+
+static struct mtk_ccci_scratch_node *
+scratch_alloc_node(struct mtk_ccci_scratch_fs *sfs,
+		   struct mtk_ccci_scratch_node *parent,
+		   const char *name, size_t name_len,
+		   char drv_letter, bool is_dir, bool is_drive_root)
+{
+	struct mtk_ccci_scratch_node *node;
+
+	if (sfs->node_count >= MTK_CCCI_SCRATCH_MAX_NODES)
+		return NULL;
+
+	node = scratch_alloc_node_raw(sfs, name, name_len, drv_letter,
+				      is_dir, is_drive_root);
+	if (!node)
+		return NULL;
+
 	if (parent)
 		scratch_link_child(parent, node);
 
@@ -2449,6 +2485,66 @@ scratch_alloc_node(struct mtk_ccci_scratch_fs *sfs,
 	else if (!is_dir)
 		sfs->file_count++;
 	return node;
+}
+
+static void scratch_subtree_accounting(const struct mtk_ccci_scratch_node *sub,
+				       u32 *nodes_out, size_t *bytes_out)
+{
+	const struct mtk_ccci_scratch_node *cur = sub;
+	bool going_down = true;
+	u32 nodes = 0U;
+	size_t bytes = 0U;
+
+	while (cur) {
+		if (going_down) {
+			nodes++;
+			if (cur->data)
+				bytes += cur->cap;
+			if (cur->first_child) {
+				cur = cur->first_child;
+				continue;
+			}
+		}
+		if (cur == sub)
+			break;
+		if (cur->next_sibling) {
+			cur = cur->next_sibling;
+			going_down = true;
+		} else {
+			cur = cur->parent;
+			going_down = false;
+		}
+	}
+	if (nodes_out)
+		*nodes_out = nodes;
+	if (bytes_out)
+		*bytes_out = bytes;
+}
+
+static void scratch_set_subtree_drive(struct mtk_ccci_scratch_node *sub,
+				      char drv_letter)
+{
+	struct mtk_ccci_scratch_node *cur = sub;
+	bool going_down = true;
+
+	while (cur) {
+		if (going_down) {
+			cur->drv_letter = drv_letter;
+			if (cur->first_child) {
+				cur = cur->first_child;
+				continue;
+			}
+		}
+		if (cur == sub)
+			break;
+		if (cur->next_sibling) {
+			cur = cur->next_sibling;
+			going_down = true;
+		} else {
+			cur = cur->parent;
+			going_down = false;
+		}
+	}
 }
 
 static void scratch_free_single_node(struct mtk_ccci_scratch_fs *sfs,
@@ -2765,6 +2861,7 @@ mtk_ccci_scratch_fs_create(const struct mtk_ccci_scratch_mem_ops *mem_ops)
 	if (!sfs)
 		return NULL;
 
+	mutex_init(&sfs->lock);
 	sfs->mem = *mem_ops;
 	sfs->alloc_balance = 1;
 	sfs->root = scratch_alloc_node(sfs, NULL, "/", 1U, '\0', true, true);
@@ -2804,6 +2901,7 @@ int mtk_ccci_scratch_fs_destroy(struct mtk_ccci_scratch_fs *sfs,
 		return 0;
 	}
 
+	mutex_lock(&sfs->lock);
 	for (i = 1U; i < MTK_CCCI_SCRATCH_MAX_HANDLES; i++) {
 		if (sfs->handles[i].in_use) {
 			memset(&sfs->handles[i], 0, sizeof(sfs->handles[i]));
@@ -2828,6 +2926,8 @@ int mtk_ccci_scratch_fs_destroy(struct mtk_ccci_scratch_fs *sfs,
 	mem = sfs->mem;
 	sfs->alloc_balance--;
 	stats.alloc_balance = sfs->alloc_balance;
+	mutex_unlock(&sfs->lock);
+	mutex_destroy(&sfs->lock);
 	mem.free_mem(mem.priv, sfs);
 
 	stats.clean = (stats.remaining_handles == 0U &&
@@ -2844,8 +2944,11 @@ int mtk_ccci_scratch_fs_stats(const struct mtk_ccci_scratch_fs *sfs,
 			      u32 *files_out, u32 *dirs_out,
 			      size_t *bytes_out, u32 *handles_out)
 {
+	struct mtk_ccci_scratch_fs *mut = (struct mtk_ccci_scratch_fs *)sfs;
+
 	if (!sfs)
 		return -EINVAL;
+	mutex_lock(&mut->lock);
 	if (files_out)
 		*files_out = sfs->file_count;
 	if (dirs_out)
@@ -2854,6 +2957,7 @@ int mtk_ccci_scratch_fs_stats(const struct mtk_ccci_scratch_fs *sfs,
 		*bytes_out = sfs->total_bytes;
 	if (handles_out)
 		*handles_out = sfs->open_handles;
+	mutex_unlock(&mut->lock);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_scratch_fs_stats);
@@ -2861,34 +2965,32 @@ EXPORT_SYMBOL_GPL(mtk_ccci_scratch_fs_stats);
 const char *mtk_ccci_scratch_handle_class(const struct mtk_ccci_scratch_fs *sfs,
 					  u32 handle)
 {
+	struct mtk_ccci_scratch_fs *mut = (struct mtk_ccci_scratch_fs *)sfs;
 	u32 idx;
-	const char *lbl;
+	const char *lbl = NULL;
 
 	if (!sfs || handle <= MTK_CCCI_FS_HANDLE_SCRATCH_BASE)
 		return "handle";
 	idx = handle - MTK_CCCI_FS_HANDLE_SCRATCH_BASE;
-	if (idx == 0U || idx >= MTK_CCCI_SCRATCH_MAX_HANDLES ||
-	    !sfs->handles[idx].in_use)
+	if (idx == 0U || idx >= MTK_CCCI_SCRATCH_MAX_HANDLES)
 		return "handle";
-	lbl = mtk_ccci_scratch_drive_label(sfs->handles[idx].drv_letter);
+	mutex_lock(&mut->lock);
+	if (sfs->handles[idx].in_use)
+		lbl = mtk_ccci_scratch_drive_label(sfs->handles[idx].drv_letter);
+	mutex_unlock(&mut->lock);
 	return lbl ? lbl : "handle";
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_scratch_handle_class);
 
-int mtk_ccci_scratch_open(struct mtk_ccci_scratch_fs *sfs, char drv,
-			  const char *rel_path, u32 flags, s32 *handle_out)
+static int scratch_open_locked(struct mtk_ccci_scratch_fs *sfs, char drv,
+			       const char *rel_path, u32 flags,
+			       s32 *handle_out)
 {
 	struct mtk_ccci_scratch_node *node = NULL, *parent = NULL;
 	const char *leaf = NULL;
 	size_t leaf_len = 0U;
 	u32 hidx = 0U;
 	int rc;
-
-	if (!handle_out)
-		return -EINVAL;
-	*handle_out = MTK_CCCI_FS_PARAM_ERROR;
-	if (!sfs || !rel_path)
-		return -EINVAL;
 
 	rc = scratch_resolve_path(sfs, drv, rel_path, false, &node, &parent,
 				  &leaf, &leaf_len);
@@ -2908,21 +3010,9 @@ int mtk_ccci_scratch_open(struct mtk_ccci_scratch_fs *sfs, char drv,
 				*handle_out = MTK_CCCI_FS_ACCESS_DENIED;
 				return 0;
 			}
-		} else {
-			if (flags & MTK_CCCI_FS_OPEN_DIR) {
-				*handle_out = MTK_CCCI_FS_ACCESS_DENIED;
-				return 0;
-			}
-			if ((flags & MTK_CCCI_FS_CREATE_ALWAYS) &&
-			    !(flags & MTK_CCCI_FS_READ_ONLY)) {
-				if (node->data) {
-					sfs->total_bytes -= node->cap;
-					scratch_free(sfs, node->data);
-					node->data = NULL;
-					node->cap = 0U;
-				}
-				node->size = 0U;
-			}
+		} else if (flags & MTK_CCCI_FS_OPEN_DIR) {
+			*handle_out = MTK_CCCI_FS_ACCESS_DENIED;
+			return 0;
 		}
 	} else {
 		if (!parent || !leaf ||
@@ -2932,6 +3022,28 @@ int mtk_ccci_scratch_open(struct mtk_ccci_scratch_fs *sfs, char drv,
 			*handle_out = MTK_CCCI_FS_FILE_NOT_FOUND;
 			return 0;
 		}
+	}
+
+	/* Reserve handle slot before mutating/creating nodes so TOO_MANY_FILES never leaks or truncates */
+	rc = scratch_alloc_handle(sfs, &hidx);
+	if (rc != 0) {
+		*handle_out = rc;
+		return 0;
+	}
+
+	if (node) {
+		if (!node->is_dir &&
+		    (flags & MTK_CCCI_FS_CREATE_ALWAYS) &&
+		    !(flags & MTK_CCCI_FS_READ_ONLY)) {
+			if (node->data) {
+				sfs->total_bytes -= node->cap;
+				scratch_free(sfs, node->data);
+				node->data = NULL;
+				node->cap = 0U;
+			}
+			node->size = 0U;
+		}
+	} else {
 		node = scratch_alloc_node(sfs, parent, leaf, leaf_len,
 					  parent->drv_letter, false, false);
 		if (!node) {
@@ -2941,12 +3053,6 @@ int mtk_ccci_scratch_open(struct mtk_ccci_scratch_fs *sfs, char drv,
 				      MTK_CCCI_FS_GENERAL_FAILURE;
 			return 0;
 		}
-	}
-
-	rc = scratch_alloc_handle(sfs, &hidx);
-	if (rc != 0) {
-		*handle_out = rc;
-		return 0;
 	}
 
 	sfs->handles[hidx].in_use = true;
@@ -2960,37 +3066,57 @@ int mtk_ccci_scratch_open(struct mtk_ccci_scratch_fs *sfs, char drv,
 	*handle_out = (s32)(MTK_CCCI_FS_HANDLE_SCRATCH_BASE + hidx);
 	return 0;
 }
+
+int mtk_ccci_scratch_open(struct mtk_ccci_scratch_fs *sfs, char drv,
+			  const char *rel_path, u32 flags, s32 *handle_out)
+{
+	int rc;
+
+	if (!handle_out)
+		return -EINVAL;
+	*handle_out = MTK_CCCI_FS_PARAM_ERROR;
+	if (!sfs || !rel_path)
+		return -EINVAL;
+
+	mutex_lock(&sfs->lock);
+	rc = scratch_open_locked(sfs, drv, rel_path, flags, handle_out);
+	mutex_unlock(&sfs->lock);
+	return rc;
+}
 EXPORT_SYMBOL_GPL(mtk_ccci_scratch_open);
 
 int mtk_ccci_scratch_get_size(struct mtk_ccci_scratch_fs *sfs, u32 handle,
 			      u32 *size_out)
 {
 	struct mtk_ccci_scratch_handle *h;
+	int rc = MTK_CCCI_FS_NO_ERROR;
 
 	if (!size_out)
 		return MTK_CCCI_FS_PARAM_ERROR;
 	*size_out = 0U;
+	if (!sfs)
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
 
+	mutex_lock(&sfs->lock);
 	h = scratch_get_handle(sfs, handle, false);
 	if (!h || !h->node || h->node->is_dir)
-		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
-	if (h->node->size > 0xffffffffU)
-		return MTK_CCCI_FS_GENERAL_FAILURE;
-
-	*size_out = (u32)h->node->size;
-	return MTK_CCCI_FS_NO_ERROR;
+		rc = MTK_CCCI_FS_INVALID_FILE_HANDLE;
+	else if (h->node->size > 0xffffffffU)
+		rc = MTK_CCCI_FS_GENERAL_FAILURE;
+	else
+		*size_out = (u32)h->node->size;
+	mutex_unlock(&sfs->lock);
+	return rc;
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_scratch_get_size);
 
-int mtk_ccci_scratch_seek(struct mtk_ccci_scratch_fs *sfs, u32 handle,
-			  s32 offset, u32 whence, s32 *pos_out)
+static int scratch_seek_locked(struct mtk_ccci_scratch_fs *sfs, u32 handle,
+			       s32 offset, u32 whence, s32 *pos_out)
 {
 	struct mtk_ccci_scratch_handle *h;
 	s64 base;
 	s64 next_pos;
 
-	if (!pos_out)
-		return -EINVAL;
 	h = scratch_get_handle(sfs, handle, false);
 	if (!h || !h->node || h->node->is_dir) {
 		*pos_out = MTK_CCCI_FS_INVALID_FILE_HANDLE;
@@ -3022,17 +3148,31 @@ int mtk_ccci_scratch_seek(struct mtk_ccci_scratch_fs *sfs, u32 handle,
 	*pos_out = (s32)next_pos;
 	return 0;
 }
+
+int mtk_ccci_scratch_seek(struct mtk_ccci_scratch_fs *sfs, u32 handle,
+			  s32 offset, u32 whence, s32 *pos_out)
+{
+	int rc;
+
+	if (!pos_out)
+		return -EINVAL;
+	if (!sfs) {
+		*pos_out = MTK_CCCI_FS_INVALID_FILE_HANDLE;
+		return 0;
+	}
+
+	mutex_lock(&sfs->lock);
+	rc = scratch_seek_locked(sfs, handle, offset, whence, pos_out);
+	mutex_unlock(&sfs->lock);
+	return rc;
+}
 EXPORT_SYMBOL_GPL(mtk_ccci_scratch_seek);
 
-int mtk_ccci_scratch_read(struct mtk_ccci_scratch_fs *sfs, u32 handle,
-			  u8 *buf, u32 num_bytes, u32 *read_bytes_out)
+static int scratch_read_locked(struct mtk_ccci_scratch_fs *sfs, u32 handle,
+			       u8 *buf, u32 num_bytes, u32 *read_bytes_out)
 {
 	struct mtk_ccci_scratch_handle *h;
 	size_t avail, to_copy;
-
-	if (!buf || !read_bytes_out)
-		return MTK_CCCI_FS_PARAM_ERROR;
-	*read_bytes_out = 0U;
 
 	h = scratch_get_handle(sfs, handle, false);
 	if (!h || !h->node || h->node->is_dir)
@@ -3049,19 +3189,32 @@ int mtk_ccci_scratch_read(struct mtk_ccci_scratch_fs *sfs, u32 handle,
 	*read_bytes_out = (u32)to_copy;
 	return MTK_CCCI_FS_NO_ERROR;
 }
+
+int mtk_ccci_scratch_read(struct mtk_ccci_scratch_fs *sfs, u32 handle,
+			  u8 *buf, u32 num_bytes, u32 *read_bytes_out)
+{
+	int rc;
+
+	if (!buf || !read_bytes_out)
+		return MTK_CCCI_FS_PARAM_ERROR;
+	*read_bytes_out = 0U;
+	if (!sfs)
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+
+	mutex_lock(&sfs->lock);
+	rc = scratch_read_locked(sfs, handle, buf, num_bytes, read_bytes_out);
+	mutex_unlock(&sfs->lock);
+	return rc;
+}
 EXPORT_SYMBOL_GPL(mtk_ccci_scratch_read);
 
-int mtk_ccci_scratch_write(struct mtk_ccci_scratch_fs *sfs, u32 handle,
-			   const u8 *buf, u32 num_bytes, u32 *written_out)
+static int scratch_write_locked(struct mtk_ccci_scratch_fs *sfs, u32 handle,
+				const u8 *buf, u32 num_bytes, u32 *written_out)
 {
 	struct mtk_ccci_scratch_handle *h;
 	u64 end_pos;
 	size_t new_cap, delta;
 	u8 *new_buf;
-
-	if (!written_out)
-		return MTK_CCCI_FS_PARAM_ERROR;
-	*written_out = 0U;
 
 	h = scratch_get_handle(sfs, handle, false);
 	if (!h || !h->node)
@@ -3111,19 +3264,43 @@ int mtk_ccci_scratch_write(struct mtk_ccci_scratch_fs *sfs, u32 handle,
 	*written_out = num_bytes;
 	return MTK_CCCI_FS_NO_ERROR;
 }
+
+int mtk_ccci_scratch_write(struct mtk_ccci_scratch_fs *sfs, u32 handle,
+			   const u8 *buf, u32 num_bytes, u32 *written_out)
+{
+	int rc;
+
+	if (!written_out)
+		return MTK_CCCI_FS_PARAM_ERROR;
+	*written_out = 0U;
+	if (!sfs)
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+
+	mutex_lock(&sfs->lock);
+	rc = scratch_write_locked(sfs, handle, buf, num_bytes, written_out);
+	mutex_unlock(&sfs->lock);
+	return rc;
+}
 EXPORT_SYMBOL_GPL(mtk_ccci_scratch_write);
 
 int mtk_ccci_scratch_close(struct mtk_ccci_scratch_fs *sfs, u32 handle)
 {
 	struct mtk_ccci_scratch_handle *h;
 
-	h = scratch_get_handle(sfs, handle, false);
-	if (!h)
+	if (!sfs)
 		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+
+	mutex_lock(&sfs->lock);
+	h = scratch_get_handle(sfs, handle, false);
+	if (!h) {
+		mutex_unlock(&sfs->lock);
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+	}
 
 	memset(h, 0, sizeof(*h));
 	if (sfs->open_handles > 0U)
 		sfs->open_handles--;
+	mutex_unlock(&sfs->lock);
 	return MTK_CCCI_FS_NO_ERROR;
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_scratch_close);
@@ -3135,6 +3312,7 @@ int mtk_ccci_scratch_close_all(struct mtk_ccci_scratch_fs *sfs)
 	if (!sfs)
 		return MTK_CCCI_FS_NO_ERROR;
 
+	mutex_lock(&sfs->lock);
 	for (i = 1U; i < MTK_CCCI_SCRATCH_MAX_HANDLES; i++) {
 		if (sfs->handles[i].in_use) {
 			memset(&sfs->handles[i], 0, sizeof(sfs->handles[i]));
@@ -3142,22 +3320,18 @@ int mtk_ccci_scratch_close_all(struct mtk_ccci_scratch_fs *sfs)
 				sfs->open_handles--;
 		}
 	}
+	mutex_unlock(&sfs->lock);
 	return MTK_CCCI_FS_NO_ERROR;
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_scratch_close_all);
 
-int mtk_ccci_scratch_mkdir(struct mtk_ccci_scratch_fs *sfs, char drv,
-			   const char *rel_path)
+static int scratch_mkdir_locked(struct mtk_ccci_scratch_fs *sfs, char drv,
+				const char *rel_path)
 {
 	struct mtk_ccci_scratch_node *node = NULL, *parent = NULL;
 	const char *leaf = NULL;
 	size_t leaf_len = 0U;
 	int rc;
-
-	if (!sfs || !rel_path)
-		return MTK_CCCI_FS_PARAM_ERROR;
-	if (rel_path[0] == '\0')
-		return MTK_CCCI_FS_GENERAL_FAILURE;
 
 	rc = scratch_resolve_path(sfs, drv, rel_path, true, &node, &parent,
 				  &leaf, &leaf_len);
@@ -3173,18 +3347,29 @@ int mtk_ccci_scratch_mkdir(struct mtk_ccci_scratch_fs *sfs, char drv,
 
 	return MTK_CCCI_FS_NO_ERROR;
 }
-EXPORT_SYMBOL_GPL(mtk_ccci_scratch_mkdir);
 
-int mtk_ccci_scratch_rmdir(struct mtk_ccci_scratch_fs *sfs, char drv,
+int mtk_ccci_scratch_mkdir(struct mtk_ccci_scratch_fs *sfs, char drv,
 			   const char *rel_path)
 {
-	struct mtk_ccci_scratch_node *node = NULL;
 	int rc;
 
 	if (!sfs || !rel_path)
 		return MTK_CCCI_FS_PARAM_ERROR;
 	if (rel_path[0] == '\0')
-		return MTK_CCCI_FS_ACCESS_DENIED;
+		return MTK_CCCI_FS_GENERAL_FAILURE;
+
+	mutex_lock(&sfs->lock);
+	rc = scratch_mkdir_locked(sfs, drv, rel_path);
+	mutex_unlock(&sfs->lock);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_mkdir);
+
+static int scratch_rmdir_locked(struct mtk_ccci_scratch_fs *sfs, char drv,
+				const char *rel_path)
+{
+	struct mtk_ccci_scratch_node *node = NULL;
+	int rc;
 
 	rc = scratch_resolve_path(sfs, drv, rel_path, true, &node, NULL,
 				  NULL, NULL);
@@ -3201,18 +3386,29 @@ int mtk_ccci_scratch_rmdir(struct mtk_ccci_scratch_fs *sfs, char drv,
 	scratch_free_single_node(sfs, node, NULL, NULL, NULL, NULL);
 	return MTK_CCCI_FS_NO_ERROR;
 }
-EXPORT_SYMBOL_GPL(mtk_ccci_scratch_rmdir);
 
-int mtk_ccci_scratch_unlink(struct mtk_ccci_scratch_fs *sfs, char drv,
-			    const char *rel_path)
+int mtk_ccci_scratch_rmdir(struct mtk_ccci_scratch_fs *sfs, char drv,
+			   const char *rel_path)
 {
-	struct mtk_ccci_scratch_node *node = NULL;
 	int rc;
 
 	if (!sfs || !rel_path)
 		return MTK_CCCI_FS_PARAM_ERROR;
 	if (rel_path[0] == '\0')
 		return MTK_CCCI_FS_ACCESS_DENIED;
+
+	mutex_lock(&sfs->lock);
+	rc = scratch_rmdir_locked(sfs, drv, rel_path);
+	mutex_unlock(&sfs->lock);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_rmdir);
+
+static int scratch_unlink_locked(struct mtk_ccci_scratch_fs *sfs, char drv,
+				 const char *rel_path)
+{
+	struct mtk_ccci_scratch_node *node = NULL;
+	int rc;
 
 	rc = scratch_resolve_path(sfs, drv, rel_path, true, &node, NULL,
 				  NULL, NULL);
@@ -3227,20 +3423,30 @@ int mtk_ccci_scratch_unlink(struct mtk_ccci_scratch_fs *sfs, char drv,
 	scratch_free_single_node(sfs, node, NULL, NULL, NULL, NULL);
 	return MTK_CCCI_FS_NO_ERROR;
 }
-EXPORT_SYMBOL_GPL(mtk_ccci_scratch_unlink);
 
-int mtk_ccci_scratch_xdelete(struct mtk_ccci_scratch_fs *sfs, char drv,
-			     const char *rel_path, u32 flags)
+int mtk_ccci_scratch_unlink(struct mtk_ccci_scratch_fs *sfs, char drv,
+			    const char *rel_path)
 {
-	struct mtk_ccci_scratch_node *target = NULL, *cur;
-	u32 allowed = MTK_CCCI_FS_FILE_TYPE | MTK_CCCI_FS_DIR_TYPE |
-		      MTK_CCCI_FS_RECURSIVE_TYPE;
-	int deleted = 0, rc;
+	int rc;
 
 	if (!sfs || !rel_path)
 		return MTK_CCCI_FS_PARAM_ERROR;
-	if ((flags & allowed) == 0U || (flags & ~allowed) != 0U)
-		return MTK_CCCI_FS_PARAM_ERROR;
+	if (rel_path[0] == '\0')
+		return MTK_CCCI_FS_ACCESS_DENIED;
+
+	mutex_lock(&sfs->lock);
+	rc = scratch_unlink_locked(sfs, drv, rel_path);
+	mutex_unlock(&sfs->lock);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_unlink);
+
+static int scratch_xdelete_locked(struct mtk_ccci_scratch_fs *sfs, char drv,
+				  const char *rel_path, u32 flags)
+{
+	struct mtk_ccci_scratch_node *target = NULL, *cur;
+	bool going_down = true;
+	int deleted = 0, rc;
 
 	rc = scratch_resolve_path(sfs, drv, rel_path, false, &target, NULL,
 				  NULL, NULL);
@@ -3251,13 +3457,13 @@ int mtk_ccci_scratch_xdelete(struct mtk_ccci_scratch_fs *sfs, char drv,
 	if (scratch_subtree_in_use(sfs, target))
 		return MTK_CCCI_FS_ACCESS_DENIED;
 
-	/* Iterative post-order traversal bounded inside target subtree */
+	/* Iterative post-order traversal; going_down prevents re-entering preserved dirs */
 	cur = target->first_child;
 	while (cur) {
 		struct mtk_ccci_scratch_node *next = cur->next_sibling;
 		struct mtk_ccci_scratch_node *parent = cur->parent;
 
-		if (cur->is_dir && cur->first_child &&
+		if (going_down && cur->is_dir && cur->first_child &&
 		    (flags & MTK_CCCI_FS_RECURSIVE_TYPE)) {
 			cur = cur->first_child;
 			continue;
@@ -3274,12 +3480,15 @@ int mtk_ccci_scratch_xdelete(struct mtk_ccci_scratch_fs *sfs, char drv,
 						 NULL, NULL);
 			deleted++;
 		}
-		if (next)
+		if (next) {
 			cur = next;
-		else if (parent && parent != target)
+			going_down = true;
+		} else if (parent && parent != target) {
 			cur = parent;
-		else
+			going_down = false;
+		} else {
 			cur = NULL;
+		}
 	}
 
 	if ((flags & MTK_CCCI_FS_DIR_TYPE) &&
@@ -3291,22 +3500,35 @@ int mtk_ccci_scratch_xdelete(struct mtk_ccci_scratch_fs *sfs, char drv,
 	}
 	return deleted;
 }
+
+int mtk_ccci_scratch_xdelete(struct mtk_ccci_scratch_fs *sfs, char drv,
+			     const char *rel_path, u32 flags)
+{
+	u32 allowed = MTK_CCCI_FS_FILE_TYPE | MTK_CCCI_FS_DIR_TYPE |
+		      MTK_CCCI_FS_RECURSIVE_TYPE;
+	int rc;
+
+	if (!sfs || !rel_path)
+		return MTK_CCCI_FS_PARAM_ERROR;
+	if ((flags & allowed) == 0U || (flags & ~allowed) != 0U)
+		return MTK_CCCI_FS_PARAM_ERROR;
+
+	mutex_lock(&sfs->lock);
+	rc = scratch_xdelete_locked(sfs, drv, rel_path, flags);
+	mutex_unlock(&sfs->lock);
+	return rc;
+}
 EXPORT_SYMBOL_GPL(mtk_ccci_scratch_xdelete);
 
-int mtk_ccci_scratch_rename(struct mtk_ccci_scratch_fs *sfs, char src_drv,
-			    const char *src_rel, char dst_drv,
-			    const char *dst_rel)
+static int scratch_rename_locked(struct mtk_ccci_scratch_fs *sfs, char src_drv,
+				 const char *src_rel, char dst_drv,
+				 const char *dst_rel)
 {
 	struct mtk_ccci_scratch_node *src_node = NULL, *dst_node = NULL;
 	struct mtk_ccci_scratch_node *dst_parent = NULL;
 	const char *dst_leaf = NULL;
 	size_t dst_leaf_len = 0U;
 	int rc;
-
-	if (!sfs || !src_rel || !dst_rel)
-		return MTK_CCCI_FS_PARAM_ERROR;
-	if (src_rel[0] == '\0' || dst_rel[0] == '\0')
-		return MTK_CCCI_FS_ACCESS_DENIED;
 
 	rc = scratch_resolve_path(sfs, src_drv, src_rel, true, &src_node, NULL,
 				  NULL, NULL);
@@ -3328,33 +3550,40 @@ int mtk_ccci_scratch_rename(struct mtk_ccci_scratch_fs *sfs, char src_drv,
 	scratch_unlink_child(src_node);
 	memcpy(src_node->name, dst_leaf, dst_leaf_len);
 	src_node->name[dst_leaf_len] = '\0';
-	src_node->drv_letter = dst_parent->drv_letter;
+	if (src_node->drv_letter != dst_parent->drv_letter)
+		scratch_set_subtree_drive(src_node, dst_parent->drv_letter);
 	scratch_link_child(dst_parent, src_node);
 	return MTK_CCCI_FS_NO_ERROR;
 }
-EXPORT_SYMBOL_GPL(mtk_ccci_scratch_rename);
 
-int mtk_ccci_scratch_move(struct mtk_ccci_scratch_fs *sfs, char src_drv,
-			  const char *src_rel, char dst_drv,
-			  const char *dst_rel, u32 flags)
+int mtk_ccci_scratch_rename(struct mtk_ccci_scratch_fs *sfs, char src_drv,
+			    const char *src_rel, char dst_drv,
+			    const char *dst_rel)
 {
-	struct mtk_ccci_scratch_node *src_node = NULL, *dst_node = NULL;
-	struct mtk_ccci_scratch_node *dst_parent = NULL, *copy_node;
-	const char *dst_leaf = NULL;
-	size_t dst_leaf_len = 0U;
-	u32 allowed = MTK_CCCI_FS_MOVE_COPY | MTK_CCCI_FS_MOVE_KILL |
-		      MTK_CCCI_FS_MOVE_OVERWRITE;
 	int rc;
 
 	if (!sfs || !src_rel || !dst_rel)
 		return MTK_CCCI_FS_PARAM_ERROR;
 	if (src_rel[0] == '\0' || dst_rel[0] == '\0')
 		return MTK_CCCI_FS_ACCESS_DENIED;
-	if ((flags & (MTK_CCCI_FS_MOVE_COPY | MTK_CCCI_FS_MOVE_KILL)) == 0U ||
-	    (flags & ~allowed) != 0U)
-		return MTK_CCCI_FS_PARAM_ERROR;
-	if (src_drv == dst_drv && strcmp(src_rel, dst_rel) == 0)
-		return MTK_CCCI_FS_PARAM_ERROR;
+
+	mutex_lock(&sfs->lock);
+	rc = scratch_rename_locked(sfs, src_drv, src_rel, dst_drv, dst_rel);
+	mutex_unlock(&sfs->lock);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_rename);
+
+static int scratch_move_locked(struct mtk_ccci_scratch_fs *sfs, char src_drv,
+			       const char *src_rel, char dst_drv,
+			       const char *dst_rel, u32 flags)
+{
+	struct mtk_ccci_scratch_node *src_node = NULL, *dst_node = NULL;
+	struct mtk_ccci_scratch_node *dst_parent = NULL, *copy_node;
+	const char *dst_leaf = NULL;
+	size_t dst_leaf_len = 0U, dst_bytes = 0U;
+	u32 dst_nodes = 0U;
+	int rc;
 
 	rc = scratch_resolve_path(sfs, src_drv, src_rel, true, &src_node, NULL,
 				  NULL, NULL);
@@ -3373,44 +3602,56 @@ int mtk_ccci_scratch_move(struct mtk_ccci_scratch_fs *sfs, char src_drv,
 	if (!dst_parent || !dst_leaf ||
 	    dst_leaf_len >= MTK_CCCI_SCRATCH_NAME_MAX)
 		return MTK_CCCI_FS_FILE_NOT_FOUND;
+	if (src_node == dst_node)
+		return MTK_CCCI_FS_PARAM_ERROR;
 	if (scratch_node_is_ancestor(src_node, dst_parent))
 		return MTK_CCCI_FS_PARAM_ERROR;
+
+	if ((flags & MTK_CCCI_FS_MOVE_COPY) && src_node->is_dir)
+		return MTK_CCCI_FS_ACCESS_DENIED;
 
 	if (dst_node) {
 		if (!(flags & MTK_CCCI_FS_MOVE_OVERWRITE))
 			return MTK_CCCI_FS_GENERAL_FAILURE;
+		if (dst_node->is_dir &&
+		    (!src_node->is_dir || (flags & MTK_CCCI_FS_MOVE_COPY) ||
+		     dst_node->first_child != NULL))
+			return MTK_CCCI_FS_ACCESS_DENIED;
 		if (scratch_subtree_in_use(sfs, dst_node))
 			return MTK_CCCI_FS_ACCESS_DENIED;
-		scratch_free_subtree(sfs, dst_node, NULL, NULL, NULL, NULL);
+		scratch_subtree_accounting(dst_node, &dst_nodes, &dst_bytes);
 	}
 
 	if (flags & MTK_CCCI_FS_MOVE_COPY) {
-		if (src_node->is_dir)
-			return MTK_CCCI_FS_ACCESS_DENIED;
-		if (sfs->total_bytes + src_node->size >
+		if (sfs->node_count - dst_nodes >= MTK_CCCI_SCRATCH_MAX_NODES)
+			return MTK_CCCI_FS_DISK_FULL;
+		if (sfs->total_bytes - dst_bytes + src_node->size >
 		    MTK_CCCI_SCRATCH_MAX_TOTAL_BYTES)
 			return MTK_CCCI_FS_DISK_FULL;
-		copy_node = scratch_alloc_node(sfs, dst_parent, dst_leaf,
-					       dst_leaf_len,
-					       dst_parent->drv_letter,
-					       false, false);
+
+		/* Allocate replacement before deleting dst_node so OOM preserves dst_node */
+		copy_node = scratch_alloc_node_raw(sfs, dst_leaf, dst_leaf_len,
+						   dst_parent->drv_letter,
+						   false, false);
 		if (!copy_node)
-			return (sfs->node_count >= MTK_CCCI_SCRATCH_MAX_NODES) ?
-			       MTK_CCCI_FS_DISK_FULL :
-			       MTK_CCCI_FS_GENERAL_FAILURE;
+			return MTK_CCCI_FS_GENERAL_FAILURE;
 		if (src_node->size > 0U && src_node->data) {
 			copy_node->data = scratch_zalloc(sfs, src_node->size);
 			if (!copy_node->data) {
-				scratch_unlink_child(copy_node);
-				scratch_free_single_node(sfs, copy_node, NULL,
-							 NULL, NULL, NULL);
+				scratch_free(sfs, copy_node);
 				return MTK_CCCI_FS_GENERAL_FAILURE;
 			}
 			memcpy(copy_node->data, src_node->data, src_node->size);
 			copy_node->cap = src_node->size;
 			copy_node->size = src_node->size;
-			sfs->total_bytes += copy_node->cap;
 		}
+		if (dst_node)
+			scratch_free_subtree(sfs, dst_node, NULL, NULL,
+					     NULL, NULL);
+		scratch_link_child(dst_parent, copy_node);
+		sfs->node_count++;
+		sfs->file_count++;
+		sfs->total_bytes += copy_node->cap;
 		if (flags & MTK_CCCI_FS_MOVE_KILL) {
 			scratch_unlink_child(src_node);
 			scratch_free_single_node(sfs, src_node, NULL, NULL,
@@ -3420,12 +3661,38 @@ int mtk_ccci_scratch_move(struct mtk_ccci_scratch_fs *sfs, char src_drv,
 	}
 
 	/* MOVE_KILL without COPY: reparent/rename in RAM */
+	if (dst_node)
+		scratch_free_subtree(sfs, dst_node, NULL, NULL, NULL, NULL);
 	scratch_unlink_child(src_node);
 	memcpy(src_node->name, dst_leaf, dst_leaf_len);
 	src_node->name[dst_leaf_len] = '\0';
-	src_node->drv_letter = dst_parent->drv_letter;
+	if (src_node->drv_letter != dst_parent->drv_letter)
+		scratch_set_subtree_drive(src_node, dst_parent->drv_letter);
 	scratch_link_child(dst_parent, src_node);
 	return MTK_CCCI_FS_NO_ERROR;
+}
+
+int mtk_ccci_scratch_move(struct mtk_ccci_scratch_fs *sfs, char src_drv,
+			  const char *src_rel, char dst_drv,
+			  const char *dst_rel, u32 flags)
+{
+	u32 allowed = MTK_CCCI_FS_MOVE_COPY | MTK_CCCI_FS_MOVE_KILL |
+		      MTK_CCCI_FS_MOVE_OVERWRITE;
+	int rc;
+
+	if (!sfs || !src_rel || !dst_rel)
+		return MTK_CCCI_FS_PARAM_ERROR;
+	if (src_rel[0] == '\0' || dst_rel[0] == '\0')
+		return MTK_CCCI_FS_ACCESS_DENIED;
+	if ((flags & (MTK_CCCI_FS_MOVE_COPY | MTK_CCCI_FS_MOVE_KILL)) == 0U ||
+	    (flags & ~allowed) != 0U)
+		return MTK_CCCI_FS_PARAM_ERROR;
+
+	mutex_lock(&sfs->lock);
+	rc = scratch_move_locked(sfs, src_drv, src_rel, dst_drv, dst_rel,
+				 flags);
+	mutex_unlock(&sfs->lock);
+	return rc;
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_scratch_move);
 
@@ -3438,12 +3705,13 @@ int mtk_ccci_scratch_get_attr(struct mtk_ccci_scratch_fs *sfs, char drv,
 	if (!sfs || !rel_path)
 		return MTK_CCCI_FS_PARAM_ERROR;
 
+	mutex_lock(&sfs->lock);
 	rc = scratch_resolve_path(sfs, drv, rel_path, false, &node, NULL,
 				  NULL, NULL);
-	if (rc != MTK_CCCI_FS_NO_ERROR || !node)
-		return rc;
-
-	return mtk_ccci_fs_attr_from_mode(node->mode);
+	if (rc == MTK_CCCI_FS_NO_ERROR && node)
+		rc = mtk_ccci_fs_attr_from_mode(node->mode);
+	mutex_unlock(&sfs->lock);
+	return rc;
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_scratch_get_attr);
 
@@ -3451,18 +3719,22 @@ int mtk_ccci_scratch_get_disk_info(struct mtk_ccci_scratch_fs *sfs, char drv,
 				   struct mtk_ccci_fs_disk_facts *facts_out)
 {
 	size_t used, free_bytes;
+	int idx;
 
 	if (!sfs || !facts_out)
 		return MTK_CCCI_FS_PARAM_ERROR;
-	if (scratch_drive_index(drv) < 0)
+	idx = scratch_drive_index(drv);
+	if (idx < 0)
 		return MTK_CCCI_FS_DRIVE_NOT_FOUND;
 
+	mutex_lock(&sfs->lock);
 	used = sfs->total_bytes;
+	mutex_unlock(&sfs->lock);
 	free_bytes = (used < MTK_CCCI_SCRATCH_MAX_TOTAL_BYTES) ?
 		     (MTK_CCCI_SCRATCH_MAX_TOTAL_BYTES - used) : 0U;
 
 	memset(facts_out, 0, sizeof(*facts_out));
-	facts_out->drive_letter = drv;
+	facts_out->drive_letter = scratch_drive_letters[idx];
 	facts_out->write_protect = false;
 	facts_out->block_size = MTK_CCCI_SCRATCH_BLK_SIZE;
 	facts_out->total_blocks = MTK_CCCI_SCRATCH_MAX_TOTAL_BYTES /
@@ -3513,12 +3785,12 @@ static int scratch_scan_dir(struct mtk_ccci_scratch_node *dir,
 	return MTK_CCCI_FS_NO_MORE_FILES;
 }
 
-int mtk_ccci_scratch_find_first(struct mtk_ccci_scratch_fs *sfs, char drv,
-				const char *rel_pattern, u8 attr, u8 attr_mask,
-				u32 max_chars, u8 *dos_entry_out,
-				size_t dos_entry_cap, u8 *wname_out,
-				size_t wname_cap, size_t *wname_bytes_out,
-				s32 *handle_out)
+static int scratch_find_first_locked(struct mtk_ccci_scratch_fs *sfs, char drv,
+				     const char *rel_pattern, u8 attr,
+				     u8 attr_mask, u32 max_chars,
+				     u8 *dos_entry_out, size_t dos_entry_cap,
+				     u8 *wname_out, size_t wname_cap,
+				     size_t *wname_bytes_out, s32 *handle_out)
 {
 	char dir_rel[MTK_CCCI_FS_PATH_MAX];
 	struct mtk_ccci_scratch_node *dir = NULL;
@@ -3527,14 +3799,10 @@ int mtk_ccci_scratch_find_first(struct mtk_ccci_scratch_fs *sfs, char drv,
 	u32 scan_idx = 0U, hidx = 0U;
 	int rc;
 
-	if (!handle_out || !wname_bytes_out)
-		return -EINVAL;
-	*wname_bytes_out = 0U;
-	*handle_out = MTK_CCCI_FS_PARAM_ERROR;
-	if (dos_entry_out && dos_entry_cap >= MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE)
-		memset(dos_entry_out, 0, MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE);
-	if (!sfs || !rel_pattern)
-		return -EINVAL;
+	if (rel_pattern[0] == '/') {
+		*handle_out = MTK_CCCI_FS_INVALID_FILENAME;
+		return 0;
+	}
 
 	last_slash = strrchr(rel_pattern, '/');
 	if (last_slash) {
@@ -3552,7 +3820,9 @@ int mtk_ccci_scratch_find_first(struct mtk_ccci_scratch_fs *sfs, char drv,
 	}
 
 	pat_len = strlen(pat);
-	if (pat_len == 0U || pat_len >= MTK_CCCI_SCRATCH_NAME_MAX) {
+	if (pat_len == 0U || pat_len >= MTK_CCCI_SCRATCH_NAME_MAX ||
+	    (pat_len == 1U && pat[0] == '.') ||
+	    (pat_len == 2U && pat[0] == '.' && pat[1] == '.')) {
 		*handle_out = MTK_CCCI_FS_INVALID_FILENAME;
 		return 0;
 	}
@@ -3565,16 +3835,16 @@ int mtk_ccci_scratch_find_first(struct mtk_ccci_scratch_fs *sfs, char drv,
 		return 0;
 	}
 
-	rc = scratch_scan_dir(dir, pat, attr, attr_mask, &scan_idx, max_chars,
-			      dos_entry_out, dos_entry_cap, wname_out,
-			      wname_cap, wname_bytes_out);
-	if (rc != MTK_CCCI_FS_NO_ERROR) {
+	rc = scratch_alloc_handle(sfs, &hidx);
+	if (rc != 0) {
 		*handle_out = rc;
 		return 0;
 	}
 
-	rc = scratch_alloc_handle(sfs, &hidx);
-	if (rc != 0) {
+	rc = scratch_scan_dir(dir, pat, attr, attr_mask, &scan_idx, max_chars,
+			      dos_entry_out, dos_entry_cap, wname_out,
+			      wname_cap, wname_bytes_out);
+	if (rc != MTK_CCCI_FS_NO_ERROR) {
 		*wname_bytes_out = 0U;
 		if (dos_entry_out &&
 		    dos_entry_cap >= MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE)
@@ -3596,6 +3866,33 @@ int mtk_ccci_scratch_find_first(struct mtk_ccci_scratch_fs *sfs, char drv,
 	*handle_out = (s32)(MTK_CCCI_FS_HANDLE_SCRATCH_BASE + hidx);
 	return 0;
 }
+
+int mtk_ccci_scratch_find_first(struct mtk_ccci_scratch_fs *sfs, char drv,
+				const char *rel_pattern, u8 attr, u8 attr_mask,
+				u32 max_chars, u8 *dos_entry_out,
+				size_t dos_entry_cap, u8 *wname_out,
+				size_t wname_cap, size_t *wname_bytes_out,
+				s32 *handle_out)
+{
+	int rc;
+
+	if (!handle_out || !wname_bytes_out)
+		return -EINVAL;
+	*wname_bytes_out = 0U;
+	*handle_out = MTK_CCCI_FS_PARAM_ERROR;
+	if (dos_entry_out && dos_entry_cap >= MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE)
+		memset(dos_entry_out, 0, MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE);
+	if (!sfs || !rel_pattern)
+		return -EINVAL;
+
+	mutex_lock(&sfs->lock);
+	rc = scratch_find_first_locked(sfs, drv, rel_pattern, attr, attr_mask,
+				       max_chars, dos_entry_out, dos_entry_cap,
+				       wname_out, wname_cap, wname_bytes_out,
+				       handle_out);
+	mutex_unlock(&sfs->lock);
+	return rc;
+}
 EXPORT_SYMBOL_GPL(mtk_ccci_scratch_find_first);
 
 int mtk_ccci_scratch_find_next(struct mtk_ccci_scratch_fs *sfs, u32 handle,
@@ -3611,10 +3908,15 @@ int mtk_ccci_scratch_find_next(struct mtk_ccci_scratch_fs *sfs, u32 handle,
 	*wname_bytes_out = 0U;
 	if (dos_entry_out && dos_entry_cap >= MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE)
 		memset(dos_entry_out, 0, MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE);
-
-	h = scratch_get_handle(sfs, handle, true);
-	if (!h || !h->search_dir)
+	if (!sfs)
 		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+
+	mutex_lock(&sfs->lock);
+	h = scratch_get_handle(sfs, handle, true);
+	if (!h || !h->search_dir) {
+		mutex_unlock(&sfs->lock);
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+	}
 
 	rc = scratch_scan_dir(h->search_dir, h->search_pattern,
 			      h->attr_req, h->attr_mask, &h->search_idx,
@@ -3627,6 +3929,7 @@ int mtk_ccci_scratch_find_next(struct mtk_ccci_scratch_fs *sfs, u32 handle,
 			memset(dos_entry_out, 0,
 			       MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE);
 	}
+	mutex_unlock(&sfs->lock);
 	return rc;
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_scratch_find_next);
@@ -3635,13 +3938,20 @@ int mtk_ccci_scratch_find_close(struct mtk_ccci_scratch_fs *sfs, u32 handle)
 {
 	struct mtk_ccci_scratch_handle *h;
 
-	h = scratch_get_handle(sfs, handle, true);
-	if (!h)
+	if (!sfs)
 		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+
+	mutex_lock(&sfs->lock);
+	h = scratch_get_handle(sfs, handle, true);
+	if (!h) {
+		mutex_unlock(&sfs->lock);
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+	}
 
 	memset(h, 0, sizeof(*h));
 	if (sfs->open_handles > 0U)
 		sfs->open_handles--;
+	mutex_unlock(&sfs->lock);
 	return MTK_CCCI_FS_NO_ERROR;
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_scratch_find_close);

@@ -456,6 +456,32 @@ typedef uint32_t __le32;
 #endif
 """
     )
+    (linux_dir / "mutex.h").write_text(
+        """#ifndef _SHIM_LINUX_MUTEX_H
+#define _SHIM_LINUX_MUTEX_H
+#include <pthread.h>
+struct mutex {
+    pthread_mutex_t m;
+};
+static inline void mutex_init(struct mutex *lock)
+{
+    pthread_mutex_init(&lock->m, NULL);
+}
+static inline void mutex_lock(struct mutex *lock)
+{
+    pthread_mutex_lock(&lock->m);
+}
+static inline void mutex_unlock(struct mutex *lock)
+{
+    pthread_mutex_unlock(&lock->m);
+}
+static inline void mutex_destroy(struct mutex *lock)
+{
+    pthread_mutex_destroy(&lock->m);
+}
+#endif
+"""
+    )
     (linux_dir / "unaligned.h").write_text(
         """#ifndef _SHIM_LINUX_UNALIGNED_H
 #define _SHIM_LINUX_UNALIGNED_H
@@ -505,6 +531,7 @@ def _compile_hs_library(tmpdir: Path) -> ctypes.CDLL:
             "-Werror",
             "-fPIC",
             "-shared",
+            "-pthread",
             f"-I{inc_dir}",
             f"-I{src_dir}",
             str(src_dir / "mtk-ccci-hs.c"),
@@ -2215,7 +2242,472 @@ int main(void)
             test_c.write_text(scratch_c)
             subprocess.run(
                 [
-                    cc, "-O2", "-Wall", "-Wextra", "-Werror",
+                    cc, "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                    f"-I{inc_dir}", f"-I{src_dir}",
+                    str(test_c), str(src_dir / "mtk-ccci-hs.c"),
+                    "-o", str(test_bin),
+                ],
+                check=True,
+            )
+            subprocess.run([str(test_bin)], check=True)
+
+    def test_fs_scratch_fault_injection_limits_escapes_and_concurrency(self) -> None:
+        # 1. Path normalization & escape attempts (dot segments, absolute paths,
+        # embedded NULs, over-long UTF-16, double slashes, wide non-ASCII)
+        host_buf = ctypes.create_string_buffer(256)
+        cls_lbl = ctypes.c_char_p(None)
+        fs_err = ctypes.c_int(0)
+        drv = ctypes.c_char(b"\x00")
+        disk_drv = ctypes.c_char(b"\x00")
+        disk_root = ctypes.c_char_p(None)
+
+        escape_cases = [
+            # Dot segments & drive-relative dot escapes
+            ("Z:\\..\\x\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_ACCESS_DENIED, b"invalid:traversal"),
+            ("Z:\\.\\x\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_ACCESS_DENIED, b"invalid:traversal"),
+            ("Z:\\a\\..\\b\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_ACCESS_DENIED, b"invalid:traversal"),
+            ("Z:\\a\\.\\b\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_ACCESS_DENIED, b"invalid:traversal"),
+            ("Z:\\a\\.\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_ACCESS_DENIED, b"invalid:traversal"),
+            ("Z:\\a\\..\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_ACCESS_DENIED, b"invalid:traversal"),
+            ("Z:.\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_ACCESS_DENIED, b"invalid:traversal"),
+            ("Z:..\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_ACCESS_DENIED, b"invalid:traversal"),
+            ("Z:./a\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_ACCESS_DENIED, b"invalid:traversal"),
+            ("T:./a\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_ACCESS_DENIED, b"invalid:traversal"),
+            ("Z:\\foo..bar\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_ACCESS_DENIED, b"invalid:traversal"),
+            # Absolute / non-drive / leading double-slash escapes
+            ("/etc/passwd\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_PATH_NOT_FOUND, b"invalid:syntax"),
+            ("\\etc\\passwd\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_PATH_NOT_FOUND, b"invalid:syntax"),
+            ("Z://\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax"),
+            ("Z://foo\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax"),
+            ("Z:\\\\foo\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax"),
+            ("Z:\\a\\\\b\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax"),
+            ("Z:\\a\\b\\\\\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax"),
+            # Embedded NUL smuggling (non-zero payload after NUL)
+            ("Z:\\NVRAM\\ok\x00\\..\\evil\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax"),
+            ("Z:\\\x00a\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax"),
+            ("\x00Z:\\ok\x00".encode("utf-16-le"), FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax"),
+            # Over-long UTF-16 & odd lengths & wide non-ASCII homoglyphs
+            (("Z:\\" + ("a" * 253) + "\x00").encode("utf-16-le"), FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax"),
+            (("Z:\\" + ("a" * 253)).encode("utf-16-le"), FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax"),
+            (("Z:\\" + ("a" * 260) + "\x00").encode("utf-16-le"), FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax"),
+            (b"Z\x00:\x00\\\x00a\x00\x00", FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax"),
+            (b"\x2e\x01\x2f\x01\x00\x00", FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax"),
+        ]
+        for raw, exp_cls, exp_err, exp_lbl in escape_cases:
+            c_w = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+            host_buf.value = b""
+            cls_lbl.value = None
+            cls = self.lib.mtk_ccci_fs_classify_wpath_mode(
+                c_w, len(raw), True, True, ctypes.byref(drv),
+                host_buf, 256, ctypes.byref(cls_lbl), ctypes.byref(fs_err)
+            )
+            self.assertEqual((raw, cls, fs_err.value, cls_lbl.value), (raw, exp_cls, exp_err, exp_lbl))
+
+        # Trailing NUL padding (all-zero pad after NUL) remains accepted; over-small host_cap -> FS_PATH_OVER_LEN
+        padded_ok = "Z:\\NVRAM\\item\x00\x00\x00".encode("utf-16-le")
+        cls = self.lib.mtk_ccci_fs_classify_wpath_mode(
+            (ctypes.c_uint8 * len(padded_ok)).from_buffer_copy(padded_ok),
+            len(padded_ok), True, False, ctypes.byref(drv),
+            host_buf, 256, ctypes.byref(cls_lbl), ctypes.byref(fs_err)
+        )
+        self.assertEqual((cls, fs_err.value, host_buf.value), (FS_PATH_SCRATCH, FS_NO_ERROR, b"NVRAM/item"))
+
+        small_buf = ctypes.create_string_buffer(8)
+        cls_over = self.lib.mtk_ccci_fs_classify_wpath_mode(
+            (ctypes.c_uint8 * len(padded_ok)).from_buffer_copy(padded_ok),
+            len(padded_ok), True, False, ctypes.byref(drv),
+            small_buf, 8, ctypes.byref(cls_lbl), ctypes.byref(fs_err)
+        )
+        self.assertEqual((cls_over, fs_err.value, cls_lbl.value), (FS_PATH_INVALID, FS_PATH_OVER_LEN, b"invalid:overlen"))
+
+        # Disk name embedded NUL smuggling & traversal
+        for bad_disk in (b"Z:\x00evil", "Z:\x00..\x00".encode("utf-16-le"), "Z://\x00".encode("utf-16-le"), "Z:.\x00".encode("utf-16-le")):
+            cls_d = self.lib.mtk_ccci_fs_classify_disk_name_mode(
+                (ctypes.c_uint8 * len(bad_disk)).from_buffer_copy(bad_disk),
+                len(bad_disk), True, ctypes.byref(disk_drv),
+                ctypes.byref(disk_root), ctypes.byref(cls_lbl), ctypes.byref(fs_err)
+            )
+            self.assertEqual(cls_d, FS_PATH_INVALID)
+
+        # 2. C fault-injection + limit + error-unwind + concurrency suite under ASan/UBSan
+        cc = _find_compiler()
+        assert cc is not None
+        fi_c = r"""
+#include <assert.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "mtk-ccci-hs.h"
+
+struct fi_alloc {
+    int64_t live;
+    int64_t alloc_calls;
+    int64_t fail_on_call; /* >0 fails that specific 1-based zalloc call */
+    pthread_mutex_t m;
+};
+
+static void *fi_zalloc(void *priv, size_t size)
+{
+    struct fi_alloc *f = priv;
+    void *p;
+    int64_t seq;
+
+    pthread_mutex_lock(&f->m);
+    seq = ++f->alloc_calls;
+    if (f->fail_on_call > 0 && seq == f->fail_on_call) {
+        pthread_mutex_unlock(&f->m);
+        return NULL;
+    }
+    p = calloc(1, size);
+    if (p)
+        f->live++;
+    pthread_mutex_unlock(&f->m);
+    return p;
+}
+
+static void fi_free(void *priv, void *ptr)
+{
+    struct fi_alloc *f = priv;
+
+    if (!ptr)
+        return;
+    pthread_mutex_lock(&f->m);
+    f->live--;
+    pthread_mutex_unlock(&f->m);
+    free(ptr);
+}
+
+static void test_create_oom_and_teardown_balance(void)
+{
+    int fail_step;
+
+    for (fail_step = 1; fail_step <= 8; fail_step++) {
+        struct fi_alloc fa = { 0, 0, fail_step, PTHREAD_MUTEX_INITIALIZER };
+        struct mtk_ccci_scratch_mem_ops ops = { fi_zalloc, fi_free, &fa };
+        struct mtk_ccci_scratch_fs *sfs = mtk_ccci_scratch_fs_create(&ops);
+
+        assert(sfs == NULL);
+        assert(fa.live == 0);
+    }
+
+    assert(mtk_ccci_scratch_fs_create(NULL) == NULL);
+    {
+        struct mtk_ccci_scratch_mem_ops bad_ops = { NULL, fi_free, NULL };
+        assert(mtk_ccci_scratch_fs_create(&bad_ops) == NULL);
+    }
+    {
+        struct mtk_ccci_scratch_teardown_stats st;
+        assert(mtk_ccci_scratch_fs_destroy(NULL, &st) == 0 && st.clean);
+    }
+}
+
+static void test_limits_handles_and_error_unwinds(void)
+{
+    struct fi_alloc fa = { 0, 0, 0, PTHREAD_MUTEX_INITIALIZER };
+    struct mtk_ccci_scratch_mem_ops ops = { fi_zalloc, fi_free, &fa };
+    struct mtk_ccci_scratch_fs *sfs = mtk_ccci_scratch_fs_create(&ops);
+    struct mtk_ccci_scratch_teardown_stats stats;
+    struct mtk_ccci_fs_disk_facts df;
+    u32 files = 0, dirs = 0, handles = 0, wr = 0, rd = 0, sz = 0;
+    size_t bytes = 0, wnb = 0;
+    s32 h_list[MTK_CCCI_SCRATCH_MAX_HANDLES];
+    s32 h = -1, h2 = -1, pos = -1;
+    u8 chunk[4096];
+    u8 dos[MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE], wn[256];
+    char name[32];
+    int i, j;
+
+    assert(sfs != NULL);
+    memset(chunk, 0xA5, sizeof(chunk));
+
+    /* A. Handle exhaustion: 31 handles open -> 32nd open/find fails without orphan/truncation */
+    assert(mtk_ccci_scratch_open(sfs, 'Z', "KEEP", MTK_CCCI_FS_CREATE, &h) == 0);
+    assert(mtk_ccci_scratch_write(sfs, (u32)h, (const u8 *)"DO_NOT_WIPE", 11, &wr) == 0 && wr == 11);
+    assert(mtk_ccci_scratch_close(sfs, (u32)h) == 0);
+
+    for (i = 0; i < (int)MTK_CCCI_SCRATCH_MAX_HANDLES - 1; i++) {
+        snprintf(name, sizeof(name), "H_%02d", i);
+        assert(mtk_ccci_scratch_open(sfs, 'Z', name, MTK_CCCI_FS_CREATE, &h_list[i]) == 0);
+        assert(h_list[i] > (s32)MTK_CCCI_FS_HANDLE_SCRATCH_BASE);
+    }
+    assert(mtk_ccci_scratch_fs_stats(sfs, &files, &dirs, &bytes, &handles) == 0);
+    assert(handles == MTK_CCCI_SCRATCH_MAX_HANDLES - 1);
+
+    /* Failed CREATE must NOT leave an orphan file */
+    assert(mtk_ccci_scratch_open(sfs, 'Z', "ORPHAN", MTK_CCCI_FS_CREATE, &h2) == 0);
+    assert(h2 == MTK_CCCI_FS_TOO_MANY_FILES);
+    assert(mtk_ccci_scratch_get_attr(sfs, 'Z', "ORPHAN") == MTK_CCCI_FS_FILE_NOT_FOUND);
+
+    /* Failed CREATE_ALWAYS on existing file must NOT truncate KEEP */
+    assert(mtk_ccci_scratch_open(sfs, 'Z', "KEEP", MTK_CCCI_FS_CREATE_ALWAYS, &h2) == 0);
+    assert(h2 == MTK_CCCI_FS_TOO_MANY_FILES);
+
+    /* Failed FINDFIRST must return TOO_MANY_FILES cleanly */
+    assert(mtk_ccci_scratch_find_first(sfs, 'Z', "KEEP", 0, 0, 32, dos, sizeof(dos), wn, sizeof(wn), &wnb, &h2) == 0);
+    assert(h2 == MTK_CCCI_FS_TOO_MANY_FILES && wnb == 0);
+
+    /* Close all 31 handles and verify KEEP still holds 11 intact bytes */
+    for (i = 0; i < (int)MTK_CCCI_SCRATCH_MAX_HANDLES - 1; i++) {
+        assert(mtk_ccci_scratch_close(sfs, (u32)h_list[i]) == 0);
+        assert(mtk_ccci_scratch_close(sfs, (u32)h_list[i]) == MTK_CCCI_FS_INVALID_FILE_HANDLE);
+    }
+    assert(mtk_ccci_scratch_open(sfs, 'Z', "KEEP", MTK_CCCI_FS_READ_ONLY, &h) == 0);
+    assert(mtk_ccci_scratch_get_size(sfs, (u32)h, &sz) == 0 && sz == 11);
+    assert(mtk_ccci_scratch_read(sfs, (u32)h, chunk, 32, &rd) == 0 && rd == 11);
+    assert(memcmp(chunk, "DO_NOT_WIPE", 11) == 0);
+    /* Writing to RO handle denied; bad boundary handles fail cleanly */
+    assert(mtk_ccci_scratch_write(sfs, (u32)h, (const u8 *)"X", 1, &wr) == MTK_CCCI_FS_ACCESS_DENIED);
+    assert(mtk_ccci_scratch_find_next(sfs, (u32)h, 32, dos, sizeof(dos), wn, sizeof(wn), &wnb) == MTK_CCCI_FS_INVALID_FILE_HANDLE);
+    assert(mtk_ccci_scratch_find_close(sfs, (u32)h) == MTK_CCCI_FS_INVALID_FILE_HANDLE);
+    assert(mtk_ccci_scratch_read(sfs, 0U, chunk, 4, &rd) == MTK_CCCI_FS_INVALID_FILE_HANDLE);
+    assert(mtk_ccci_scratch_read(sfs, MTK_CCCI_FS_HANDLE_SCRATCH_BASE, chunk, 4, &rd) == MTK_CCCI_FS_INVALID_FILE_HANDLE);
+    assert(mtk_ccci_scratch_read(sfs, MTK_CCCI_FS_HANDLE_SCRATCH_BASE + MTK_CCCI_SCRATCH_MAX_HANDLES, chunk, 4, &rd) == MTK_CCCI_FS_INVALID_FILE_HANDLE);
+    assert(mtk_ccci_scratch_read(sfs, 0xffffffffU, chunk, 4, &rd) == MTK_CCCI_FS_INVALID_FILE_HANDLE);
+    assert(mtk_ccci_scratch_close(sfs, (u32)h) == 0);
+
+    /* Clean Z: so node/size accounting starts fresh */
+    assert(mtk_ccci_scratch_xdelete(sfs, 'Z', "", MTK_CCCI_FS_FILE_TYPE | MTK_CCCI_FS_DIR_TYPE | MTK_CCCI_FS_RECURSIVE_TYPE) == 32);
+
+    /* B. Per-file size limit (256 KiB) + total-size limit (4 MiB) + doubling fallback */
+    for (i = 0; i < 16; i++) {
+        snprintf(name, sizeof(name), "BIG_%02d", i);
+        assert(mtk_ccci_scratch_open(sfs, 'Z', name, MTK_CCCI_FS_CREATE, &h) == 0);
+        for (j = 0; j < 64; j++) {
+            assert(mtk_ccci_scratch_write(sfs, (u32)h, chunk, 4096, &wr) == 0 && wr == 4096);
+        }
+        /* +1 byte past 256 KiB fails with DISK_FULL and preserves 256 KiB */
+        assert(mtk_ccci_scratch_write(sfs, (u32)h, chunk, 1, &wr) == MTK_CCCI_FS_DISK_FULL);
+        assert(mtk_ccci_scratch_get_size(sfs, (u32)h, &sz) == 0 && sz == MTK_CCCI_SCRATCH_MAX_FILE_BYTES);
+        /* Seek past 256 KiB or INT_MAX fails cleanly */
+        assert(mtk_ccci_scratch_seek(sfs, (u32)h, 0x7fffffff, MTK_CCCI_FS_SEEK_SET, &pos) == 0 && pos == 0x7fffffff);
+        assert(mtk_ccci_scratch_write(sfs, (u32)h, chunk, 1, &wr) == MTK_CCCI_FS_DISK_FULL);
+        assert(mtk_ccci_scratch_seek(sfs, (u32)h, 1, MTK_CCCI_FS_SEEK_CUR, &pos) == 0 && pos == MTK_CCCI_FS_INVALID_FILE_POS);
+        assert(mtk_ccci_scratch_close(sfs, (u32)h) == 0);
+    }
+    /* Total RAM is now exactly 4 MiB */
+    assert(mtk_ccci_scratch_fs_stats(sfs, &files, &dirs, &bytes, &handles) == 0);
+    assert(bytes == MTK_CCCI_SCRATCH_MAX_TOTAL_BYTES);
+    assert(mtk_ccci_scratch_get_disk_info(sfs, 'z', &df) == 0 && df.drive_letter == 'Z' && df.free_blocks == 0);
+
+    /* Any further write fails DISK_FULL; MOVE_COPY | MOVE_OVERWRITE exceeding 4 MiB preserves dst */
+    assert(mtk_ccci_scratch_open(sfs, 'Z', "ZERO", MTK_CCCI_FS_CREATE, &h) == 0);
+    assert(mtk_ccci_scratch_write(sfs, (u32)h, chunk, 1, &wr) == MTK_CCCI_FS_DISK_FULL);
+    assert(mtk_ccci_scratch_close(sfs, (u32)h) == 0);
+    assert(mtk_ccci_scratch_open(sfs, 'Z', "SMALL_DST", MTK_CCCI_FS_CREATE, &h) == 0);
+    assert(mtk_ccci_scratch_close(sfs, (u32)h) == 0);
+    assert(mtk_ccci_scratch_move(sfs, 'Z', "BIG_00", 'Z', "SMALL_DST", MTK_CCCI_FS_MOVE_COPY | MTK_CCCI_FS_MOVE_OVERWRITE) == MTK_CCCI_FS_DISK_FULL);
+    assert(mtk_ccci_scratch_get_attr(sfs, 'Z', "SMALL_DST") == 0);
+
+    /* Unlink one 256 KiB file, test doubling-cap fallback to exact 4 MiB boundary */
+    assert(mtk_ccci_scratch_unlink(sfs, 'Z', "BIG_15") == 0);
+    assert(mtk_ccci_scratch_open(sfs, 'Z', "SMALL_DST", MTK_CCCI_FS_CREATE_ALWAYS, &h) == 0);
+    assert(mtk_ccci_scratch_write(sfs, (u32)h, chunk, 200, &wr) == 0 && wr == 200); /* cap=256 */
+    assert(mtk_ccci_scratch_close(sfs, (u32)h) == 0);
+    /* Reclaim remaining space leaving exactly 144 bytes free before 4 MiB */
+    assert(mtk_ccci_scratch_open(sfs, 'Z', "FILLER", MTK_CCCI_FS_CREATE, &h) == 0);
+    for (j = 0; j < 63; j++)
+        assert(mtk_ccci_scratch_write(sfs, (u32)h, chunk, 4096, &wr) == 0);
+    assert(mtk_ccci_scratch_write(sfs, (u32)h, chunk, 4096 - 400, &wr) == 0); /* cap=256K-400, total=4M-400 */
+    assert(mtk_ccci_scratch_close(sfs, (u32)h) == 0);
+    /* Now SMALL_DST has cap=256 (56B spare), total_bytes=4M-144; writing 200 more bytes needs new_cap=400 (doubling 512 would overflow!) */
+    assert(mtk_ccci_scratch_open(sfs, 'Z', "SMALL_DST", MTK_CCCI_FS_OPEN_NO_DIR, &h) == 0);
+    assert(mtk_ccci_scratch_seek(sfs, (u32)h, 0, MTK_CCCI_FS_SEEK_END, &pos) == 0 && pos == 200);
+    assert(mtk_ccci_scratch_write(sfs, (u32)h, chunk, 201, &wr) == MTK_CCCI_FS_DISK_FULL);
+    assert(mtk_ccci_scratch_write(sfs, (u32)h, chunk, 200, &wr) == 0 && wr == 200);
+    assert(mtk_ccci_scratch_close(sfs, (u32)h) == 0);
+    assert(mtk_ccci_scratch_fs_stats(sfs, &files, &dirs, &bytes, &handles) == 0);
+    assert(bytes == MTK_CCCI_SCRATCH_MAX_TOTAL_BYTES);
+
+    assert(mtk_ccci_scratch_xdelete(sfs, 'Z', "", MTK_CCCI_FS_FILE_TYPE | MTK_CCCI_FS_DIR_TYPE | MTK_CCCI_FS_RECURSIVE_TYPE) >= 16);
+
+    /* C. Node limit (256 total = 7 roots + 249 user nodes) */
+    for (i = 0; i < 249; i++) {
+        snprintf(name, sizeof(name), "N_%03d", i);
+        assert(mtk_ccci_scratch_open(sfs, 'X', name, MTK_CCCI_FS_CREATE, &h) == 0);
+        assert(mtk_ccci_scratch_close(sfs, (u32)h) == 0);
+    }
+    assert(mtk_ccci_scratch_open(sfs, 'X', "OVER_NODE", MTK_CCCI_FS_CREATE, &h) == 0 && h == MTK_CCCI_FS_DISK_FULL);
+    assert(mtk_ccci_scratch_mkdir(sfs, 'Y', "OVER_DIR") == MTK_CCCI_FS_DISK_FULL);
+    assert(mtk_ccci_scratch_move(sfs, 'X', "N_000", 'Y', "NEW_N", MTK_CCCI_FS_MOVE_COPY) == MTK_CCCI_FS_DISK_FULL);
+    /* MOVE_COPY | MOVE_OVERWRITE replacing an existing node at MAX_NODES succeeds */
+    assert(mtk_ccci_scratch_move(sfs, 'X', "N_000", 'X', "N_001", MTK_CCCI_FS_MOVE_COPY | MTK_CCCI_FS_MOVE_OVERWRITE) == 0);
+    assert(mtk_ccci_scratch_xdelete(sfs, 'X', "", MTK_CCCI_FS_FILE_TYPE | MTK_CCCI_FS_DIR_TYPE | MTK_CCCI_FS_RECURSIVE_TYPE) == 249);
+
+    /* D. OOM fault injection on mkdir, open, write, move(COPY|OVERWRITE) */
+    assert(mtk_ccci_scratch_open(sfs, 'Z', "SRC", MTK_CCCI_FS_CREATE, &h) == 0);
+    assert(mtk_ccci_scratch_write(sfs, (u32)h, (const u8 *)"SRC_DATA", 8, &wr) == 0);
+    assert(mtk_ccci_scratch_close(sfs, (u32)h) == 0);
+    assert(mtk_ccci_scratch_open(sfs, 'Z', "DST", MTK_CCCI_FS_CREATE, &h) == 0);
+    assert(mtk_ccci_scratch_write(sfs, (u32)h, (const u8 *)"DST_KEEP", 8, &wr) == 0);
+    assert(mtk_ccci_scratch_close(sfs, (u32)h) == 0);
+
+    /* OOM on mkdir & open(CREATE) */
+    fa.fail_on_call = fa.alloc_calls + 1;
+    assert(mtk_ccci_scratch_mkdir(sfs, 'Z', "OOM_DIR") == MTK_CCCI_FS_GENERAL_FAILURE);
+    fa.fail_on_call = fa.alloc_calls + 1;
+    assert(mtk_ccci_scratch_open(sfs, 'Z', "OOM_FILE", MTK_CCCI_FS_CREATE, &h) == 0 && h == MTK_CCCI_FS_GENERAL_FAILURE);
+
+    /* OOM on write buffer grow preserves existing DST_KEEP */
+    assert(mtk_ccci_scratch_open(sfs, 'Z', "DST", MTK_CCCI_FS_OPEN_NO_DIR, &h) == 0);
+    fa.fail_on_call = fa.alloc_calls + 1;
+    assert(mtk_ccci_scratch_write(sfs, (u32)h, chunk, 512, &wr) == MTK_CCCI_FS_GENERAL_FAILURE);
+    assert(mtk_ccci_scratch_get_size(sfs, (u32)h, &sz) == 0 && sz == 8);
+    assert(mtk_ccci_scratch_read(sfs, (u32)h, chunk, 16, &rd) == 0 && rd == 8);
+    assert(memcmp(chunk, "DST_KEEP", 8) == 0);
+    assert(mtk_ccci_scratch_close(sfs, (u32)h) == 0);
+
+    /* OOM on move(COPY | OVERWRITE) copy_node AND copy_node->data both preserve DST */
+    fa.fail_on_call = fa.alloc_calls + 1;
+    assert(mtk_ccci_scratch_move(sfs, 'Z', "SRC", 'Z', "DST", MTK_CCCI_FS_MOVE_COPY | MTK_CCCI_FS_MOVE_OVERWRITE) == MTK_CCCI_FS_GENERAL_FAILURE);
+    fa.fail_on_call = fa.alloc_calls + 2;
+    assert(mtk_ccci_scratch_move(sfs, 'Z', "SRC", 'Z', "DST", MTK_CCCI_FS_MOVE_COPY | MTK_CCCI_FS_MOVE_OVERWRITE) == MTK_CCCI_FS_GENERAL_FAILURE);
+    fa.fail_on_call = 0;
+    assert(mtk_ccci_scratch_open(sfs, 'Z', "DST", MTK_CCCI_FS_READ_ONLY, &h) == 0);
+    assert(mtk_ccci_scratch_read(sfs, (u32)h, chunk, 16, &rd) == 0 && rd == 8 && memcmp(chunk, "DST_KEEP", 8) == 0);
+    assert(mtk_ccci_scratch_close(sfs, (u32)h) == 0);
+
+    /* E. Self-overwrite case-insensitive UAF check + type mismatch overwrite + xdelete partial recursive + cross-drive subtree drv_letter + find_first escapes */
+    assert(mtk_ccci_scratch_move(sfs, 'z', "SRC", 'Z', "SRC", MTK_CCCI_FS_MOVE_COPY | MTK_CCCI_FS_MOVE_OVERWRITE) == MTK_CCCI_FS_PARAM_ERROR);
+    assert(mtk_ccci_scratch_get_attr(sfs, 'Z', "SRC") == 0);
+
+    assert(mtk_ccci_scratch_mkdir(sfs, 'Z', "D1") == 0);
+    assert(mtk_ccci_scratch_mkdir(sfs, 'Z', "D1/D2") == 0);
+    assert(mtk_ccci_scratch_open(sfs, 'Z', "D1/F1", MTK_CCCI_FS_CREATE, &h) == 0);
+    assert(mtk_ccci_scratch_close(sfs, (u32)h) == 0);
+    assert(mtk_ccci_scratch_open(sfs, 'Z', "D1/D2/F2", MTK_CCCI_FS_CREATE, &h) == 0);
+    assert(mtk_ccci_scratch_close(sfs, (u32)h) == 0);
+
+    /* Dir-over-file & file-over-nonempty-dir MOVE_OVERWRITE denied cleanly */
+    assert(mtk_ccci_scratch_move(sfs, 'Z', "D1", 'Z', "DST", MTK_CCCI_FS_MOVE_COPY | MTK_CCCI_FS_MOVE_OVERWRITE) == MTK_CCCI_FS_ACCESS_DENIED);
+    assert(mtk_ccci_scratch_move(sfs, 'Z', "SRC", 'Z', "D1", MTK_CCCI_FS_MOVE_COPY | MTK_CCCI_FS_MOVE_OVERWRITE) == MTK_CCCI_FS_ACCESS_DENIED);
+    assert(mtk_ccci_scratch_get_attr(sfs, 'Z', "DST") == 0);
+    assert(mtk_ccci_scratch_get_attr(sfs, 'Z', "D1/D2/F2") == 0);
+
+    /* Cross-drive dir rename updates descendant drv_letter */
+    assert(mtk_ccci_scratch_rename(sfs, 'Z', "D1", 'X', "D1_MOVED") == 0);
+    assert(mtk_ccci_scratch_open(sfs, 'X', "D1_MOVED/D2/F2", MTK_CCCI_FS_READ_ONLY, &h) == 0);
+    assert(strcmp(mtk_ccci_scratch_handle_class(sfs, (u32)h), "scratch:x") == 0);
+    assert(mtk_ccci_scratch_close(sfs, (u32)h) == 0);
+
+    /* Partial-type recursive xdelete (previously infinite-looped!) */
+    assert(mtk_ccci_scratch_xdelete(sfs, 'X', "D1_MOVED", MTK_CCCI_FS_DIR_TYPE | MTK_CCCI_FS_RECURSIVE_TYPE) == 0);
+    assert(mtk_ccci_scratch_xdelete(sfs, 'X', "D1_MOVED", MTK_CCCI_FS_FILE_TYPE | MTK_CCCI_FS_RECURSIVE_TYPE) == 2);
+    assert(mtk_ccci_scratch_get_attr(sfs, 'X', "D1_MOVED/D2") == MTK_CCCI_FS_ATTR_DIR);
+    assert(mtk_ccci_scratch_get_attr(sfs, 'X', "D1_MOVED/D2/F2") == MTK_CCCI_FS_FILE_NOT_FOUND);
+
+    /* find_first direct C API escape rejections */
+    assert(mtk_ccci_scratch_find_first(sfs, 'Z', "/*", 0, 0, 32, dos, sizeof(dos), wn, sizeof(wn), &wnb, &h) == 0 && h == MTK_CCCI_FS_INVALID_FILENAME);
+    assert(mtk_ccci_scratch_find_first(sfs, 'Z', "/SRC", 0, 0, 32, dos, sizeof(dos), wn, sizeof(wn), &wnb, &h) == 0 && h == MTK_CCCI_FS_INVALID_FILENAME);
+    assert(mtk_ccci_scratch_find_first(sfs, 'X', "D1_MOVED/.", 0, 0, 32, dos, sizeof(dos), wn, sizeof(wn), &wnb, &h) == 0 && h == MTK_CCCI_FS_INVALID_FILENAME);
+    assert(mtk_ccci_scratch_find_first(sfs, 'X', "D1_MOVED/..", 0, 0, 32, dos, sizeof(dos), wn, sizeof(wn), &wnb, &h) == 0 && h == MTK_CCCI_FS_INVALID_FILENAME);
+
+    assert(mtk_ccci_scratch_fs_destroy(sfs, &stats) == 0);
+    assert(stats.clean && stats.alloc_balance == 0 && fa.live == 0);
+}
+
+struct mt_worker_arg {
+    struct mtk_ccci_scratch_fs *sfs;
+    int tid;
+};
+
+static void *mt_worker(void *arg)
+{
+    struct mt_worker_arg *w = arg;
+    char dir_name[32], file_name[64], ren_name[64];
+    u8 buf[128], dos[MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE], wn[128];
+    size_t wnb = 0;
+    u32 wr = 0, rd = 0, sz = 0, files = 0, dirs = 0, handles = 0;
+    size_t bytes = 0;
+    s32 h = -1, fh = -1, pos = -1;
+    int iter;
+
+    snprintf(dir_name, sizeof(dir_name), "TDIR_%d", w->tid);
+    mtk_ccci_scratch_mkdir(w->sfs, 'Z', dir_name);
+
+    for (iter = 0; iter < 60; iter++) {
+        snprintf(file_name, sizeof(file_name), "TDIR_%d/F_%d", w->tid, iter % 4);
+        snprintf(ren_name, sizeof(ren_name), "TDIR_%d/R_%d", w->tid, iter % 4);
+
+        if (mtk_ccci_scratch_open(w->sfs, 'Z', file_name, MTK_CCCI_FS_CREATE_ALWAYS, &h) == 0 &&
+            h > (s32)MTK_CCCI_FS_HANDLE_SCRATCH_BASE) {
+            memset(buf, (u8)(w->tid + iter), sizeof(buf));
+            mtk_ccci_scratch_write(w->sfs, (u32)h, buf, sizeof(buf), &wr);
+            mtk_ccci_scratch_get_size(w->sfs, (u32)h, &sz);
+            mtk_ccci_scratch_seek(w->sfs, (u32)h, 0, MTK_CCCI_FS_SEEK_SET, &pos);
+            mtk_ccci_scratch_read(w->sfs, (u32)h, buf, sizeof(buf), &rd);
+            (void)mtk_ccci_scratch_handle_class(w->sfs, (u32)h);
+            mtk_ccci_scratch_close(w->sfs, (u32)h);
+        }
+        snprintf(file_name, sizeof(file_name), "TDIR_%d/*", w->tid);
+        if (mtk_ccci_scratch_find_first(w->sfs, 'Z', file_name, 0, 0, 64,
+                                        dos, sizeof(dos), wn, sizeof(wn),
+                                        &wnb, &fh) == 0 &&
+            fh > (s32)MTK_CCCI_FS_HANDLE_SCRATCH_BASE) {
+            mtk_ccci_scratch_find_next(w->sfs, (u32)fh, 64, dos, sizeof(dos),
+                                       wn, sizeof(wn), &wnb);
+            mtk_ccci_scratch_find_close(w->sfs, (u32)fh);
+        }
+        snprintf(file_name, sizeof(file_name), "TDIR_%d/F_%d", w->tid, iter % 4);
+        mtk_ccci_scratch_rename(w->sfs, 'Z', file_name, 'Z', ren_name);
+        mtk_ccci_scratch_unlink(w->sfs, 'Z', ren_name);
+        mtk_ccci_scratch_fs_stats(w->sfs, &files, &dirs, &bytes, &handles);
+        assert(bytes <= MTK_CCCI_SCRATCH_MAX_TOTAL_BYTES);
+        assert(handles < MTK_CCCI_SCRATCH_MAX_HANDLES);
+    }
+    return NULL;
+}
+
+static void test_concurrent_requests(void)
+{
+    struct fi_alloc fa = { 0, 0, 0, PTHREAD_MUTEX_INITIALIZER };
+    struct mtk_ccci_scratch_mem_ops ops = { fi_zalloc, fi_free, &fa };
+    struct mtk_ccci_scratch_fs *sfs = mtk_ccci_scratch_fs_create(&ops);
+    struct mtk_ccci_scratch_teardown_stats stats;
+    pthread_t th[8];
+    struct mt_worker_arg args[8];
+    int i;
+
+    assert(sfs != NULL);
+    for (i = 0; i < 8; i++) {
+        args[i].sfs = sfs;
+        args[i].tid = i;
+        assert(pthread_create(&th[i], NULL, mt_worker, &args[i]) == 0);
+    }
+    for (i = 0; i < 8; i++)
+        assert(pthread_join(th[i], NULL) == 0);
+
+    assert(mtk_ccci_scratch_fs_destroy(sfs, &stats) == 0);
+    assert(stats.clean && stats.remaining_handles == 0U &&
+           stats.remaining_nodes == 0U && stats.remaining_bytes == 0U &&
+           stats.alloc_balance == 0);
+    assert(fa.live == 0);
+}
+
+int main(void)
+{
+    test_create_oom_and_teardown_balance();
+    test_limits_handles_and_error_unwinds();
+    test_concurrent_requests();
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            inc_dir = td / "include"
+            src_dir = td / "src"
+            src_dir.mkdir(parents=True)
+            _write_shims(inc_dir)
+            shutil.copy2(HS_C, src_dir / "mtk-ccci-hs.c")
+            shutil.copy2(HS_H, src_dir / "mtk-ccci-hs.h")
+            test_c = src_dir / "test_scratch_fi.c"
+            test_bin = td / "test_scratch_fi"
+            test_c.write_text(fi_c)
+            subprocess.run(
+                [
+                    cc, "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+                    "-pthread", "-fsanitize=address,undefined",
                     f"-I{inc_dir}", f"-I{src_dir}",
                     str(test_c), str(src_dir / "mtk-ccci-hs.c"),
                     "-o", str(test_bin),

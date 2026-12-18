@@ -2690,6 +2690,265 @@ static void test_q4_fs_scratch_roundtrip(void)
 	assert(tr.live == 0);
 }
 
+struct q4_fi_tracker {
+	int64_t live;
+	int64_t allocs;
+	int64_t fail_on;
+};
+
+static void *q4_fi_zalloc(void *priv, size_t size)
+{
+	struct q4_fi_tracker *tr = priv;
+	void *p;
+
+	tr->allocs++;
+	if (tr->fail_on > 0 && tr->allocs == tr->fail_on)
+		return NULL;
+	p = calloc(1, size);
+	if (p)
+		tr->live++;
+	return p;
+}
+
+static void q4_fi_free(void *priv, void *ptr)
+{
+	struct q4_fi_tracker *tr = priv;
+
+	if (!ptr)
+		return;
+	tr->live--;
+	free(ptr);
+}
+
+static void test_q4_fs_scratch_fault_injection(void)
+{
+	struct q4_fi_tracker tr = { 0, 0, 0 };
+	struct mtk_ccci_scratch_mem_ops mops = { q4_fi_zalloc, q4_fi_free, &tr };
+	struct synth_fs_hs_env fenv_ro;
+	struct mtk_md1_fs_env fs_env;
+	struct mtk_ccci_scratch_fs *sfs;
+	struct mtk_ccci_scratch_teardown_stats td_stats;
+	u8 wp[700], wp2[128], fl[4], hword[4], lenw[4];
+	u8 rep_pkt[1024];
+	const char *pclass = NULL;
+	size_t wp_len, wp2_len, rep_len = 0U;
+	u16 tx_seq = 0U;
+	int fs_status = 0;
+	bool denied = false;
+	s32 handles[MTK_CCCI_SCRATCH_MAX_HANDLES];
+	u32 i;
+
+	memset(&fenv_ro, 0, sizeof(fenv_ro));
+	memset(&fs_env, 0, sizeof(fs_env));
+	fs_env.priv = &fenv_ro;
+	fs_env.open_ro = synth_fs_open_ro;
+	fs_env.get_size = synth_fs_get_size;
+	fs_env.seek = synth_fs_seek;
+	fs_env.read = synth_fs_read;
+	fs_env.close = synth_fs_close;
+	fs_env.close_all = synth_fs_close_all;
+	fs_env.get_attributes = synth_fs_get_attributes;
+	fs_env.get_disk_info = synth_fs_get_disk_info;
+
+	sfs = mtk_ccci_scratch_fs_create(&mops);
+	assert(sfs != NULL);
+	fs_env.scratch = sfs;
+
+	/* 1. Path escape attempts via Q4 wire packets */
+	{
+		static const char *const esc_paths[] = {
+			"Z://",
+			"Z://etc",
+			"Z:./a",
+			"T:./a",
+			"Z:\\NVRAM\\\\bad",
+			"/etc/passwd",
+			"Z:relative.bin",
+		};
+		for (i = 0U; i < sizeof(esc_paths) / sizeof(esc_paths[0]); i++) {
+			wp_len = encode_ascii_utf16le(esc_paths[i], wp, sizeof(wp));
+			put_unaligned_le32(MTK_CCCI_FS_CREATE, fl);
+			q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN,
+					wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+					rep_pkt, sizeof(rep_pkt), &rep_len,
+					&fs_status, &denied, &pclass);
+			assert(fs_status < 0 && denied);
+		}
+	}
+
+	/* Embedded NUL smuggling in UTF-16LE ("Z:\\ok\0..\\evil\0") */
+	{
+		const char *p1 = "Z:\\ok";
+		const char *p2 = "..\\evil";
+		size_t pos = 0U, k;
+
+		for (k = 0U; p1[k]; k++) {
+			wp[pos++] = (u8)p1[k];
+			wp[pos++] = 0U;
+		}
+		wp[pos++] = 0U;
+		wp[pos++] = 0U;
+		for (k = 0U; p2[k]; k++) {
+			wp[pos++] = (u8)p2[k];
+			wp[pos++] = 0U;
+		}
+		wp[pos++] = 0U;
+		wp[pos++] = 0U;
+		put_unaligned_le32(MTK_CCCI_FS_CREATE, fl);
+		q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN,
+				wp, (u32)pos, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+				rep_pkt, sizeof(rep_pkt), &rep_len,
+				&fs_status, &denied, &pclass);
+		assert(fs_status == MTK_CCCI_FS_INVALID_FILENAME && denied);
+		assert(mtk_ccci_scratch_get_attr(sfs, 'Z', "ok") == MTK_CCCI_FS_FILE_NOT_FOUND);
+	}
+
+	/* Over-long UTF-16 (> 512 bytes) and >128-char segment */
+	memset(wp, 0, sizeof(wp));
+	wp[0] = 'Z';
+	wp[2] = ':';
+	wp[4] = '\\';
+	for (i = 3U; i < 300U; i++)
+		wp[i * 2U] = 'a';
+	wp[300U * 2U] = 0U;
+	put_unaligned_le32(MTK_CCCI_FS_CREATE, fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN,
+			wp, 602U, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_INVALID_FILENAME && denied);
+
+	/* 2. Q4 handle exhaustion & non-destructive CREATE / CREATE_ALWAYS failure */
+	wp_len = encode_ascii_utf16le("Z:\\KEEP_Q4", wp, sizeof(wp));
+	put_unaligned_le32(MTK_CCCI_FS_CREATE, fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN,
+			wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(fs_status > (s32)MTK_CCCI_FS_HANDLE_SCRATCH_BASE);
+	put_unaligned_le32((u32)fs_status, hword);
+	put_unaligned_le32(6U, lenw);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_WRITE,
+			hword, 4U, "INTACT", 6U, lenw, 4U, NULL, 0U, 3U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(fs_status == 0);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CLOSE,
+			hword, 4U, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(fs_status == 0);
+
+	for (i = 0U; i < MTK_CCCI_SCRATCH_MAX_HANDLES - 1U; i++) {
+		char path[32];
+
+		snprintf(path, sizeof(path), "Z:\\HF_%02u", i);
+		wp_len = encode_ascii_utf16le(path, wp, sizeof(wp));
+		q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN,
+				wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+				rep_pkt, sizeof(rep_pkt), &rep_len,
+				&fs_status, &denied, &pclass);
+		assert(fs_status > (s32)MTK_CCCI_FS_HANDLE_SCRATCH_BASE);
+		handles[i] = fs_status;
+	}
+
+	/* 32nd OPEN(CREATE) -> TOO_MANY_FILES, no orphan */
+	wp_len = encode_ascii_utf16le("Z:\\NO_ORPHAN", wp, sizeof(wp));
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN,
+			wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_TOO_MANY_FILES);
+	assert(mtk_ccci_scratch_get_attr(sfs, 'Z', "NO_ORPHAN") == MTK_CCCI_FS_FILE_NOT_FOUND);
+
+	/* 32nd OPEN(CREATE_ALWAYS) on KEEP_Q4 -> TOO_MANY_FILES, KEEP_Q4 NOT truncated */
+	wp_len = encode_ascii_utf16le("Z:\\KEEP_Q4", wp, sizeof(wp));
+	put_unaligned_le32(MTK_CCCI_FS_CREATE_ALWAYS, fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN,
+			wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_TOO_MANY_FILES);
+
+	/* CLOSEALL frees all 31 scratch handles */
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CLOSEALL,
+			NULL, 0U, NULL, 0U, NULL, 0U, NULL, 0U, 0U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(fs_status == 0);
+
+	/* 3. OP_WRITE param bounds & OP_MOVE OOM preservation */
+	put_unaligned_le32(MTK_CCCI_FS_READ_ONLY, fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN,
+			wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(fs_status > (s32)MTK_CCCI_FS_HANDLE_SCRATCH_BASE);
+	put_unaligned_le32((u32)fs_status, hword);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETFILESIZE,
+			hword, 4U, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(fs_status == 0 && get_unaligned_le32(rep_pkt + 0x24) == 6U);
+	/* Declared write length > arg[1].len -> PARAM_ERROR */
+	put_unaligned_le32(999U, lenw);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_WRITE,
+			hword, 4U, "AB", 2U, lenw, 4U, NULL, 0U, 3U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_PARAM_ERROR);
+
+	/* OP_MOVE(COPY | OVERWRITE) with OOM fails with GENERAL_FAILURE & preserves dst */
+	wp2_len = encode_ascii_utf16le("Z:\\HF_00", wp2, sizeof(wp2));
+	put_unaligned_le32(MTK_CCCI_FS_MOVE_COPY | MTK_CCCI_FS_MOVE_OVERWRITE, fl);
+	tr.fail_on = tr.allocs + 1;
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_MOVE,
+			wp, (u32)wp_len, wp2, (u32)wp2_len, fl, 4U, NULL, 0U, 3U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	tr.fail_on = 0;
+	assert(fs_status == MTK_CCCI_FS_GENERAL_FAILURE);
+	assert(mtk_ccci_scratch_get_attr(sfs, 'Z', "HF_00") == 0);
+
+	/* 4. OP_XDELETE partial recursive (FILE_TYPE | RECURSIVE_TYPE) terminates & preserves dirs */
+	wp_len = encode_ascii_utf16le("Z:\\XD", wp, sizeof(wp));
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CREATEDIR,
+			wp, (u32)wp_len, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(fs_status == 0);
+	wp_len = encode_ascii_utf16le("Z:\\XD\\SUB", wp, sizeof(wp));
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CREATEDIR,
+			wp, (u32)wp_len, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(fs_status == 0);
+	wp_len = encode_ascii_utf16le("Z:\\XD\\SUB\\F", wp, sizeof(wp));
+	put_unaligned_le32(MTK_CCCI_FS_CREATE, fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN,
+			wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(fs_status > (s32)MTK_CCCI_FS_HANDLE_SCRATCH_BASE);
+	put_unaligned_le32((u32)fs_status, hword);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CLOSE,
+			hword, 4U, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	wp_len = encode_ascii_utf16le("Z:\\XD", wp, sizeof(wp));
+	put_unaligned_le32(MTK_CCCI_FS_FILE_TYPE | MTK_CCCI_FS_RECURSIVE_TYPE, fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_XDELETE,
+			wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(fs_status == 1);
+	assert(mtk_ccci_scratch_get_attr(sfs, 'Z', "XD/SUB") == MTK_CCCI_FS_ATTR_DIR);
+	assert(mtk_ccci_scratch_get_attr(sfs, 'Z', "XD/SUB/F") == MTK_CCCI_FS_FILE_NOT_FOUND);
+
+	assert(mtk_ccci_scratch_fs_destroy(sfs, &td_stats) == 0);
+	assert(td_stats.clean && td_stats.alloc_balance == 0 && tr.live == 0);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -2716,6 +2975,8 @@ int main(int argc, char **argv)
 		test_q4_fs_policy_deny();
 	} else if (strcmp(argv[1], "q4_fs_scratch_roundtrip") == 0) {
 		test_q4_fs_scratch_roundtrip();
+	} else if (strcmp(argv[1], "q4_fs_scratch_fault_injection") == 0) {
+		test_q4_fs_scratch_fault_injection();
 	} else {
 		return 2;
 	}
@@ -2740,6 +3001,17 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
             "#define MODULE_AUTHOR(x)\n"
             "#define MODULE_DESCRIPTION(x)\n"
             "#define MODULE_LICENSE(x)\n"
+        )
+        (linux_dir / "mutex.h").write_text(
+            "#ifndef _SHIM_LINUX_MUTEX_H\n"
+            "#define _SHIM_LINUX_MUTEX_H\n"
+            "#include <pthread.h>\n"
+            "struct mutex { pthread_mutex_t m; };\n"
+            "static inline void mutex_init(struct mutex *l) { pthread_mutex_init(&l->m, NULL); }\n"
+            "static inline void mutex_lock(struct mutex *l) { pthread_mutex_lock(&l->m); }\n"
+            "static inline void mutex_unlock(struct mutex *l) { pthread_mutex_unlock(&l->m); }\n"
+            "static inline void mutex_destroy(struct mutex *l) { pthread_mutex_destroy(&l->m); }\n"
+            "#endif\n"
         )
         (linux_dir / "unaligned.h").write_text(SHIM_UNALIGNED_H)
 
@@ -2769,6 +3041,7 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
                 "-Wall",
                 "-Wextra",
                 "-Werror",
+                "-pthread",
                 f"-I{inc_dir}",
                 f"-I{src_dir}",
                 str(harness_c),
@@ -2815,6 +3088,9 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
 
     def test_hs_integration_q4_fs_scratch_roundtrip(self):
         subprocess.run([str(self.bin_path), "q4_fs_scratch_roundtrip"], check=True)
+
+    def test_hs_integration_q4_fs_scratch_fault_injection(self):
+        subprocess.run([str(self.bin_path), "q4_fs_scratch_fault_injection"], check=True)
 
 
 if __name__ == "__main__":
