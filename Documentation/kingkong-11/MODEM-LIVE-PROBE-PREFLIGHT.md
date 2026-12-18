@@ -4,9 +4,9 @@
 > Live execution is **BLOCKED** until all owner decisions and kernel prerequisites below are satisfied.
 > Do **not** run `--execute-live`, `insmod` with `allow_md1_release=1` / `allow_dpmaif_probe=1`, PDP attach, or RF TX without completing every check below.
 
-Harness script: [`kingkong-11-modem-probe`](kingkong-11-modem-probe)  
-Host test suite: [`tests/test_modem_live_probe.py`](tests/test_modem_live_probe.py)  
-Background & measurements: [`MODEM-GPS-NFC.md`](MODEM-GPS-NFC.md) · [`STATUS.md`](STATUS.md)
+- Harness script: [`kingkong-11-modem-probe`](kingkong-11-modem-probe)
+- Host test suite: [`tests/test_modem_live_probe.py`](tests/test_modem_live_probe.py)
+- Background & measurements: [`MODEM-GPS-NFC.md`](MODEM-GPS-NFC.md) · [`STATUS.md`](STATUS.md)
 
 Every statement below separates **`[Measured]`**, **`[Inferred]`**, and **`[Unknown]`** facts with exact `file:line` citations.
 

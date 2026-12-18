@@ -205,16 +205,40 @@ class TestArgumentGating(unittest.TestCase):
             probe.main(["--dry-run"])
         self.assertEqual(cm2.exception.code, 2)
 
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm3:
+            probe.main(["--dry-run", "--execute-live", "--sensitive-root-mode", "option-a-tmpfs"])
+        self.assertEqual(cm3.exception.code, 2)
+
+        with self.assertRaises(ValueError):
+            probe.validate_mode_token(None)
+
     def test_rejects_disallowed_or_path_like_sensitive_root_mode(self) -> None:
-        for bad in ("", "none", "auto", "/mnt/vendor/nvdata", "Z:\\NVRAM", "a..b", "bad mode"):
+        bad_modes = (
+            "",
+            "   ",
+            "none",
+            "NONE",
+            "unset",
+            "null",
+            "auto",
+            "default",
+            "/mnt/vendor/nvdata",
+            "Z:\\NVRAM",
+            "a..b",
+            "bad mode",
+            "-leading-dash",
+            "_leading_underscore",
+            "a" * 33,
+        )
+        for bad in bad_modes:
             out = io.StringIO()
             err = io.StringIO()
             with redirect_stdout(out), redirect_stderr(err):
-                rc = probe.main(["--dry-run", "--sensitive-root-mode", bad])
+                rc = probe.main(["--dry-run", f"--sensitive-root-mode={bad}"])
             self.assertEqual(rc, 2, f"expected rc=2 for mode {bad!r}")
 
     def test_rejects_unbounded_observe_seconds(self) -> None:
-        for bad in ("0", "-5", "60.1", "120"):
+        for bad in ("0", "-5", "60.1", "120", "nan", "NaN", "inf", "-inf"):
             err = io.StringIO()
             with redirect_stderr(err):
                 rc = probe.main(
@@ -222,13 +246,65 @@ class TestArgumentGating(unittest.TestCase):
                         "--dry-run",
                         "--sensitive-root-mode",
                         "option-a-tmpfs",
-                        "--observe-seconds",
+                        f"--observe-seconds={bad}",
+                    ]
+                )
+            self.assertEqual(rc, 2, f"expected rc=2 for observe-seconds {bad!r}")
+
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            probe.main(
+                [
+                    "--dry-run",
+                    "--sensitive-root-mode",
+                    "option-a-tmpfs",
+                    "--observe-seconds",
+                    "not-a-float",
+                ]
+            )
+        self.assertEqual(cm.exception.code, 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir, paths = _make_fake_env(Path(tmp))
+            runner = FakeRunner()
+            for good in ("0.1", "60"):
+                out = io.StringIO()
+                with redirect_stdout(out), mock.patch.object(
+                    probe.os, "uname", return_value=type("U", (), {"release": "7.3.8-gtest1234"})()
+                ):
+                    rc = probe.main(
+                        [
+                            "--dry-run",
+                            "--sensitive-root-mode",
+                            "option-a-tmpfs",
+                            "--module-dir",
+                            str(mod_dir),
+                            "--observe-seconds",
+                            good,
+                        ],
+                        run_cmd=runner,
+                        paths=paths,
+                    )
+                self.assertEqual(rc, 0, f"expected boundary {good!r} to pass: {out.getvalue()}")
+
+    def test_rejects_invalid_fs_mode_param(self) -> None:
+        for bad in ("", "1bad", "bad-param", "a" * 33, "foo=bar", "path/to/x"):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = probe.main(
+                    [
+                        "--dry-run",
+                        "--sensitive-root-mode",
+                        "option-a-tmpfs",
+                        "--fs-mode-param",
                         bad,
                     ]
                 )
-            self.assertEqual(rc, 2)
+            self.assertEqual(rc, 2, f"expected rc=2 for fs-mode-param {bad!r}")
 
     def test_execute_live_refuses_missing_any_guard_and_never_runs_insmod(self) -> None:
+        with self.assertRaises(ValueError):
+            probe.validate_owner_decision(None)
+
         with tempfile.TemporaryDirectory() as tmp:
             mod_dir, paths = _make_fake_env(Path(tmp))
             runner = FakeRunner()
@@ -239,10 +315,26 @@ class TestArgumentGating(unittest.TestCase):
                 "--module-dir",
                 str(mod_dir),
             ]
+            all_guards_no_moddir = [
+                "--execute-live",
+                "--sensitive-root-mode",
+                "option-a-tmpfs",
+                "--confirm-live-probe",
+                "CONFIRM",
+                "--owner-decision",
+                "issue96-opt-a",
+                "--allow-md1-release",
+                "--allow-dpmaif-probe",
+            ]
             variants = [
                 base_args,
                 base_args + ["--confirm-live-probe", "YES"],
                 base_args + ["--confirm-live-probe", "CONFIRM"],
+                base_args + ["--confirm-live-probe", "CONFIRM", "--owner-decision", ""],
+                base_args + ["--confirm-live-probe", "CONFIRM", "--owner-decision", "   "],
+                base_args + ["--confirm-live-probe", "CONFIRM", "--owner-decision", "../bad"],
+                base_args + ["--confirm-live-probe", "CONFIRM", "--owner-decision", "bad token"],
+                base_args + ["--confirm-live-probe", "CONFIRM", "--owner-decision", "a" * 33],
                 base_args + ["--confirm-live-probe", "CONFIRM", "--owner-decision", "issue96-opt-a"],
                 base_args
                 + [
@@ -252,6 +344,16 @@ class TestArgumentGating(unittest.TestCase):
                     "issue96-opt-a",
                     "--allow-md1-release",
                 ],
+                base_args
+                + [
+                    "--confirm-live-probe",
+                    "CONFIRM",
+                    "--owner-decision",
+                    "issue96-opt-a",
+                    "--allow-dpmaif-probe",
+                ],
+                all_guards_no_moddir,
+                all_guards_no_moddir + ["--module-dir", str(mod_dir), "--parse-log", str(Path(tmp) / "x.log")],
             ]
             for argv in variants:
                 err = io.StringIO()
@@ -261,6 +363,59 @@ class TestArgumentGating(unittest.TestCase):
                     )
                 self.assertEqual(rc, 2, f"should fail gating for {argv}")
                 self.assertEqual(runner.calls, [])
+
+    def test_dry_run_parse_log_missing_or_leaky_returns_two(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mod_dir, paths = _make_fake_env(root)
+            runner = FakeRunner()
+
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err), mock.patch.object(
+                probe.os, "uname", return_value=type("U", (), {"release": "7.3.8-gtest1234"})()
+            ):
+                rc_missing = probe.main(
+                    [
+                        "--dry-run",
+                        "--sensitive-root-mode",
+                        "option-a-tmpfs",
+                        "--module-dir",
+                        str(mod_dir),
+                        "--parse-log",
+                        str(root / "missing.log"),
+                    ],
+                    run_cmd=runner,
+                    paths=paths,
+                )
+            self.assertEqual(rc_missing, 2)
+            self.assertIn("ERROR:", err.getvalue())
+
+            leaky_log = root / "leaky.log"
+            leaky_log.write_text(
+                "MDSS EX_OVERVIEW v5: verno=0x1 cores=1 core=MCU ex_type=0x50 class=0 elm=0x0 "
+                "sys=(0,0) code=(0x1,0x2,0x3) pc=0x0 lr=0x0 addr=0x0 line=42 "
+                "offender=NONE file=mcu/nvdata_leak.c\n",
+                encoding="utf-8",
+            )
+            err2 = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err2), mock.patch.object(
+                probe.os, "uname", return_value=type("U", (), {"release": "7.3.8-gtest1234"})()
+            ):
+                rc_leaky = probe.main(
+                    [
+                        "--dry-run",
+                        "--sensitive-root-mode",
+                        "option-a-tmpfs",
+                        "--module-dir",
+                        str(mod_dir),
+                        "--parse-log",
+                        str(leaky_log),
+                    ],
+                    run_cmd=runner,
+                    paths=paths,
+                )
+            self.assertEqual(rc_leaky, 2)
+            self.assertIn("sanitization violation", err2.getvalue())
 
     def test_execute_live_refuses_non_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -367,9 +522,9 @@ class TestPreconditionsAndDryRun(unittest.TestCase):
                     paths=paths,
                 )
             self.assertEqual(rc, 0, out.getvalue())
-            self.assertIn("Parsed Log Summary:", out.getvalue())
-            self.assertIn("0x1001(OPEN)->-16[sensitive:protect-f]", out.getvalue())
             text = out.getvalue()
+            self.assertIn("Parsed Log Summary:", text)
+            self.assertIn("0x1001(OPEN)->-16[sensitive:protect-f]", text)
             self.assertIn("DRY-RUN MODE: zero hardware calls", text)
             self.assertIn("sensitive_root_mode=option-a-tmpfs", text)
             self.assertIn("[PASS] module_vermagic_match", text)
@@ -529,10 +684,77 @@ class TestPreconditionsAndDryRun(unittest.TestCase):
                     paths=paths,
                 )
             self.assertEqual(rc, 0, out.getvalue())
+            self.assertIn("insmod wwan.ko (or skip if CONFIG_WWAN=y)", out.getvalue())
 
-    def test_refuses_when_wwan0_already_exists(self) -> None:
+    def test_fails_when_module_dir_unset_missing_or_ko_absent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            mod_dir, paths = _make_fake_env(Path(tmp), wwan0_present=True)
+            root = Path(tmp)
+            _, paths = _make_fake_env(root, include_wwan_ko=False, builtin_wwan=False)
+            runner = FakeRunner()
+
+            out_unset = io.StringIO()
+            with redirect_stdout(out_unset), mock.patch.object(
+                probe.os, "uname", return_value=type("U", (), {"release": "7.3.8-gtest1234"})()
+            ):
+                rc_unset = probe.main(
+                    ["--dry-run", "--sensitive-root-mode", "option-a-tmpfs"],
+                    run_cmd=runner,
+                    paths=paths,
+                )
+            self.assertEqual(rc_unset, 1)
+            self.assertIn("Module directory: <unset>", out_unset.getvalue())
+            self.assertIn("[FAIL] module_dir_and_vermagic", out_unset.getvalue())
+
+            out_bad_dir = io.StringIO()
+            with redirect_stdout(out_bad_dir), mock.patch.object(
+                probe.os, "uname", return_value=type("U", (), {"release": "7.3.8-gtest1234"})()
+            ):
+                rc_bad_dir = probe.main(
+                    [
+                        "--dry-run",
+                        "--sensitive-root-mode",
+                        "option-a-tmpfs",
+                        "--module-dir",
+                        str(root / "no-such-dir"),
+                    ],
+                    run_cmd=runner,
+                    paths=paths,
+                )
+            self.assertEqual(rc_bad_dir, 1)
+            self.assertIn("[FAIL] module_dir_and_vermagic", out_bad_dir.getvalue())
+
+            mod_dir = root / "modules"
+            out_no_wwan = io.StringIO()
+            with redirect_stdout(out_no_wwan), mock.patch.object(
+                probe.os, "uname", return_value=type("U", (), {"release": "7.3.8-gtest1234"})()
+            ):
+                rc_no_wwan = probe.main(
+                    [
+                        "--dry-run",
+                        "--sensitive-root-mode",
+                        "option-a-tmpfs",
+                        "--module-dir",
+                        str(mod_dir),
+                        "--allow-builtin-wwan",
+                    ],
+                    run_cmd=runner,
+                    paths=paths,
+                )
+            self.assertEqual(rc_no_wwan, 1)
+            self.assertIn("[FAIL] module_files_present: missing wwan.ko", out_no_wwan.getvalue())
+
+    def test_fails_when_proc_unreadable_dt_missing_or_ccif_gate_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mod_dir, paths = _make_fake_env(root, dt_present=False)
+            paths.proc_modules.unlink()
+            # Keep only DPMAIF gates, omit CCIF gates.
+            clk_lines = [
+                f"    {g:<28} 0 0 0 26000000 0 0 50000 N"
+                for g in probe.REQUIRED_DPMAIF_GATES
+            ]
+            paths.clk_summary.write_text("\n".join(clk_lines) + "\n", encoding="utf-8")
+
             runner = FakeRunner()
             out = io.StringIO()
             with redirect_stdout(out), mock.patch.object(
@@ -550,40 +772,87 @@ class TestPreconditionsAndDryRun(unittest.TestCase):
                     paths=paths,
                 )
             self.assertEqual(rc, 1)
-            self.assertIn("[FAIL] wwan0_absent", out.getvalue())
+            text = out.getvalue()
+            self.assertIn("[FAIL] no_modem_modules_loaded", text)
+            self.assertIn("[FAIL] infracfg_ao_clock_gates: missing gates in clk_summary: ifrao_ccif1_ap", text)
+            self.assertIn("[FAIL] devicetree_nodes", text)
 
-    def test_dry_run_with_parse_log_emits_sanitized_summary(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            mod_dir, paths = _make_fake_env(root)
-            log_file = root / "sample.log"
-            log_file.write_text(
-                "Q4 FS[1] RX/TX: len=80 seq=0 op=0x1001 status=-16 reply_len=32 class=sensitive:protect-f (policy-denied)\n"
-                "post-release (hs_rc=-71 fsm=3 fail=2): boot0=0x5443000c (exp=0x5443000c, ok) boot1=0x53320000 irq=(31,1) wdt_irq=0 rchnum=0x18012 ex=1\n"
-                "MD1 MTCMOS powered OFF (con=0x0 sta=0x0)\n",
-                encoding="utf-8",
-            )
-            runner = FakeRunner()
-            out = io.StringIO()
-            with redirect_stdout(out), mock.patch.object(
+            paths.clk_summary.unlink()
+            out2 = io.StringIO()
+            with redirect_stdout(out2), mock.patch.object(
                 probe.os, "uname", return_value=type("U", (), {"release": "7.3.8-gtest1234"})()
             ):
-                rc = probe.main(
+                rc2 = probe.main(
                     [
                         "--dry-run",
                         "--sensitive-root-mode",
                         "option-a-tmpfs",
                         "--module-dir",
                         str(mod_dir),
-                        "--parse-log",
-                        str(log_file),
                     ],
                     run_cmd=runner,
                     paths=paths,
                 )
-            self.assertEqual(rc, 0, out.getvalue())
-            self.assertIn("Parsed Log Summary:", out.getvalue())
-            self.assertIn("0x1001(OPEN)->-16[sensitive:protect-f]", out.getvalue())
+            self.assertEqual(rc2, 1)
+            self.assertIn("[FAIL] infracfg_ao_clock_gates: cannot inspect", out2.getvalue())
+
+    def test_handles_modinfo_failures_and_custom_fs_mode_param(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir, paths = _make_fake_env(Path(tmp))
+
+            class FailingModinfoRunner(FakeRunner):
+                def __call__(self, argv, timeout_s):
+                    cmd = tuple(str(a) for a in argv)
+                    self.calls.append(cmd)
+                    if Path(cmd[0]).name == "modinfo":
+                        return probe.CmdResult(cmd, 1, "", "modinfo error")
+                    return super().__call__(argv, timeout_s)
+
+            out_fail = io.StringIO()
+            with redirect_stdout(out_fail), mock.patch.object(
+                probe.os, "uname", return_value=type("U", (), {"release": "7.3.8-gtest1234"})()
+            ):
+                rc_fail = probe.main(
+                    [
+                        "--dry-run",
+                        "--sensitive-root-mode",
+                        "option-a-tmpfs",
+                        "--module-dir",
+                        str(mod_dir),
+                    ],
+                    run_cmd=FailingModinfoRunner(),
+                    paths=paths,
+                )
+            self.assertEqual(rc_fail, 1)
+            self.assertIn("[FAIL] module_vermagic_match", out_fail.getvalue())
+            self.assertIn("[FAIL] driver_guard_params: modinfo -p failed", out_fail.getvalue())
+
+            runner_custom = FakeRunner(
+                modinfo_params=(
+                    "allow_md1_release:bool\n"
+                    "allow_dpmaif_probe:bool\n"
+                    "custom_fs_mode:charp\n"
+                )
+            )
+            out_ok = io.StringIO()
+            with redirect_stdout(out_ok), mock.patch.object(
+                probe.os, "uname", return_value=type("U", (), {"release": "7.3.8-gtest1234"})()
+            ):
+                rc_ok = probe.main(
+                    [
+                        "--dry-run",
+                        "--sensitive-root-mode",
+                        "option-a-tmpfs",
+                        "--fs-mode-param",
+                        "custom_fs_mode",
+                        "--module-dir",
+                        str(mod_dir),
+                    ],
+                    run_cmd=runner_custom,
+                    paths=paths,
+                )
+            self.assertEqual(rc_ok, 0, out_ok.getvalue())
+            self.assertIn("custom_fs_mode=option-a-tmpfs", out_ok.getvalue())
 
 
 class TestLogParsingAndSanitization(unittest.TestCase):
@@ -655,19 +924,191 @@ class TestLogParsingAndSanitization(unittest.TestCase):
         self.assertIn("status=net_registered", summary_text)
 
     def test_sanitization_rejects_paths_and_identifiers(self) -> None:
+        probe.assert_sanitized_text(
+            "Handshake: stage=EXCEPTION\n"
+            "FS sequence (1): 1:0x1001(OPEN)->-16[sensitive:nvdata] -> "
+            "2:0x1001(OPEN)->-16[sensitive:protect-f]\n"
+        )
         for leaky in (
             "class=Z:\\NVRAM\\MP0B_001",
             "path=/mnt/vendor/nvdata/md",
+            "dt=/sys/firmware/devicetree/base",
             "imei=123456789012345",
             "calibrat_blob=abcd",
+            "dir=protect_f",
+            "dir=protect_s",
+            "file=nvcfg_blob",
+            "tag=mp09_cal",
         ):
-            with self.assertRaises(ValueError):
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {leaky!r}"):
                 probe.assert_sanitized_text(leaky)
 
-    def test_extract_new_dmesg_lines(self) -> None:
+    def test_parses_hs_stages_pre_hs1_hs1_hs2_and_hs_fail_fallback(self) -> None:
+        empty = probe.parse_kernel_log("unrelated boot line\n")
+        self.assertEqual(empty["handshake"]["stage_reached"], "NONE")
+        self.assertEqual(empty["dpmaif"]["status"], "not_reached")
+        self.assertEqual(empty["teardown"]["mtcmos_off"], "not_observed")
+        self.assertIn("FS sequence (0):", probe.format_summary_text(empty))
+
+        pre_hs1 = probe.parse_kernel_log(
+            "MD1 release/handshake failed: hs_rc=-110 (fsm=99 fail=88)\n"
+        )
+        self.assertEqual(pre_hs1["handshake"]["stage_reached"], "PRE_HS1")
+        self.assertEqual(pre_hs1["handshake"]["hs_rc"], -110)
+        self.assertEqual(pre_hs1["handshake"]["fsm_state_name"], "STATE_99")
+        self.assertEqual(pre_hs1["handshake"]["fail_reason_name"], "FAIL_88")
+
+        no_overwrite = probe.parse_kernel_log(
+            "post-release (hs_rc=-71 fsm=3 fail=2): boot0=0x5443000c (exp=0x5443000c, ok) "
+            "boot1=0x53320000 irq=(31,1) wdt_irq=2 rchnum=0x18012 ex=0\n"
+            "MD1 release/handshake failed: hs_rc=-999 (fsm=0 fail=0)\n"
+        )
+        self.assertEqual(no_overwrite["handshake"]["hs_rc"], -71)
+        self.assertEqual(no_overwrite["exception"]["wdt_irq_count"], 2)
+
+        hs1_only = probe.parse_kernel_log(
+            "HS1 match=1 parsed=1 (data0=0xffffffff seq=0 feat_q=1) hs2_sent=0 (sram=0 smem=0) "
+            "hs3=0 rpc=0 last_rpc=0x0 rpc_unhandled=0 fs_seen=0 fs=0 fs_denied=0 "
+            "last_fs=0x0 fs_st=0 fs_unhandled=0 fs_pol_stop=0\n"
+        )
+        self.assertEqual(hs1_only["handshake"]["stage_reached"], "HS1")
+
+        hs2_only = probe.parse_kernel_log(
+            "HS1 match=1 parsed=1 (data0=0xffffffff seq=0 feat_q=1) hs2_sent=1 (sram=172 smem=848) "
+            "hs3=0 rpc=3 last_rpc=0x4001 rpc_unhandled=0 fs_seen=0 fs=0 fs_denied=0 "
+            "last_fs=0x0 fs_st=0 fs_unhandled=0 fs_pol_stop=0\n"
+        )
+        self.assertEqual(hs2_only["handshake"]["stage_reached"], "HS2")
+
+    def test_parses_q4_fs_errors_and_sanitizes_overview_edge_cases(self) -> None:
+        log = "\n".join(
+            [
+                "Q4 FS[1] RX/TX: len=32 seq=0 op=0x1999 status=-99 reply_len=16 class=/mnt/vendor/nvdata",
+                "Q4 FS op=0x101d unsupported/err (-12); stopping without guessing",
+                "Q4 FS op=0x1fff unsupported/err (-22); stopping without guessing",
+                "Q4 FS RX dequeue err=-5",
+                "Q4 FS RX parse err=-22 len=8",
+                "Q4 FS TX ring enqueue err=-11",
+                "Q4 CCIF H2D_RINGQ4 trigger err=-16",
+                "CCIF exception channel raised while waiting Q0 (rchnum=0x00018012 q0_hdr=0x0 0x0)",
+                "MDSS EX_OVERVIEW v5: verno=0x1 cores=1 core=bad/core ex_type=0x51 class=0 elm=0x0 "
+                "sys=(0,0) code=(0x1,0x2,0x3) pc=0x0 lr=0x0 addr=0x0 line=77 "
+                "offender= file=mcu\\service\\nvram\\nvram_helper.c",
+            ]
+        )
+        parsed = probe.parse_kernel_log(log)
+        self.assertEqual(parsed["handshake"]["stage_reached"], "EXCEPTION")
+        self.assertEqual(
+            [
+                (x["op_hex"], x["op_name"], x["status"], x["status_name"], x["class_label"])
+                for x in parsed["fs_sequence"]
+            ],
+            [
+                ("0x1999", "UNKNOWN_OP", -99, "STATUS_-99", "redacted"),
+                ("0x101d", "OTP_WRITE", -12, "ERR_-12", "unsupported"),
+                ("0x1fff", "UNKNOWN_OP", -22, "ERR_-22", "unsupported"),
+                ("0x0000", "FS_RING_IO_ERR", -5, "ERR_-5", "io-error"),
+                ("0x0000", "FS_RING_IO_ERR", -22, "ERR_-22", "io-error"),
+                ("0x0000", "FS_RING_IO_ERR", -11, "ERR_-11", "io-error"),
+                ("0x0000", "FS_RING_IO_ERR", -16, "ERR_-16", "io-error"),
+            ],
+        )
+        self.assertEqual(parsed["exception"]["core"], "UNKNOWN")
+        self.assertEqual(parsed["exception"]["file_basename"], "nvram_helper.c")
+        summary_text = probe.format_summary_text(parsed)
+        self.assertIn("[redacted]", summary_text)
+        self.assertIn("nvram_helper.c:77", summary_text)
+
+        bad_file_log = (
+            "MDSS EX_OVERVIEW v5: verno=0x1 cores=1 core=MCU ex_type=0x51 class=0 elm=0x0 "
+            "sys=(0,0) code=(0x1,0x2,0x3) pc=0x0 lr=0x0 addr=0x0 line=88 "
+            "offender=NONE file=dir/bad?name\n"
+        )
+        self.assertEqual(
+            probe.parse_kernel_log(bad_file_log)["exception"]["file_basename"],
+            "redacted",
+        )
+
+    def test_parses_dpmaif_disabled_probe_only_errors_teardown_and_faults(self) -> None:
+        disabled = probe.parse_kernel_log(
+            "DPMAIF probe disabled (allow_dpmaif_probe=0); HS3 ready without DPMAIF setup\n"
+            "MD1 MTCMOS already OFF (con=0x0 sta=0x0)\n"
+        )
+        self.assertEqual(disabled["dpmaif"]["status"], "disabled")
+        self.assertEqual(disabled["teardown"]["mtcmos_off"], "already_off")
+
+        probe_only_err = probe.parse_kernel_log(
+            "\n".join(
+                [
+                    "DPMAIF v3 probe setup OK: cap=0x4 rst_ver=1 coda=0x03000001 infra=0x1000 irq=(238,259) bat=8192 pit=16384 sta=(0,0,0) l2=(0/0,0/0)",
+                    "DPMAIF probe disabled (allow_dpmaif_probe=0)",
+                    "DPMAIF L2 err irq=238 ul=0x1/0x1 dl=0x0/0x0",
+                    "DPMAIF L2 err irq=238 ul=0x2/0x2 dl=0x0/0x0",
+                    "DPMAIF TXQ0 done err=-5",
+                    "MD1 MTCMOS already OFF (con=0x0 sta=0x0)",
+                    "MD1 MTCMOS powered OFF (con=0x0 sta=0x0)",
+                    "MD1 MTCMOS disable timeout (sta=0x1)",
+                    "MD1 MTCMOS powered OFF (con=0x0 sta=0x0)",
+                    "Unable to handle kernel NULL pointer dereference at virtual address 0",
+                    "Internal error: Oops: 0000000096000004 [#1] PREEMPT SMP",
+                    "kernel BUG at drivers/soc/mediatek/mtk-dpmaif-data.c:10!",
+                    "Kernel panic - not syncing: Fatal exception",
+                    "SError Interrupt on CPU0, code 0x00000000be000011",
+                    "EMI-MPU violation on MD1 domain",
+                ]
+            )
+        )
+        self.assertEqual(probe_only_err["dpmaif"]["status"], "probe_ok")
+        self.assertFalse(probe_only_err["dpmaif"]["net_registered"])
+        self.assertEqual(probe_only_err["dpmaif"]["l2_err_count"], 2)
+        self.assertEqual(probe_only_err["dpmaif"]["tx_done_err_count"], 1)
+        self.assertEqual(probe_only_err["teardown"]["mtcmos_off"], "timeout")
+        self.assertEqual(probe_only_err["exception"]["kernel_fault_lines"], 6)
+
+    def test_extract_new_dmesg_lines_and_sysfs_parsers(self) -> None:
+        self.assertEqual(probe.extract_new_dmesg_lines("", "a\nb\n"), ["a", "b"])
         before = "line1\nline2\nline3\n"
         after = "line1\nline2\nline3\nnew1\nnew2\n"
         self.assertEqual(probe.extract_new_dmesg_lines(before, after), ["new1", "new2"])
+        # Scrolled ring buffer: early line1 dropped, tail still overlaps
+        self.assertEqual(
+            probe.extract_new_dmesg_lines("line1\nline2\nline3\n", "line2\nline3\nnew1\n"),
+            ["new1"],
+        )
+        # Single last_line fallback when earlier line differs
+        self.assertEqual(
+            probe.extract_new_dmesg_lines("a\nb\nc\n", "x\nc\nnew_tail\n"),
+            ["new_tail"],
+        )
+        # Complete ring buffer wrap (disjoint)
+        self.assertEqual(
+            probe.extract_new_dmesg_lines("old1\nold2\n", "fresh1\nfresh2\n"),
+            ["fresh1", "fresh2"],
+        )
+
+        self.assertEqual(
+            probe.parse_link_states(
+                "1: lo: <LOOPBACK,UP> state UNKNOWN\n"
+                "9: wwan0@NONE: <POINTOPOINT> mtu 1500\n"
+                "not a link line\n"
+            ),
+            {"lo": "UNKNOWN", "wwan0": "UNKNOWN"},
+        )
+        self.assertEqual(
+            probe.filter_modem_interrupts(
+                "10: 0 GICv3 42 arch_timer\n"
+                "238:   5   0   GICv3 270 dpmaif_rx\n"
+                "240:   1   0   GICv3 100 CCIF0_AP\n"
+                "241:   0   0   GICv3 101 md-wdt\n"
+                "242:   0   0   GICv3 102 md_wdt\n"
+            ),
+            [
+                "238: 5 0 GICv3 270 dpmaif_rx",
+                "240: 1 0 GICv3 100 CCIF0_AP",
+                "241: 0 0 GICv3 101 md-wdt",
+                "242: 0 0 GICv3 102 md_wdt",
+            ],
+        )
 
 
 class TestReversibleCycleOrchestration(unittest.TestCase):
@@ -759,6 +1200,139 @@ class TestReversibleCycleOrchestration(unittest.TestCase):
                 [name for name, _ in reversed(probe.MODULE_LOAD_ORDER[:-1])],
             )
 
+    def test_builtin_wwan_observe_state_dedup_and_failure_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mod_dir, paths = _make_fake_env(
+                root, include_wwan_ko=False, builtin_wwan=True
+            )
+            ev_dir = root / "evidence"
+            states = iter(
+                [
+                    "9: wwan0: <POINTOPOINT> state DOWN\n",
+                    "9: wwan0: <POINTOPOINT,UP> state UP\n",
+                    "9: wwan0: <POINTOPOINT,UP> state UP\n",
+                    "9: wwan0: <POINTOPOINT> state DOWN\n",
+                ]
+            )
+            base_dmesg = "\n".join(
+                [
+                    "[ 100.00] post-release (hs_rc=0 fsm=4 fail=0): boot0=0x5443000c (exp=0x5443000c, ok) boot1=0x53320000 irq=(35,0) wdt_irq=0 rchnum=0x8000 ex=0",
+                    "[ 100.01] HS1 match=1 parsed=1 (data0=0xffffffff seq=0 feat_q=1) hs2_sent=1 (sram=172 smem=848) hs3=1 rpc=26 last_rpc=0x4005 rpc_unhandled=0 fs_seen=0 fs=0 fs_denied=0 last_fs=0x0 fs_st=0 fs_unhandled=0 fs_pol_stop=0",
+                    "[ 100.02] HS3 verified: data0=0x0 ch=0 seq=1 assert=0 boot_ready_id=0x5443000c",
+                    "[ 100.03] DPMAIF v3 probe setup OK: cap=0x4 rst_ver=1 coda=0x03000001 infra=0x1000 irq=(238,259) bat=8192 pit=16384 sta=(0,0,0) l2=(0/0,0/0)",
+                    "[ 100.04] DPMAIF WWAN netdev & data path registered: links=1 max_links=22 txq=4 depth=2047 budget=128 mtu=68..3000",
+                    "[ 102.00] MD1 MTCMOS powered OFF (con=0 sta=0)",
+                    "[ 102.01] SMC flight_mode(1): a0=0x0 a1=0x0",
+                ]
+            )
+
+            class StateSeqRunner(FakeRunner):
+                def __call__(self, argv, timeout_s):
+                    cmd = tuple(str(a) for a in argv)
+                    if Path(cmd[0]).name == "ip" and "wwan0" in cmd and self.loaded_modules:
+                        self.calls.append(cmd)
+                        return probe.CmdResult(cmd, 0, next(states, "9: wwan0: state DOWN\n"), "")
+                    return super().__call__(argv, timeout_s)
+
+            clock = [0.0]
+
+            def fake_mono() -> float:
+                return clock[0]
+
+            def fake_sleep(dt: float) -> None:
+                clock[0] += dt
+
+            rc, summary, _ = probe.execute_live_cycle(
+                sensitive_root_mode="option-a-tmpfs",
+                fs_mode_param="sensitive_root_mode",
+                observe_seconds=3.0,
+                module_dir=mod_dir,
+                evidence_dir=ev_dir,
+                allow_builtin_wwan=True,
+                run_cmd=StateSeqRunner(dmesg_after=base_dmesg),
+                paths=paths,
+                sleep_fn=fake_sleep,
+                monotonic_fn=fake_mono,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(summary["cycle"]["observed_wwan0_states"], ["DOWN", "UP", "DOWN"])
+
+            # DPMAIF L2 error in dmesg must fail overall_ok even on clean unload
+            rc_l2, _, _ = probe.execute_live_cycle(
+                sensitive_root_mode="option-a-tmpfs",
+                fs_mode_param="sensitive_root_mode",
+                observe_seconds=0.5,
+                module_dir=mod_dir,
+                evidence_dir=ev_dir,
+                allow_builtin_wwan=True,
+                run_cmd=FakeRunner(dmesg_after=base_dmesg + "\nDPMAIF L2 err irq=238\n"),
+                paths=paths,
+                sleep_fn=lambda dt: clock.__setitem__(0, clock[0] + dt),
+                monotonic_fn=lambda: clock[0],
+            )
+            self.assertEqual(rc_l2, 1)
+
+            # rmmod failure fails overall_ok
+            class RmmodFailRunner(FakeRunner):
+                def __call__(self, argv, timeout_s):
+                    cmd = tuple(str(a) for a in argv)
+                    if Path(cmd[0]).name == "rmmod" and cmd[1] == "mtk_md1_boot":
+                        self.calls.append(cmd)
+                        return probe.CmdResult(cmd, 1, "", "rmmod busy")
+                    return super().__call__(argv, timeout_s)
+
+            rc_rmmod, sum_rmmod, _ = probe.execute_live_cycle(
+                sensitive_root_mode="option-a-tmpfs",
+                fs_mode_param="sensitive_root_mode",
+                observe_seconds=0.5,
+                module_dir=mod_dir,
+                evidence_dir=ev_dir,
+                allow_builtin_wwan=True,
+                run_cmd=RmmodFailRunner(dmesg_after=base_dmesg),
+                paths=paths,
+                sleep_fn=lambda dt: clock.__setitem__(0, clock[0] + dt),
+                monotonic_fn=lambda: clock[0],
+            )
+            self.assertEqual(rc_rmmod, 1)
+            self.assertFalse(sum_rmmod["teardown"]["rmmod_ok"])
+
+            # boot_id change post-cycle fails overall_ok
+            class RebootDriftRunner(FakeRunner):
+                def __call__(self, argv, timeout_s):
+                    res = super().__call__(argv, timeout_s)
+                    if Path(argv[0]).name == "rmmod" and argv[1] == "mtk_ccci_hs":
+                        paths.boot_id.write_text("99999999-8888-7777-6666-555555555555\n", encoding="utf-8")
+                    return res
+
+            rc_boot, sum_boot, _ = probe.execute_live_cycle(
+                sensitive_root_mode="option-a-tmpfs",
+                fs_mode_param="sensitive_root_mode",
+                observe_seconds=0.5,
+                module_dir=mod_dir,
+                evidence_dir=ev_dir,
+                allow_builtin_wwan=True,
+                run_cmd=RebootDriftRunner(dmesg_after=base_dmesg),
+                paths=paths,
+                sleep_fn=lambda dt: clock.__setitem__(0, clock[0] + dt),
+                monotonic_fn=lambda: clock[0],
+            )
+            self.assertEqual(rc_boot, 1)
+            self.assertFalse(sum_boot["teardown"]["same_boot_id"])
+
+            # Missing .ko in execute_live_cycle raises RuntimeError
+            with self.assertRaises(RuntimeError):
+                probe.execute_live_cycle(
+                    sensitive_root_mode="option-a-tmpfs",
+                    fs_mode_param="sensitive_root_mode",
+                    observe_seconds=0.5,
+                    module_dir=mod_dir,
+                    evidence_dir=ev_dir,
+                    allow_builtin_wwan=False,
+                    run_cmd=FakeRunner(),
+                    paths=paths,
+                )
+
 
 class TestStaticAndSubprocessBoundaries(unittest.TestCase):
     def test_harness_has_no_sensitive_serving_or_destructive_commands(self) -> None:
@@ -815,6 +1389,27 @@ class TestStaticAndSubprocessBoundaries(unittest.TestCase):
         self.assertIn("DRY-RUN MODE: zero hardware calls", res.stdout)
         self.assertIn("Planned Single Reversible Cycle:", res.stdout)
         self.assertIn("Precondition Checks:", res.stdout)
+
+    def test_default_run_cmd_handles_timeout_and_oserror(self) -> None:
+        with mock.patch.object(
+            probe.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(cmd=["sleep", "5"], timeout=1.5),
+        ):
+            res_to = probe.default_run_cmd(["sleep", "5"], timeout_s=1.5)
+        self.assertEqual(res_to.returncode, 124)
+        self.assertTrue(res_to.timed_out)
+        self.assertIn("timed out after 1.5s", res_to.stderr)
+
+        with mock.patch.object(
+            probe.subprocess,
+            "run",
+            side_effect=FileNotFoundError("no such binary"),
+        ):
+            res_err = probe.default_run_cmd(["nonexistent-tool-xyz"])
+        self.assertEqual(res_err.returncode, 127)
+        self.assertFalse(res_err.timed_out)
+        self.assertIn("no such binary", res_err.stderr)
 
 
 if __name__ == "__main__":

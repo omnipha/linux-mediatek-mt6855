@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -233,7 +234,7 @@ RE_MTCMOS_ALREADY_OFF = re.compile(r"MD1\s+MTCMOS\s+already\s+OFF")
 RE_MTCMOS_TIMEOUT = re.compile(r"MD1\s+MTCMOS\s+disable\s+timeout")
 RE_FLIGHT_MODE_1 = re.compile(r"SMC\s+flight_mode\(1\):")
 RE_KERNEL_FAULT = re.compile(
-    r"(?:Unable to handle kernel|Internal error:\s*Oops|Oops:|BUG:|Kernel panic|SError Interrupt|EMI[_-]?MPU)",
+    r"(?:Unable to handle kernel|Internal error:\s*Oops|Oops:|BUG:|kernel\s+BUG\s+at|Kernel panic|SError Interrupt|EMI[_-]?MPU)",
     re.IGNORECASE,
 )
 
@@ -357,7 +358,7 @@ def validate_param_name(value: str | None) -> str:
 
 def validate_observe_seconds(value: float) -> float:
     """Enforce bounded observation in (0, 60] seconds."""
-    if value <= 0.0 or value > MAX_OBSERVE_SECONDS:
+    if not math.isfinite(value) or value <= 0.0 or value > MAX_OBSERVE_SECONDS:
         raise ValueError(
             f"--observe-seconds must be in (0, {int(MAX_OBSERVE_SECONDS)}], got {value}"
         )
@@ -1435,10 +1436,15 @@ def main(
         )
         print(plan_text, end="")
         if args.parse_log is not None:
-            log_text = read_text_ro(args.parse_log, max_bytes=1048576)
-            parsed = parse_kernel_log(log_text)
+            try:
+                log_text = read_text_ro(args.parse_log, max_bytes=1048576)
+                parsed = parse_kernel_log(log_text)
+                summary_text = format_summary_text(parsed)
+            except (OSError, ValueError) as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
             print("\nParsed Log Summary:")
-            print(format_summary_text(parsed), end="")
+            print(summary_text, end="")
         relevant = [c for c in checks if c.required_for_dry_run]
         return 0 if all(c.passed for c in relevant) else 1
 
