@@ -988,6 +988,25 @@ Per binding owner decision **Option (b)** (`/home/user/.config/sprintcx/shift/mt
   - **Teardown:** Clean (`MD1 MTCMOS powered OFF` `con=0x00000008 sta=0xda01103e`, `SMC flight_mode(1): a0=0x0`, `rmmod_ok=true`, `0` `/mnt/vendor/*` mounts remaining, `0` modem modules loaded, `wwan0_present_after=false`, `kernel_faults=0`, `boot_id` unchanged).
 - **Exact next measurement (leave `#96` OPEN):** Fix `mtk_ccci_fs_next_tx_frag()` / `mtk_md1_handle_q4_fs()` to increment `ctx->fs_tx_seq` per transmitted `CCCI_FS_TX` fragment (with host unit tests), then run ONE `--hs3-only --sensitive-root-mode real --fs-mode-param fs_real_roots` live cycle to verify `FS[37]` clears `ccci_error_code.c:152`, observe whether `FS[35]` (`sensitive:nvcfg`) or later ops advance, and verify `hs3=1`.
 
+### 18. Per-Fragment `CCCI_FS_TX` Sequence Fix & Single Live Cycle (`#96`, `2026-12-18`)
+
+- **GPL-verified TX sequence fix (`d55c012dd`):**
+  - GPL `ccci_fsd.c:531-575,641-691` (`FS_PreparePktEx()` / `FS_WriteToMD()`) calls `write()` once per fragment preserving `data[0]` (toggling `CCCI_FS_REQ_SEND_AGAIN`), `channel`, `reserved` (`ReqBufIndex`), and `OperateID`; `port_proxy.c:480-599,1189-1223` (`port_dev_write()` -> `port_send_skb_to_md()`) sends each fragment as its own CCIF skb; `ccci_hif_ccif.c:1474-1475` and `ccci_hif_internal.h:151-174` (`ccci_md_inc_tx_seq_num()`) assign and increment the 15-bit per-channel `seq_num` (`& 0x7fff`) on **every** transmitted CCIF packet.
+  - Updated `mtk_ccci_fs_next_tx_frag()` (`drivers/soc/mediatek/mtk-ccci-hs.{h,c}`) to take `u16 *tx_seq_io` and assign/increment consecutive 15-bit `seq_num` on every fragment (single- and multi-fragment) without touching `channel`, `assert_bit`, `reserved`, or `OperateID`; extracted host-testable `mtk_md1_handle_q4_fs()` in `drivers/soc/mediatek/mtk-md1-boot.c` (with `mtk_md1_dispatch_fs_req()` taking `u16 tx_seq` by value so no sequence number is skipped or duplicated).
+  - Host suite `164/164` OK (including `test_fs_rx_reassembly_and_tx_fragmentation` and `test_hs_integration_q4_fs_tx_frag_seq_and_wrap` covering `5092 B` `seq=36..37`, 15-bit `0x7ffe->0x7fff->0` wrap, single-fragment, and RX reassembly).
+- **Measured single live cycle on `KINGKONG_11` / `7.3.8-gbaaaa3604772` (`d55c012dd`, `2026-12-18T08:46:18Z`, `--execute-live --hs3-only --sensitive-root-mode real --fs-mode-param fs_real_roots --allow-md1-release --observe-seconds 10`, pre-verified SHA-256 backups, `boot_id=09d16dfd-b654-479d-89b9-769a9bc49c02`):**
+  - `HS1` (`match=1, parsed=1, data0=0xffffffff, seq=0, feat_q=1`), `HS2` (`sram=172, smem=848`), `26` Q1 RPC replies (`rpc_unhandled=0`).
+  - **`40` completed Q4 FS ops + stop at `41` (`fs_seen=1, fs=40, fs_denied=1, fs_unhandled=1, fs_pol_stop=0`; `0` sequence errors):**
+    - `1..36`: identical to §17 (`1:0x1001->-9[real:x]`, `2:0x100e->0[real:z]`, `3:0x1010->-9[real:z]`, `4..5:OPEN/CLOSE`, `6..12:GETATTRIBUTES`, `13..16:OPEN/READ/CLOSE`, `17..34:CMPT_READ->0`, `35:0x1007(CREATEDIR)->-16[sensitive:nvcfg]`, `36:0x1022->0[real:z] reply_len=2944`).
+    - `37`: `0x1022(CMPT_READ)` `len=100 seq=36 -> 0` (`real:x`, `reply_len=5092`, `frags=2`, `tx_seq=36..37`) — **cleared `ccci_error_code.c:152` `0x0c seqerr=0x0f`**
+    - `38`: `0x1022(CMPT_READ)` `len=100 seq=37 -> 0` (`real:y`, `reply_len=5092`, `frags=2`, `tx_seq=38..39`)
+    - `39`: `0x1022(CMPT_READ)` `len=100 seq=38 -> 0` (`real:x`, `reply_len=448`)
+    - `40`: `0x1022(CMPT_READ)` `len=100 seq=39 -> 0` (`real:y`, `reply_len=448`)
+    - `41`: `0x1025(GETFILEDETAIL)` `-> -95` (`unsupported`, clean `-EOPNOTSUPP` stop)
+  - **Outcome (`hs_rc=-95`, `fsm=3 WAIT_HS3`, `fail=NONE`, `hs3=0`, control channel not up):** `ccif_ex=False`, `wdt_irq=0`, `0x0c(seqerr=0x00000000 nz=150)`, `0x0d_MDSS_DBG` `"HS20"` (`v5=0`), `kernel_faults=0`.
+  - **Teardown:** Clean (`MD1 MTCMOS powered OFF` `con=0x00000008 sta=0xda01103e`, `SMC flight_mode(1): a0=0x0`, `rmmod_ok=true`, `0` modem modules loaded, `0` `/mnt/vendor/*` mounts remaining, `wwan0_present_after=false`, `boot_id` unchanged).
+- **Next fix & measurement (`#96` remains OPEN):** Implement `0x1025` `MTK_CCCI_FS_OP_GETFILEDETAIL` (`FS_FileDetail` `24 B` = three `__le64` timestamps `{mtime, atime, ctime}`, returning `[RetVal(4B), FS_FileDetail(24B)]` per GPL `ccci_fsd.h:285,409-414` and `ccci_fsd.c:179-198,2066-2109,4170-4179`, confined to allowed roots/read-only policy), then run ONE `--hs3-only --sensitive-root-mode real --fs-mode-param fs_real_roots` live cycle to reach `HS3`.
+
 ---
 
 ## DPMAIF v3 and CCMNI data path (MT6855 / Gen97, issue #97) · `2026-12-17`
