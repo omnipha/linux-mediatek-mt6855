@@ -3956,6 +3956,37 @@ static int mtk_md1_q5_send_payload(struct mtk_md1_q5_io *io, size_t port_idx,
 	return 0;
 }
 
+/*
+ * Q1 multiplexes non-RPC channels (e.g., CCCI_MD_DIRC_RX=200 / ccci_0_200,
+ * beryl-u-oss port_cfg.c:456) alongside CCCI_RPC_RX=32. Classify Q1 packets
+ * by header channel so ccci_hif_ccif.c:995-1065 + port_proxy.c:1468-1510
+ * drop semantics apply cleanly instead of aborting Q1 RX draining.
+ */
+static int mtk_md1_q1_classify_rx(const void *pkt, size_t pkt_len,
+				    u16 *rx_ch_out, u16 *rx_seq_out,
+				    bool *is_rpc_out)
+{
+	const u8 *p = pkt;
+	u32 w2;
+	u16 ch, seq;
+
+	if (is_rpc_out)
+		*is_rpc_out = false;
+	if (!pkt || pkt_len < MTK_CCCI_HDR_SIZE)
+		return -EPROTO;
+
+	w2 = get_unaligned_le32(p + 0x08);
+	ch = (u16)(w2 & MTK_CCCI_HDR_CH_MASK);
+	seq = (u16)((w2 & MTK_CCCI_HDR_SEQ_MASK) >> MTK_CCCI_HDR_SEQ_SHIFT);
+	if (rx_ch_out)
+		*rx_ch_out = ch;
+	if (rx_seq_out)
+		*rx_seq_out = seq;
+	if (is_rpc_out)
+		*is_rpc_out = (ch == MTK_CCCI_CH_RPC_RX);
+	return 0;
+}
+
 static int
 mtk_md1_format_phy_cap_indicators(const struct mtk_md1_lk_layout *layout,
 				  char *buf, size_t buf_sz)
@@ -6969,6 +7000,8 @@ static int mtk_md1_ccif_poll_rpc(void *priv, u32 *handled_out,
 	for (i = 0; i < MD1_RPC_MAX_POLL_PKTS; i++) {
 		struct mtk_ccci_rpc_req req;
 		size_t req_len = 0, reply_len = 0;
+		u16 rx_ch = 0, rx_seq = 0;
+		bool is_rpc = false;
 		bool redact_val = false;
 		bool assert_bit;
 		char arg_name[65];
@@ -6984,6 +7017,21 @@ static int mtk_md1_ccif_poll_rpc(void *priv, u32 *handled_out,
 		if (rc) {
 			dev_warn(ctx->dev, "Q1 RPC RX dequeue err=%d\n", rc);
 			break;
+		}
+
+		rc = mtk_md1_q1_classify_rx(ctx->rpc_req_buf, req_len,
+					    &rx_ch, &rx_seq, &is_rpc);
+		if (rc) {
+			dev_warn(ctx->dev,
+				 "Q1 RX malformed pkt err=%d len=%zu\n",
+				 rc, req_len);
+			break;
+		}
+		if (!is_rpc) {
+			dev_info_ratelimited(ctx->dev,
+					     "Q1 RX non-RPC ch=%u seq=%u len=%zu (dropped)\n",
+					     rx_ch, rx_seq, req_len);
+			continue;
 		}
 
 		rc = mtk_ccci_rpc_parse_req(ctx->rpc_req_buf, req_len, &req);

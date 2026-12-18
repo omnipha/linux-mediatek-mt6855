@@ -6043,6 +6043,56 @@ static void test_q5_port_lifecycle(void)
 	free(smem);
 }
 
+static void test_q1_non_rpc_classify_and_skip(void)
+{
+	u8 *smem;
+	u32 q1_off = 0U, q1_rx = 0U, q1_tx = 0U, q1_span, total_bytes = 0U;
+	u32 rx_w = 0U;
+	u8 buf[256];
+	u8 rpc_payload[8];
+	size_t pkt_len = 0U;
+	u16 ch = 0U, seq = 0U;
+	bool is_rpc = true;
+	struct mtk_ccci_rpc_req rpc;
+
+	assert(mtk_md1_q1_classify_rx(NULL, 32U, &ch, &seq, &is_rpc) == -EPROTO);
+	assert(!is_rpc);
+	assert(mtk_md1_q1_classify_rx(buf, MTK_CCCI_HDR_SIZE - 1U, &ch, &seq,
+				      &is_rpc) == -EPROTO);
+	assert(!is_rpc);
+
+	smem = calloc(1U, MTK_CCIF_GEN97_SMEM_TOTAL_SIZE);
+	assert(smem != NULL);
+	assert(mtk_ccci_ccism_ringbuf_init_gen97(
+		smem, MTK_CCIF_GEN97_SMEM_TOTAL_SIZE, false, &total_bytes) == 0);
+	assert(mtk_ccci_ccism_queue_geom_gen97(
+		MTK_CCCI_RPC_Q_IDX, false, &q1_off, &q1_rx, &q1_tx) == 0);
+	q1_span = MTK_CCCI_RINGBUF_CTL_LEN + q1_rx + q1_tx;
+
+	/* Push ch=200 (CCCI_MD_DIRC_RX, 32 B total) followed by ch=32 RPC */
+	memset(buf, 0, 16U);
+	q5_sim_md_push_rx(smem + q1_off, q1_rx, &rx_w, 200U, 7U, buf, 16U);
+	put_unaligned_le32(MTK_CCCI_RPC_OP_TRNG, rpc_payload + 0U);
+	put_unaligned_le32(0U, rpc_payload + 4U);
+	q5_sim_md_push_rx(smem + q1_off, q1_rx, &rx_w, MTK_CCCI_CH_RPC_RX, 5U,
+			  rpc_payload, sizeof(rpc_payload));
+
+	assert(mtk_ccci_ringbuf_dequeue_rx(smem + q1_off, q1_span, buf,
+					   sizeof(buf), &pkt_len) == 0);
+	assert(pkt_len == 32U);
+	assert(mtk_md1_q1_classify_rx(buf, pkt_len, &ch, &seq, &is_rpc) == 0);
+	assert(ch == 200U && seq == 7U && !is_rpc);
+
+	assert(mtk_ccci_ringbuf_dequeue_rx(smem + q1_off, q1_span, buf,
+					   sizeof(buf), &pkt_len) == 0);
+	assert(mtk_md1_q1_classify_rx(buf, pkt_len, &ch, &seq, &is_rpc) == 0);
+	assert(ch == MTK_CCCI_CH_RPC_RX && seq == 5U && is_rpc);
+	assert(mtk_ccci_rpc_parse_req(buf, pkt_len, &rpc) == 0);
+	assert(rpc.op_id == MTK_CCCI_RPC_OP_TRNG);
+
+	free(smem);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -6095,6 +6145,8 @@ int main(int argc, char **argv)
 		test_q4_fs_rx_frag_poll_boundary();
 	} else if (strcmp(argv[1], "q5_port_lifecycle") == 0) {
 		test_q5_port_lifecycle();
+	} else if (strcmp(argv[1], "q1_non_rpc_demux") == 0) {
+		test_q1_non_rpc_classify_and_skip();
 	} else {
 		return 2;
 	}
@@ -6309,6 +6361,23 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
 
         teardown_fn = src.split("static void mtk_md1_teardown_q5_ports(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("cancel_work_sync(&ctx->post_hs3_ee_work);", teardown_fn)
+
+    def test_hs_integration_q1_non_rpc_demux(self):
+        subprocess.run([str(self.bin_path), "q1_non_rpc_demux"], check=True)
+
+    def test_q1_non_rpc_demux_matches_gpl_static(self):
+        src = DRV.read_text()
+        poll_fn = src.split("static int mtk_md1_ccif_poll_rpc(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("mtk_md1_q1_classify_rx(", poll_fn)
+        self.assertIn("Q1 RX non-RPC ch=%u seq=%u len=%zu (dropped)", poll_fn)
+        self.assertLess(
+            poll_fn.find("mtk_md1_q1_classify_rx("),
+            poll_fn.find("mtk_ccci_rpc_parse_req("),
+        )
+        self.assertIn(
+            "continue;",
+            poll_fn.split("if (!is_rpc)", 1)[1].split("mtk_ccci_rpc_parse_req", 1)[0],
+        )
 
 
 if __name__ == "__main__":
