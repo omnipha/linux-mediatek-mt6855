@@ -106,7 +106,7 @@ class TestMtkMd1Boot(unittest.TestCase):
             "release_md1_and_verify_hs1",
             "mtk_md1_setup_q5_ports",
             "mtk_md1_q5_port_start",
-            "mtk_md1_q5_port_tx",
+            "mtk_md1_q5_port_tx_common",
         ):
             fn_body = src.split(f"{fn}(", 1)[1].split("\n}\n", 1)[0]
             self.assertIn("if (!allow_md1_release)", fn_body)

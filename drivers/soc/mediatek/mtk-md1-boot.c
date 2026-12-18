@@ -8310,8 +8310,8 @@ static void mtk_md1_q5_sync_io_back(struct mtk_md1_boot *ctx,
 	}
 }
 
-static int mtk_md1_q5_port_tx(struct wwan_port *wwan_port, struct sk_buff *skb,
-			      bool nonblock)
+static int mtk_md1_q5_port_tx_common(struct wwan_port *wwan_port,
+				     struct sk_buff *skb, bool nonblock)
 {
 	struct mtk_md1_q5_port *port = wwan_port_get_drvdata(wwan_port);
 	struct mtk_md1_boot *ctx;
@@ -8369,10 +8369,22 @@ static int mtk_md1_q5_port_tx(struct wwan_port *wwan_port, struct sk_buff *skb,
 	return rc;
 }
 
+static int mtk_md1_q5_port_tx(struct wwan_port *wwan_port, struct sk_buff *skb)
+{
+	return mtk_md1_q5_port_tx_common(wwan_port, skb, true);
+}
+
+static int mtk_md1_q5_port_tx_blocking(struct wwan_port *wwan_port,
+				       struct sk_buff *skb)
+{
+	return mtk_md1_q5_port_tx_common(wwan_port, skb, false);
+}
+
 static const struct wwan_port_ops mtk_md1_q5_wwan_ops = {
 	.start = mtk_md1_q5_port_start,
 	.stop = mtk_md1_q5_port_stop,
 	.tx = mtk_md1_q5_port_tx,
+	.tx_blocking = mtk_md1_q5_port_tx_blocking,
 };
 
 static void mtk_md1_q5_rx_work_fn(struct work_struct *work)
