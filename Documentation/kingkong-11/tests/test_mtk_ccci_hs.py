@@ -2814,6 +2814,189 @@ int main(void)
         self.assertEqual(self.lib.mtk_ccci_real_drive_label(b"Z"), b"real:z")
         self.assertIsNone(self.lib.mtk_ccci_real_drive_label(b"?"))
 
+    def test_fs_rx_reassembly_and_tx_fragmentation(self) -> None:
+        cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
+        self.assertIsNotNone(cc)
+        c_src = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <linux/types.h>
+#include "mtk-ccci-hs.h"
+
+static void put_le32(void *dst, u32 val)
+{
+    u8 *p = dst;
+    p[0] = (u8)(val & 0xffU);
+    p[1] = (u8)((val >> 8) & 0xffU);
+    p[2] = (u8)((val >> 16) & 0xffU);
+    p[3] = (u8)((val >> 24) & 0xffU);
+}
+
+static u32 get_le32(const void *src)
+{
+    const u8 *p = src;
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+static void make_hdr(u8 *dst, u32 data0, u32 data1, u16 ch, u16 seq, bool ab, u32 res)
+{
+    put_le32(dst + 0x00, data0);
+    put_le32(dst + 0x04, data1);
+    put_le32(dst + 0x08, (u32)ch | ((u32)seq << 16) | (ab ? 0x80000000U : 0U));
+    put_le32(dst + 0x0c, res);
+}
+
+int main(void)
+{
+    struct mtk_ccci_fs_rx_slots *slots = calloc(1, sizeof(*slots));
+    u8 *big_req = calloc(1, MTK_CCCI_FS_MAX_FULL_BUF_SIZE);
+    u8 *big_rep = calloc(1, MTK_CCCI_FS_MAX_FULL_BUF_SIZE);
+    u8 *reasm_rep = calloc(1, MTK_CCCI_FS_MAX_FULL_BUF_SIZE);
+    u8 *payload = calloc(1, 9000U);
+    u8 frag[20U + MTK_CCCI_FS_MAX_PKT_SIZE];
+    struct mtk_ccci_fs_req req;
+    struct mtk_ccci_rpc_arg out_args[4];
+    u8 cmpt_ret[8], fsz[4], act[4], wpath[16];
+    const u8 *full_buf = NULL;
+    size_t full_len = 0, rep_len = 0, frag_len = 0, reasm_off = 0, off = 0;
+    u32 tx_off = 0, i, frag_cnt = 0;
+    int rc;
+
+    assert(slots && big_req && big_rep && reasm_rep && payload);
+    for (i = 0; i < 9000U; i++)
+        payload[i] = (u8)((i * 37U + 11U) & 0xffU);
+
+    /* Build an 8192-byte CMPT_WRITE full request in big_req (slot 2) */
+    memset(wpath, 0, sizeof(wpath));
+    wpath[0] = 'Z'; wpath[2] = ':'; wpath[4] = '\\'; wpath[6] = 'A';
+    off = 24U;
+    put_le32(big_req + off, 10U); off += 4U;
+    memcpy(big_req + off, wpath, 10U); off += 12U;
+    put_le32(big_req + off, MTK_CCCI_FS_CMPTW_PARA_SIZE); off += 4U;
+    put_le32(big_req + off + 0x00U, MTK_CCCI_FS_CMPT_OPEN | MTK_CCCI_FS_CMPT_WRITE | MTK_CCCI_FS_CMPT_CLOSE);
+    put_le32(big_req + off + 0x1cU, 8192U);
+    put_le32(big_req + off + 0x20U, (u32)-1);
+    off += MTK_CCCI_FS_CMPTW_PARA_SIZE;
+    put_le32(big_req + off, 8192U); off += 4U;
+    memcpy(big_req + off, payload, 8192U); off += 8192U;
+    make_hdr(big_req, 0U, (u32)off, MTK_CCCI_CH_FS_RX, 7U, true, 2U);
+    put_le32(big_req + 0x10, MTK_CCCI_FS_OP_CMPT_WRITE);
+    put_le32(big_req + 0x14, 3U);
+
+    /* Fragment big_req into 3456-byte chunks with SEND_AGAIN while interleaving slot 1 single pkt */
+    {
+        u32 rx_off = 0, data_len = (u32)(off - 20U);
+        u8 single_pkt[40];
+
+        while (rx_off < data_len) {
+            u32 rem = data_len - rx_off;
+            u32 chunk = rem > MTK_CCCI_FS_MAX_PKT_SIZE ? MTK_CCCI_FS_MAX_PKT_SIZE : rem;
+            bool again = rem > MTK_CCCI_FS_MAX_PKT_SIZE;
+            size_t flen = 20U + chunk;
+
+            memcpy(frag, big_req, 20U);
+            make_hdr(frag, again ? MTK_CCCI_FS_REQ_SEND_AGAIN : 0U, (u32)flen,
+                     MTK_CCCI_CH_FS_RX, 7U, true, 2U);
+            memcpy(frag + 20U, big_req + 20U + rx_off, chunk);
+            rx_off += chunk;
+
+            if (again && rx_off == chunk) {
+                /* Interleave a single-packet request on slot 1 without disturbing slot 2 */
+                make_hdr(single_pkt, 0U, 24U, MTK_CCCI_CH_FS_RX, 1U, true, 1U);
+                put_le32(single_pkt + 0x10, MTK_CCCI_FS_OP_CLOSEALL);
+                put_le32(single_pkt + 0x14, 0U);
+                assert(mtk_ccci_fs_rx_feed(slots, single_pkt, 24U, &full_buf, &full_len) == 0);
+                assert(full_len == 24U && mtk_ccci_fs_parse_req_full(full_buf, full_len, &req) == 0);
+                assert(req.op_id == MTK_CCCI_FS_OP_CLOSEALL);
+            }
+
+            rc = mtk_ccci_fs_rx_feed(slots, frag, flen, &full_buf, &full_len);
+            if (again)
+                assert(rc == -EAGAIN);
+            else
+                assert(rc == 0);
+        }
+        assert(full_len == off);
+        assert(mtk_ccci_fs_parse_req_full(full_buf, full_len, &req) == 0);
+        assert(req.op_id == MTK_CCCI_FS_OP_CMPT_WRITE && req.argc == 3U);
+        assert(req.args[2].len == 8192U && memcmp(req.args[2].data, payload, 8192U) == 0);
+    }
+
+    /* Fragmented TX reply (> 3456 B): build 9000-byte CMPT_READ reply and step fragments */
+    put_le32(cmpt_ret, 0x1fU);
+    put_le32(cmpt_ret + 4U, 0U);
+    put_le32(fsz, 9000U);
+    put_le32(act, 9000U);
+    out_args[0].len = 8U; out_args[0].data = cmpt_ret;
+    out_args[1].len = 4U; out_args[1].data = fsz;
+    out_args[2].len = 4U; out_args[2].data = act;
+    out_args[3].len = 9000U; out_args[3].data = payload;
+    req.op_id = MTK_CCCI_FS_OP_CMPT_READ;
+    assert(mtk_ccci_fs_build_reply_full(&req, 9U, true, out_args, 4U,
+                                        big_rep, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len) == 0);
+    assert(rep_len == 9056U);
+
+    do {
+        rc = mtk_ccci_fs_next_tx_frag(big_rep, rep_len, &tx_off, frag, sizeof(frag), &frag_len);
+        assert(rc == 0 || rc == 1);
+        assert(frag_len >= 20U && frag_len <= 20U + MTK_CCCI_FS_MAX_PKT_SIZE);
+        assert(get_le32(frag + 0x04) == frag_len);
+        assert(get_le32(frag + 0x10) == (MTK_CCCI_FS_API_RESP_ID | MTK_CCCI_FS_OP_CMPT_READ));
+        if (rc == 1)
+            assert((get_le32(frag) & MTK_CCCI_FS_REQ_SEND_AGAIN) != 0U);
+        else
+            assert((get_le32(frag) & MTK_CCCI_FS_REQ_SEND_AGAIN) == 0U);
+        if (frag_cnt == 0U) {
+            memcpy(reasm_rep, frag, frag_len);
+            reasm_off = frag_len;
+        } else {
+            memcpy(reasm_rep + reasm_off, frag + 20U, frag_len - 20U);
+            reasm_off += frag_len - 20U;
+        }
+        frag_cnt++;
+    } while (rc == 1);
+    assert(frag_cnt == 3U && reasm_off == rep_len);
+    assert(memcmp(reasm_rep + 20U, big_rep + 20U, rep_len - 20U) == 0);
+
+    /* Error/bounds checks on rx_feed & next_tx_frag */
+    make_hdr(frag, 0U, 24U, MTK_CCCI_CH_FS_TX, 0U, false, 0U);
+    assert(mtk_ccci_fs_rx_feed(slots, frag, 24U, &full_buf, &full_len) == -EPROTO);
+    make_hdr(frag, 0U, 24U, MTK_CCCI_CH_FS_RX, 0U, false, MTK_CCCI_FS_REQ_BUF_NUM);
+    assert(mtk_ccci_fs_rx_feed(slots, frag, 24U, &full_buf, &full_len) == -EPROTO);
+    assert(mtk_ccci_fs_next_tx_frag(big_rep, rep_len, &tx_off, frag, sizeof(frag), &frag_len) == -EINVAL);
+    tx_off = 0U;
+    assert(mtk_ccci_fs_next_tx_frag(big_rep, rep_len, &tx_off, frag, 16U, &frag_len) == -ENOSPC);
+
+    free(slots); free(big_req); free(big_rep); free(reasm_rep); free(payload);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            inc_dir = td / "include"
+            src_dir = td / "src"
+            src_dir.mkdir(parents=True)
+            _write_shims(inc_dir)
+            shutil.copy2(HS_C, src_dir / "mtk-ccci-hs.c")
+            shutil.copy2(HS_H, src_dir / "mtk-ccci-hs.h")
+            test_c = src_dir / "test_fs_frag.c"
+            test_bin = td / "test_fs_frag"
+            test_c.write_text(c_src)
+            subprocess.run(
+                [
+                    cc, "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined",
+                    f"-I{inc_dir}", f"-I{src_dir}",
+                    str(test_c), str(src_dir / "mtk-ccci-hs.c"),
+                    "-o", str(test_bin),
+                ],
+                check=True,
+            )
+            subprocess.run([str(test_bin)], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()

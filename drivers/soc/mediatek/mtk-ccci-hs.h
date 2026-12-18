@@ -574,6 +574,9 @@ int mtk_ccci_rpc_eint_attr_val(const struct mtk_ccci_rpc_sim_eint_attr *attr,
 #define MTK_CCCI_FS_MAX_BUF_SIZE	4096U
 #define MTK_CCCI_FS_MAX_PKT_SIZE	(3584U - 128U)
 #define MTK_CCCI_FS_MAX_READ_CHUNK	3072U
+#define MTK_CCCI_FS_MAX_DATA_CHUNK	16384U
+#define MTK_CCCI_FS_MAX_FULL_BUF_SIZE	\
+	(16U + 4U + 4U + 4U * 12U + MTK_CCCI_FS_MAX_DATA_CHUNK + 128U)
 #define MTK_CCCI_FS_PATH_MAX		256U
 
 #define MTK_CCCI_FS_OP_OPEN		0x1001U
@@ -679,6 +682,30 @@ int mtk_ccci_rpc_eint_attr_val(const struct mtk_ccci_rpc_sim_eint_attr *attr,
 #define MTK_CCCI_FS_MOVE_OVERWRITE	0x00010000U
 
 #define MTK_CCCI_FS_HANDLE_SCRATCH_BASE	256U
+
+/*
+ * Compact FS operation bitmasks & ILP32 wire layouts (ccci_fsd.h:417-451,
+ * ccci_fsd.c:2905-3154,3727-3795; verified 40 B / 44 B in stock ARM32 ccci_fsd).
+ */
+#define MTK_CCCI_FS_CMPT_OPEN		(1U << 0)
+#define MTK_CCCI_FS_CMPT_GETFILESIZE	(1U << 1)
+#define MTK_CCCI_FS_CMPT_SEEK		(1U << 2)
+#define MTK_CCCI_FS_CMPT_READ		(1U << 3)
+#define MTK_CCCI_FS_CMPT_CLOSE		(1U << 4)
+#define MTK_CCCI_FS_CMPT_WRITE		(1U << 5)
+#define MTK_CCCI_FS_CMPT_MAX_OPID_NUM	6U
+#define MTK_CCCI_FS_CMPT_PARA_SIZE	40U
+#define MTK_CCCI_FS_CMPTW_PARA_SIZE	44U
+
+struct mtk_ccci_fs_rx_slot {
+	bool wait;
+	u32 offset;
+	u8 buf[MTK_CCCI_FS_MAX_FULL_BUF_SIZE];
+};
+
+struct mtk_ccci_fs_rx_slots {
+	struct mtk_ccci_fs_rx_slot slots[MTK_CCCI_FS_REQ_BUF_NUM];
+};
 #define MTK_CCCI_SCRATCH_NAME_MAX	128U
 #define MTK_CCCI_SCRATCH_MAX_NODES	256U
 #define MTK_CCCI_SCRATCH_MAX_FILE_BYTES	(256U * 1024U)
@@ -744,12 +771,26 @@ struct mtk_ccci_scratch_fs;
 
 int mtk_ccci_fs_parse_req(const void *buf, size_t len,
 			  struct mtk_ccci_fs_req *out);
+int mtk_ccci_fs_parse_req_full(const void *buf, size_t len,
+			       struct mtk_ccci_fs_req *out);
+int mtk_ccci_fs_rx_feed(struct mtk_ccci_fs_rx_slots *slots,
+			const void *pkt, size_t pkt_len,
+			const u8 **full_buf_out, size_t *full_len_out);
 int mtk_ccci_fs_build_reply(const struct mtk_ccci_fs_req *req,
 			    u16 tx_seq, bool assert_bit,
 			    const struct mtk_ccci_rpc_arg *out_args,
 			    u32 out_argc,
 			    void *reply_buf, size_t reply_cap,
 			    size_t *reply_len_out);
+int mtk_ccci_fs_build_reply_full(const struct mtk_ccci_fs_req *req,
+				 u16 tx_seq, bool assert_bit,
+				 const struct mtk_ccci_rpc_arg *out_args,
+				 u32 out_argc,
+				 void *reply_buf, size_t reply_cap,
+				 size_t *reply_len_out);
+int mtk_ccci_fs_next_tx_frag(const void *full_buf, size_t full_len,
+			     u32 *offset_io, void *frag_buf, size_t frag_cap,
+			     size_t *frag_len_out);
 enum mtk_ccci_fs_path_class
 mtk_ccci_fs_classify_wpath(const u8 *utf16le, size_t byte_len,
 			   char *host_path_out, size_t host_cap,

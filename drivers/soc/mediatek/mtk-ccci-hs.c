@@ -1671,8 +1671,8 @@ int mtk_ccci_rpc_eint_attr_val(const struct mtk_ccci_rpc_sim_eint_attr *attr,
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_rpc_eint_attr_val);
 
-int mtk_ccci_fs_parse_req(const void *buf, size_t len,
-			  struct mtk_ccci_fs_req *out)
+static int fs_parse_req_limit(const void *buf, size_t len, size_t max_buf_len,
+			      struct mtk_ccci_fs_req *out)
 {
 	if (!out)
 		return -EINVAL;
@@ -1681,21 +1681,123 @@ int mtk_ccci_fs_parse_req(const void *buf, size_t len,
 	return parse_tlv_req_common(buf, len, MTK_CCCI_CH_FS_RX,
 				    MTK_CCCI_FS_REQ_BUF_NUM - 1U,
 				    MTK_CCCI_FS_MAX_ARG_NUM,
-				    MTK_CCCI_FS_MAX_BUF_SIZE,
+				    max_buf_len,
 				    true, true, true,
 				    &out->data0, &out->data1,
 				    &out->channel, &out->seq_num,
 				    &out->assert_bit, &out->reserved,
 				    &out->op_id, &out->argc, out->args);
 }
+
+int mtk_ccci_fs_parse_req(const void *buf, size_t len,
+			  struct mtk_ccci_fs_req *out)
+{
+	return fs_parse_req_limit(buf, len, MTK_CCCI_FS_MAX_BUF_SIZE, out);
+}
 EXPORT_SYMBOL_GPL(mtk_ccci_fs_parse_req);
 
-int mtk_ccci_fs_build_reply(const struct mtk_ccci_fs_req *req,
-			    u16 tx_seq, bool assert_bit,
-			    const struct mtk_ccci_rpc_arg *out_args,
-			    u32 out_argc,
-			    void *reply_buf, size_t reply_cap,
-			    size_t *reply_len_out)
+int mtk_ccci_fs_parse_req_full(const void *buf, size_t len,
+			       struct mtk_ccci_fs_req *out)
+{
+	return fs_parse_req_limit(buf, len, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, out);
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_fs_parse_req_full);
+
+int mtk_ccci_fs_rx_feed(struct mtk_ccci_fs_rx_slots *slots,
+			const void *pkt, size_t pkt_len,
+			const u8 **full_buf_out, size_t *full_len_out)
+{
+	struct mtk_ccci_fs_rx_slot *slot;
+	u32 data0, data1, reserved, frag_payload, total;
+	u16 ch, seq;
+	bool assert_bit, send_again;
+
+	if (full_buf_out)
+		*full_buf_out = NULL;
+	if (full_len_out)
+		*full_len_out = 0;
+
+	if (!slots || !pkt || !full_buf_out || !full_len_out)
+		return -EINVAL;
+	if (pkt_len < 20U || pkt_len > MTK_CCCI_FS_MAX_FULL_BUF_SIZE)
+		return -EINVAL;
+
+	read_ccci_hdr(pkt, &data0, &data1, &ch, &seq, &assert_bit, &reserved);
+	(void)seq;
+	(void)assert_bit;
+
+	if (ch != MTK_CCCI_CH_FS_RX || reserved >= MTK_CCCI_FS_REQ_BUF_NUM)
+		return -EPROTO;
+	if (data1 < 20U || (size_t)data1 > pkt_len ||
+	    (size_t)data1 > MTK_CCCI_FS_MAX_FULL_BUF_SIZE)
+		return -EPROTO;
+
+	slot = &slots->slots[reserved];
+	send_again = !!(data0 & MTK_CCCI_FS_REQ_SEND_AGAIN);
+
+	/*
+	 * Multi-packet FS RX reassembly mirroring ccci_fsd.c:3640-3711:
+	 * SEND_AGAIN fragments append payload after the 20B (CCCI_H + OP_ID)
+	 * header until the final fragment clears SEND_AGAIN.
+	 */
+	if (send_again) {
+		if (!slot->wait) {
+			if (data1 < MTK_CCCI_FS_HDR_SIZE)
+				return -EPROTO;
+			memcpy(slot->buf, pkt, data1);
+			slot->offset = data1;
+			slot->wait = true;
+		} else {
+			frag_payload = data1 - 20U;
+			if (frag_payload == 0U ||
+			    frag_payload >
+			    MTK_CCCI_FS_MAX_FULL_BUF_SIZE - slot->offset) {
+				slot->wait = false;
+				slot->offset = 0U;
+				return -EPROTO;
+			}
+			memcpy(slot->buf + slot->offset,
+			       (const u8 *)pkt + 20U, frag_payload);
+			slot->offset += frag_payload;
+		}
+		return -EAGAIN;
+	}
+
+	if (!slot->wait) {
+		if (data1 < MTK_CCCI_FS_HDR_SIZE)
+			return -EPROTO;
+		memcpy(slot->buf, pkt, data1);
+		*full_buf_out = slot->buf;
+		*full_len_out = data1;
+		return 0;
+	}
+
+	frag_payload = data1 - 20U;
+	if (frag_payload > MTK_CCCI_FS_MAX_FULL_BUF_SIZE - slot->offset) {
+		slot->wait = false;
+		slot->offset = 0U;
+		return -EPROTO;
+	}
+	if (frag_payload > 0U)
+		memcpy(slot->buf + slot->offset, (const u8 *)pkt + 20U,
+		       frag_payload);
+	total = slot->offset + frag_payload;
+	memcpy(slot->buf, pkt, 16U);
+	put_le32_at(slot->buf, 4U, total);
+	slot->wait = false;
+	slot->offset = 0U;
+	*full_buf_out = slot->buf;
+	*full_len_out = total;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_fs_rx_feed);
+
+static int fs_build_reply_limit(const struct mtk_ccci_fs_req *req,
+				u16 tx_seq, bool assert_bit,
+				const struct mtk_ccci_rpc_arg *out_args,
+				u32 out_argc, size_t max_pkt_size,
+				void *reply_buf, size_t reply_cap,
+				size_t *reply_len_out)
 {
 	if (!req) {
 		if (reply_len_out)
@@ -1709,10 +1811,94 @@ int mtk_ccci_fs_build_reply(const struct mtk_ccci_fs_req *req,
 				      req->op_id | MTK_CCCI_FS_API_RESP_ID,
 				      out_args, out_argc,
 				      MTK_CCCI_FS_MAX_ARG_NUM,
-				      MTK_CCCI_FS_MAX_PKT_SIZE,
+				      max_pkt_size,
 				      reply_buf, reply_cap, reply_len_out);
 }
+
+int mtk_ccci_fs_build_reply(const struct mtk_ccci_fs_req *req,
+			    u16 tx_seq, bool assert_bit,
+			    const struct mtk_ccci_rpc_arg *out_args,
+			    u32 out_argc,
+			    void *reply_buf, size_t reply_cap,
+			    size_t *reply_len_out)
+{
+	return fs_build_reply_limit(req, tx_seq, assert_bit, out_args, out_argc,
+				    MTK_CCCI_FS_MAX_PKT_SIZE, reply_buf,
+				    reply_cap, reply_len_out);
+}
 EXPORT_SYMBOL_GPL(mtk_ccci_fs_build_reply);
+
+int mtk_ccci_fs_build_reply_full(const struct mtk_ccci_fs_req *req,
+				 u16 tx_seq, bool assert_bit,
+				 const struct mtk_ccci_rpc_arg *out_args,
+				 u32 out_argc,
+				 void *reply_buf, size_t reply_cap,
+				 size_t *reply_len_out)
+{
+	return fs_build_reply_limit(req, tx_seq, assert_bit, out_args, out_argc,
+				    MTK_CCCI_FS_MAX_FULL_BUF_SIZE, reply_buf,
+				    reply_cap, reply_len_out);
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_fs_build_reply_full);
+
+int mtk_ccci_fs_next_tx_frag(const void *full_buf, size_t full_len,
+			     u32 *offset_io, void *frag_buf, size_t frag_cap,
+			     size_t *frag_len_out)
+{
+	const u8 *src = full_buf;
+	u32 data_len, rem, chunk, orig_data0, frag_data0;
+	size_t frag_len;
+	bool again;
+
+	if (frag_len_out)
+		*frag_len_out = 0;
+
+	if (!full_buf || !offset_io || !frag_buf || !frag_len_out)
+		return -EINVAL;
+	if (full_len < MTK_CCCI_FS_HDR_SIZE ||
+	    full_len > MTK_CCCI_FS_MAX_FULL_BUF_SIZE)
+		return -EINVAL;
+
+	/*
+	 * Matches FS_WriteToMD() / FS_PreparePktEx() in ccci_fsd.c:531-575,641-691:
+	 * payload after the 20B (CCCI_H + OP_ID) header fragments across
+	 * MTK_CCCI_FS_MAX_PKT_SIZE chunks with SEND_AGAIN set on non-final pkts.
+	 */
+	data_len = (u32)(full_len - 20U);
+	if (data_len <= MTK_CCCI_FS_MAX_PKT_SIZE) {
+		if (*offset_io != 0U)
+			return -EINVAL;
+		if (full_len > frag_cap)
+			return -ENOSPC;
+		memcpy(frag_buf, full_buf, full_len);
+		*offset_io = data_len;
+		*frag_len_out = full_len;
+		return 0;
+	}
+
+	if (*offset_io >= data_len)
+		return -EINVAL;
+
+	rem = data_len - *offset_io;
+	chunk = rem > MTK_CCCI_FS_MAX_PKT_SIZE ?
+		MTK_CCCI_FS_MAX_PKT_SIZE : rem;
+	again = rem > MTK_CCCI_FS_MAX_PKT_SIZE;
+	frag_len = 20U + (size_t)chunk;
+	if (frag_len > frag_cap)
+		return -ENOSPC;
+
+	orig_data0 = get_unaligned_le32(src);
+	frag_data0 = (orig_data0 & ~MTK_CCCI_FS_REQ_SEND_AGAIN) |
+		     (again ? MTK_CCCI_FS_REQ_SEND_AGAIN : 0U);
+	memcpy(frag_buf, src, 20U);
+	put_le32_at(frag_buf, 0U, frag_data0);
+	put_le32_at(frag_buf, 4U, (u32)frag_len);
+	memcpy((u8 *)frag_buf + 20U, src + 20U + *offset_io, chunk);
+	*offset_io += chunk;
+	*frag_len_out = frag_len;
+	return again ? 1 : 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_fs_next_tx_frag);
 
 static char ascii_tolower(char c)
 {

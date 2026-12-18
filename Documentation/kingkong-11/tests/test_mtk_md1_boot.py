@@ -2964,13 +2964,20 @@ struct synth_real_env {
 	bool opened_rw;
 	bool wrote_bytes;
 	bool deleted_x;
+	bool fail_open_not_found;
+	bool fail_get_size;
+	bool fail_read_err;
+	bool fail_write_err;
+	bool fail_close_err;
 	char last_drv;
 	char last_host[256];
-	u8 data[64];
+	u8 data[MTK_CCCI_FS_MAX_DATA_CHUNK];
 	u32 data_len;
 	u32 pos;
 	u32 attr_calls;
 	u32 find_idx;
+	u32 open_calls;
+	u32 close_calls;
 };
 
 static int synth_real_open_file(void *priv, char drv_letter,
@@ -2985,9 +2992,14 @@ static int synth_real_open_file(void *priv, char drv_letter,
 	snprintf(re->last_host, sizeof(re->last_host), "%s", host_path);
 	if (!writable_root && !(flags & MTK_CCCI_FS_READ_ONLY))
 		return MTK_CCCI_FS_READ_ONLY_ERROR;
+	if (re->fail_open_not_found) {
+		*handle_out = MTK_CCCI_FS_FILE_NOT_FOUND;
+		return 0;
+	}
 	if (writable_root && !(flags & MTK_CCCI_FS_READ_ONLY))
 		re->opened_rw = true;
 	re->pos = 0U;
+	re->open_calls++;
 	*handle_out = 10;
 	return 0;
 }
@@ -3001,14 +3013,31 @@ static const char *synth_real_handle_class(void *priv, u32 handle)
 	return mtk_ccci_real_drive_label(re->last_drv);
 }
 
+static int synth_real_get_size(void *priv, u32 handle, u32 *size_out)
+{
+	struct synth_real_env *re = priv;
+
+	if (handle != 10U)
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+	if (re->fail_get_size)
+		return MTK_CCCI_FS_GENERAL_FAILURE;
+	*size_out = re->data_len;
+	return 0;
+}
+
 static int synth_real_write(void *priv, u32 handle, const u8 *buf,
 			    u32 num_bytes, u32 *written_out)
 {
 	struct synth_real_env *re = priv;
 
-	if (handle != 10U || re->pos + num_bytes > sizeof(re->data))
+	if (handle != 10U)
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+	if (re->fail_write_err)
+		return MTK_CCCI_FS_DISK_FULL;
+	if (re->pos + num_bytes > sizeof(re->data))
 		return MTK_CCCI_FS_PARAM_ERROR;
-	memcpy(re->data + re->pos, buf, num_bytes);
+	if (num_bytes > 0U)
+		memcpy(re->data + re->pos, buf, num_bytes);
 	re->pos += num_bytes;
 	if (re->pos > re->data_len)
 		re->data_len = re->pos;
@@ -3025,6 +3054,8 @@ static int synth_real_read(void *priv, u32 handle, u8 *buf, u32 num_bytes,
 
 	if (handle != 10U)
 		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+	if (re->fail_read_err)
+		return MTK_CCCI_FS_GENERAL_FAILURE;
 	avail = (re->pos < re->data_len) ? (re->data_len - re->pos) : 0U;
 	if (num_bytes < avail)
 		avail = num_bytes;
@@ -3040,9 +3071,15 @@ static int synth_real_seek(void *priv, u32 handle, s32 offset, u32 whence,
 {
 	struct synth_real_env *re = priv;
 
-	if (handle != 10U || whence != MTK_CCCI_FS_SEEK_SET || offset < 0 ||
-	    (u32)offset > re->data_len)
-		return MTK_CCCI_FS_INVALID_FILE_POS;
+	if (handle != 10U) {
+		*pos_out = MTK_CCCI_FS_INVALID_FILE_HANDLE;
+		return 0;
+	}
+	if (whence != MTK_CCCI_FS_SEEK_SET || offset < 0 ||
+	    (u32)offset > re->data_len) {
+		*pos_out = MTK_CCCI_FS_INVALID_FILE_POS;
+		return 0;
+	}
 	re->pos = (u32)offset;
 	*pos_out = offset;
 	return 0;
@@ -3050,8 +3087,14 @@ static int synth_real_seek(void *priv, u32 handle, s32 offset, u32 whence,
 
 static int synth_real_close(void *priv, u32 handle)
 {
-	(void)priv;
-	return (handle == 10U) ? 0 : MTK_CCCI_FS_INVALID_FILE_HANDLE;
+	struct synth_real_env *re = priv;
+
+	if (handle != 10U)
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+	re->close_calls++;
+	if (re->fail_close_err)
+		return MTK_CCCI_FS_GENERAL_FAILURE;
+	return 0;
 }
 
 static int synth_real_get_disk_info(void *priv, const char *host_root,
@@ -3191,6 +3234,7 @@ static void test_q4_fs_real_roundtrip(void)
 	fs_env.allow_real_roots = true;
 	fs_env.open_file = synth_real_open_file;
 	fs_env.handle_class = synth_real_handle_class;
+	fs_env.get_size = synth_real_get_size;
 	fs_env.seek = synth_real_seek;
 	fs_env.read = synth_real_read;
 	fs_env.write = synth_real_write;
@@ -3353,22 +3397,405 @@ static void test_q4_fs_real_roundtrip(void)
 			&fs_status, &denied, &pclass);
 	assert(denied && fs_status == MTK_CCCI_FS_ACCESS_DENIED);
 
-	/* CMPT_READ on real root stops cleanly with -EOPNOTSUPP when allow_real_roots=true */
+	/* CMPT_READ & CMPT_WRITE on real root succeed with exact wire layout */
 	fs_env.allow_real_roots = true;
-	memset(req_buf, 0, sizeof(req_buf));
-	off = MTK_CCCI_FS_HDR_SIZE;
-	put_unaligned_le32((u32)wp_len, req_buf + off);
-	off += 4U;
-	memcpy(req_buf + off, wp, wp_len);
-	off += (wp_len + 3U) & ~3U;
+	{
+		u8 cmpt_para[MTK_CCCI_FS_CMPT_PARA_SIZE];
+		u8 cmptw_para[MTK_CCCI_FS_CMPTW_PARA_SIZE];
+		static const u8 cmpt_payload[] = "CMPT_NVDATA_OK";
+
+		memset(cmptw_para, 0, sizeof(cmptw_para));
+		put_unaligned_le32(MTK_CCCI_FS_CMPT_OPEN | MTK_CCCI_FS_CMPT_SEEK |
+				   MTK_CCCI_FS_CMPT_WRITE | MTK_CCCI_FS_CMPT_CLOSE,
+				   cmptw_para + 0x00U);
+		put_unaligned_le32(MTK_CCCI_FS_CREATE_ALWAYS, cmptw_para + 0x0cU);
+		put_unaligned_le32(0U, cmptw_para + 0x10U);
+		put_unaligned_le32(MTK_CCCI_FS_SEEK_SET, cmptw_para + 0x14U);
+		put_unaligned_le32((u32)sizeof(cmpt_payload), cmptw_para + 0x1cU);
+		put_unaligned_le32((u32)-1, cmptw_para + 0x20U);
+		re.data_len = 0U;
+		q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_WRITE,
+				wp, (u32)wp_len, cmptw_para, sizeof(cmptw_para),
+				cmpt_payload, (u32)sizeof(cmpt_payload), NULL, 0U, 3U,
+				rep_pkt, sizeof(rep_pkt), &rep_len,
+				&fs_status, &denied, &pclass);
+		assert(!denied && fs_status == 0 && strcmp(pclass, "real:z") == 0);
+		assert(get_unaligned_le32(rep_pkt + 0x1c) ==
+		       (MTK_CCCI_FS_CMPT_OPEN | MTK_CCCI_FS_CMPT_SEEK |
+			MTK_CCCI_FS_CMPT_WRITE | MTK_CCCI_FS_CMPT_CLOSE));
+		assert(get_unaligned_le32(rep_pkt + 0x20) == 0U);
+		assert(get_unaligned_le32(rep_pkt + 0x28) == 10U);
+		assert(get_unaligned_le32(rep_pkt + 0x30) == (u32)sizeof(cmpt_payload));
+
+		memset(cmpt_para, 0, sizeof(cmpt_para));
+		put_unaligned_le32(MTK_CCCI_FS_CMPT_OPEN | MTK_CCCI_FS_CMPT_GETFILESIZE |
+				   MTK_CCCI_FS_CMPT_SEEK | MTK_CCCI_FS_CMPT_READ |
+				   MTK_CCCI_FS_CMPT_CLOSE, cmpt_para + 0x00U);
+		put_unaligned_le32(MTK_CCCI_FS_READ_ONLY, cmpt_para + 0x0cU);
+		put_unaligned_le32(0U, cmpt_para + 0x14U);
+		put_unaligned_le32(MTK_CCCI_FS_SEEK_SET, cmpt_para + 0x18U);
+		put_unaligned_le32((u32)sizeof(cmpt_payload), cmpt_para + 0x20U);
+		q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_READ,
+				wp, (u32)wp_len, cmpt_para, sizeof(cmpt_para),
+				NULL, 0U, NULL, 0U, 2U,
+				rep_pkt, sizeof(rep_pkt), &rep_len,
+				&fs_status, &denied, &pclass);
+		assert(!denied && fs_status == 0 && strcmp(pclass, "real:z") == 0);
+		assert(get_unaligned_le32(rep_pkt + 0x1c) == 0x1fU);
+		assert(get_unaligned_le32(rep_pkt + 0x20) == 0U);
+		assert(get_unaligned_le32(rep_pkt + 0x28) == (u32)sizeof(cmpt_payload));
+		assert(get_unaligned_le32(rep_pkt + 0x30) == (u32)sizeof(cmpt_payload));
+		assert(memcmp(rep_pkt + 0x38, cmpt_payload, sizeof(cmpt_payload)) == 0);
+	}
+	(void)req_buf;
+	(void)off;
+	(void)read_scratch;
+	(void)req;
+}
+
+static void cmpt_build_and_dispatch(struct mtk_md1_fs_env *fs_env, u16 *tx_seq,
+				    u32 op_id, const char *path_ascii,
+				    const void *para, size_t para_len,
+				    const void *wbuf, size_t wlen, u32 argc,
+				    u8 *read_scratch, size_t read_cap,
+				    u8 *rep_pkt, size_t rep_cap, size_t *rep_len,
+				    int *fs_status, bool *denied, const char **pclass)
+{
+	u8 *req_buf = calloc(1, MTK_CCCI_FS_MAX_FULL_BUF_SIZE);
+	u8 wp[256];
+	size_t wp_len = 0U, off = MTK_CCCI_FS_HDR_SIZE;
+	struct mtk_ccci_fs_req req;
+
+	assert(req_buf != NULL);
+	if (path_ascii)
+		wp_len = encode_ascii_utf16le(path_ascii, wp, sizeof(wp));
+	if (argc >= 1U) {
+		put_unaligned_le32((u32)wp_len, req_buf + off);
+		off += 4U;
+		if (wp_len > 0U)
+			memcpy(req_buf + off, wp, wp_len);
+		off += (wp_len + 3U) & ~3U;
+	}
+	if (argc >= 2U) {
+		put_unaligned_le32((u32)para_len, req_buf + off);
+		off += 4U;
+		if (para_len > 0U)
+			memcpy(req_buf + off, para, para_len);
+		off += (para_len + 3U) & ~3U;
+	}
+	if (argc >= 3U) {
+		put_unaligned_le32((u32)wlen, req_buf + off);
+		off += 4U;
+		if (wlen > 0U)
+			memcpy(req_buf + off, wbuf, wlen);
+		off += (wlen + 3U) & ~3U;
+	}
 	write_ccci_hdr_le(req_buf, 0U, (u32)off, MTK_CCCI_CH_FS_RX, 0U, true, 0U);
-	put_unaligned_le32(MTK_CCCI_FS_OP_CMPT_READ, req_buf + 0x10);
-	put_unaligned_le32(1U, req_buf + 0x14);
-	assert(mtk_ccci_fs_parse_req(req_buf, off, &req) == 0);
-	assert(mtk_md1_dispatch_fs_req(&req, &fs_env, &tx_seq, true,
-				       read_scratch, sizeof(read_scratch),
-				       rep_pkt, sizeof(rep_pkt), &rep_len,
-				       &fs_status, &denied, &pclass) == -EOPNOTSUPP);
+	put_unaligned_le32(op_id, req_buf + 0x10);
+	put_unaligned_le32(argc, req_buf + 0x14);
+	assert(mtk_ccci_fs_parse_req_full(req_buf, off, &req) == 0);
+	assert(mtk_md1_dispatch_fs_req(&req, fs_env, tx_seq, true,
+				       read_scratch, read_cap,
+				       rep_pkt, rep_cap, rep_len,
+				       fs_status, denied, pclass) == 0);
+	free(req_buf);
+}
+
+static void test_q4_fs_cmpt_ops(void)
+{
+	struct synth_real_env re;
+	struct mtk_md1_fs_env fs_env;
+	u8 cmpt[MTK_CCCI_FS_CMPT_PARA_SIZE];
+	u8 cmptw[MTK_CCCI_FS_CMPTW_PARA_SIZE];
+	u8 *read_scratch = calloc(1, MTK_CCCI_FS_MAX_DATA_CHUNK);
+	u8 *rep_pkt = calloc(1, MTK_CCCI_FS_MAX_FULL_BUF_SIZE);
+	u8 *big_data = calloc(1, 8192U);
+	static const u8 small_data[] = "SHORT_READ_NV";
+	const u32 small_len = 13U;
+	const char *pclass = NULL;
+	size_t rep_len = 0U;
+	u16 tx_seq = 0U;
+	int fs_status = 0;
+	bool denied = false;
+	u32 i;
+
+	assert(read_scratch && rep_pkt && big_data);
+	memset(&re, 0, sizeof(re));
+	memset(&fs_env, 0, sizeof(fs_env));
+	fs_env.priv = &re;
+	fs_env.allow_real_roots = true;
+	fs_env.open_file = synth_real_open_file;
+	fs_env.handle_class = synth_real_handle_class;
+	fs_env.get_size = synth_real_get_size;
+	fs_env.seek = synth_real_seek;
+	fs_env.read = synth_real_read;
+	fs_env.write = synth_real_write;
+	fs_env.close = synth_real_close;
+
+	for (i = 0; i < 8192U; i++)
+		big_data[i] = (u8)((i * 19U + 5U) & 0xffU);
+
+	/* 1. CMPT_READ short read + seek + reply layout */
+	memcpy(re.data, small_data, small_len);
+	re.data_len = small_len;
+	memset(cmpt, 0, sizeof(cmpt));
+	put_unaligned_le32(MTK_CCCI_FS_CMPT_OPEN | MTK_CCCI_FS_CMPT_GETFILESIZE |
+			   MTK_CCCI_FS_CMPT_SEEK | MTK_CCCI_FS_CMPT_READ |
+			   MTK_CCCI_FS_CMPT_CLOSE, cmpt + 0x00U);
+	put_unaligned_le32(MTK_CCCI_FS_READ_ONLY, cmpt + 0x0cU);
+	put_unaligned_le32(6U, cmpt + 0x14U);
+	put_unaligned_le32(MTK_CCCI_FS_SEEK_SET, cmpt + 0x18U);
+	put_unaligned_le32(64U, cmpt + 0x20U);
+	cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_READ,
+				"X:\\NVRAM\\SHORT", cmpt, sizeof(cmpt),
+				NULL, 0U, 2U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+				rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+				&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0 && strcmp(pclass, "real:x") == 0);
+	assert(get_unaligned_le32(rep_pkt + 0x10) == (MTK_CCCI_FS_API_RESP_ID | MTK_CCCI_FS_OP_CMPT_READ));
+	assert(get_unaligned_le32(rep_pkt + 0x14) == 4U);
+	assert(get_unaligned_le32(rep_pkt + 0x18) == 8U);
+	assert(get_unaligned_le32(rep_pkt + 0x1c) == 0x1fU);
+	assert(get_unaligned_le32(rep_pkt + 0x20) == 0U);
+	assert(get_unaligned_le32(rep_pkt + 0x24) == 4U && get_unaligned_le32(rep_pkt + 0x28) == 13U);
+	assert(get_unaligned_le32(rep_pkt + 0x2c) == 4U && get_unaligned_le32(rep_pkt + 0x30) == 7U);
+	assert(get_unaligned_le32(rep_pkt + 0x34) == 7U && memcmp(rep_pkt + 0x38, "READ_NV", 7U) == 0);
+	assert(rep_len == 64U && re.open_calls == re.close_calls);
+
+	/* 2. CMPT_READ error statuses & parameter/bounds validation (no handle leaks) */
+	re.fail_open_not_found = true;
+	cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_READ,
+				"Z:\\NVRAM\\MISSING", cmpt, sizeof(cmpt),
+				NULL, 0U, 2U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+				rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+				&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == MTK_CCCI_FS_FILE_NOT_FOUND);
+	assert(get_unaligned_le32(rep_pkt + 0x1c) == 0U);
+	assert((s32)get_unaligned_le32(rep_pkt + 0x20) == MTK_CCCI_FS_FILE_NOT_FOUND);
+	assert(get_unaligned_le32(rep_pkt + 0x34) == 0U && rep_len == 56U);
+	re.fail_open_not_found = false;
+
+	re.fail_get_size = true;
+	cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_READ,
+				"Z:\\NVRAM\\SHORT", cmpt, sizeof(cmpt),
+				NULL, 0U, 2U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+				rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+				&fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_GENERAL_FAILURE);
+	assert(get_unaligned_le32(rep_pkt + 0x1c) == MTK_CCCI_FS_CMPT_OPEN);
+	assert(re.open_calls == re.close_calls);
+	re.fail_get_size = false;
+
+	put_unaligned_le32(999U, cmpt + 0x14U);
+	cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_READ,
+				"Z:\\NVRAM\\SHORT", cmpt, sizeof(cmpt),
+				NULL, 0U, 2U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+				rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+				&fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_INVALID_FILE_POS);
+	assert(get_unaligned_le32(rep_pkt + 0x1c) == (MTK_CCCI_FS_CMPT_OPEN | MTK_CCCI_FS_CMPT_GETFILESIZE));
+	assert(re.open_calls == re.close_calls);
+	put_unaligned_le32(0U, cmpt + 0x14U);
+
+	re.fail_read_err = true;
+	cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_READ,
+				"Z:\\NVRAM\\SHORT", cmpt, sizeof(cmpt),
+				NULL, 0U, 2U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+				rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+				&fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_GENERAL_FAILURE && re.open_calls == re.close_calls);
+	re.fail_read_err = false;
+
+	/* Missing OPEN -> FS_GENERAL_FAILURE (-18); missing CLOSE -> FS_PARAM_ERROR (-2) + closes */
+	put_unaligned_le32(MTK_CCCI_FS_CMPT_READ, cmpt + 0x00U);
+	cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_READ,
+				"Z:\\NVRAM\\SHORT", cmpt, sizeof(cmpt),
+				NULL, 0U, 2U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+				rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+				&fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_GENERAL_FAILURE);
+
+	put_unaligned_le32(MTK_CCCI_FS_CMPT_OPEN | MTK_CCCI_FS_CMPT_READ, cmpt + 0x00U);
+	cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_READ,
+				"Z:\\NVRAM\\SHORT", cmpt, sizeof(cmpt),
+				NULL, 0U, 2U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+				rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+				&fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_PARAM_ERROR && re.open_calls == re.close_calls);
+
+	/* Short param struct (< 40 B) and oversized read length (> MAX_DATA_CHUNK) */
+	put_unaligned_le32(MTK_CCCI_FS_CMPT_OPEN | MTK_CCCI_FS_CMPT_READ | MTK_CCCI_FS_CMPT_CLOSE,
+			   cmpt + 0x00U);
+	cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_READ,
+				"Z:\\NVRAM\\SHORT", cmpt, 16U,
+				NULL, 0U, 2U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+				rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+				&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == MTK_CCCI_FS_PARAM_ERROR);
+
+	put_unaligned_le32(MTK_CCCI_FS_MAX_DATA_CHUNK + 1U, cmpt + 0x20U);
+	cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_READ,
+				"Z:\\NVRAM\\SHORT", cmpt, sizeof(cmpt),
+				NULL, 0U, 2U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+				rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+				&fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_PARAM_ERROR && re.open_calls == re.close_calls);
+
+	/* 3. CMPT_WRITE two-step persistent handle + 8 KiB CMPT_READ verification */
+	re.data_len = 0U;
+	memset(cmptw, 0, sizeof(cmptw));
+	put_unaligned_le32(MTK_CCCI_FS_CMPT_OPEN | MTK_CCCI_FS_CMPT_WRITE, cmptw + 0x00U);
+	put_unaligned_le32(MTK_CCCI_FS_CREATE_ALWAYS, cmptw + 0x0cU);
+	put_unaligned_le32(4096U, cmptw + 0x1cU);
+	put_unaligned_le32((u32)-1, cmptw + 0x20U);
+	cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_WRITE,
+				"Y:\\NVRAM\\BIG", cmptw, sizeof(cmptw),
+				big_data, 4096U, 3U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+				rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+				&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0 && strcmp(pclass, "real:y") == 0);
+	assert(get_unaligned_le32(rep_pkt + 0x1c) == (MTK_CCCI_FS_CMPT_OPEN | MTK_CCCI_FS_CMPT_WRITE));
+	assert(get_unaligned_le32(rep_pkt + 0x28) == 10U);
+	assert(get_unaligned_le32(rep_pkt + 0x30) == 4096U);
+	assert(re.open_calls == re.close_calls + 1U);
+
+	put_unaligned_le32(MTK_CCCI_FS_CMPT_SEEK | MTK_CCCI_FS_CMPT_WRITE | MTK_CCCI_FS_CMPT_CLOSE,
+			   cmptw + 0x00U);
+	put_unaligned_le32(4096U, cmptw + 0x10U);
+	put_unaligned_le32(MTK_CCCI_FS_SEEK_SET, cmptw + 0x14U);
+	put_unaligned_le32(4096U, cmptw + 0x1cU);
+	put_unaligned_le32(10U, cmptw + 0x20U);
+	cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_WRITE,
+				"Y:\\NVRAM\\BIG", cmptw, sizeof(cmptw),
+				big_data + 4096U, 4096U, 3U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+				rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+				&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0);
+	assert(get_unaligned_le32(rep_pkt + 0x1c) ==
+	       (MTK_CCCI_FS_CMPT_SEEK | MTK_CCCI_FS_CMPT_WRITE | MTK_CCCI_FS_CMPT_CLOSE));
+	assert(get_unaligned_le32(rep_pkt + 0x28) == 10U);
+	assert(get_unaligned_le32(rep_pkt + 0x30) == 4096U);
+	assert(re.open_calls == re.close_calls && re.data_len == 8192U);
+
+	put_unaligned_le32(MTK_CCCI_FS_CMPT_OPEN | MTK_CCCI_FS_CMPT_GETFILESIZE |
+			   MTK_CCCI_FS_CMPT_READ | MTK_CCCI_FS_CMPT_CLOSE, cmpt + 0x00U);
+	put_unaligned_le32(8192U, cmpt + 0x20U);
+	cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_READ,
+				"Y:\\NVRAM\\BIG", cmpt, sizeof(cmpt),
+				NULL, 0U, 2U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+				rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+				&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0 && rep_len == 8248U);
+	assert(get_unaligned_le32(rep_pkt + 0x28) == 8192U);
+	assert(get_unaligned_le32(rep_pkt + 0x30) == 8192U);
+	assert(memcmp(rep_pkt + 0x38, big_data, 8192U) == 0);
+
+	/* 4. CMPT_WRITE error statuses & bounds */
+	put_unaligned_le32(MTK_CCCI_FS_CMPT_WRITE | MTK_CCCI_FS_CMPT_CLOSE, cmptw + 0x00U);
+	put_unaligned_le32(16U, cmptw + 0x1cU);
+	put_unaligned_le32((u32)-1, cmptw + 0x20U);
+	cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_WRITE,
+				"V:\\CMN\\F", cmptw, sizeof(cmptw),
+				big_data, 16U, 3U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+				rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+				&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == MTK_CCCI_FS_PARAM_ERROR);
+	assert((s32)get_unaligned_le32(rep_pkt + 0x28) == -1);
+
+	put_unaligned_le32(MTK_CCCI_FS_CMPT_OPEN | MTK_CCCI_FS_CMPT_WRITE | MTK_CCCI_FS_CMPT_CLOSE,
+			   cmptw + 0x00U);
+	put_unaligned_le32(64U, cmptw + 0x1cU);
+	cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_WRITE,
+				"V:\\CMN\\F", cmptw, sizeof(cmptw),
+				big_data, 8U, 3U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+				rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+				&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == MTK_CCCI_FS_PARAM_ERROR && re.open_calls == re.close_calls);
+
+	cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_WRITE,
+				"V:\\CMN\\F", cmptw, 20U,
+				big_data, 8U, 3U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+				rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+				&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == MTK_CCCI_FS_PARAM_ERROR);
+
+	re.fail_write_err = true;
+	put_unaligned_le32(16U, cmptw + 0x1cU);
+	cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_WRITE,
+				"V:\\CMN\\F", cmptw, sizeof(cmptw),
+				big_data, 16U, 3U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+				rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+				&fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_DISK_FULL && re.open_calls == re.close_calls);
+	re.fail_write_err = false;
+
+	/* 5. Confinement & escape rejection in both allow_real_roots=true and false */
+	{
+		static const char *const bad_paths[] = {
+			"T:\\config\\mcfg.xml",
+			"W:\\mt6855.bin",
+			"U:\\mdlpm.cfg",
+			"S:\\nvcfg\\a",
+			"Z:\\..\\etc\\passwd",
+			"Z:\\.\\a",
+			"R:\\other\\cfg",
+		};
+		static const int exp_read_err[] = {
+			MTK_CCCI_FS_ACCESS_DENIED,
+			MTK_CCCI_FS_ACCESS_DENIED,
+			MTK_CCCI_FS_ACCESS_DENIED,
+			MTK_CCCI_FS_ACCESS_DENIED,
+			MTK_CCCI_FS_ACCESS_DENIED,
+			MTK_CCCI_FS_ACCESS_DENIED,
+			MTK_CCCI_FS_PATH_NOT_FOUND,
+		};
+		static const int exp_write_err[] = {
+			MTK_CCCI_FS_READ_ONLY_ERROR,
+			MTK_CCCI_FS_READ_ONLY_ERROR,
+			MTK_CCCI_FS_ACCESS_DENIED,
+			MTK_CCCI_FS_ACCESS_DENIED,
+			MTK_CCCI_FS_ACCESS_DENIED,
+			MTK_CCCI_FS_ACCESS_DENIED,
+			MTK_CCCI_FS_PATH_NOT_FOUND,
+		};
+
+		put_unaligned_le32(8U, cmpt + 0x20U);
+		put_unaligned_le32(8U, cmptw + 0x1cU);
+		for (i = 0; i < (u32)(sizeof(bad_paths) / sizeof(bad_paths[0])); i++) {
+			cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_READ,
+						bad_paths[i], cmpt, sizeof(cmpt),
+						NULL, 0U, 2U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+						rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+						&fs_status, &denied, &pclass);
+			assert(denied && fs_status == exp_read_err[i]);
+
+			cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_WRITE,
+						bad_paths[i], cmptw, sizeof(cmptw),
+						big_data, 8U, 3U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+						rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+						&fs_status, &denied, &pclass);
+			assert(denied && fs_status == exp_write_err[i]);
+		}
+
+		fs_env.allow_real_roots = false;
+		cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_READ,
+					"Z:\\NVRAM\\SHORT", cmpt, sizeof(cmpt),
+					NULL, 0U, 2U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+					rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+					&fs_status, &denied, &pclass);
+		assert(denied && fs_status == MTK_CCCI_FS_ACCESS_DENIED);
+
+		cmpt_build_and_dispatch(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CMPT_WRITE,
+					"Z:\\NVRAM\\SHORT", cmptw, sizeof(cmptw),
+					big_data, 8U, 3U, read_scratch, MTK_CCCI_FS_MAX_DATA_CHUNK,
+					rep_pkt, MTK_CCCI_FS_MAX_FULL_BUF_SIZE, &rep_len,
+					&fs_status, &denied, &pclass);
+		assert(denied && fs_status == MTK_CCCI_FS_READ_ONLY_ERROR);
+	}
+
+	free(read_scratch);
+	free(rep_pkt);
+	free(big_data);
 }
 
 int main(int argc, char **argv)
@@ -3401,6 +3828,8 @@ int main(int argc, char **argv)
 		test_q4_fs_scratch_fault_injection();
 	} else if (strcmp(argv[1], "q4_fs_real_roundtrip") == 0) {
 		test_q4_fs_real_roundtrip();
+	} else if (strcmp(argv[1], "q4_fs_cmpt_ops") == 0) {
+		test_q4_fs_cmpt_ops();
 	} else {
 		return 2;
 	}
@@ -3518,6 +3947,9 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
 
     def test_hs_integration_q4_fs_real_roundtrip(self):
         subprocess.run([str(self.bin_path), "q4_fs_real_roundtrip"], check=True)
+
+    def test_hs_integration_q4_fs_cmpt_ops(self):
+        subprocess.run([str(self.bin_path), "q4_fs_cmpt_ops"], check=True)
 
 
 if __name__ == "__main__":
