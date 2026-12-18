@@ -605,6 +605,8 @@ struct mtk_md1_boot {
 	struct mtk_ccci_scratch_fs *scratch_fs;
 	struct vfsmount *real_mnts[MD1_REAL_MNT_COUNT];
 	bool real_roots_active;
+	struct path fs_root;
+	bool has_fs_root;
 	u8 hs1_buf[MTK_CCCI_HS1_FULL_SIZE];
 	bool hs1_captured;
 
@@ -5583,6 +5585,42 @@ static int mtk_md1_errno_to_fs_err(int err, bool is_parent_lookup)
 	return MTK_CCCI_FS_GENERAL_FAILURE;
 }
 
+static int mtk_md1_fs_lookup_path(struct mtk_md1_boot *ctx,
+				  const char *host_path, unsigned int flags,
+				  struct path *path_out)
+{
+	const char *rel;
+
+	if (!host_path || !path_out || host_path[0] != '/')
+		return -EINVAL;
+	if (!ctx || !ctx->has_fs_root)
+		return kern_path(host_path, flags, path_out);
+
+	rel = host_path + 1;
+	if (*rel == '\0') {
+		*path_out = ctx->fs_root;
+		path_get(path_out);
+		return 0;
+	}
+	return vfs_path_lookup(ctx->fs_root.dentry, ctx->fs_root.mnt, rel,
+			       flags, path_out);
+}
+
+static struct file *mtk_md1_fs_open_host_path(struct mtk_md1_boot *ctx,
+					      const char *host_path,
+					      int open_flags, umode_t mode)
+{
+	const char *rel;
+
+	if (!host_path || host_path[0] != '/')
+		return ERR_PTR(-EINVAL);
+	if (!ctx || !ctx->has_fs_root)
+		return filp_open(host_path, open_flags, mode);
+
+	rel = (host_path[1] == '\0') ? "." : (host_path + 1);
+	return file_open_root(&ctx->fs_root, rel, open_flags, mode);
+}
+
 static int mtk_md1_split_parent_leaf(const char *host_path, char *parent_out,
 				     size_t parent_cap, const char **leaf_out)
 {
@@ -5603,35 +5641,93 @@ static int mtk_md1_split_parent_leaf(const char *host_path, char *parent_out,
 	return 0;
 }
 
-static int mtk_md1_real_mkdir_path(struct vfsmount *expected_mnt,
+static int mtk_md1_real_mkdir_path(struct mtk_md1_boot *ctx,
+				   struct vfsmount *expected_mnt,
 				   const char *host_path)
 {
+	char parent_dir[MTK_CCCI_FS_PATH_MAX];
+	const char *leaf = NULL;
 	struct path parent_path;
 	struct dentry *dentry;
+	struct qstr qname;
 	int err;
 
 	if (!expected_mnt || !host_path)
 		return MTK_CCCI_FS_ACCESS_DENIED;
 
-	dentry = start_creating_path(AT_FDCWD, host_path, &parent_path,
-				     LOOKUP_DIRECTORY);
-	if (IS_ERR(dentry))
-		return mtk_md1_errno_to_fs_err((int)PTR_ERR(dentry), true);
+	err = mtk_md1_split_parent_leaf(host_path, parent_dir,
+					sizeof(parent_dir), &leaf);
+	if (err)
+		return mtk_md1_errno_to_fs_err(err, false);
 
-	if (parent_path.mnt != expected_mnt) {
-		end_creating_path(&parent_path, dentry);
+	err = mtk_md1_fs_lookup_path(ctx, parent_dir, LOOKUP_DIRECTORY,
+				     &parent_path);
+	if (err)
+		return mtk_md1_errno_to_fs_err(err, true);
+
+	if (parent_path.mnt != expected_mnt ||
+	    !d_is_dir(parent_path.dentry)) {
+		path_put(&parent_path);
 		return MTK_CCCI_FS_ACCESS_DENIED;
 	}
+
+	err = mnt_want_write(parent_path.mnt);
+	if (err) {
+		path_put(&parent_path);
+		return mtk_md1_errno_to_fs_err(err, false);
+	}
+
+	qname = QSTR_LEN(leaf, strlen(leaf));
+	dentry = start_creating(mnt_idmap(parent_path.mnt),
+				parent_path.dentry, &qname);
+	if (IS_ERR(dentry)) {
+		mnt_drop_write(parent_path.mnt);
+		path_put(&parent_path);
+		return mtk_md1_errno_to_fs_err((int)PTR_ERR(dentry), false);
+	}
 	if (d_really_is_positive(dentry)) {
-		end_creating_path(&parent_path, dentry);
+		end_creating(dentry);
+		mnt_drop_write(parent_path.mnt);
+		path_put(&parent_path);
 		return MTK_CCCI_FS_FILE_EXISTS;
 	}
 
 	dentry = vfs_mkdir(mnt_idmap(parent_path.mnt),
 			   d_inode(parent_path.dentry), dentry, 0770, NULL);
 	err = IS_ERR(dentry) ? (int)PTR_ERR(dentry) : 0;
-	end_creating_path(&parent_path, dentry);
+	end_creating(dentry);
+	mnt_drop_write(parent_path.mnt);
+	path_put(&parent_path);
 	return mtk_md1_errno_to_fs_err(err, false);
+}
+
+static void mtk_md1_fs_root_teardown(struct mtk_md1_boot *ctx)
+{
+	if (!ctx || !ctx->has_fs_root)
+		return;
+	path_put(&ctx->fs_root);
+	memset(&ctx->fs_root, 0, sizeof(ctx->fs_root));
+	ctx->has_fs_root = false;
+}
+
+static int mtk_md1_fs_root_init(struct mtk_md1_boot *ctx)
+{
+	int err;
+
+	if (!ctx)
+		return -EINVAL;
+	if (ctx->has_fs_root)
+		return 0;
+
+	/*
+	 * Pin the probe-time host root so post-HS3 Q4 FS workqueues run on
+	 * kthreadd workers do not resolve paths against an unswitched initramfs.
+	 */
+	err = kern_path("/", LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &ctx->fs_root);
+	if (err)
+		return err;
+	ctx->has_fs_root = true;
+	return 0;
 }
 
 static void mtk_md1_real_roots_teardown(struct mtk_md1_boot *ctx)
@@ -5724,21 +5820,24 @@ static int mtk_md1_real_roots_init(struct mtk_md1_boot *ctx)
 			    !d_is_dir(sp.dentry)) {
 				path_put(&sp);
 				mtk_md1_real_roots_teardown(ctx);
+	mtk_md1_fs_root_teardown(ctx);
 				return -ENOTDIR;
 			}
 			path_put(&sp);
 		} else if (err == -ENOENT) {
 			int mrc = mtk_md1_real_mkdir_path(
-				ctx->real_mnts[subdirs[i].mnt_idx],
+				ctx, ctx->real_mnts[subdirs[i].mnt_idx],
 				subdirs[i].dir);
 
 			if (mrc != MTK_CCCI_FS_NO_ERROR &&
 			    mrc != MTK_CCCI_FS_FILE_EXISTS) {
 				mtk_md1_real_roots_teardown(ctx);
+	mtk_md1_fs_root_teardown(ctx);
 				return -EIO;
 			}
 		} else {
 			mtk_md1_real_roots_teardown(ctx);
+	mtk_md1_fs_root_teardown(ctx);
 			return err;
 		}
 	}
@@ -5750,6 +5849,7 @@ static int mtk_md1_real_roots_init(struct mtk_md1_boot *ctx)
 err_out:
 	path_put(&root_path);
 	mtk_md1_real_roots_teardown(ctx);
+	mtk_md1_fs_root_teardown(ctx);
 	return err;
 }
 
@@ -5854,7 +5954,7 @@ static int mtk_md1_fs_open_file(void *priv, char drv_letter,
 		}
 	}
 
-	filp = filp_open(host_path, open_flags, 0660);
+	filp = mtk_md1_fs_open_host_path(ctx, host_path, open_flags, 0660);
 	if (IS_ERR(filp)) {
 		*handle_out = mtk_md1_errno_to_fs_err((int)PTR_ERR(filp), false);
 		return 0;
@@ -6081,7 +6181,8 @@ static int mtk_md1_fs_get_disk_info(void *priv, const char *host_root,
 			return MTK_CCCI_FS_ACCESS_DENIED;
 	}
 
-	err = kern_path(host_root, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &path);
+	err = mtk_md1_fs_lookup_path(ctx, host_root,
+				     LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &path);
 	if (err)
 		return mtk_md1_errno_to_fs_err(err, true);
 	if (expected_mnt && path.mnt != expected_mnt) {
@@ -6146,7 +6247,7 @@ static int mtk_md1_fs_stat_confined(struct mtk_md1_boot *ctx,
 		memset(detail_out, 0, sizeof(*detail_out));
 
 	expected_mnt = mtk_md1_real_expected_mnt_from_path(ctx, host_path);
-	err = kern_path(host_path, 0, &path);
+	err = mtk_md1_fs_lookup_path(ctx, host_path, 0, &path);
 	if (err)
 		return mtk_md1_errno_to_fs_err(err, false);
 
@@ -6209,7 +6310,7 @@ static int mtk_md1_fs_mkdir_real(void *priv, char drv_letter,
 	struct mtk_md1_boot *ctx = priv;
 
 	return mtk_md1_real_mkdir_path(
-		mtk_md1_real_expected_mnt(ctx, drv_letter), host_path);
+		ctx, mtk_md1_real_expected_mnt(ctx, drv_letter), host_path);
 }
 
 static int mtk_md1_fs_remove_one(struct mtk_md1_boot *ctx, char drv_letter,
@@ -6232,7 +6333,7 @@ static int mtk_md1_fs_remove_one(struct mtk_md1_boot *ctx, char drv_letter,
 	if (err)
 		return mtk_md1_errno_to_fs_err(err, false);
 
-	err = kern_path(parent_dir, 0, &ppath);
+	err = mtk_md1_fs_lookup_path(ctx, parent_dir, 0, &ppath);
 	if (err)
 		return mtk_md1_errno_to_fs_err(err, true);
 
@@ -6358,8 +6459,8 @@ static int mtk_md1_xdelete_dir_rec(struct mtk_md1_boot *ctx,
 		};
 		u32 i, removed_round = 0U;
 
-		dir_filp = filp_open(dir_path,
-				     O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
+		dir_filp = mtk_md1_fs_open_host_path(
+			ctx, dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
 		if (IS_ERR(dir_filp)) {
 			rc = mtk_md1_errno_to_fs_err((int)PTR_ERR(dir_filp),
 						     false);
@@ -6487,7 +6588,7 @@ static int mtk_md1_fs_rename_real(void *priv, char src_drv,
 				      sizeof(dst_parent), &dst_leaf))
 		return MTK_CCCI_FS_INVALID_FILENAME;
 
-	err = kern_path(src_parent, 0, &old_ppath);
+	err = mtk_md1_fs_lookup_path(ctx, src_parent, 0, &old_ppath);
 	if (err)
 		return mtk_md1_errno_to_fs_err(err, true);
 	if (old_ppath.mnt != src_mnt || !d_is_dir(old_ppath.dentry)) {
@@ -6495,7 +6596,7 @@ static int mtk_md1_fs_rename_real(void *priv, char src_drv,
 		return MTK_CCCI_FS_ACCESS_DENIED;
 	}
 
-	err = kern_path(dst_parent, 0, &new_ppath);
+	err = mtk_md1_fs_lookup_path(ctx, dst_parent, 0, &new_ppath);
 	if (err) {
 		path_put(&old_ppath);
 		return mtk_md1_errno_to_fs_err(err, true);
@@ -6571,7 +6672,8 @@ static int mtk_md1_fs_move_real(void *priv, char src_drv, const char *src_path,
 					      dst_drv, dst_path);
 	}
 
-	src_f = filp_open(src_path, O_RDONLY | O_NOFOLLOW, 0);
+	src_f = mtk_md1_fs_open_host_path(ctx, src_path,
+					  O_RDONLY | O_NOFOLLOW, 0);
 	if (IS_ERR(src_f))
 		return mtk_md1_errno_to_fs_err((int)PTR_ERR(src_f), false);
 	if (src_f->f_path.mnt != src_mnt ||
@@ -6583,7 +6685,7 @@ static int mtk_md1_fs_move_real(void *priv, char src_drv, const char *src_path,
 	dst_open_flags = O_WRONLY | O_CREAT | O_NOFOLLOW |
 			 ((flags & MTK_CCCI_FS_MOVE_OVERWRITE) ? O_TRUNC :
 								 O_EXCL);
-	dst_f = filp_open(dst_path, dst_open_flags, 0660);
+	dst_f = mtk_md1_fs_open_host_path(ctx, dst_path, dst_open_flags, 0660);
 	if (IS_ERR(dst_f)) {
 		filp_close(src_f, NULL);
 		return mtk_md1_errno_to_fs_err((int)PTR_ERR(dst_f), false);
@@ -6838,7 +6940,8 @@ static int mtk_md1_fs_find_first_real(void *priv, char drv_letter,
 		return 0;
 	}
 
-	dir_filp = filp_open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
+	dir_filp = mtk_md1_fs_open_host_path(
+		ctx, dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
 	if (IS_ERR(dir_filp)) {
 		/*
 		 * Stock /vendor/bin/ccci_fsd FS_CCCI_FindFirst (0x16ea4..0x174c8)
@@ -6935,7 +7038,7 @@ static int mtk_md1_fs_restore_real(void *priv, char drv_letter,
 	if (!expected_mnt || !host_path)
 		return MTK_CCCI_FS_ACCESS_DENIED;
 
-	err = kern_path(host_path, 0, &path);
+	err = mtk_md1_fs_lookup_path(ctx, host_path, 0, &path);
 	if (err)
 		return mtk_md1_errno_to_fs_err(err, false);
 	if (path.mnt != expected_mnt) {
@@ -8977,6 +9080,7 @@ static void unmap_all_resources(struct mtk_md1_boot *ctx)
 	mtk_md1_fs_close_all_handles(ctx);
 	mtk_md1_scratch_teardown(ctx);
 	mtk_md1_real_roots_teardown(ctx);
+	mtk_md1_fs_root_teardown(ctx);
 	if (ctx->wdt_irq > 0 && ctx->wdt_irq_requested) {
 		free_irq(ctx->wdt_irq, ctx);
 		ctx->wdt_irq_requested = false;
@@ -9163,6 +9267,10 @@ static int mtk_md1_boot_probe(struct platform_device *pdev)
 		goto out_unmap;
 
 	ret = mtk_md1_scratch_init(ctx);
+	if (ret)
+		goto out_unmap;
+
+	ret = mtk_md1_fs_root_init(ctx);
 	if (ret)
 		goto out_unmap;
 

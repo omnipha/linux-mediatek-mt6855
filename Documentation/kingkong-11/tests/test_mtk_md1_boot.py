@@ -6701,6 +6701,41 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
     def test_hs_integration_q_drive_scratch_alongside_real_roots(self):
         subprocess.run([str(self.bin_path), "q_drive_scratch_real"], check=True)
 
+    def test_probe_fs_root_pinned_for_post_hs3_static(self):
+        src = DRV.read_text()
+        probe_fn = src.split("static int mtk_md1_boot_probe(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("mtk_md1_fs_root_init(ctx)", probe_fn)
+        self.assertLess(
+            probe_fn.index("mtk_md1_fs_root_init(ctx)"),
+            probe_fn.index("mtk_md1_real_roots_init(ctx)"),
+        )
+        unmap_fn = src.split("static void unmap_all_resources(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("mtk_md1_fs_root_teardown(ctx)", unmap_fn)
+        self.assertLess(
+            unmap_fn.index("mtk_md1_teardown_q5_ports(ctx)"),
+            unmap_fn.index("mtk_md1_fs_root_teardown(ctx)"),
+        )
+        lookup_fn = src.split("static int mtk_md1_fs_lookup_path(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("vfs_path_lookup(ctx->fs_root.dentry, ctx->fs_root.mnt", lookup_fn)
+        open_helper = src.split("static struct file *mtk_md1_fs_open_host_path(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("file_open_root(&ctx->fs_root", open_helper)
+        for fn_hdr in (
+            "static int mtk_md1_real_mkdir_path(",
+            "static int mtk_md1_fs_open_file(",
+            "static int mtk_md1_fs_get_disk_info(",
+            "static int mtk_md1_fs_stat_confined(",
+            "static int mtk_md1_fs_remove_one(",
+            "static int mtk_md1_fs_xdelete_real(",
+            "static int mtk_md1_fs_rename_real(",
+            "static int mtk_md1_fs_move_real(",
+            "static int mtk_md1_fs_find_first_real(",
+            "static int mtk_md1_fs_restore_real(",
+        ):
+            body = src.split(fn_hdr, 1)[1].split("\n}\n", 1)[0]
+            self.assertNotIn("filp_open(", body, fn_hdr)
+            self.assertNotIn("kern_path(", body, fn_hdr)
+            self.assertNotIn("start_creating_path(", body, fn_hdr)
+
 
 if __name__ == "__main__":
     unittest.main()
