@@ -7614,7 +7614,7 @@ static int mtk_md1_init_ccb_ctrl_smem(struct mtk_md1_boot *ctx)
 	u32 used_bytes = 0;
 	int ret;
 
-	if (!ctx->lk_layout_valid)
+	if (!ctx->lk_layout.has_nc_layout)
 		return -ENODATA;
 
 	ccb_ctrl = &ctx->lk_layout.nc_smem[MTK_SMEM_USER_RAW_CCB_CTRL];
