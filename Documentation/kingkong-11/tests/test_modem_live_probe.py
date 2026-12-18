@@ -1738,8 +1738,93 @@ class TestStaticAndSubprocessBoundaries(unittest.TestCase):
             "AT+CGDCONT?", '\r\n+CGDCONT: 1,"IPV4V6","secret.carrier.apn","0.0.0.0",0,0\r\nOK\r\n'
         )
         self.assertTrue(cgd["cid1_defined"])
+        self.assertTrue(cgd["cid1_apn_configured"])
         self.assertEqual(cgd["defined_cid_count"], 1)
+        self.assertEqual(cgd["cids_summary"], [{"cid": 1, "apn_configured": True}])
         self.assertNotIn("secret.carrier.apn", json.dumps(cgd))
+
+        cgd_empty = probe.parse_at_response_sanitized(
+            "AT+CGDCONT?", '\r\n+CGDCONT: 1,"IP","","0.0.0.0",0,0\r\nOK\r\n'
+        )
+        self.assertTrue(cgd_empty["cid1_defined"])
+        self.assertFalse(cgd_empty["cid1_apn_configured"])
+
+        efun = probe.parse_at_response_sanitized("AT+EFUN?", "\r\n+EFUN: 1\r\nOK\r\n")
+        self.assertEqual(efun["efun_mode"], 1)
+
+        cpin_pin = probe.parse_at_response_sanitized("AT+CPIN?", "\r\n+CPIN: SIM PIN\r\nOK\r\n")
+        self.assertFalse(cpin_pin["pin_ready"])
+        self.assertEqual(cpin_pin["pin_state"], "sim_pin")
+
+        cpin_absent = probe.parse_at_response_sanitized("AT+CPIN?", "\r\n+CME ERROR: 10\r\n")
+        self.assertFalse(cpin_absent["pin_ready"])
+        self.assertEqual(cpin_absent["pin_state"], "not_inserted")
+        self.assertEqual(cpin_absent["cme_err"], 10)
+
+        cops = probe.parse_at_response_sanitized(
+            "AT+COPS?", '\r\n+COPS: 0,0,"SecretCarrier",7\r\nOK\r\n'
+        )
+        self.assertEqual(cops["cops_mode"], 0)
+        self.assertEqual(cops["cops_format"], 0)
+        self.assertTrue(cops["cops_oper_present"])
+        self.assertNotIn("SecretCarrier", json.dumps(cops))
+
+        csq = probe.parse_at_response_sanitized("AT+CSQ", "\r\n+CSQ: 22,99\r\nOK\r\n")
+        self.assertEqual(csq["csq_rssi"], 22)
+        self.assertEqual(csq["csq_ber"], 99)
+
+        cesq = probe.parse_at_response_sanitized("AT+CESQ", "\r\n+CESQ: 99,99,255,255,20,45\r\nOK\r\n")
+        self.assertEqual(cesq["cesq_values"], [99, 99, 255, 255, 20, 45])
+
+        esims = probe.parse_at_response_sanitized("AT+ESIMS", "\r\n+ESIMS: 1,0\r\nOK\r\n")
+        self.assertTrue(esims["esims_inserted"])
+        self.assertEqual(esims["esims_cause"], 0)
+
+        esimp = probe.parse_at_response_sanitized("AT+ESIMPOWER?", "\r\n+ESIMPOWER: 1\r\nOK\r\n")
+        self.assertEqual(esimp["esimpower"], 1)
+
+        cereg_rej = probe.parse_at_response_sanitized(
+            "AT+CEREG?", '\r\n+CEREG: 2,3,"1234","5678",7,0,15\r\nOK\r\n'
+        )
+        self.assertEqual(cereg_rej["reg_stat"], 3)
+        self.assertFalse(cereg_rej["registered"])
+        self.assertEqual(cereg_rej["reg_reject_cause"], 15)
+        self.assertNotIn("5678", json.dumps(cereg_rej))
+
+        cgp = probe.parse_at_response_sanitized(
+            "AT+CGPADDR=1", '\r\n+CGPADDR: 1,"10.20.30.40"\r\nOK\r\n'
+        )
+        self.assertTrue(cgp["has_ipv4"])
+        self.assertFalse(cgp["has_ipv6"])
+        self.assertNotIn("10.20.30.40", json.dumps(cgp))
+
+        cgc = probe.parse_at_response_sanitized(
+            "AT+CGCONTRDP=1",
+            '\r\n+CGCONTRDP: 1,5,"secret.apn","10.20.30.40.255.255.255.0","10.20.30.1","8.8.8.8","8.8.4.4"\r\nOK\r\n',
+        )
+        self.assertTrue(cgc["has_ipv4"])
+        self.assertEqual(cgc["dns_count"], 2)
+        self.assertNotIn("secret.apn", json.dumps(cgc))
+        self.assertNotIn("10.20.30.40", json.dumps(cgc))
+        self.assertNotIn("8.8.8.8", json.dumps(cgc))
+
+    def test_extract_pdp_net_params_and_dns_wire(self) -> None:
+        net = probe._extract_pdp_net_params(
+            '\r\n+CGPADDR: 1,"0.0.0.0"\r\nOK\r\n',
+            '\r\n+CGCONTRDP: 1,5,"apn","100.64.1.2.255.255.255.0","100.64.1.1","1.1.1.1","9.9.9.9"\r\nOK\r\n',
+        )
+        self.assertEqual(net["ipv4"], "100.64.1.2")
+        self.assertIsNone(net["ipv6"])
+        self.assertEqual(net["dns_v4"], ["1.1.1.1", "9.9.9.9"])
+
+        q = probe._build_dns_a_query("example.com", 0x1970)
+        # Minimal valid DNS response echoing question + 1 A record (93.184.216.34)
+        import struct
+        hdr = struct.pack(">HHHHHH", 0x1970, 0x8180, 1, 1, 0, 0)
+        ans = b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + bytes([93, 184, 216, 34])
+        resp = hdr + q[12:] + ans
+        self.assertEqual(probe._parse_dns_a_response(resp, 0x1970), "93.184.216.34")
+        self.assertIsNone(probe._parse_dns_a_response(resp, 0x9999))
 
     def test_execute_live_cycle_tracks_q5_probe_and_leftover_ports(self) -> None:
         with tempfile.TemporaryDirectory() as td_raw:

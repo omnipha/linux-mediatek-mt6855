@@ -28,13 +28,16 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime
+import ipaddress
 import math
 import os
 from pathlib import Path, PurePosixPath
 import re
 import select
 import shutil
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -1308,6 +1311,129 @@ def parse_kernel_log(log_text: str) -> dict[str, object]:
     }
 
 
+def _classify_pin_state(raw_text: str, cme_err: int | None) -> tuple[bool, str]:
+    """Classify +CPIN? status into a non-identifying enum."""
+    m = re.search(r"\+CPIN:\s*([^\r\n]+)", raw_text)
+    if m:
+        tok = m.group(1).strip().upper()
+        if tok == "READY":
+            return True, "ready"
+        if "SIM PIN" in tok:
+            return False, "sim_pin"
+        if "SIM PUK" in tok:
+            return False, "sim_puk"
+        if "PH-NET" in tok or "SIM LOCK" in tok:
+            return False, "sim_locked"
+        if "NOT INSERTED" in tok:
+            return False, "not_inserted"
+        if "NOT READY" in tok or "BUSY" in tok:
+            return False, "not_ready"
+        return False, "other"
+    if cme_err == 10:
+        return False, "not_inserted"
+    if cme_err in (11, 17):
+        return False, "sim_pin"
+    if cme_err in (12, 18):
+        return False, "sim_puk"
+    if cme_err == 13:
+        return False, "sim_failure"
+    if cme_err in (14, 15):
+        return False, "not_ready"
+    return False, "unknown"
+
+
+def _split_csv_fields(line: str) -> list[str]:
+    """Split a comma-separated AT payload respecting double-quoted fields."""
+    fields: list[str] = []
+    cur: list[str] = []
+    in_quotes = False
+    for ch in line:
+        if ch == '"':
+            in_quotes = not in_quotes
+            cur.append(ch)
+        elif ch == "," and not in_quotes:
+            fields.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    fields.append("".join(cur).strip())
+    return fields
+
+
+def _strip_quotes(val: str) -> str:
+    v = val.strip()
+    if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+        return v[1:-1]
+    return v
+
+
+def _extract_pdp_net_params(
+    cgpaddr_raw: str, cgcontrdp_raw: str
+) -> dict[str, object]:
+    """Extract IPv4/IPv6/DNS from +CGPADDR / +CGCONTRDP in memory only."""
+    ipv4: str | None = None
+    ipv6: str | None = None
+    dns_v4: list[str] = []
+    dns_v6: list[str] = []
+
+    def _record_ip(tok: str, *, is_dns: bool) -> None:
+        nonlocal ipv4, ipv6
+        cand = _strip_quotes(tok)
+        if not cand:
+            return
+        # 3GPP TS 27.007 local_addr_and_subnet_mask can use "a.b.c.d.m.m.m.m" or "a.b.c.d/len"
+        if "/" in cand:
+            cand = cand.split("/", 1)[0]
+        parts = cand.split(".")
+        if len(parts) == 8 and all(p.isdigit() for p in parts):
+            cand = ".".join(parts[:4])
+        try:
+            addr = ipaddress.ip_address(cand)
+        except ValueError:
+            return
+        if addr.is_unspecified:
+            return
+        if isinstance(addr, ipaddress.IPv4Address):
+            if is_dns:
+                if str(addr) not in dns_v4:
+                    dns_v4.append(str(addr))
+            elif ipv4 is None:
+                ipv4 = str(addr)
+        else:
+            if is_dns:
+                if str(addr) not in dns_v6:
+                    dns_v6.append(str(addr))
+            elif ipv6 is None or (
+                ipaddress.ip_address(ipv6).is_link_local and not addr.is_link_local
+            ):
+                ipv6 = str(addr)
+
+    for ln in cgpaddr_raw.replace("\r", "\n").splitlines():
+        m = re.match(r"^\s*\+CGPADDR:\s*\d+\s*,(.*)$", ln)
+        if not m:
+            continue
+        for fld in _split_csv_fields(m.group(1)):
+            _record_ip(fld, is_dns=False)
+
+    for ln in cgcontrdp_raw.replace("\r", "\n").splitlines():
+        m = re.match(r"^\s*\+CGCONTRDP:\s*(.*)$", ln)
+        if not m:
+            continue
+        fields = _split_csv_fields(m.group(1))
+        if len(fields) > 3:
+            _record_ip(fields[3], is_dns=False)
+        for idx in (5, 6):
+            if len(fields) > idx:
+                _record_ip(fields[idx], is_dns=True)
+
+    return {
+        "ipv4": ipv4,
+        "ipv6": ipv6,
+        "dns_v4": dns_v4,
+        "dns_v6": dns_v6,
+    }
+
+
 def parse_at_response_sanitized(cmd_name: str, raw_text: str) -> dict[str, object]:
     """Parse an AT reply into booleans and integer codes only, discarding all text."""
     lines = [ln.strip() for ln in raw_text.replace("\r", "\n").splitlines() if ln.strip()]
@@ -1339,23 +1465,98 @@ def parse_at_response_sanitized(cmd_name: str, raw_text: str) -> dict[str, objec
     elif cmd_name == "AT+CFUN?":
         m = re.search(r"\+CFUN:\s*(\d+)", raw_text)
         res["cfun_mode"] = int(m.group(1)) if m else None
+    elif cmd_name == "AT+EFUN?":
+        m = re.search(r"\+EFUN:\s*(\d+)", raw_text)
+        res["efun_mode"] = int(m.group(1)) if m else None
     elif cmd_name == "AT+CPIN?":
-        res["pin_ready"] = bool(re.search(r"\+CPIN:\s*READY\b", raw_text))
+        pin_ready, pin_state = _classify_pin_state(raw_text, cme_err)
+        res["pin_ready"] = pin_ready
+        res["pin_state"] = pin_state
+    elif cmd_name == "AT+COPS?":
+        m = re.search(r"^\+COPS:\s*(.+)$", raw_text.replace("\r", "\n"), re.MULTILINE)
+        if m:
+            fields = _split_csv_fields(m.group(1))
+            res["cops_mode"] = int(fields[0]) if fields and fields[0].isdigit() else None
+            res["cops_format"] = (
+                int(fields[1]) if len(fields) > 1 and fields[1].isdigit() else None
+            )
+            res["cops_oper_present"] = bool(
+                len(fields) > 2 and _strip_quotes(fields[2]) != ""
+            )
+        else:
+            res["cops_mode"] = None
+            res["cops_format"] = None
+            res["cops_oper_present"] = False
+    elif cmd_name == "AT+CSQ":
+        m = re.search(r"\+CSQ:\s*(\d+)\s*,\s*(\d+)", raw_text)
+        res["csq_rssi"] = int(m.group(1)) if m else None
+        res["csq_ber"] = int(m.group(2)) if m else None
+    elif cmd_name == "AT+CESQ":
+        m = re.search(r"\+CESQ:\s*([0-9,\s]+)", raw_text)
+        if m:
+            vals = [int(x.strip()) for x in m.group(1).split(",") if x.strip().isdigit()]
+            res["cesq_values"] = vals
+        else:
+            res["cesq_values"] = []
+    elif cmd_name in ("AT+ESIMS", "AT+ESIMS?"):
+        m = re.search(r"\+ESIMS:\s*(\d+)(?:\s*,\s*(\d+))?", raw_text)
+        res["esims_inserted"] = bool(m and m.group(1) == "1") if m else None
+        res["esims_cause"] = int(m.group(2)) if (m and m.group(2) is not None) else None
+    elif cmd_name == "AT+ESIMPOWER?":
+        m = re.search(r"\+ESIMPOWER:\s*(\d+)", raw_text)
+        res["esimpower"] = int(m.group(1)) if m else None
     elif cmd_name in ("AT+CREG?", "AT+CEREG?", "AT+C5GREG?"):
-        m = re.search(r"\+C(?:|E|5G)REG:\s*\d+\s*,\s*(\d+)", raw_text)
-        reg_stat = int(m.group(1)) if m else None
+        m = re.search(r"^\+C(?:|E|5G)REG:\s*(.+)$", raw_text.replace("\r", "\n"), re.MULTILINE)
+        reg_stat = None
+        reject_cause = None
+        if m:
+            fields = _split_csv_fields(m.group(1))
+            if len(fields) > 1 and fields[1].isdigit():
+                reg_stat = int(fields[1])
+            if len(fields) > 6 and fields[6].isdigit():
+                reject_cause = int(fields[6])
         res["reg_stat"] = reg_stat
         res["registered"] = reg_stat in (1, 5)
+        res["reg_reject_cause"] = reject_cause
     elif cmd_name == "AT+CGATT?":
         m = re.search(r"\+CGATT:\s*(\d+)", raw_text)
         res["cgatt"] = int(m.group(1)) if m else None
     elif cmd_name == "AT+CGDCONT?":
-        cids = [int(m.group(1)) for m in re.finditer(r"^\+CGDCONT:\s*(\d+)\s*,", raw_text, re.MULTILINE)]
+        cids_summary: list[dict[str, object]] = []
+        cid1_apn_configured = False
+        for m in re.finditer(r"^\+CGDCONT:\s*(.+)$", raw_text.replace("\r", "\n"), re.MULTILINE):
+            fields = _split_csv_fields(m.group(1))
+            if not fields or not fields[0].isdigit():
+                continue
+            cid = int(fields[0])
+            apn_cfg = len(fields) > 2 and _strip_quotes(fields[2]) != ""
+            cids_summary.append({"cid": cid, "apn_configured": apn_cfg})
+            if cid == 1:
+                cid1_apn_configured = apn_cfg
+        cids = [int(item["cid"]) for item in cids_summary]
         res["defined_cid_count"] = len(cids)
         res["cid1_defined"] = 1 in cids
+        res["cid1_apn_configured"] = cid1_apn_configured
+        res["cids_summary"] = cids_summary
     elif cmd_name == "AT+CGACT?":
-        m = re.search(r"\+CGACT:\s*1\s*,\s*(\d+)", raw_text)
-        res["cid1_active"] = bool(m and m.group(1) == "1")
+        active_cids = [
+            int(m.group(1))
+            for m in re.finditer(r"\+CGACT:\s*(\d+)\s*,\s*1\b", raw_text)
+        ]
+        res["active_cids"] = active_cids
+        res["cid1_active"] = 1 in active_cids
+    elif cmd_name.startswith("AT+CGPADDR"):
+        parsed_net = _extract_pdp_net_params(raw_text, "")
+        res["has_ipv4"] = parsed_net["ipv4"] is not None
+        res["has_ipv6"] = parsed_net["ipv6"] is not None
+    elif cmd_name.startswith("AT+CGCONTRDP"):
+        parsed_net = _extract_pdp_net_params("", raw_text)
+        res["has_ipv4"] = parsed_net["ipv4"] is not None
+        res["has_ipv6"] = parsed_net["ipv6"] is not None
+        dns_v4 = parsed_net["dns_v4"]
+        dns_v6 = parsed_net["dns_v6"]
+        assert isinstance(dns_v4, list) and isinstance(dns_v6, list)
+        res["dns_count"] = len(dns_v4) + len(dns_v6)
 
     return res
 
@@ -1403,23 +1604,36 @@ def _drain_nonblock_fd(
     return chunks, total, bytes(buf)
 
 
-def _send_at_sanitized(
+def _send_at_raw(
     fd: int,
     cmd: str,
     timeout_s: float,
     monotonic_fn: Callable[[], float],
     counters: dict[str, int],
-) -> dict[str, object]:
+) -> tuple[str, int | None]:
+    # Flush any unsolicited URCs already queued before sending the next command.
+    while True:
+        rlist, _, _ = select.select([fd], [], [], 0.0)
+        if not rlist:
+            break
+        try:
+            stale = os.read(fd, 4096)
+        except (BlockingIOError, OSError):
+            break
+        if not stale:
+            break
+        counters["at_rx_bytes"] += len(stale)
+
     payload = (cmd + "\r").encode("ascii")
     sent = 0
     deadline = monotonic_fn() + max(0.1, timeout_s)
     while sent < len(payload):
         rem = deadline - monotonic_fn()
         if rem <= 0:
-            return parse_at_response_sanitized(cmd, "")
+            return "", None
         _, wlist, _ = select.select([], [fd], [], rem)
         if not wlist:
-            return parse_at_response_sanitized(cmd, "")
+            return "", None
         try:
             n = os.write(fd, payload[sent:])
             sent += n
@@ -1427,13 +1641,7 @@ def _send_at_sanitized(
         except BlockingIOError:
             continue
         except OSError as exc:
-            return {
-                "answered": False,
-                "ok": False,
-                "error": True,
-                "write_errno": exc.errno,
-                "rx_len": 0,
-            }
+            return "", exc.errno
 
     rx = bytearray()
     while True:
@@ -1454,13 +1662,188 @@ def _send_at_sanitized(
         counters["at_rx_bytes"] += len(chunk)
         rx.extend(chunk)
         decoded = rx.decode("latin1", errors="ignore")
-        if re.search(r"(?:^|\r|\n)(?:OK|ERROR|\+CM[ES] ERROR:\s*\d+)\s*(?:\r|\n|$)", decoded):
+        if re.search(r"(?:^|\r|\n)(?:OK|ERROR|\+CM[ES] ERROR:\s*\d+)\s*(?:\r|\n)", decoded):
             break
 
-    decoded_final = rx.decode("latin1", errors="ignore")
+    return rx.decode("latin1", errors="ignore"), None
+
+
+def _send_at_sanitized(
+    fd: int,
+    cmd: str,
+    timeout_s: float,
+    monotonic_fn: Callable[[], float],
+    counters: dict[str, int],
+) -> dict[str, object]:
+    decoded_final, write_errno = _send_at_raw(fd, cmd, timeout_s, monotonic_fn, counters)
+    if write_errno is not None:
+        return {
+            "answered": False,
+            "ok": False,
+            "error": True,
+            "write_errno": write_errno,
+            "rx_len": 0,
+        }
     parsed = parse_at_response_sanitized(cmd, decoded_final)
-    del rx, decoded_final
+    del decoded_final
     return parsed
+
+
+def _build_dns_a_query(qname: str, txid: int) -> bytes:
+    header = struct.pack(">HHHHHH", txid & 0xFFFF, 0x0100, 1, 0, 0, 0)
+    labels = b"".join(
+        bytes([len(part)]) + part.encode("ascii")
+        for part in qname.strip(".").split(".")
+        if part
+    )
+    return header + labels + b"\x00" + struct.pack(">HH", 1, 1)
+
+
+def _parse_dns_a_response(resp: bytes, expected_txid: int) -> str | None:
+    if len(resp) < 12:
+        return None
+    txid, flags, _qdcount, ancount, _nscount, _arcount = struct.unpack(">HHHHHH", resp[:12])
+    if txid != (expected_txid & 0xFFFF) or (flags & 0x8000) == 0 or (flags & 0x000F) != 0 or ancount == 0:
+        return None
+
+    def _skip_name(pos: int) -> int:
+        while pos < len(resp):
+            length = resp[pos]
+            if length == 0:
+                return pos + 1
+            if (length & 0xC0) == 0xC0:
+                return pos + 2
+            pos += 1 + length
+        return len(resp)
+
+    pos = 12
+    for _ in range(_qdcount):
+        pos = _skip_name(pos) + 4
+    for _ in range(ancount):
+        if pos >= len(resp):
+            break
+        pos = _skip_name(pos)
+        if pos + 10 > len(resp):
+            break
+        rtype, rclass, _ttl, rdlength = struct.unpack(">HHIH", resp[pos : pos + 10])
+        pos += 10
+        if pos + rdlength > len(resp):
+            break
+        if rtype == 1 and rclass == 1 and rdlength == 4:
+            addr = ipaddress.IPv4Address(resp[pos : pos + 4])
+            if not addr.is_unspecified:
+                return str(addr)
+        pos += rdlength
+    return None
+
+
+def _test_wwan0_data_traffic(
+    *,
+    ipv4: str | None,
+    ipv6: str | None,
+    dns_v4: list[str],
+    run_cmd: Callable[[Sequence[str], float], CmdResult],
+    deadline: float,
+    monotonic_fn: Callable[[], float],
+) -> dict[str, object]:
+    """Verify real DNS + HTTP round trip over wwan0 without logging IPs."""
+    res: dict[str, object] = {
+        "pdp_ip_configured": False,
+        "dns_ok": False,
+        "dns_has_a": False,
+        "http_ok": False,
+        "http_status": None,
+        "http_rx_bytes": 0,
+    }
+    if not ipv4 and not ipv6:
+        return res
+
+    table_id = "197"
+    added_v4_rule = False
+    added_v6_rule = False
+    try:
+        if ipv4:
+            r_addr = run_cmd(["ip", "addr", "replace", f"{ipv4}/32", "dev", "wwan0"], DEFAULT_CMD_TIMEOUT_SECONDS)
+            if r_addr.returncode == 0:
+                res["pdp_ip_configured"] = True
+                run_cmd(["ip", "route", "replace", "default", "dev", "wwan0", "table", table_id], DEFAULT_CMD_TIMEOUT_SECONDS)
+                r_rule = run_cmd(["ip", "rule", "add", "from", ipv4, "lookup", table_id], DEFAULT_CMD_TIMEOUT_SECONDS)
+                added_v4_rule = r_rule.returncode == 0
+        if ipv6:
+            r_addr6 = run_cmd(["ip", "-6", "addr", "replace", f"{ipv6}/128", "dev", "wwan0"], DEFAULT_CMD_TIMEOUT_SECONDS)
+            if r_addr6.returncode == 0:
+                res["pdp_ip_configured"] = True
+                run_cmd(["ip", "-6", "route", "replace", "default", "dev", "wwan0", "table", table_id], DEFAULT_CMD_TIMEOUT_SECONDS)
+                r_rule6 = run_cmd(["ip", "-6", "rule", "add", "from", ipv6, "lookup", table_id], DEFAULT_CMD_TIMEOUT_SECONDS)
+                added_v6_rule = r_rule6.returncode == 0
+
+        if not ipv4 or not res["pdp_ip_configured"] or monotonic_fn() + 1.5 >= deadline:
+            return res
+
+        target_ip: str | None = None
+        dns_server = dns_v4[0] if dns_v4 else "1.1.1.1"
+        txid = 0x1970
+        udp_sock: socket.socket | None = None
+        try:
+            udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp_sock.settimeout(min(3.0, max(0.5, deadline - monotonic_fn())))
+            if hasattr(socket, "SO_BINDTODEVICE"):
+                udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"wwan0\x00")
+            udp_sock.bind((ipv4, 0))
+            udp_sock.sendto(_build_dns_a_query("example.com", txid), (dns_server, 53))
+            dns_resp, _ = udp_sock.recvfrom(2048)
+            res["dns_ok"] = len(dns_resp) >= 12
+            target_ip = _parse_dns_a_response(dns_resp, txid)
+            res["dns_has_a"] = target_ip is not None
+        except OSError:
+            pass
+        finally:
+            if udp_sock is not None:
+                udp_sock.close()
+
+        if target_ip and monotonic_fn() + 1.5 < deadline:
+            tcp_sock: socket.socket | None = None
+            try:
+                tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                tcp_sock.settimeout(min(4.0, max(0.5, deadline - monotonic_fn())))
+                if hasattr(socket, "SO_BINDTODEVICE"):
+                    tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"wwan0\x00")
+                tcp_sock.bind((ipv4, 0))
+                tcp_sock.connect((target_ip, 80))
+                tcp_sock.sendall(
+                    b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+                )
+                chunks: list[bytes] = []
+                while monotonic_fn() < deadline:
+                    try:
+                        blk = tcp_sock.recv(4096)
+                    except OSError:
+                        break
+                    if not blk:
+                        break
+                    chunks.append(blk)
+                    if sum(len(c) for c in chunks) >= 16384:
+                        break
+                raw_http = b"".join(chunks)
+                res["http_rx_bytes"] = len(raw_http)
+                m = re.match(rb"HTTP/\d\.\d\s+(\d{3})\b", raw_http)
+                if m:
+                    res["http_status"] = int(m.group(1))
+                    res["http_ok"] = True
+            except OSError:
+                pass
+            finally:
+                if tcp_sock is not None:
+                    tcp_sock.close()
+    finally:
+        if added_v4_rule and ipv4:
+            run_cmd(["ip", "rule", "del", "from", ipv4, "lookup", table_id], DEFAULT_CMD_TIMEOUT_SECONDS)
+            run_cmd(["ip", "route", "flush", "table", table_id], DEFAULT_CMD_TIMEOUT_SECONDS)
+        if added_v6_rule and ipv6:
+            run_cmd(["ip", "-6", "rule", "del", "from", ipv6, "lookup", table_id], DEFAULT_CMD_TIMEOUT_SECONDS)
+            run_cmd(["ip", "-6", "route", "flush", "table", table_id], DEFAULT_CMD_TIMEOUT_SECONDS)
+        run_cmd(["ip", "addr", "flush", "dev", "wwan0"], DEFAULT_CMD_TIMEOUT_SECONDS)
+    return res
 
 
 def _read_sys_net_int(path: Path) -> int | None:
@@ -1501,19 +1884,65 @@ def probe_q5_wwan_channels(
         "mipc_rx_chunks": 0,
         "mipc_rx_bytes": 0,
         "cfun_before": None,
+        "efun_before": None,
+        "pin_state_before": None,
+        "cops_before_mode": None,
+        "cops_before_oper_present": False,
+        "csq_before_rssi": None,
+        "csq_before_ber": None,
+        "cesq_before": [],
+        "esims_before_inserted": None,
+        "esims_before_cause": None,
+        "esimpower_before": None,
+        "ril_boot_seq": {},
+        "cfun_set_ok": False,
+        "cfun_set_error": False,
+        "cfun_set_cme_err": None,
+        "cfun_after_cfun1": None,
+        "efun_after_cfun1": None,
+        "efun_set_ok": False,
+        "efun_set_error": False,
+        "efun_set_cme_err": None,
         "cfun_after": None,
+        "efun_after": None,
         "sim1_pin_ready": False,
+        "sim1_pin_state": None,
+        "sim1_pin_cme_err": None,
+        "esims_after_inserted": None,
+        "esims_after_cause": None,
+        "esimpower_after": None,
+        "esimpower_set_ok": None,
         "sim1_creg_stat": None,
         "sim1_cereg_stat": None,
+        "sim1_cereg_reject_cause": None,
         "sim1_c5greg_stat": None,
         "sim1_cgatt": None,
         "sim1_registered": False,
+        "cops_after_mode": None,
+        "cops_after_oper_present": False,
+        "csq_after_rssi": None,
+        "csq_after_ber": None,
+        "cesq_after": [],
         "cgdcont_defined_count": 0,
         "cgdcont_cid1_defined": False,
+        "cgdcont_cid1_apn_configured": False,
+        "cgdcont_cids": [],
         "wwan0_up_rc": None,
+        "cgact_before_active_cids": [],
         "cgact_activate_ok": False,
+        "cgact_activate_error": False,
         "cgact_activate_cme_err": None,
         "cid1_active": False,
+        "cgact_after_active_cids": [],
+        "pdp_has_ipv4": False,
+        "pdp_has_ipv6": False,
+        "pdp_has_dns": False,
+        "pdp_ip_configured": False,
+        "dns_ok": False,
+        "dns_has_a": False,
+        "http_ok": False,
+        "http_status": None,
+        "http_rx_bytes": 0,
         "wwan0_carrier": None,
         "wwan0_operstate": None,
         "wwan0_rx_packets": None,
@@ -1581,29 +2010,140 @@ def probe_q5_wwan_channels(
                 out["at_cgmm_ok"] = bool(cgmm.get("ok"))
                 out["at_cgmm_has_identity"] = bool(cgmm.get("has_identity_line"))
 
+                # Step 1: initial RF / SIM / operator / signal snapshot (sanitized).
                 cfun0 = _send_at_sanitized(
                     afd, "AT+CFUN?", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                 )
                 out["cfun_before"] = cfun0.get("cfun_mode")
-                if out["cfun_before"] in (0, 4) and monotonic_fn() + 5.0 < deadline:
-                    _send_at_sanitized(
-                        afd, "AT+CFUN=1", min(5.0, max(0.5, deadline - monotonic_fn())), monotonic_fn, counters
+                efun0 = _send_at_sanitized(
+                    afd, "AT+EFUN?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                )
+                out["efun_before"] = efun0.get("efun_mode")
+                cpin0 = _send_at_sanitized(
+                    afd, "AT+CPIN?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                )
+                out["pin_state_before"] = cpin0.get("pin_state")
+                cops0 = _send_at_sanitized(
+                    afd, "AT+COPS?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                )
+                out["cops_before_mode"] = cops0.get("cops_mode")
+                out["cops_before_oper_present"] = bool(cops0.get("cops_oper_present"))
+                csq0 = _send_at_sanitized(
+                    afd, "AT+CSQ", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                )
+                out["csq_before_rssi"] = csq0.get("csq_rssi")
+                out["csq_before_ber"] = csq0.get("csq_ber")
+                cesq0 = _send_at_sanitized(
+                    afd, "AT+CESQ", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                )
+                out["cesq_before"] = cesq0.get("cesq_values")
+                esims0 = _send_at_sanitized(
+                    afd, "AT+ESIMS", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                )
+                out["esims_before_inserted"] = esims0.get("esims_inserted")
+                out["esims_before_cause"] = esims0.get("esims_cause")
+                esimp0 = _send_at_sanitized(
+                    afd, "AT+ESIMPOWER?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                )
+                out["esimpower_before"] = esimp0.get("esimpower")
+
+                # Stock RIL post-HS3 init sequence (libmtk-ril.so RmcRadioRequestHandler).
+                ril_boot_seq: dict[str, object] = {}
+                for init_cmd in (
+                    "ATE0Q0V1",
+                    "AT+CMEE=1",
+                    "AT+EBOOT=0",
+                    "AT+CMER=1,0,0,2,0",
+                    "AT+ESIMS=1",
+                    "AT+EPOC",
+                    "AT+ESLOTSINFO=1",
+                    "AT+ESADM=3",
+                ):
+                    if monotonic_fn() + 1.0 >= deadline:
+                        break
+                    r_init = _send_at_sanitized(
+                        afd, init_cmd, min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                     )
-                    cfun1 = _send_at_sanitized(
-                        afd, "AT+CFUN?", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    ril_boot_seq[init_cmd] = {
+                        "ok": bool(r_init.get("ok")),
+                        "error": bool(r_init.get("error")),
+                        "cme_err": r_init.get("cme_err"),
+                    }
+                out["ril_boot_seq"] = ril_boot_seq
+
+                # Step 2: test AT+CFUN=1 first, then stock MTK AT+EFUN=1 if RF stays 0.
+                if out["cfun_before"] in (0, 4, None) and monotonic_fn() + 4.0 < deadline:
+                    cfun_set = _send_at_sanitized(
+                        afd, "AT+CFUN=1", min(4.0, max(0.5, deadline - monotonic_fn())), monotonic_fn, counters
                     )
-                    out["cfun_after"] = cfun1.get("cfun_mode")
+                    out["cfun_set_ok"] = bool(cfun_set.get("ok"))
+                    out["cfun_set_error"] = bool(cfun_set.get("error"))
+                    out["cfun_set_cme_err"] = cfun_set.get("cme_err")
+                    sleep_fn(min(1.0, max(0.0, deadline - monotonic_fn())))
+                    cfun_q1 = _send_at_sanitized(
+                        afd, "AT+CFUN?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    efun_q1 = _send_at_sanitized(
+                        afd, "AT+EFUN?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    out["cfun_after_cfun1"] = cfun_q1.get("cfun_mode")
+                    out["efun_after_cfun1"] = efun_q1.get("efun_mode")
+                    out["cfun_after"] = out["cfun_after_cfun1"]
+                    out["efun_after"] = out["efun_after_cfun1"]
+
+                    if out["cfun_after_cfun1"] != 1 and monotonic_fn() + 4.0 < deadline:
+                        efun_set = _send_at_sanitized(
+                            afd, "AT+EFUN=1", min(5.0, max(0.5, deadline - monotonic_fn())), monotonic_fn, counters
+                        )
+                        out["efun_set_ok"] = bool(efun_set.get("ok"))
+                        out["efun_set_error"] = bool(efun_set.get("error"))
+                        out["efun_set_cme_err"] = efun_set.get("cme_err")
+                        sleep_fn(min(1.5, max(0.0, deadline - monotonic_fn())))
+                        cfun_q2 = _send_at_sanitized(
+                            afd, "AT+CFUN?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        )
+                        efun_q2 = _send_at_sanitized(
+                            afd, "AT+EFUN?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        )
+                        out["cfun_after"] = cfun_q2.get("cfun_mode")
+                        out["efun_after"] = efun_q2.get("efun_mode")
                 else:
                     out["cfun_after"] = out["cfun_before"]
+                    out["efun_after"] = out["efun_before"]
 
-                poll_until = min(deadline - 6.0, monotonic_fn() + 8.0)
+                # Step 3: SIM1 + registration + signal poll (reserve >= 12 s for PDP/traffic).
+                poll_until = min(deadline - 12.0, monotonic_fn() + 14.0)
+                tried_esimpower = False
                 while True:
                     if monotonic_fn() + 0.5 >= deadline:
                         break
                     cpin = _send_at_sanitized(
-                        afd, "AT+CPIN?", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        afd, "AT+CPIN?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                     )
                     out["sim1_pin_ready"] = bool(cpin.get("pin_ready"))
+                    out["sim1_pin_state"] = cpin.get("pin_state")
+                    out["sim1_pin_cme_err"] = cpin.get("cme_err")
+                    esims = _send_at_sanitized(
+                        afd, "AT+ESIMS", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    out["esims_after_inserted"] = esims.get("esims_inserted")
+                    out["esims_after_cause"] = esims.get("esims_cause")
+                    esimp = _send_at_sanitized(
+                        afd, "AT+ESIMPOWER?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    out["esimpower_after"] = esimp.get("esimpower")
+                    if (
+                        not tried_esimpower
+                        and out["esimpower_after"] == 0
+                        and not out["sim1_pin_ready"]
+                        and monotonic_fn() + 2.0 < deadline
+                    ):
+                        tried_esimpower = True
+                        epwr = _send_at_sanitized(
+                            afd, "AT+ESIMPOWER=1", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        )
+                        out["esimpower_set_ok"] = bool(epwr.get("ok"))
+
                     creg = _send_at_sanitized(
                         afd, "AT+CREG?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                     )
@@ -1618,6 +2158,7 @@ def probe_q5_wwan_channels(
                     )
                     out["sim1_creg_stat"] = creg.get("reg_stat")
                     out["sim1_cereg_stat"] = cereg.get("reg_stat")
+                    out["sim1_cereg_reject_cause"] = cereg.get("reg_reject_cause")
                     out["sim1_c5greg_stat"] = c5greg.get("reg_stat")
                     out["sim1_cgatt"] = cgatt.get("cgatt")
                     reg = bool(
@@ -1626,39 +2167,100 @@ def probe_q5_wwan_channels(
                         or c5greg.get("registered")
                     )
                     out["sim1_registered"] = reg
-                    if reg or monotonic_fn() >= poll_until:
+                    if (reg and out["sim1_cgatt"] == 1) or monotonic_fn() >= poll_until:
                         break
                     sleep_fn(min(1.0, max(0.0, poll_until - monotonic_fn())))
 
+                cops1 = _send_at_sanitized(
+                    afd, "AT+COPS?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                )
+                out["cops_after_mode"] = cops1.get("cops_mode")
+                out["cops_after_oper_present"] = bool(cops1.get("cops_oper_present"))
+                csq1 = _send_at_sanitized(
+                    afd, "AT+CSQ", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                )
+                out["csq_after_rssi"] = csq1.get("csq_rssi")
+                out["csq_after_ber"] = csq1.get("csq_ber")
+                cesq1 = _send_at_sanitized(
+                    afd, "AT+CESQ", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                )
+                out["cesq_after"] = cesq1.get("cesq_values")
+
+                # Step 4: PDP inspection + activation + real wwan0 traffic test.
                 if not hs3_only and monotonic_fn() + 2.0 < deadline:
                     cgd = _send_at_sanitized(
                         afd, "AT+CGDCONT?", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                     )
                     out["cgdcont_defined_count"] = int(cgd.get("defined_cid_count") or 0)
                     out["cgdcont_cid1_defined"] = bool(cgd.get("cid1_defined"))
+                    out["cgdcont_cid1_apn_configured"] = bool(cgd.get("cid1_apn_configured"))
+                    out["cgdcont_cids"] = cgd.get("cids_summary") or []
 
                     up_res = run_cmd(["ip", "link", "set", "dev", "wwan0", "up"], DEFAULT_CMD_TIMEOUT_SECONDS)
                     out["wwan0_up_rc"] = up_res.returncode
                     set_link_up = up_res.returncode == 0
-                    sleep_fn(min(0.5, max(0.0, deadline - monotonic_fn())))
+                    sleep_fn(min(0.3, max(0.0, deadline - monotonic_fn())))
 
-                    if monotonic_fn() + 1.5 < deadline:
+                    act_before = _send_at_sanitized(
+                        afd, "AT+CGACT?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    out["cgact_before_active_cids"] = act_before.get("active_cids") or []
+
+                    if not act_before.get("cid1_active") and monotonic_fn() + 1.5 < deadline:
                         act = _send_at_sanitized(
                             afd,
                             "AT+CGACT=1,1",
-                            min(8.0, max(0.5, deadline - monotonic_fn())),
+                            min(6.0, max(0.5, deadline - monotonic_fn())),
                             monotonic_fn,
                             counters,
                         )
                         out["cgact_activate_ok"] = bool(act.get("ok"))
+                        out["cgact_activate_error"] = bool(act.get("error"))
                         out["cgact_activate_cme_err"] = act.get("cme_err")
                         activated_cid1 = bool(act.get("ok"))
+                    elif act_before.get("cid1_active"):
+                        out["cgact_activate_ok"] = True
 
                     if monotonic_fn() + 0.8 < deadline:
                         act_q = _send_at_sanitized(
                             afd, "AT+CGACT?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                         )
                         out["cid1_active"] = bool(act_q.get("cid1_active"))
+                        out["cgact_after_active_cids"] = act_q.get("active_cids") or []
+
+                    target_cid = 1
+                    active_cids_after = out["cgact_after_active_cids"]
+                    if not out["cid1_active"] and isinstance(active_cids_after, list) and active_cids_after:
+                        target_cid = int(active_cids_after[0])
+
+                    cgp_raw, _ = _send_at_raw(
+                        afd, f"AT+CGPADDR={target_cid}", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    cgc_raw, _ = _send_at_raw(
+                        afd, f"AT+CGCONTRDP={target_cid}", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    net_params = _extract_pdp_net_params(cgp_raw, cgc_raw)
+                    del cgp_raw, cgc_raw
+                    ipv4_val = net_params["ipv4"]
+                    ipv6_val = net_params["ipv6"]
+                    dns_v4_val = net_params["dns_v4"]
+                    dns_v6_val = net_params["dns_v6"]
+                    assert isinstance(dns_v4_val, list) and isinstance(dns_v6_val, list)
+                    out["pdp_has_ipv4"] = ipv4_val is not None
+                    out["pdp_has_ipv6"] = ipv6_val is not None
+                    out["pdp_has_dns"] = (len(dns_v4_val) + len(dns_v6_val)) > 0
+
+                    if set_link_up and (ipv4_val is not None or ipv6_val is not None):
+                        traffic_res = _test_wwan0_data_traffic(
+                            ipv4=ipv4_val if isinstance(ipv4_val, str) else None,
+                            ipv6=ipv6_val if isinstance(ipv6_val, str) else None,
+                            dns_v4=dns_v4_val,
+                            run_cmd=run_cmd,
+                            deadline=deadline,
+                            monotonic_fn=monotonic_fn,
+                        )
+                        out.update(traffic_res)
+                    del net_params, ipv4_val, ipv6_val, dns_v4_val, dns_v6_val
 
                     net_dir = paths.sys_net / "wwan0"
                     out["wwan0_carrier"] = _read_sys_net_int(net_dir / "carrier")
@@ -1674,7 +2276,11 @@ def probe_q5_wwan_channels(
                     out["wwan0_rx_bytes"] = _read_sys_net_int(stats_dir / "rx_bytes")
                     out["wwan0_tx_bytes"] = _read_sys_net_int(stats_dir / "tx_bytes")
                     out["wwan0_data_call_up"] = bool(
-                        out["cid1_active"] and out["wwan0_carrier"] == 1
+                        out["cid1_active"]
+                        and out["wwan0_carrier"] == 1
+                        and (out["pdp_has_ipv4"] or out["pdp_has_ipv6"])
+                        and int(out["http_rx_bytes"] or 0) > 0
+                        and int(out["wwan0_rx_bytes"] or 0) > 0
                     )
         except OSError as exc:
             out["at_open_errno"] = exc.errno
@@ -1773,9 +2379,13 @@ def format_summary_text(summary: dict[str, object]) -> str:
             f"at_ok={q5_probe.get('at_ping_ok')} cgmm_ok={q5_probe.get('at_cgmm_ok')} "
             f"mipc_open={q5_probe.get('mipc_open_ok')} "
             f"mipc_rx={q5_probe.get('mipc_rx_bytes')}B "
-            f"sim1_pin={q5_probe.get('sim1_pin_ready')} "
+            f"cfun=({q5_probe.get('cfun_before')}->{q5_probe.get('cfun_after')}) "
+            f"efun=({q5_probe.get('efun_before')}->{q5_probe.get('efun_after')}) "
+            f"sim1_pin={q5_probe.get('sim1_pin_ready')}({q5_probe.get('sim1_pin_state')}) "
             f"sim1_reg={q5_probe.get('sim1_registered')} "
-            f"pdp_up={q5_probe.get('wwan0_data_call_up')}"
+            f"pdp_up={q5_probe.get('wwan0_data_call_up')} "
+            f"dns={q5_probe.get('dns_ok')} http={q5_probe.get('http_ok')} "
+            f"wwan0_rx={q5_probe.get('wwan0_rx_bytes')}B"
         )
     lines.append(
         f"Teardown: mtcmos={td['mtcmos_off']} flight_mode_1={td['flight_mode_on']} "
