@@ -1399,13 +1399,19 @@ class TestReversibleCycleOrchestration(unittest.TestCase):
             ev_dir = root / "evidence"
 
             class RealFakeRunner(FakeRunner):
-                def __init__(self, **kw):
+                def __init__(self, *, fail_sha_target: str | None = None, **kw):
                     super().__init__(**kw)
                     self.mounted: list[str] = []
+                    self.fail_sha_target = fail_sha_target
 
                 def __call__(self, argv, timeout_s):
                     cmd = tuple(str(a) for a in argv)
                     prog = Path(cmd[0]).name
+                    if prog == "env" and "sha256sum" in cmd:
+                        self.calls.append(cmd)
+                        if self.fail_sha_target and self.fail_sha_target in cmd[-1]:
+                            return probe.CmdResult(cmd, 1, "", "checksum mismatch")
+                        return probe.CmdResult(cmd, 0, "", "")
                     if prog == "lsblk":
                         self.calls.append(cmd)
                         return probe.CmdResult(
@@ -1520,9 +1526,32 @@ class TestReversibleCycleOrchestration(unittest.TestCase):
             self.assertIn("allow_dpmaif_probe=0", boot_insmod)
             self.assertIn("fs_real_roots=1", boot_insmod)
             mount_calls = [c[-1] for c in runner.calls if Path(c[0]).name == "mount"]
+            sha_calls = [c[-1] for c in runner.calls if Path(c[0]).name == "env" and "sha256sum" in c]
             umount_calls = [c[-1] for c in runner.calls if Path(c[0]).name == "umount"]
+            self.assertEqual(len(sha_calls), 3)
             self.assertEqual(mount_calls, [str(real_base / "nvdata"), str(real_base / "protect_f"), str(real_base / "protect_s")])
             self.assertEqual(umount_calls, list(reversed(mount_calls)))
+
+            # Checksum verification failure prevents mount and unmounts prior mount cleanly
+            sha_fail_runner = RealFakeRunner(fail_sha_target="protect_f", dmesg_after="")
+            rc_sha, sum_sha, _ = probe.execute_live_cycle(
+                sensitive_root_mode="real",
+                fs_mode_param="fs_real_roots",
+                hs3_only=True,
+                observe_seconds=1.0,
+                module_dir=mod_dir,
+                evidence_dir=ev_dir,
+                allow_builtin_wwan=False,
+                run_cmd=sha_fail_runner,
+                paths=paths,
+                sleep_fn=lambda dt: clock.__setitem__(0, clock[0] + dt),
+                monotonic_fn=lambda: clock[0],
+            )
+            self.assertEqual(rc_sha, 1)
+            self.assertFalse(sum_sha["cycle"]["mount_ok"])
+            self.assertEqual(sha_fail_runner.mounted, [])
+            self.assertEqual([c[-1] for c in sha_fail_runner.calls if Path(c[0]).name == "mount"], [str(real_base / "nvdata")])
+            self.assertEqual([c[-1] for c in sha_fail_runner.calls if Path(c[0]).name == "umount"], [str(real_base / "nvdata")])
 
             # Failure during insmod must still unmount RW mounts in reverse order
             fail_runner = RealFakeRunner(fail_insmod_target="mtk-md1-boot.ko", dmesg_after="")

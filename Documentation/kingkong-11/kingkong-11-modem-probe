@@ -1405,9 +1405,27 @@ def execute_live_cycle(
                 mount_errors.append(f"lsblk rc={lsblk_res.returncode}")
             else:
                 part_map = parse_lsblk_partitions(lsblk_res.stdout)
-                for _, partlabel, sub in REAL_ROOT_MOUNTS:
+                for label, partlabel, sub in REAL_ROOT_MOUNTS:
                     if partlabel not in part_map:
                         mount_errors.append(f"missing partition {partlabel}")
+                        break
+                    sha_name = f"modem-root-backup-{label}-{BACKUP_DATE_TAG}.img.sha256"
+                    sha_res = run_cmd(
+                        [
+                            "env",
+                            "-C",
+                            str(paths.backup_dir),
+                            "sha256sum",
+                            "-c",
+                            "--status",
+                            sha_name,
+                        ],
+                        DEFAULT_CMD_TIMEOUT_SECONDS,
+                    )
+                    if sha_res.returncode != 0:
+                        mount_errors.append(
+                            f"backup checksum verify failed for {label} rc={sha_res.returncode}"
+                        )
                         break
                     dev_node, fstype = part_map[partlabel]
                     mnt_dir = paths.real_mount_base / sub

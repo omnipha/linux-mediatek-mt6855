@@ -910,16 +910,16 @@ Per binding owner decision **Option (b)** (`/home/user/.config/sprintcx/shift/mt
 
 #### 15.1 Verified Raw Backups & Partition/Drive Mapping (Pre-Access)
 
-- **Backup directory:** `/home/user/stock-reference` (`chmod 700`, raw `.img` + `.sha256` sidecars `chmod 600`; checksum digests and partition contents never logged or committed):
-  - `modem-root-backup-nvdata-20261218.img`: `67,108,864 B` + `.sha256` (`126 B`, SHA-256 verified)
-  - `modem-root-backup-protect_f-20261218.img`: `8,388,608 B` + `.sha256` (`128 B`, SHA-256 verified)
-  - `modem-root-backup-protect_s-20261218.img`: `8,388,608 B` + `.sha256` (`128 B`, SHA-256 verified)
+- **Backup directory:** `/home/user/stock-reference` (`chmod 700`, raw `.img` + `.sha256` sidecars kept mode `600` as **read-only backups for manual recovery only** — never restored automatically or written back to any block device; checksum digests and partition contents never logged or committed):
+  - `/home/user/stock-reference/modem-root-backup-nvdata-20261218.img`: `67,108,864 B` + `.sha256` (`126 B`, SHA-256 verified)
+  - `/home/user/stock-reference/modem-root-backup-protect_f-20261218.img`: `8,388,608 B` + `.sha256` (`128 B`, SHA-256 verified)
+  - `/home/user/stock-reference/modem-root-backup-protect_s-20261218.img`: `8,388,608 B` + `.sha256` (`128 B`, SHA-256 verified)
 
 | Item | Classification | Details |
 |---|---|---|
-| `nvdata` (`PARTLABEL=nvdata`, `ext4`, `64 MiB`) | **Measured** (`lsblk` + stock `fstab.mt6855` RO) | Mounted read-write at `/mnt/vendor/nvdata` only during the live cycle, unmounted cleanly after `sync`. |
-| `protect_f` (`PARTLABEL=protect1`, `ext4`, `8 MiB`) | **Measured** (`lsblk` + stock `fstab.mt6855` RO) | Mounted read-write at `/mnt/vendor/protect_f` only during the live cycle, unmounted cleanly after `sync`. |
-| `protect_s` (`PARTLABEL=protect2`, `ext4`, `8 MiB`) | **Measured** (`lsblk` + stock `fstab.mt6855` RO) | Mounted read-write at `/mnt/vendor/protect_s` only during the live cycle, unmounted cleanly after `sync`. |
+| `nvdata` (`/dev/disk/by-partlabel/nvdata`, `/dev/sdc6`, `ext4`, `64 MiB`) | **Measured** (`lsblk` + stock `fstab.mt6855` RO) | Fstype detected dynamically; mounted read-write at `/mnt/vendor/nvdata` only after backup checksum verification, unmounted cleanly after `sync` even when HS3 is not reached. |
+| `protect_f` (`/dev/disk/by-partlabel/protect1`, `/dev/sdc15`, `ext4`, `8 MiB`) | **Measured** (`lsblk` + stock `fstab.mt6855` RO) | Fstype detected dynamically; mounted read-write at `/mnt/vendor/protect_f` only after backup checksum verification, unmounted cleanly after `sync`. |
+| `protect_s` (`/dev/disk/by-partlabel/protect2`, `/dev/sdc16`, `ext4`, `8 MiB`) | **Measured** (`lsblk` + stock `fstab.mt6855` RO) | Fstype detected dynamically; mounted read-write at `/mnt/vendor/protect_s` only after backup checksum verification, unmounted cleanly after `sync`. |
 | Drive-to-root map (`Z:`, `X:`, `Y:`, `V:`) | **Measured** (stock `ccci_fsd` + live Q4 cycle) | `Z:` -> `nvdata/md`, `X:` -> `protect_f/md`, `Y:` -> `protect_s/md`, `V:` -> `nvdata/md_cmn`. `U:` (`mdlpm`) & `S:` (`nvcfg`) remain denied (`-16`); `OTP_*` & `BIN_REGION_ACCESS` remain denied in all modes; `RESTORE` (`0x1021`) allowed only with `fs_real_roots=1`. |
 | `CMPT_READ` (`0x1022`) / `CMPT_WRITE` (`0x1024`) compound NVRAM ops | **Inferred** (not yet implemented; settled at op `#17` live) | Derived from `ccci_fsd` as single-RPC compound open + read/write + close. Kept returning `-EOPNOTSUPP` (`-95`) in this package; requires implementation before a subsequent `#96` HS3 retry. |
 
