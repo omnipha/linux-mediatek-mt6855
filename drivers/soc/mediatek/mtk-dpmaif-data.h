@@ -115,6 +115,7 @@ struct mtk_dpmaif_bat_pool {
 	u8 *done_map;
 	u32 done_cnt;
 	bool is_frag;
+	bool refilling;
 	spinlock_t lock;
 };
 
@@ -133,6 +134,7 @@ struct mtk_dpmaif_rx_data {
 	struct mtk_dpmaif_bat_pool bat;
 	struct mtk_dpmaif_bat_pool frg;
 	struct mtk_dpmaif_rx_asm asm_pkt;
+	spinlock_t refill_lock;
 	u8 expect_pit_seq;
 	u32 pit_remain_rel;
 	u64 rx_packets;

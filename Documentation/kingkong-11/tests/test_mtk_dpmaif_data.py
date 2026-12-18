@@ -142,17 +142,36 @@ static inline void put_unaligned_le32(uint32_t val, void *p)
 typedef struct {
 	int counter;
 } atomic_t;
-static inline void atomic_set(atomic_t *v, int i) { v->counter = i; }
-static inline int atomic_read(const atomic_t *v) { return v->counter; }
-static inline void atomic_inc(atomic_t *v) { v->counter++; }
-static inline int atomic_fetch_inc(atomic_t *v) { return v->counter++; }
-static inline int atomic_dec_and_test(atomic_t *v) { return --v->counter == 0; }
+static inline void atomic_set(atomic_t *v, int i)
+{
+	__atomic_store_n(&v->counter, i, __ATOMIC_SEQ_CST);
+}
+static inline int atomic_read(const atomic_t *v)
+{
+	return __atomic_load_n(&v->counter, __ATOMIC_SEQ_CST);
+}
+static inline void atomic_inc(atomic_t *v)
+{
+	__atomic_add_fetch(&v->counter, 1, __ATOMIC_SEQ_CST);
+}
+static inline int atomic_fetch_inc(atomic_t *v)
+{
+	return __atomic_fetch_add(&v->counter, 1, __ATOMIC_SEQ_CST);
+}
+static inline int atomic_dec_and_test(atomic_t *v)
+{
+	return __atomic_sub_fetch(&v->counter, 1, __ATOMIC_SEQ_CST) == 0;
+}
 static inline int atomic_add_unless(atomic_t *v, int a, int u)
 {
-	if (v->counter == u)
-		return 0;
-	v->counter += a;
-	return 1;
+	int cur = __atomic_load_n(&v->counter, __ATOMIC_SEQ_CST);
+	while (cur != u) {
+		if (__atomic_compare_exchange_n(&v->counter, &cur, cur + a,
+						0, __ATOMIC_SEQ_CST,
+						__ATOMIC_SEQ_CST))
+			return 1;
+	}
+	return 0;
 }
 #endif
 """
@@ -160,6 +179,26 @@ static inline int atomic_add_unless(atomic_t *v, int a, int u)
     (linux_dir / "spinlock.h").write_text(
         """#ifndef _SHIM_LINUX_SPINLOCK_H
 #define _SHIM_LINUX_SPINLOCK_H
+#ifdef SIM_PTHREAD
+#include <pthread.h>
+typedef struct {
+	pthread_mutex_t m;
+} spinlock_t;
+static inline void spin_lock_init(spinlock_t *lock)
+{
+	pthread_mutex_init(&lock->m, NULL);
+}
+static inline void _shim_spin_lock(spinlock_t *lock, unsigned long *flags)
+{
+	*flags = 0UL;
+	pthread_mutex_lock(&lock->m);
+}
+static inline void _shim_spin_unlock(spinlock_t *lock, unsigned long flags)
+{
+	(void)flags;
+	pthread_mutex_unlock(&lock->m);
+}
+#else
 typedef struct {
 	int locked;
 } spinlock_t;
@@ -174,6 +213,7 @@ static inline void _shim_spin_unlock(spinlock_t *lock, unsigned long flags)
 	(void)lock;
 	(void)flags;
 }
+#endif
 #define spin_lock_irqsave(lock, flags) _shim_spin_lock(lock, &(flags))
 #define spin_unlock_irqrestore(lock, flags) _shim_spin_unlock(lock, flags)
 #endif
@@ -416,6 +456,9 @@ C_HARNESS = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef SIM_PTHREAD
+#include <pthread.h>
+#endif
 
 #include "mtk-dpmaif-desc.h"
 #include "mtk-dpmaif-plat.h"
@@ -461,9 +504,16 @@ struct sim_ctx {
 
 	int fail_rx_skb_on_call;
 	int fail_rx_frag_on_call;
+	int fail_mem_alloc_on_call;
+	int fail_rx_dma_on_call;
+	int fail_rx_frag_dma_on_call;
 	int fail_tx_dma_on_call;
 	int fail_bat_add_after;
 	int fail_drb_add_after;
+	int fail_rx_skb_set_data_rc;
+	int fail_rx_skb_add_frag_rc;
+	bool inject_bad_rx_dma;
+	bool inject_bad_tx_dma;
 	int bat_add_calls;
 	int drb_add_calls;
 
@@ -480,6 +530,14 @@ struct sim_ctx {
 };
 
 static struct sim_ctx g_sim;
+#ifdef SIM_PTHREAD
+static pthread_mutex_t g_sim_hw_lock = PTHREAD_MUTEX_INITIALIZER;
+#define SIM_LOCK() pthread_mutex_lock(&g_sim_hw_lock)
+#define SIM_UNLOCK() pthread_mutex_unlock(&g_sim_hw_lock)
+#else
+#define SIM_LOCK() ((void)0)
+#define SIM_UNLOCK() ((void)0)
+#endif
 
 static void sim_reset(void)
 {
@@ -526,12 +584,16 @@ void dev_kfree_skb_any(struct sk_buff *skb)
 			assert(!skb->frags[i].page->freed);
 			skb->frags[i].page->freed = true;
 			free(skb->frags[i].page);
+			SIM_LOCK();
 			g_sim.frag_free_cnt++;
+			SIM_UNLOCK();
 		}
 	}
 	skb->freed = true;
 	free(skb);
+	SIM_LOCK();
 	g_sim.skb_free_cnt++;
+	SIM_UNLOCK();
 }
 
 struct net_device *alloc_netdev_dummy(int sizeof_priv)
@@ -637,9 +699,26 @@ void netif_tx_wake_all_queues(struct net_device *dev)
 	for (i = 0U; i < dev->real_num_tx_queues; i++)
 		dev->_tx[i].stopped = false;
 }
-void netif_tx_stop_queue(struct netdev_queue *q) { q->stopped = true; }
-void netif_tx_wake_queue(struct netdev_queue *q) { q->stopped = false; }
-bool netif_tx_queue_stopped(const struct netdev_queue *q) { return q->stopped; }
+void netif_tx_stop_queue(struct netdev_queue *q)
+{
+	SIM_LOCK();
+	q->stopped = true;
+	SIM_UNLOCK();
+}
+void netif_tx_wake_queue(struct netdev_queue *q)
+{
+	SIM_LOCK();
+	q->stopped = false;
+	SIM_UNLOCK();
+}
+bool netif_tx_queue_stopped(const struct netdev_queue *q)
+{
+	bool s;
+	SIM_LOCK();
+	s = q->stopped;
+	SIM_UNLOCK();
+	return s;
+}
 bool netif_running(const struct net_device *dev) { return dev->running; }
 void napi_gro_receive(struct napi_struct *napi, struct sk_buff *skb)
 {
@@ -723,12 +802,17 @@ static void plat_dma_free(void *p, struct mtk_dpmaif_dma_buf *buf)
 }
 static u32 plat_read32(void *p, enum mtk_dpmaif_mmio_win win, u32 off)
 {
+	u32 v;
 	(void)p;
-	return g_sim.regs[win][off / 4U];
+	SIM_LOCK();
+	v = g_sim.regs[win][off / 4U];
+	SIM_UNLOCK();
+	return v;
 }
 static void plat_write32(void *p, enum mtk_dpmaif_mmio_win win, u32 off, u32 val)
 {
 	(void)p;
+	SIM_LOCK();
 	if (win == MTK_DPMAIF_WIN_PD_UL) {
 		if (off == MTK_DPMAIF_PD_DL_BAT_ADD) {
 			g_sim.bat_add_calls++;
@@ -736,10 +820,12 @@ static void plat_write32(void *p, enum mtk_dpmaif_mmio_win win, u32 off, u32 val
 			    g_sim.bat_add_calls >= g_sim.fail_bat_add_after) {
 				g_sim.regs[win][off / 4U] =
 					val | MTK_DPMAIF_DL_ADD_NOT_READY;
+				SIM_UNLOCK();
 				return;
 			}
 			g_sim.regs[win][off / 4U] =
 				val & ~MTK_DPMAIF_DL_ADD_NOT_READY;
+			SIM_UNLOCK();
 			return;
 		}
 		if (off >= MTK_DPMAIF_PD_UL_ADD_DESC_CH(0) &&
@@ -749,16 +835,19 @@ static void plat_write32(void *p, enum mtk_dpmaif_mmio_win win, u32 off, u32 val
 			    g_sim.drb_add_calls >= g_sim.fail_drb_add_after) {
 				g_sim.regs[win][off / 4U] =
 					val | MTK_DPMAIF_UL_ADD_NOT_READY;
+				SIM_UNLOCK();
 				return;
 			}
 			g_sim.regs[win][off / 4U] =
 				val & ~MTK_DPMAIF_UL_ADD_NOT_READY;
+			SIM_UNLOCK();
 			return;
 		}
 		if (off == MTK_DPMAIF_PD_AP_IP_BUSY ||
 		    off == MTK_DPMAIF_PD_AP_UL_L2TISAR0 ||
 		    off == MTK_DPMAIF_PD_AP_DL_L2TISAR0) {
 			g_sim.regs[win][off / 4U] &= ~val;
+			SIM_UNLOCK();
 			return;
 		}
 		if (off == MTK_DPMAIF_PD_AP_MEM_CLR ||
@@ -767,21 +856,26 @@ static void plat_write32(void *p, enum mtk_dpmaif_mmio_win win, u32 off, u32 val
 		    off == MTK_DPMAIF_PD_AP_OVERWRITE_CFG ||
 		    off == MTK_DPMAIF_PD_DL_PIT_ADD) {
 			g_sim.regs[win][off / 4U] = val & 0x7fffffffU & ~1U;
+			SIM_UNLOCK();
 			return;
 		}
 	} else if (win == MTK_DPMAIF_WIN_AO_UL) {
 		switch (off) {
 		case MTK_DPMAIF_AO_UL_AP_L2TIMCR0:
 			g_sim.regs[win][MTK_DPMAIF_AO_UL_AP_L2TIMR0 / 4U] &= ~val;
+			SIM_UNLOCK();
 			return;
 		case MTK_DPMAIF_AO_UL_AP_L2TIMSR0:
 			g_sim.regs[win][MTK_DPMAIF_AO_UL_AP_L2TIMR0 / 4U] |= val;
+			SIM_UNLOCK();
 			return;
 		case MTK_DPMAIF_AO_UL_APDL_L2TIMCR0:
 			g_sim.regs[win][MTK_DPMAIF_AO_UL_APDL_L2TIMR0 / 4U] &= ~val;
+			SIM_UNLOCK();
 			return;
 		case MTK_DPMAIF_AO_UL_APDL_L2TIMSR0:
 			g_sim.regs[win][MTK_DPMAIF_AO_UL_APDL_L2TIMR0 / 4U] |= val;
+			SIM_UNLOCK();
 			return;
 		case MTK_DPMAIF_AO_UL_CHNL_ARB0:
 			g_sim.regs[win][off / 4U] = val;
@@ -790,6 +884,7 @@ static void plat_write32(void *p, enum mtk_dpmaif_mmio_win win, u32 off, u32 val
 					[MTK_DPMAIF_PD_UL_DBG_STA2 / 4U] |=
 					MTK_DPMAIF_UL_IDLE_STS_MSK <<
 					MTK_DPMAIF_UL_STS_CUR_SHIFT;
+			SIM_UNLOCK();
 			return;
 		default:
 			break;
@@ -800,9 +895,11 @@ static void plat_write32(void *p, enum mtk_dpmaif_mmio_win win, u32 off, u32 val
 		if ((val & MTK_DPMAIF_BAT_EN_MSK) == 0U)
 			g_sim.regs[win][MTK_DPMAIF_PD_DL_DBG_STA1 / 4U] |=
 				MTK_DPMAIF_DL_IDLE_STS;
+		SIM_UNLOCK();
 		return;
 	}
 	g_sim.regs[win][off / 4U] = val;
+	SIM_UNLOCK();
 }
 static void plat_udelay(void *p, unsigned int us) { (void)p; (void)us; }
 
@@ -832,10 +929,18 @@ static struct mtk_dpmaif_plat_ops make_plat_ops(void)
 /* Data ops */
 static void *data_mem_alloc(void *p, size_t sz)
 {
-	void *ptr = calloc(1, sz);
+	void *ptr;
 	(void)p;
+	SIM_LOCK();
+	if (g_sim.fail_mem_alloc_on_call > 0 &&
+	    --g_sim.fail_mem_alloc_on_call == 0) {
+		SIM_UNLOCK();
+		return NULL;
+	}
+	ptr = calloc(1, sz);
 	assert(ptr != NULL);
 	g_sim.mem_alloc_cnt++;
+	SIM_UNLOCK();
 	return ptr;
 }
 static void data_mem_free(void *p, void *ptr)
@@ -843,20 +948,26 @@ static void data_mem_free(void *p, void *ptr)
 	(void)p;
 	if (ptr) {
 		free(ptr);
+		SIM_LOCK();
 		g_sim.mem_free_cnt++;
+		SIM_UNLOCK();
 	}
 }
 static struct sk_buff *data_rx_skb_alloc(void *p, u32 size)
 {
 	struct sk_buff *skb;
 	(void)p;
-	if (g_sim.fail_rx_skb_on_call > 0 && --g_sim.fail_rx_skb_on_call == 0)
+	SIM_LOCK();
+	if (g_sim.fail_rx_skb_on_call > 0 && --g_sim.fail_rx_skb_on_call == 0) {
+		SIM_UNLOCK();
 		return NULL;
+	}
 	skb = calloc(1, sizeof(*skb));
 	assert(skb != NULL && size <= sizeof(skb->buf));
 	skb->data = skb->buf;
 	skb->buf_cap = size;
 	g_sim.rx_skb_alloc_cnt++;
+	SIM_UNLOCK();
 	return skb;
 }
 static void data_skb_free(void *p, struct sk_buff *skb)
@@ -867,6 +978,11 @@ static void data_skb_free(void *p, struct sk_buff *skb)
 static int data_rx_skb_set_data(void *p, struct sk_buff *skb, u32 off, u32 len)
 {
 	(void)p;
+	if (g_sim.fail_rx_skb_set_data_rc != 0) {
+		int rc = g_sim.fail_rx_skb_set_data_rc;
+		g_sim.fail_rx_skb_set_data_rc = 0;
+		return rc;
+	}
 	if (off + len > skb->buf_cap)
 		return -ENOBUFS;
 	skb->data_off = off;
@@ -879,14 +995,18 @@ static struct page *data_rx_frag_alloc(void *p, u32 size, u32 *off_out)
 {
 	struct page *pg;
 	(void)p;
-	if (g_sim.fail_rx_frag_on_call > 0 && --g_sim.fail_rx_frag_on_call == 0)
+	SIM_LOCK();
+	if (g_sim.fail_rx_frag_on_call > 0 && --g_sim.fail_rx_frag_on_call == 0) {
+		SIM_UNLOCK();
 		return NULL;
+	}
 	pg = calloc(1, sizeof(*pg));
 	assert(pg != NULL && size <= sizeof(pg->buf) - 64U);
 	pg->offset = 64U;
 	pg->len = size;
 	*off_out = pg->offset;
 	g_sim.frag_alloc_cnt++;
+	SIM_UNLOCK();
 	return pg;
 }
 static void data_rx_frag_free(void *p, struct page *pg)
@@ -896,7 +1016,9 @@ static void data_rx_frag_free(void *p, struct page *pg)
 		assert(!pg->freed);
 		pg->freed = true;
 		free(pg);
+		SIM_LOCK();
 		g_sim.frag_free_cnt++;
+		SIM_UNLOCK();
 	}
 }
 static int data_rx_skb_add_frag(void *p, struct sk_buff *skb, struct page *pg,
@@ -904,6 +1026,11 @@ static int data_rx_skb_add_frag(void *p, struct sk_buff *skb, struct page *pg,
 {
 	(void)p;
 	(void)truesize;
+	if (g_sim.fail_rx_skb_add_frag_rc != 0) {
+		int rc = g_sim.fail_rx_skb_add_frag_rc;
+		g_sim.fail_rx_skb_add_frag_rc = 0;
+		return rc;
+	}
 	if (skb->nr_frags >= SIM_MAX_SKB_FRAGS)
 		return -EINVAL;
 	skb->frags[skb->nr_frags].page = pg;
@@ -919,9 +1046,22 @@ static int data_dma_map_rx_skb(void *p, struct sk_buff *skb, u32 size,
 	(void)p;
 	(void)skb;
 	(void)size;
+	SIM_LOCK();
+	if (g_sim.fail_rx_dma_on_call > 0 && --g_sim.fail_rx_dma_on_call == 0) {
+		SIM_UNLOCK();
+		return -ENOMEM;
+	}
+	if (g_sim.inject_bad_rx_dma) {
+		g_sim.inject_bad_rx_dma = false;
+		*dma_out = MTK_DPMAIF_MAX_DMA_ADDR + 0x1000ULL;
+		g_sim.dma_map_rx_skb_cnt++;
+		SIM_UNLOCK();
+		return 0;
+	}
 	*dma_out = g_sim.next_dma_addr;
 	g_sim.next_dma_addr += 0x1000ULL;
 	g_sim.dma_map_rx_skb_cnt++;
+	SIM_UNLOCK();
 	return 0;
 }
 static void data_dma_unmap_rx_skb(void *p, u64 dma_addr, u32 size)
@@ -929,7 +1069,9 @@ static void data_dma_unmap_rx_skb(void *p, u64 dma_addr, u32 size)
 	(void)p;
 	(void)dma_addr;
 	(void)size;
+	SIM_LOCK();
 	g_sim.dma_unmap_rx_skb_cnt++;
+	SIM_UNLOCK();
 }
 static int data_dma_map_rx_frag(void *p, struct page *pg, u32 off, u32 size,
 				u64 *dma_out)
@@ -938,9 +1080,23 @@ static int data_dma_map_rx_frag(void *p, struct page *pg, u32 off, u32 size,
 	(void)pg;
 	(void)off;
 	(void)size;
+	SIM_LOCK();
+	if (g_sim.fail_rx_frag_dma_on_call > 0 &&
+	    --g_sim.fail_rx_frag_dma_on_call == 0) {
+		SIM_UNLOCK();
+		return -ENOMEM;
+	}
+	if (g_sim.inject_bad_rx_dma) {
+		g_sim.inject_bad_rx_dma = false;
+		*dma_out = MTK_DPMAIF_MAX_DMA_ADDR + 0x1000ULL;
+		g_sim.dma_map_rx_frag_cnt++;
+		SIM_UNLOCK();
+		return 0;
+	}
 	*dma_out = g_sim.next_dma_addr;
 	g_sim.next_dma_addr += 0x1000ULL;
 	g_sim.dma_map_rx_frag_cnt++;
+	SIM_UNLOCK();
 	return 0;
 }
 static void data_dma_unmap_rx_frag(void *p, u64 dma_addr, u32 size)
@@ -948,7 +1104,9 @@ static void data_dma_unmap_rx_frag(void *p, u64 dma_addr, u32 size)
 	(void)p;
 	(void)dma_addr;
 	(void)size;
+	SIM_LOCK();
 	g_sim.dma_unmap_rx_frag_cnt++;
+	SIM_UNLOCK();
 }
 static void data_dma_sync_pit_cpu(void *p, const struct mtk_dpmaif_dma_buf *buf,
 				  size_t off, size_t len)
@@ -957,7 +1115,9 @@ static void data_dma_sync_pit_cpu(void *p, const struct mtk_dpmaif_dma_buf *buf,
 	(void)buf;
 	(void)off;
 	(void)len;
+	SIM_LOCK();
 	g_sim.pit_sync_cnt++;
+	SIM_UNLOCK();
 }
 static int data_tx_skb_inspect(void *p, const struct sk_buff *skb,
 			       u32 *pkt_len_out, u8 *ip_ver_out,
@@ -999,11 +1159,22 @@ static int data_tx_dma_map_seg(void *p, const struct sk_buff *skb,
 	(void)p;
 	(void)skb;
 	(void)seg_idx;
-	if (g_sim.fail_tx_dma_on_call > 0 && --g_sim.fail_tx_dma_on_call == 0)
+	SIM_LOCK();
+	if (g_sim.fail_tx_dma_on_call > 0 && --g_sim.fail_tx_dma_on_call == 0) {
+		SIM_UNLOCK();
 		return -ENOMEM;
+	}
+	if (g_sim.inject_bad_tx_dma) {
+		g_sim.inject_bad_tx_dma = false;
+		*dma_out = MTK_DPMAIF_MAX_DMA_ADDR + 0x1000ULL;
+		g_sim.dma_map_tx_cnt++;
+		SIM_UNLOCK();
+		return 0;
+	}
 	*dma_out = g_sim.next_dma_addr;
 	g_sim.next_dma_addr += 0x1000ULL;
 	g_sim.dma_map_tx_cnt++;
+	SIM_UNLOCK();
 	return 0;
 }
 static void data_tx_dma_unmap_seg(void *p, u64 dma_addr, u32 len, bool is_frag)
@@ -1012,12 +1183,16 @@ static void data_tx_dma_unmap_seg(void *p, u64 dma_addr, u32 len, bool is_frag)
 	(void)dma_addr;
 	(void)len;
 	(void)is_frag;
+	SIM_LOCK();
 	g_sim.dma_unmap_tx_cnt++;
+	SIM_UNLOCK();
 }
 static void data_sched_refill(void *p)
 {
 	(void)p;
+	SIM_LOCK();
 	g_sim.refill_sched_cnt++;
+	SIM_UNLOCK();
 }
 
 static struct mtk_dpmaif_data_ops make_data_ops(bool async_refill)
@@ -1139,8 +1314,10 @@ static void emit_pit(struct mtk_dpmaif_plat_state *plat, u32 *pit_widx,
 				  MTK_DPMAIF_DL_PIT_SEQ_VALUE);
 	assert(mtk_dpmaif_pack_pit(&pit, slot, MTK_DPMAIF_DL_PIT_SIZE) == 0);
 	*pit_widx = (*pit_widx + 1U) % plat->cfg.dl_pit_entry_size;
+	SIM_LOCK();
 	g_sim.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_DL_PIT_STA3 / 4U] =
 		*pit_widx;
+	SIM_UNLOCK();
 }
 
 static void test_guards_inert_and_cfg_bounds(void)
@@ -1546,21 +1723,69 @@ static void test_error_unwinding_and_rollback(void)
 	mtk_dpmaif_plat_teardown(&plat);
 	assert_zero_leaks();
 
-	/* 3. Initial BAT doorbell timeout unwinds cleanly */
+	/* 3. Initial BAT & FRG doorbell timeouts unwind cleanly */
 	sim_reset();
 	assert(mtk_dpmaif_plat_probe_setup(&plat, &pcfg, &pops) == 0);
-	g_sim.fail_bat_add_after = 1; /* leaves NOT_READY set for FRG doorbell */
+	g_sim.fail_bat_add_after = 1; /* fail on BAT doorbell */
 	assert(mtk_dpmaif_data_init(&data, &plat, &net, true, true, &dcfg,
 				    &dops) == -ETIMEDOUT);
 	mtk_dpmaif_plat_teardown(&plat);
 	assert_zero_leaks();
 
-	/* 4. TX DMA map failure & doorbell timeout roll back wr_idx + DMA */
+	sim_reset();
+	assert(mtk_dpmaif_plat_probe_setup(&plat, &pcfg, &pops) == 0);
+	g_sim.fail_bat_add_after = 2; /* fail on FRG doorbell after BAT ok */
+	assert(mtk_dpmaif_data_init(&data, &plat, &net, true, true, &dcfg,
+				    &dops) == -ETIMEDOUT);
+	mtk_dpmaif_plat_teardown(&plat);
+	assert_zero_leaks();
+
+	/* 3b. Exhaustive mem_alloc & DMA map / >40-bit DMA faults during init */
+	for (int call = 1; call <= 8; call++) {
+		sim_reset();
+		assert(mtk_dpmaif_plat_probe_setup(&plat, &pcfg, &pops) == 0);
+		g_sim.fail_mem_alloc_on_call = call;
+		assert(mtk_dpmaif_data_init(&data, &plat, &net, true, true,
+					    &dcfg, &dops) == -ENOMEM);
+		mtk_dpmaif_plat_teardown(&plat);
+		assert_zero_leaks();
+	}
+
+	sim_reset();
+	assert(mtk_dpmaif_plat_probe_setup(&plat, &pcfg, &pops) == 0);
+	g_sim.fail_rx_dma_on_call = 3;
+	assert(mtk_dpmaif_data_init(&data, &plat, &net, true, true, &dcfg,
+				    &dops) == -ENOMEM);
+	mtk_dpmaif_plat_teardown(&plat);
+	assert_zero_leaks();
+
+	sim_reset();
+	assert(mtk_dpmaif_plat_probe_setup(&plat, &pcfg, &pops) == 0);
+	g_sim.fail_rx_frag_dma_on_call = 3;
+	assert(mtk_dpmaif_data_init(&data, &plat, &net, true, true, &dcfg,
+				    &dops) == -ENOMEM);
+	mtk_dpmaif_plat_teardown(&plat);
+	assert_zero_leaks();
+
+	sim_reset();
+	assert(mtk_dpmaif_plat_probe_setup(&plat, &pcfg, &pops) == 0);
+	g_sim.inject_bad_rx_dma = true;
+	assert(mtk_dpmaif_data_init(&data, &plat, &net, true, true, &dcfg,
+				    &dops) == -EFAULT);
+	mtk_dpmaif_plat_teardown(&plat);
+	assert_zero_leaks();
+
+	/* 4. TX DMA map failure, >40-bit DMA, & doorbell timeout roll back */
 	sim_reset();
 	setup_stack(&plat, &net, &data, 16U, 16U, true, false);
 	skb = make_tx_skb(100U, 2U, 100U, 0x45U, CHECKSUM_NONE, 0U);
 	g_sim.fail_tx_dma_on_call = 3; /* fail on 2nd frag */
 	assert(mtk_dpmaif_data_tx_submit(&data, 0U, 0U, skb) == -ENOMEM);
+	assert(data.txq[0].ring.wr_idx == 0U);
+	assert(g_sim.dma_map_tx_cnt == g_sim.dma_unmap_tx_cnt);
+
+	g_sim.inject_bad_tx_dma = true;
+	assert(mtk_dpmaif_data_tx_submit(&data, 0U, 0U, skb) == -EFAULT);
 	assert(data.txq[0].ring.wr_idx == 0U);
 	assert(g_sim.dma_map_tx_cnt == g_sim.dma_unmap_tx_cnt);
 
@@ -1574,12 +1799,639 @@ static void test_error_unwinding_and_rollback(void)
 	assert_zero_leaks();
 }
 
+static void emit_valid_single_pd(struct mtk_dpmaif_plat_state *plat,
+				 struct mtk_dpmaif_data_state *data,
+				 u32 *pit_widx, u16 bid, u32 len)
+{
+	struct mtk_dpmaif_pit_desc pit;
+
+	memset(&pit, 0, sizeof(pit));
+	pit.packet_type = MTK_DPMAIF_PIT_PT_MSG;
+	pit.msg.c_bit = 1U;
+	pit.msg.check_sum = MTK_DPMAIF_CS_PASS;
+	pit.msg.channel_id = 0U;
+	pit.msg.ip = MTK_DPMAIF_PIT_IP4;
+	emit_pit(plat, pit_widx, &pit);
+
+	memset(&pit, 0, sizeof(pit));
+	pit.packet_type = MTK_DPMAIF_PIT_PT_PD;
+	pit.pd.c_bit = 0U;
+	pit.pd.buffer_type = MTK_DPMAIF_BUF_NORMAL;
+	pit.pd.buffer_id = bid;
+	pit.pd.data_len = (u16)len;
+	pit.pd.data_addr = data->rx.bat.bat_slots[bid].dma_addr;
+	data->rx.bat.bat_slots[bid].skb->buf[0] = 0x45U;
+	emit_pit(plat, pit_widx, &pit);
+}
+
+static void test_malformed_rx_reclaims_slots_and_no_stall(void)
+{
+	struct mtk_dpmaif_plat_state plat;
+	struct mtk_dpmaif_net_state net;
+	struct mtk_dpmaif_data_state data;
+	struct mtk_dpmaif_pit_desc pit;
+	u32 pit_widx = 0U;
+	bool more = false;
+	u16 i;
+
+	/* 1. Malformed PD shapes must still reclaim BAT/FRG slots & never stall */
+	sim_reset();
+	setup_stack(&plat, &net, &data, 32U, 16U, true, false);
+
+	/* 1a. Two consecutive normal PDs in one packet (BID 0 and BID 1) */
+	memset(&pit, 0, sizeof(pit));
+	pit.packet_type = MTK_DPMAIF_PIT_PT_MSG;
+	pit.msg.c_bit = 1U;
+	emit_pit(&plat, &pit_widx, &pit);
+	for (i = 0U; i < 2U; i++) {
+		memset(&pit, 0, sizeof(pit));
+		pit.packet_type = MTK_DPMAIF_PIT_PT_PD;
+		pit.pd.c_bit = (i == 0U) ? 1U : 0U;
+		pit.pd.buffer_type = MTK_DPMAIF_BUF_NORMAL;
+		pit.pd.buffer_id = i;
+		pit.pd.data_len = 64U;
+		pit.pd.data_addr = data.rx.bat.bat_slots[i].dma_addr;
+		emit_pit(&plat, &pit_widx, &pit);
+	}
+
+	/* 1b. Frag PD without preceding normal PD (FRG BID 0) */
+	memset(&pit, 0, sizeof(pit));
+	pit.packet_type = MTK_DPMAIF_PIT_PT_MSG;
+	pit.msg.c_bit = 1U;
+	emit_pit(&plat, &pit_widx, &pit);
+	memset(&pit, 0, sizeof(pit));
+	pit.packet_type = MTK_DPMAIF_PIT_PT_PD;
+	pit.pd.c_bit = 0U;
+	pit.pd.buffer_type = MTK_DPMAIF_BUF_FRAG;
+	pit.pd.buffer_id = 0U;
+	pit.pd.data_len = 64U;
+	pit.pd.data_addr = data.rx.frg.frg_slots[0].dma_addr;
+	emit_pit(&plat, &pit_widx, &pit);
+
+	/* 1c. Orphan normal + frag PDs with no MSG (BAT BID 2, FRG BID 1) */
+	memset(&pit, 0, sizeof(pit));
+	pit.packet_type = MTK_DPMAIF_PIT_PT_PD;
+	pit.pd.c_bit = 1U;
+	pit.pd.buffer_type = MTK_DPMAIF_BUF_NORMAL;
+	pit.pd.buffer_id = 2U;
+	pit.pd.data_len = 64U;
+	pit.pd.data_addr = data.rx.bat.bat_slots[2].dma_addr;
+	emit_pit(&plat, &pit_widx, &pit);
+	memset(&pit, 0, sizeof(pit));
+	pit.packet_type = MTK_DPMAIF_PIT_PT_PD;
+	pit.pd.c_bit = 0U;
+	pit.pd.buffer_type = MTK_DPMAIF_BUF_FRAG;
+	pit.pd.buffer_id = 1U;
+	pit.pd.data_len = 64U;
+	pit.pd.data_addr = data.rx.frg.frg_slots[1].dma_addr;
+	emit_pit(&plat, &pit_widx, &pit);
+
+	/* 1d. >18 PDs in one packet (1 normal BID 3 + 18 frag BIDs 2..19) */
+	memset(&pit, 0, sizeof(pit));
+	pit.packet_type = MTK_DPMAIF_PIT_PT_MSG;
+	pit.msg.c_bit = 1U;
+	emit_pit(&plat, &pit_widx, &pit);
+	memset(&pit, 0, sizeof(pit));
+	pit.packet_type = MTK_DPMAIF_PIT_PT_PD;
+	pit.pd.c_bit = 1U;
+	pit.pd.buffer_type = MTK_DPMAIF_BUF_NORMAL;
+	pit.pd.buffer_id = 3U;
+	pit.pd.data_len = 64U;
+	pit.pd.data_addr = data.rx.bat.bat_slots[3].dma_addr;
+	emit_pit(&plat, &pit_widx, &pit);
+	for (i = 0U; i < 18U; i++) {
+		u16 fbid = (u16)(2U + i);
+
+		memset(&pit, 0, sizeof(pit));
+		pit.packet_type = MTK_DPMAIF_PIT_PT_PD;
+		pit.pd.c_bit = (i < 17U) ? 1U : 0U;
+		pit.pd.buffer_type = MTK_DPMAIF_BUF_FRAG;
+		pit.pd.buffer_id = fbid;
+		pit.pd.data_len = 64U;
+		pit.pd.data_addr = data.rx.frg.frg_slots[fbid].dma_addr;
+		emit_pit(&plat, &pit_widx, &pit);
+	}
+
+	/* 1e. Interrupted incomplete packet (MSG + normal BID 4 c=1, then new MSG + BID 5) */
+	memset(&pit, 0, sizeof(pit));
+	pit.packet_type = MTK_DPMAIF_PIT_PT_MSG;
+	pit.msg.c_bit = 1U;
+	emit_pit(&plat, &pit_widx, &pit);
+	memset(&pit, 0, sizeof(pit));
+	pit.packet_type = MTK_DPMAIF_PIT_PT_PD;
+	pit.pd.c_bit = 1U;
+	pit.pd.buffer_type = MTK_DPMAIF_BUF_NORMAL;
+	pit.pd.buffer_id = 4U;
+	pit.pd.data_len = 64U;
+	pit.pd.data_addr = data.rx.bat.bat_slots[4].dma_addr;
+	emit_pit(&plat, &pit_widx, &pit);
+	emit_valid_single_pd(&plat, &data, &pit_widx, 5U, 100U);
+	g_sim.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_DL_BAT_STA2 / 4U] = 6U;
+	g_sim.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_DL_FRGBAT_STA2 / 4U] = 20U;
+	assert(mtk_dpmaif_data_rx_poll(&data, 0U, 32, &more) == 5);
+	assert(!more);
+	assert(data.rx.rx_packets == 1U && g_sim.gro_cnt == 1U);
+	assert(data.rx.rx_errors == 5U && data.rx.rx_dropped == 0U);
+
+	/* 1f. rx_skb_set_data & rx_skb_add_frag failures reclaim slots */
+	g_sim.fail_rx_skb_set_data_rc = -ENOBUFS;
+	emit_valid_single_pd(&plat, &data, &pit_widx, 6U, 64U);
+	g_sim.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_DL_BAT_STA2 / 4U] = 7U;
+	assert(mtk_dpmaif_data_rx_poll(&data, 0U, 32, &more) == 1);
+	assert(!more && data.rx.rx_errors == 6U);
+	g_sim.fail_rx_skb_set_data_rc = 0;
+
+	g_sim.fail_rx_skb_add_frag_rc = -EINVAL;
+	memset(&pit, 0, sizeof(pit));
+	pit.packet_type = MTK_DPMAIF_PIT_PT_MSG;
+	pit.msg.c_bit = 1U;
+	emit_pit(&plat, &pit_widx, &pit);
+	memset(&pit, 0, sizeof(pit));
+	pit.packet_type = MTK_DPMAIF_PIT_PT_PD;
+	pit.pd.c_bit = 1U;
+	pit.pd.buffer_type = MTK_DPMAIF_BUF_NORMAL;
+	pit.pd.buffer_id = 7U;
+	pit.pd.data_len = 64U;
+	pit.pd.data_addr = data.rx.bat.bat_slots[7].dma_addr;
+	emit_pit(&plat, &pit_widx, &pit);
+	memset(&pit, 0, sizeof(pit));
+	pit.packet_type = MTK_DPMAIF_PIT_PT_PD;
+	pit.pd.c_bit = 0U;
+	pit.pd.buffer_type = MTK_DPMAIF_BUF_FRAG;
+	pit.pd.buffer_id = 20U;
+	pit.pd.data_len = 64U;
+	pit.pd.data_addr = data.rx.frg.frg_slots[20].dma_addr;
+	emit_pit(&plat, &pit_widx, &pit);
+	g_sim.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_DL_BAT_STA2 / 4U] = 8U;
+	g_sim.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_DL_FRGBAT_STA2 / 4U] = 21U;
+	assert(mtk_dpmaif_data_rx_poll(&data, 0U, 32, &more) == 1);
+	assert(!more && data.rx.rx_errors == 7U);
+	g_sim.fail_rx_skb_add_frag_rc = 0;
+
+	/* Invalid channel_id (8 replica, 22 out-of-range) */
+	memset(&pit, 0, sizeof(pit));
+	pit.packet_type = MTK_DPMAIF_PIT_PT_MSG;
+	pit.msg.c_bit = 1U;
+	pit.msg.channel_id = 8U;
+	emit_pit(&plat, &pit_widx, &pit);
+	memset(&pit, 0, sizeof(pit));
+	pit.packet_type = MTK_DPMAIF_PIT_PT_PD;
+	pit.pd.c_bit = 0U;
+	pit.pd.buffer_id = 8U;
+	pit.pd.data_len = 64U;
+	pit.pd.data_addr = data.rx.bat.bat_slots[8].dma_addr;
+	emit_pit(&plat, &pit_widx, &pit);
+
+	g_sim.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_DL_BAT_STA2 / 4U] = 9U;
+
+	assert(mtk_dpmaif_data_rx_poll(&data, 0U, 32, &more) == 1);
+	assert(!more);
+	assert(data.rx.rx_packets == 1U && g_sim.gro_cnt == 1U);
+	assert(data.rx.rx_dropped == 1U && data.rx.rx_errors == 7U);
+	for (i = 0U; i < g_sim.gro_cnt; i++)
+		dev_kfree_skb_any(g_sim.gro_skbs[i]);
+	g_sim.gro_cnt = 0U;
+
+	/* Every single BAT[0..8] and FRG[0..20] must be marked done and refillable! */
+	for (i = 0U; i < 9U; i++)
+		assert(data.rx.bat.done_map[i] == 1U);
+	for (i = 0U; i < 21U; i++)
+		assert(data.rx.frg.done_map[i] == 1U);
+
+	assert(mtk_dpmaif_data_refill_rx(&data) == 0);
+	assert(data.rx.bat.ring.rel_idx == 9U && data.rx.bat.done_cnt == 0U);
+	assert(data.rx.frg.ring.rel_idx == 21U && data.rx.frg.done_cnt == 0U);
+
+	teardown_stack(&plat, &net, &data);
+	assert_zero_leaks();
+
+	/* 2. Frag PD when enable_frg == false must fail cleanly with zero NULL deref */
+	sim_reset();
+	pit_widx = 0U;
+	setup_stack(&plat, &net, &data, 16U, 16U, false, false);
+	memset(&pit, 0, sizeof(pit));
+	pit.packet_type = MTK_DPMAIF_PIT_PT_MSG;
+	pit.msg.c_bit = 1U;
+	emit_pit(&plat, &pit_widx, &pit);
+	memset(&pit, 0, sizeof(pit));
+	pit.packet_type = MTK_DPMAIF_PIT_PT_PD;
+	pit.pd.c_bit = 0U;
+	pit.pd.buffer_type = MTK_DPMAIF_BUF_FRAG;
+	pit.pd.buffer_id = 0U;
+	pit.pd.data_len = 64U;
+	emit_pit(&plat, &pit_widx, &pit);
+	assert(mtk_dpmaif_data_rx_poll(&data, 0U, 8, &more) == 1);
+	assert(data.rx.rx_errors == 1U && data.rx.rx_packets == 0U);
+	teardown_stack(&plat, &net, &data);
+	assert_zero_leaks();
+}
+
+static void test_rx_ring_wrap_pit_seq_wrap_and_overflow_guards(void)
+{
+	struct mtk_dpmaif_plat_state plat;
+	struct mtk_dpmaif_net_state net;
+	struct mtk_dpmaif_data_state data;
+	struct mtk_dpmaif_plat_cfg pcfg;
+	struct mtk_dpmaif_net_cfg ncfg;
+	struct mtk_dpmaif_data_cfg dcfg;
+	struct mtk_dpmaif_plat_ops pops = make_plat_ops();
+	struct mtk_dpmaif_data_ops dops = make_data_ops(true);
+	struct mtk_dpmaif_net_ops net_ops;
+	static struct device dev = { "10014000.dpmaif" };
+	struct mtk_dpmaif_pit_desc pit;
+	u32 pit_widx = 0U, bat_ridx = 0U;
+	bool more = false;
+	int round, rc;
+
+	sim_reset();
+	mtk_dpmaif_plat_cfg_init_defaults(&pcfg);
+	pcfg.md_bank0_base = 0xd0000000ULL;
+	pcfg.dl_bat_entry_size = 16U;
+	pcfg.dl_pit_entry_size = 32U;
+	pcfg.ul_drb_entry_size = 16U;
+	pcfg.poll_max_iters = 8U;
+	assert(mtk_dpmaif_plat_probe_setup(&plat, &pcfg, &pops) == 0);
+
+	mtk_dpmaif_net_cfg_init_defaults(&ncfg, &plat.cfg);
+	ncfg.allow_tx = true;
+	ncfg.napi_budget = 16U;
+	mtk_dpmaif_data_cfg_init_defaults(&dcfg, &plat.cfg, &ncfg);
+	/* Stress carry-over pit_remain_rel across polls with high thresholds */
+	dcfg.bat_rel_thres = 8U;
+	dcfg.pit_rel_thres = 20U;
+	dcfg.pit_notify_batch = 24U;
+	assert(mtk_dpmaif_data_init(&data, &plat, &net, true, true, &dcfg,
+				    &dops) == 0);
+	mtk_dpmaif_data_get_net_ops(&net_ops, &data);
+	assert(mtk_dpmaif_net_register(&net, &dev, &plat, true, true, &ncfg,
+				       &net_ops) == 0);
+	assert(mtk_dpmaif_data_start(&data, true, true) == 0);
+	assert(g_sim.links[0]->netdev_ops->ndo_open(g_sim.links[0]) == 0);
+
+	/* Run 150 packets (300 PITs -> wraps pit_seq 250->0 AND pit_ring & bat_ring) */
+	for (round = 0; round < 150; round++) {
+		u16 bid = (u16)(bat_ridx % 16U);
+
+		emit_valid_single_pd(&plat, &data, &pit_widx, bid, 80U);
+		bat_ridx = (bat_ridx + 1U) % 16U;
+		g_sim.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_DL_BAT_STA2 / 4U] =
+			bat_ridx;
+
+		if ((round % 5) == 4) {
+			rc = mtk_dpmaif_data_rx_poll(&data, 0U, 16, &more);
+			assert(rc == 5 && !more);
+		}
+		if (g_sim.gro_cnt > 0U) {
+			for (u32 k = 0U; k < g_sim.gro_cnt; k++)
+				dev_kfree_skb_any(g_sim.gro_skbs[k]);
+			g_sim.gro_cnt = 0U;
+		}
+		if (g_sim.refill_sched_cnt > 0) {
+			g_sim.refill_sched_cnt = 0;
+			assert(mtk_dpmaif_data_refill_rx(&data) == 0);
+		}
+	}
+	assert(data.rx.rx_packets == 150U && data.rx.rx_errors == 0U);
+	assert(data.rx.pit_remain_rel < data.rx.pit_ring.size);
+
+	/* Test partial RX packet split across two rx_poll() calls */
+	memset(&pit, 0, sizeof(pit));
+	pit.packet_type = MTK_DPMAIF_PIT_PT_MSG;
+	pit.msg.c_bit = 1U;
+	pit.msg.ip = MTK_DPMAIF_PIT_IP4;
+	emit_pit(&plat, &pit_widx, &pit);
+	memset(&pit, 0, sizeof(pit));
+	pit.packet_type = MTK_DPMAIF_PIT_PT_PD;
+	pit.pd.c_bit = 1U;
+	pit.pd.buffer_type = MTK_DPMAIF_BUF_NORMAL;
+	pit.pd.buffer_id = (u16)bat_ridx;
+	pit.pd.data_len = 100U;
+	pit.pd.data_addr = data.rx.bat.bat_slots[bat_ridx].dma_addr;
+	emit_pit(&plat, &pit_widx, &pit);
+	bat_ridx = (bat_ridx + 1U) % 16U;
+	g_sim.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_DL_BAT_STA2 / 4U] = bat_ridx;
+
+	rc = mtk_dpmaif_data_rx_poll(&data, 0U, 16, &more);
+	assert(rc == 0 && !more && data.rx.asm_pkt.cur_skb != NULL);
+
+	memset(&pit, 0, sizeof(pit));
+	pit.packet_type = MTK_DPMAIF_PIT_PT_PD;
+	pit.pd.c_bit = 0U;
+	pit.pd.buffer_type = MTK_DPMAIF_BUF_FRAG;
+	pit.pd.buffer_id = 0U;
+	pit.pd.data_len = 100U;
+	pit.pd.data_addr = data.rx.frg.frg_slots[0].dma_addr;
+	emit_pit(&plat, &pit_widx, &pit);
+	g_sim.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_DL_FRGBAT_STA2 / 4U] = 1U;
+
+	rc = mtk_dpmaif_data_rx_poll(&data, 0U, 16, &more);
+	assert(rc == 1 && !more && data.rx.asm_pkt.cur_skb == NULL);
+	assert(g_sim.gro_cnt == 1U && g_sim.gro_skbs[0]->len == 200U);
+	dev_kfree_skb_any(g_sim.gro_skbs[0]);
+	g_sim.gro_cnt = 0U;
+
+	/* Post-OOM low-watermark refill trigger: fail all allocs so done_cnt=0, free_slots>=thres */
+	assert(mtk_dpmaif_data_refill_rx(&data) == 0);
+	for (u32 k = 0U; k < 8U; k++) {
+		emit_valid_single_pd(&plat, &data, &pit_widx,
+				     (u16)((bat_ridx + k) % 16U), 64U);
+	}
+	bat_ridx = (bat_ridx + 8U) % 16U;
+	g_sim.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_DL_BAT_STA2 / 4U] = bat_ridx;
+	g_sim.refill_sched_cnt = 0;
+	assert(mtk_dpmaif_data_rx_poll(&data, 0U, 16, &more) == 8);
+	for (u32 k = 0U; k < g_sim.gro_cnt; k++)
+		dev_kfree_skb_any(g_sim.gro_skbs[k]);
+	g_sim.gro_cnt = 0U;
+	assert(g_sim.refill_sched_cnt > 0);
+	g_sim.fail_rx_skb_on_call = 1; /* fail on very first slot -> done_cnt=0, free_slots>=8 */
+	assert(mtk_dpmaif_data_refill_rx(&data) == -ENOMEM);
+	assert(data.rx.bat.done_cnt == 0U);
+	g_sim.refill_sched_cnt = 0;
+	assert(mtk_dpmaif_data_rx_poll(&data, 0U, 16, &more) == 0);
+	assert(g_sim.refill_sched_cnt == 1); /* still triggered via free_slots! */
+	assert(mtk_dpmaif_data_refill_rx(&data) == 0);
+
+	/* NAPI pit_seq timeout returns budget so NAPI stays scheduled */
+	g_sim.next_pit_seq = (u8)((g_sim.next_pit_seq + 1U) %
+				  MTK_DPMAIF_DL_PIT_SEQ_VALUE);
+	emit_valid_single_pd(&plat, &data, &pit_widx, (u16)bat_ridx, 64U);
+	assert(net.rxq[0].napi.poll(&net.rxq[0].napi, 16) == 16);
+	assert(data.rx.pit_seq_timeouts == 1U);
+
+	/* Bogus hw_pit_widx overlapping pit_remain_rel returns -ERANGE */
+	if (data.rx.pit_remain_rel > 0U) {
+		u32 bad_widx = data.rx.pit_ring.rel_idx;
+		g_sim.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_DL_PIT_STA3 / 4U] =
+			bad_widx;
+		assert(mtk_dpmaif_data_rx_poll(&data, 0U, 16, &more) == -ERANGE);
+	}
+
+	teardown_stack(&plat, &net, &data);
+	assert_zero_leaks();
+}
+
+static void test_tx_wrap_split_completion_and_multi_txq(void)
+{
+	struct mtk_dpmaif_plat_state plat;
+	struct mtk_dpmaif_net_state net;
+	struct mtk_dpmaif_data_state data;
+	struct net_device *wwan0;
+	struct sk_buff *skb;
+	u32 hw_ridx = 0U;
+	int i;
+
+	sim_reset();
+	setup_stack(&plat, &net, &data, 16U, 16U, true, false);
+	wwan0 = g_sim.links[0];
+
+	/* 1. Multi-frag TX wraparound across 16-entry DRB ring */
+	for (i = 0; i < 20; i++) {
+		/* 1 MSG + 3 PDs = 4 DRBs per packet */
+		skb = make_tx_skb(100U, 2U, 100U, 0x45U, CHECKSUM_NONE, 0U);
+		assert(wwan0->netdev_ops->ndo_start_xmit(skb, wwan0) ==
+		       NETDEV_TX_OK);
+		hw_ridx = (hw_ridx + 4U) % 16U;
+		g_sim.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_UL_CH_STA(0) / 4U] =
+			(hw_ridx * 2U) << 16;
+		/* Split TX completion in the middle of a 4-DRB packet (budget=2) */
+		assert(mtk_dpmaif_data_tx_done(&data, 0U, 2U) == -EAGAIN);
+		assert(data.txq[0].tx_done_cnt == (u64)(i * 4 + 2));
+		assert(mtk_dpmaif_data_tx_done(&data, 0U, 2U) == 0);
+	}
+	assert(data.txq[0].tx_packets == 20U);
+	assert(data.txq[0].ring.wr_idx == data.txq[0].ring.rel_idx);
+
+	/* 2. Multi-TXQ (txq 1..3) independent submission & completion */
+	for (u8 q = 1U; q < MTK_DPMAIF_V3_TXQ_NUM; q++) {
+		skb = make_tx_skb(80U, 1U, 80U, 0x60U, CHECKSUM_PARTIAL, 0U);
+		assert(mtk_dpmaif_data_tx_submit(&data, 0U, q, skb) == 0);
+		assert(data.txq[q].ring.wr_idx == 3U);
+		g_sim.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_UL_CH_STA(q) / 4U] =
+			(3U * 2U) << 16;
+		assert(mtk_dpmaif_data_tx_done(&data, q, 16U) == 0);
+		assert(data.txq[q].ring.rel_idx == 3U);
+	}
+
+	/* 3. tx_done error paths: budget==0, odd hw_ridx words */
+	assert(mtk_dpmaif_data_tx_done(&data, 0U, 0U) == 0);
+	g_sim.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_UL_CH_STA(0) / 4U] =
+		(1U) << 16; /* odd words */
+	assert(mtk_dpmaif_data_tx_done(&data, 0U, 8U) == -EINVAL);
+
+	/* 4. stop() -> inert (-ENODEV) -> start() resume */
+	mtk_dpmaif_data_stop(&data);
+	skb = make_tx_skb(64U, 0U, 0U, 0x45U, CHECKSUM_NONE, 0U);
+	assert(mtk_dpmaif_data_tx_submit(&data, 0U, 0U, skb) == -ENODEV);
+	dev_kfree_skb_any(skb);
+	assert(mtk_dpmaif_data_tx_done(&data, 0U, 8U) == -ENODEV);
+	assert(mtk_dpmaif_data_refill_rx(&data) == -ENODEV);
+	assert(mtk_dpmaif_data_start(&data, true, true) == 0);
+
+	/* 5. Teardown with simultaneous partial RX + unrefilled BAT + in-flight TX */
+	{
+		struct mtk_dpmaif_pit_desc pit;
+		u32 pit_widx = data.rx.pit_ring.wr_idx;
+
+		memset(&pit, 0, sizeof(pit));
+		pit.packet_type = MTK_DPMAIF_PIT_PT_MSG;
+		pit.msg.c_bit = 1U;
+		emit_pit(&plat, &pit_widx, &pit);
+		memset(&pit, 0, sizeof(pit));
+		pit.packet_type = MTK_DPMAIF_PIT_PT_PD;
+		pit.pd.c_bit = 1U;
+		pit.pd.buffer_id = (u16)data.rx.bat.ring.rel_idx;
+		pit.pd.data_len = 64U;
+		pit.pd.data_addr =
+			data.rx.bat.bat_slots[data.rx.bat.ring.rel_idx].dma_addr;
+		emit_pit(&plat, &pit_widx, &pit);
+		bool more = false;
+		assert(mtk_dpmaif_data_rx_poll(&data, 0U, 8, &more) == 0);
+		assert(data.rx.asm_pkt.cur_skb != NULL);
+
+		skb = make_tx_skb(64U, 1U, 64U, 0x45U, CHECKSUM_NONE, 0U);
+		assert(wwan0->netdev_ops->ndo_start_xmit(skb, wwan0) ==
+		       NETDEV_TX_OK);
+	}
+
+	teardown_stack(&plat, &net, &data);
+	assert_zero_leaks();
+}
+
+#ifdef SIM_PTHREAD
+#include <sched.h>
+struct race_ctx {
+	struct mtk_dpmaif_plat_state *plat;
+	struct mtk_dpmaif_net_state *net;
+	struct mtk_dpmaif_data_state *data;
+	struct net_device *wwan0;
+	int tx_done_stop;
+	int rx_stop;
+};
+
+static void *tx_producer_thread(void *arg)
+{
+	struct race_ctx *rc = arg;
+	int sent = 0;
+
+	while (sent < 400) {
+		struct sk_buff *skb = make_tx_skb(80U, (u32)(sent & 3), 64U,
+						  0x45U, CHECKSUM_PARTIAL, 0U);
+		netdev_tx_t r = rc->wwan0->netdev_ops->ndo_start_xmit(skb,
+								      rc->wwan0);
+		if (r == NETDEV_TX_OK) {
+			sent++;
+		} else {
+			dev_kfree_skb_any(skb);
+			sched_yield();
+		}
+	}
+	__atomic_store_n(&rc->tx_done_stop, 1, __ATOMIC_SEQ_CST);
+	return NULL;
+}
+
+static void *tx_consumer_thread(void *arg)
+{
+	struct race_ctx *rc = arg;
+
+	for (;;) {
+		unsigned long flags;
+		u32 wr_idx;
+		int done_stop = __atomic_load_n(&rc->tx_done_stop,
+						__ATOMIC_SEQ_CST);
+
+		spin_lock_irqsave(&rc->data->txq[0].lock, flags);
+		wr_idx = rc->data->txq[0].ring.wr_idx;
+		spin_unlock_irqrestore(&rc->data->txq[0].lock, flags);
+
+		SIM_LOCK();
+		g_sim.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_UL_CH_STA(0) / 4U] =
+			(wr_idx * 2U) << 16;
+		SIM_UNLOCK();
+
+		(void)mtk_dpmaif_data_tx_done(rc->data, 0U, 16U);
+
+		if (done_stop) {
+			spin_lock_irqsave(&rc->data->txq[0].lock, flags);
+			wr_idx = rc->data->txq[0].ring.wr_idx;
+			u32 rel_idx = rc->data->txq[0].ring.rel_idx;
+			spin_unlock_irqrestore(&rc->data->txq[0].lock, flags);
+			if (wr_idx == rel_idx)
+				break;
+		}
+		sched_yield();
+	}
+	return NULL;
+}
+
+static void *rx_refill_thread(void *arg)
+{
+	struct race_ctx *rc = arg;
+
+	while (!__atomic_load_n(&rc->rx_stop, __ATOMIC_SEQ_CST)) {
+		int err = mtk_dpmaif_data_refill_rx(rc->data);
+		assert(err == 0 || err == -EBUSY || err == -ENOMEM);
+		sched_yield();
+	}
+	return NULL;
+}
+
+static void test_concurrent_tx_stop_wake_and_rx_refill_races(void)
+{
+	struct mtk_dpmaif_plat_state plat;
+	struct mtk_dpmaif_net_state net;
+	struct mtk_dpmaif_data_state data;
+	struct race_ctx rc;
+	pthread_t t_tx_prod, t_tx_cons, t_refill1, t_refill2;
+	u32 pit_widx = 0U, bat_ridx = 0U;
+
+	sim_reset();
+	setup_stack(&plat, &net, &data, 32U, 32U, true, true);
+	memset(&rc, 0, sizeof(rc));
+	rc.plat = &plat;
+	rc.net = &net;
+	rc.data = &data;
+	rc.wwan0 = g_sim.links[0];
+
+	/* Run concurrent TX submit + TX done alongside concurrent RX + 2 refillers */
+	assert(pthread_create(&t_tx_prod, NULL, tx_producer_thread, &rc) == 0);
+	assert(pthread_create(&t_tx_cons, NULL, tx_consumer_thread, &rc) == 0);
+	assert(pthread_create(&t_refill1, NULL, rx_refill_thread, &rc) == 0);
+	assert(pthread_create(&t_refill2, NULL, rx_refill_thread, &rc) == 0);
+
+	for (int i = 0; i < 120; i++) {
+		u16 bid;
+		unsigned long flags;
+		bool has_slot;
+		bool more = false;
+
+		u32 in_use = 0U, consumed_hw = 0U;
+
+		spin_lock_irqsave(&data.rx.bat.lock, flags);
+		bid = (u16)bat_ridx;
+		has_slot = (mtk_dpmaif_ring_readable(32U,
+						     data.rx.bat.ring.rel_idx,
+						     data.rx.bat.ring.wr_idx,
+						     &in_use) == 0 &&
+			    mtk_dpmaif_ring_readable(32U,
+						     data.rx.bat.ring.rel_idx,
+						     bat_ridx,
+						     &consumed_hw) == 0 &&
+			    consumed_hw < in_use &&
+			    data.rx.bat.bat_slots[bid].skb != NULL &&
+			    !data.rx.bat.done_map[bid]);
+		spin_unlock_irqrestore(&data.rx.bat.lock, flags);
+
+		if (has_slot) {
+			emit_valid_single_pd(&plat, &data, &pit_widx, bid, 80U);
+			bat_ridx = (bat_ridx + 1U) % 32U;
+			SIM_LOCK();
+			g_sim.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_DL_BAT_STA2 / 4U] =
+				bat_ridx;
+			SIM_UNLOCK();
+		}
+		(void)mtk_dpmaif_data_rx_poll(&data, 0U, 8, &more);
+		struct sk_buff *to_free[SIM_MAX_GRO];
+		u32 free_n;
+		SIM_LOCK();
+		free_n = g_sim.gro_cnt;
+		for (u32 k = 0U; k < free_n; k++)
+			to_free[k] = g_sim.gro_skbs[k];
+		g_sim.gro_cnt = 0U;
+		SIM_UNLOCK();
+		for (u32 k = 0U; k < free_n; k++)
+			dev_kfree_skb_any(to_free[k]);
+		sched_yield();
+	}
+
+	__atomic_store_n(&rc.rx_stop, 1, __ATOMIC_SEQ_CST);
+	assert(pthread_join(t_tx_prod, NULL) == 0);
+	assert(pthread_join(t_tx_cons, NULL) == 0);
+	assert(pthread_join(t_refill1, NULL) == 0);
+	assert(pthread_join(t_refill2, NULL) == 0);
+
+	/* After draining all TX packets, queue MUST NOT remain deadlocked stopped! */
+	assert(data.txq[0].tx_packets == 400U);
+	assert(data.txq[0].ring.wr_idx == data.txq[0].ring.rel_idx);
+	assert(!net.txq[0].stopped && !rc.wwan0->_tx[0].stopped);
+
+	teardown_stack(&plat, &net, &data);
+	assert_zero_leaks();
+}
+#endif
+
 int main(void)
 {
 	test_guards_inert_and_cfg_bounds();
 	test_rx_reassembly_bounds_and_refill();
 	test_tx_framing_bounds_and_completion();
 	test_error_unwinding_and_rollback();
+	test_malformed_rx_reclaims_slots_and_no_stall();
+	test_rx_ring_wrap_pit_seq_wrap_and_overflow_guards();
+	test_tx_wrap_split_completion_and_multi_txq();
+#ifdef SIM_PTHREAD
+	test_concurrent_tx_stop_wake_and_rx_refill_races();
+#endif
 	printf("test_mtk_dpmaif_data C harness: ALL OK\n");
 	return 0;
 }
@@ -1622,6 +2474,33 @@ class TestMtkDpmaifData(unittest.TestCase):
             run = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False)
             self.assertEqual(run.returncode, 0, msg=run.stdout + run.stderr)
             self.assertIn("ALL OK", run.stdout)
+
+            san_bin = tdir / "harness_san_pthread"
+            san_cmd = [
+                cc,
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-std=gnu11",
+                "-DSIM_PTHREAD",
+                "-pthread",
+                "-fsanitize=address,undefined",
+                f"-I{inc_dir}",
+                f"-I{DATA_C.parent}",
+                str(DESC_C),
+                str(PLAT_C),
+                str(NET_C),
+                str(DATA_C),
+                str(harness_c),
+                "-o",
+                str(san_bin),
+            ]
+            sres = subprocess.run(san_cmd, capture_output=True, text=True, check=False)
+            self.assertEqual(sres.returncode, 0, msg=sres.stderr)
+
+            srun = subprocess.run([str(san_bin)], capture_output=True, text=True, check=False)
+            self.assertEqual(srun.returncode, 0, msg=srun.stdout + srun.stderr)
+            self.assertIn("ALL OK", srun.stdout)
 
     def test_kconfig_makefile_defconfig_and_guards(self) -> None:
         kconfig_text = KCONFIG.read_text()

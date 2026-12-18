@@ -437,6 +437,8 @@ struct sim_env {
 	int tx_submit_calls;
 	u8 last_tx_if_id;
 	u8 last_tx_qno;
+	struct mtk_dpmaif_net_state *race_net;
+	bool race_tx_done_on_busy;
 };
 
 static struct sim_env g_sim;
@@ -729,6 +731,12 @@ static int mock_tx_submit(void *priv, u8 if_id, u8 txq_idx, struct sk_buff *skb)
 	g_sim.tx_submit_calls++;
 	g_sim.last_tx_if_id = if_id;
 	g_sim.last_tx_qno = txq_idx;
+	if (g_sim.tx_submit_ret == -EBUSY && g_sim.race_tx_done_on_busy &&
+	    g_sim.race_net) {
+		g_sim.race_tx_done_on_busy = false;
+		assert(mtk_dpmaif_net_tx_done_notify(g_sim.race_net, txq_idx,
+						     1U) == 0);
+	}
 	if (g_sim.tx_submit_ret == 0)
 		dev_kfree_skb_any(skb);
 	return g_sim.tx_submit_ret;
@@ -914,6 +922,28 @@ static void test_registration_multilink_and_napi_refcnt(void)
 	assert_zero_leaks();
 }
 
+static void test_schedule_napi_on_open(void)
+{
+	struct mtk_dpmaif_plat_state plat;
+	struct mtk_dpmaif_net_state net;
+	struct mtk_dpmaif_net_cfg cfg;
+	struct device dev = { "10014000.dpmaif" };
+	struct net_device *wwan0;
+
+	sim_reset();
+	make_ready_plat(&plat);
+	mtk_dpmaif_net_cfg_init_defaults(&cfg, &plat.cfg);
+	cfg.schedule_napi_on_open = true;
+	assert(mtk_dpmaif_net_register(&net, &dev, &plat, true, true, &cfg,
+				       NULL) == 0);
+	wwan0 = g_sim.links[0];
+	assert(wwan0->netdev_ops->ndo_open(wwan0) == 0);
+	assert(g_sim.napi_sched_cnt == 1 && net.rxq[0].schedule_calls == 1U);
+	assert(net.rxq[0].napi.scheduled);
+	mtk_dpmaif_net_teardown(&net);
+	assert_zero_leaks();
+}
+
 static void test_napi_poll_and_queue_bounds(void)
 {
 	struct mtk_dpmaif_plat_state plat;
@@ -1054,10 +1084,34 @@ static void test_napi_poll_and_queue_bounds(void)
 	assert(net.rxq[0].napi.poll(&net.rxq[0].napi, 32) == 16);
 	assert(g_sim.napi_complete_cnt == 1); /* stayed scheduled */
 
+	/* more=true with work_done < budget returns budget so NAPI reschedules */
+	g_sim.rx_poll_ret = 2;
+	g_sim.rx_poll_more = true;
+	assert(net.rxq[0].napi.poll(&net.rxq[0].napi, 16) == 16);
+	assert(g_sim.napi_complete_cnt == 1 && g_sim.rx_unmask_calls == 1);
+	assert(net.rxq[0].rx_packets == 23U);
+
+	/* budget == 0 (netpoll) never calls napi_complete_done or rx_unmask */
+	assert(net.rxq[0].napi.poll(&net.rxq[0].napi, 0) == 0);
+	assert(g_sim.napi_complete_cnt == 1 && g_sim.rx_unmask_calls == 1);
+
+	/* Concurrent tx_done_notify during -EBUSY tx_submit does not wedge queue */
+	g_sim.race_net = &net;
+	g_sim.race_tx_done_on_busy = true;
+	g_sim.tx_submit_ret = -EBUSY;
+	memset(&skb, 0, sizeof(skb));
+	skb.len = 64U;
+	skb.data = ip4_pkt;
+	skb.headroom = 16U;
+	assert(wwan0->netdev_ops->ndo_start_xmit(&skb, wwan0) ==
+	       NETDEV_TX_BUSY);
+	assert(!net.txq[0].stopped && !wwan0->_tx[0].stopped);
+	g_sim.tx_submit_ret = 0;
+
 	/* Closed/stopped RXQ does not call rx_poll */
 	assert(wwan0->netdev_ops->ndo_stop(wwan0) == 0);
 	assert(net.rxq[0].napi.poll(&net.rxq[0].napi, 16) == 0);
-	assert(g_sim.rx_poll_calls == 2);
+	assert(g_sim.rx_poll_calls == 3);
 
 	/* RX delivery validation (open vs closed, MTU, proto, checksum) */
 	assert(wwan0->netdev_ops->ndo_open(wwan0) == 0);
@@ -1139,6 +1193,7 @@ int main(void)
 	test_guards_and_cfg_bounds();
 	test_registration_multilink_and_napi_refcnt();
 	test_napi_poll_and_queue_bounds();
+	test_schedule_napi_on_open();
 	test_error_unwinding_matrix();
 	printf("test_mtk_dpmaif_net C harness: ALL OK\n");
 	return 0;

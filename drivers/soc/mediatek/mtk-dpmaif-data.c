@@ -296,6 +296,7 @@ static int dpmaif_data_alloc_bat_entry(struct mtk_dpmaif_data_state *data,
 {
 	const struct mtk_dpmaif_data_ops *ops = data->ops;
 	struct mtk_dpmaif_bat_desc desc;
+	unsigned long flags;
 	void *hw_ring;
 	int ret;
 
@@ -306,8 +307,12 @@ static int dpmaif_data_alloc_bat_entry(struct mtk_dpmaif_data_state *data,
 		struct sk_buff *skb;
 		u64 dma_addr = 0ULL;
 
-		if (slot->skb)
+		spin_lock_irqsave(&pool->lock, flags);
+		if (slot->skb) {
+			spin_unlock_irqrestore(&pool->lock, flags);
 			return -EEXIST;
+		}
+		spin_unlock_irqrestore(&pool->lock, flags);
 
 		skb = ops->rx_skb_alloc(ops->priv, data->cfg.bat_buf_sz);
 		if (!skb)
@@ -335,9 +340,11 @@ static int dpmaif_data_alloc_bat_entry(struct mtk_dpmaif_data_state *data,
 			return ret;
 		}
 
+		spin_lock_irqsave(&pool->lock, flags);
 		slot->skb = skb;
 		slot->dma_addr = dma_addr;
 		slot->data_len = data->cfg.bat_buf_sz;
+		spin_unlock_irqrestore(&pool->lock, flags);
 		return 0;
 	}
 
@@ -347,8 +354,12 @@ static int dpmaif_data_alloc_bat_entry(struct mtk_dpmaif_data_state *data,
 		struct page *page;
 		u64 dma_addr = 0ULL;
 
-		if (slot->page)
+		spin_lock_irqsave(&pool->lock, flags);
+		if (slot->page) {
+			spin_unlock_irqrestore(&pool->lock, flags);
 			return -EEXIST;
+		}
+		spin_unlock_irqrestore(&pool->lock, flags);
 
 		page = ops->rx_frag_alloc(ops->priv, data->cfg.frg_buf_sz,
 					  &offset);
@@ -377,10 +388,12 @@ static int dpmaif_data_alloc_bat_entry(struct mtk_dpmaif_data_state *data,
 			return ret;
 		}
 
+		spin_lock_irqsave(&pool->lock, flags);
 		slot->page = page;
 		slot->dma_addr = dma_addr;
 		slot->offset = offset;
 		slot->data_len = data->cfg.frg_buf_sz;
+		spin_unlock_irqrestore(&pool->lock, flags);
 		return 0;
 	}
 }
@@ -444,24 +457,33 @@ static int dpmaif_data_refill_pool(struct mtk_dpmaif_data_state *data,
 	u32 i;
 	int ret;
 
+	spin_lock_irqsave(&pool->lock, flags);
+	if (pool->refilling) {
+		spin_unlock_irqrestore(&pool->lock, flags);
+		return -EBUSY;
+	}
+	pool->refilling = true;
+	spin_unlock_irqrestore(&pool->lock, flags);
+
 	ret = mtk_dpmaif_plat_read_dl_bat_ridx(data->plat, pool->is_frag,
 					       &hw_ridx);
 	if (ret)
-		return ret;
+		goto out_clear_refill;
 
 	spin_lock_irqsave(&pool->lock, flags);
 	ret = mtk_dpmaif_ring_readable(pool->ring.size, pool->ring.rel_idx,
 				       pool->ring.wr_idx, &in_use);
 	if (ret) {
 		spin_unlock_irqrestore(&pool->lock, flags);
-		return ret;
+		goto out_clear_refill;
 	}
 
 	ret = mtk_dpmaif_ring_readable(pool->ring.size, pool->ring.rel_idx,
 				       hw_ridx, &hw_consumed);
 	if (ret || hw_consumed > in_use) {
 		spin_unlock_irqrestore(&pool->lock, flags);
-		return ret ? ret : -ERANGE;
+		ret = ret ? ret : -ERANGE;
+		goto out_clear_refill;
 	}
 
 	for (contig = 0U; contig < hw_consumed; contig++) {
@@ -499,8 +521,10 @@ static int dpmaif_data_refill_pool(struct mtk_dpmaif_data_state *data,
 	start_wr = pool->ring.wr_idx;
 	spin_unlock_irqrestore(&pool->lock, flags);
 
-	if (free_slots == 0U)
-		return 0;
+	if (free_slots == 0U) {
+		ret = 0;
+		goto out_clear_refill;
+	}
 
 	for (i = 0U; i < free_slots; i++) {
 		u32 idx = 0U;
@@ -513,41 +537,94 @@ static int dpmaif_data_refill_pool(struct mtk_dpmaif_data_state *data,
 		alloc_cnt++;
 	}
 
-	if (alloc_cnt == 0U)
-		return -ENOMEM;
+	if (alloc_cnt == 0U) {
+		ret = -ENOMEM;
+		goto out_clear_refill;
+	}
+
+	spin_lock_irqsave(&pool->lock, flags);
+	ret = mtk_dpmaif_ring_produce(&pool->ring, alloc_cnt);
+	spin_unlock_irqrestore(&pool->lock, flags);
+	if (ret)
+		goto err_free_allocs;
 
 	ret = mtk_dpmaif_plat_add_dl_bat(data->plat, (u16)alloc_cnt,
 					 pool->is_frag);
 	if (ret) {
-		while (alloc_cnt > 0U) {
-			u32 idx = 0U;
-
-			alloc_cnt--;
-			if (mtk_dpmaif_ring_next_idx(pool->ring.size, start_wr,
-						     alloc_cnt, &idx) == 0)
-				dpmaif_data_free_bat_slot(data, pool, idx);
-		}
-		return ret;
+		spin_lock_irqsave(&pool->lock, flags);
+		pool->ring.wr_idx = start_wr;
+		spin_unlock_irqrestore(&pool->lock, flags);
+		goto err_free_allocs;
 	}
 
-	spin_lock_irqsave(&pool->lock, flags);
-	(void)mtk_dpmaif_ring_produce(&pool->ring, alloc_cnt);
-	spin_unlock_irqrestore(&pool->lock, flags);
+	ret = (alloc_cnt < free_slots) ? -ENOMEM : 0;
+	goto out_clear_refill;
 
-	return (alloc_cnt < free_slots) ? -ENOMEM : 0;
+err_free_allocs:
+	while (alloc_cnt > 0U) {
+		u32 idx = 0U;
+
+		alloc_cnt--;
+		if (mtk_dpmaif_ring_next_idx(pool->ring.size, start_wr,
+					     alloc_cnt, &idx) == 0) {
+			spin_lock_irqsave(&pool->lock, flags);
+			if (!pool->is_frag) {
+				struct mtk_dpmaif_bat_slot s =
+					pool->bat_slots[idx];
+
+				memset(&pool->bat_slots[idx], 0,
+				       sizeof(pool->bat_slots[idx]));
+				spin_unlock_irqrestore(&pool->lock, flags);
+				if (s.skb) {
+					data->ops->dma_unmap_rx_skb(data->ops->priv,
+								    s.dma_addr,
+								    s.data_len);
+					data->ops->skb_free(data->ops->priv,
+							    s.skb);
+				}
+			} else {
+				struct mtk_dpmaif_frg_slot s =
+					pool->frg_slots[idx];
+
+				memset(&pool->frg_slots[idx], 0,
+				       sizeof(pool->frg_slots[idx]));
+				spin_unlock_irqrestore(&pool->lock, flags);
+				if (s.page) {
+					data->ops->dma_unmap_rx_frag(data->ops->priv,
+								     s.dma_addr,
+								     s.data_len);
+					data->ops->rx_frag_free(data->ops->priv,
+								s.page);
+				}
+			}
+		}
+	}
+
+out_clear_refill:
+	spin_lock_irqsave(&pool->lock, flags);
+	pool->refilling = false;
+	spin_unlock_irqrestore(&pool->lock, flags);
+	return ret;
 }
 
 int mtk_dpmaif_data_refill_rx(struct mtk_dpmaif_data_state *data)
 {
+	unsigned long flags;
 	int ret, frg_ret = 0;
 
 	if (!dpmaif_data_active(data))
 		return -ENODEV;
 
+	spin_lock_irqsave(&data->rx.refill_lock, flags);
+	if (!dpmaif_data_active(data)) {
+		spin_unlock_irqrestore(&data->rx.refill_lock, flags);
+		return -ENODEV;
+	}
 	data->rx.refill_calls++;
 	ret = dpmaif_data_refill_pool(data, &data->rx.bat);
 	if (data->cfg.enable_frg)
 		frg_ret = dpmaif_data_refill_pool(data, &data->rx.frg);
+	spin_unlock_irqrestore(&data->rx.refill_lock, flags);
 
 	return ret ? ret : frg_ret;
 }
@@ -564,39 +641,84 @@ static void dpmaif_data_reset_rx_asm(struct mtk_dpmaif_data_state *data)
 	memset(asm_pkt, 0, sizeof(*asm_pkt));
 }
 
-static int dpmaif_data_consume_normal_pd(struct mtk_dpmaif_data_state *data,
-					 const struct mtk_dpmaif_pit_pd *pd)
+static int dpmaif_data_claim_bat_slot(struct mtk_dpmaif_data_state *data,
+				    u16 bid,
+				    struct mtk_dpmaif_bat_slot *slot_out)
 {
 	struct mtk_dpmaif_bat_pool *pool = &data->rx.bat;
-	struct mtk_dpmaif_rx_asm *asm_pkt = &data->rx.asm_pkt;
-	const struct mtk_dpmaif_data_ops *ops = data->ops;
-	struct mtk_dpmaif_bat_slot slot_copy;
-	struct sk_buff *skb;
 	unsigned long flags;
-	u64 offset;
-	u16 bid = pd->buffer_id;
-	int ret;
 
-	if (asm_pkt->cur_skb || asm_pkt->pd_cnt != 0U)
+	if (bid >= pool->ring.size)
+		return -ERANGE;
+
+	spin_lock_irqsave(&pool->lock, flags);
+	if (!pool->bat_slots || !pool->bat_slots[bid].skb ||
+	    pool->done_map[bid]) {
+		spin_unlock_irqrestore(&pool->lock, flags);
+		return -EINVAL;
+	}
+	*slot_out = pool->bat_slots[bid];
+	memset(&pool->bat_slots[bid], 0, sizeof(pool->bat_slots[bid]));
+	pool->done_map[bid] = 1U;
+	pool->done_cnt++;
+	spin_unlock_irqrestore(&pool->lock, flags);
+
+	data->ops->dma_unmap_rx_skb(data->ops->priv, slot_out->dma_addr,
+				    slot_out->data_len);
+	return 0;
+}
+
+static int dpmaif_data_claim_frg_slot(struct mtk_dpmaif_data_state *data,
+				    u16 bid,
+				    struct mtk_dpmaif_frg_slot *slot_out)
+{
+	struct mtk_dpmaif_bat_pool *pool = &data->rx.frg;
+	unsigned long flags;
+
+	if (!data->cfg.enable_frg || !pool->frg_slots ||
+	    pool->ring.size == 0U)
 		return -EPROTO;
 
 	if (bid >= pool->ring.size)
 		return -ERANGE;
 
 	spin_lock_irqsave(&pool->lock, flags);
-	if (!pool->bat_slots[bid].skb || pool->done_map[bid]) {
+	if (!pool->frg_slots[bid].page || pool->done_map[bid]) {
 		spin_unlock_irqrestore(&pool->lock, flags);
 		return -EINVAL;
 	}
-	slot_copy = pool->bat_slots[bid];
-	memset(&pool->bat_slots[bid], 0, sizeof(pool->bat_slots[bid]));
+	*slot_out = pool->frg_slots[bid];
+	memset(&pool->frg_slots[bid], 0, sizeof(pool->frg_slots[bid]));
 	pool->done_map[bid] = 1U;
 	pool->done_cnt++;
 	spin_unlock_irqrestore(&pool->lock, flags);
 
-	ops->dma_unmap_rx_skb(ops->priv, slot_copy.dma_addr,
-			      slot_copy.data_len);
+	data->ops->dma_unmap_rx_frag(data->ops->priv, slot_out->dma_addr,
+				     slot_out->data_len);
+	return 0;
+}
+
+static int dpmaif_data_consume_normal_pd(struct mtk_dpmaif_data_state *data,
+					 const struct mtk_dpmaif_pit_pd *pd)
+{
+	struct mtk_dpmaif_rx_asm *asm_pkt = &data->rx.asm_pkt;
+	const struct mtk_dpmaif_data_ops *ops = data->ops;
+	struct mtk_dpmaif_bat_slot slot_copy;
+	struct sk_buff *skb;
+	u64 offset;
+	int ret;
+
+	/* Reclaim the HW-consumed BAT slot first so malformed PDs never stall refill. */
+	ret = dpmaif_data_claim_bat_slot(data, pd->buffer_id, &slot_copy);
+	if (ret)
+		return ret;
+
 	skb = slot_copy.skb;
+	if (!asm_pkt->msg_received || asm_pkt->err_payload ||
+	    asm_pkt->cur_skb || asm_pkt->pd_cnt != 0U) {
+		ops->skb_free(ops->priv, skb);
+		return -EPROTO;
+	}
 
 	if (pd->data_len == 0U || pd->data_len > data->cfg.bat_buf_sz ||
 	    pd->data_addr < slot_copy.dma_addr) {
@@ -625,36 +747,23 @@ static int dpmaif_data_consume_normal_pd(struct mtk_dpmaif_data_state *data,
 static int dpmaif_data_consume_frag_pd(struct mtk_dpmaif_data_state *data,
 				       const struct mtk_dpmaif_pit_pd *pd)
 {
-	struct mtk_dpmaif_bat_pool *pool = &data->rx.frg;
 	struct mtk_dpmaif_rx_asm *asm_pkt = &data->rx.asm_pkt;
 	const struct mtk_dpmaif_data_ops *ops = data->ops;
 	struct mtk_dpmaif_frg_slot slot_copy;
-	unsigned long flags;
 	u64 delta, total_off;
-	u16 bid = pd->buffer_id;
 	int ret;
 
-	if (!data->cfg.enable_frg || !asm_pkt->cur_skb ||
-	    asm_pkt->pd_cnt == 0U ||
-	    asm_pkt->pd_cnt >= MTK_DPMAIF_DATA_MAX_RX_PDS)
+	/* Reclaim the HW-consumed FRG slot first so malformed PDs never stall refill. */
+	ret = dpmaif_data_claim_frg_slot(data, pd->buffer_id, &slot_copy);
+	if (ret)
+		return ret;
+
+	if (!asm_pkt->msg_received || asm_pkt->err_payload ||
+	    !asm_pkt->cur_skb || asm_pkt->pd_cnt == 0U ||
+	    asm_pkt->pd_cnt >= MTK_DPMAIF_DATA_MAX_RX_PDS) {
+		ops->rx_frag_free(ops->priv, slot_copy.page);
 		return -EPROTO;
-
-	if (bid >= pool->ring.size)
-		return -ERANGE;
-
-	spin_lock_irqsave(&pool->lock, flags);
-	if (!pool->frg_slots[bid].page || pool->done_map[bid]) {
-		spin_unlock_irqrestore(&pool->lock, flags);
-		return -EINVAL;
 	}
-	slot_copy = pool->frg_slots[bid];
-	memset(&pool->frg_slots[bid], 0, sizeof(pool->frg_slots[bid]));
-	pool->done_map[bid] = 1U;
-	pool->done_cnt++;
-	spin_unlock_irqrestore(&pool->lock, flags);
-
-	ops->dma_unmap_rx_frag(ops->priv, slot_copy.dma_addr,
-			       slot_copy.data_len);
 
 	if (pd->data_len == 0U || pd->data_len > data->cfg.frg_buf_sz ||
 	    pd->data_addr < slot_copy.dma_addr) {
@@ -796,29 +905,48 @@ static int dpmaif_data_read_pit_checked(struct mtk_dpmaif_data_state *data,
 
 static int dpmaif_data_release_pit(struct mtk_dpmaif_data_state *data)
 {
-	u32 cnt = data->rx.pit_remain_rel;
-	int ret;
+	while (data->rx.pit_remain_rel > 0U) {
+		u32 chunk = dpmaif_min_u32(data->rx.pit_remain_rel,
+					   data->rx.pit_ring.size - 1U);
+		int ret;
 
-	if (cnt == 0U)
-		return 0;
+		ret = mtk_dpmaif_plat_add_dl_pit(data->plat, chunk);
+		if (ret)
+			return ret;
 
-	ret = mtk_dpmaif_plat_add_dl_pit(data->plat, cnt);
-	if (ret)
-		return ret;
+		ret = mtk_dpmaif_ring_release(&data->rx.pit_ring, chunk);
+		if (ret)
+			return ret;
 
-	ret = mtk_dpmaif_ring_release(&data->rx.pit_ring, cnt);
-	if (ret)
-		return ret;
+		data->rx.pit_remain_rel -= chunk;
+	}
 
-	data->rx.pit_remain_rel = 0U;
 	return 0;
+}
+
+static bool dpmaif_data_pool_needs_refill(struct mtk_dpmaif_bat_pool *pool,
+					  u32 thres)
+{
+	unsigned long flags;
+	u32 free_slots = 0U;
+	bool need;
+
+	spin_lock_irqsave(&pool->lock, flags);
+	if (mtk_dpmaif_ring_writeable(pool->ring.size, pool->ring.rel_idx,
+				      pool->ring.wr_idx, &free_slots))
+		free_slots = 0U;
+	need = (pool->done_cnt + free_slots >= thres);
+	spin_unlock_irqrestore(&pool->lock, flags);
+	return need;
 }
 
 static void dpmaif_data_trigger_refill(struct mtk_dpmaif_data_state *data)
 {
-	bool need_bat = (data->rx.bat.done_cnt >= data->cfg.bat_rel_thres);
+	bool need_bat = dpmaif_data_pool_needs_refill(&data->rx.bat,
+						     data->cfg.bat_rel_thres);
 	bool need_frg = data->cfg.enable_frg &&
-			(data->rx.frg.done_cnt >= data->cfg.bat_rel_thres);
+			dpmaif_data_pool_needs_refill(&data->rx.frg,
+						      data->cfg.bat_rel_thres);
 
 	if (!need_bat && !need_frg)
 		return;
@@ -853,14 +981,15 @@ int mtk_dpmaif_data_rx_poll(void *priv, u32 rxq_idx, int budget, bool *more)
 		return ret;
 	}
 
-	data->rx.pit_ring.wr_idx = hw_pit_widx;
 	ret = mtk_dpmaif_ring_readable(data->rx.pit_ring.size,
 				       data->rx.pit_ring.rd_idx,
 				       hw_pit_widx, &pit_avail);
-	if (ret) {
+	if (ret ||
+	    pit_avail > data->rx.pit_ring.size - 1U - data->rx.pit_remain_rel) {
 		data->rx.rx_errors++;
-		return ret;
+		return ret ? ret : -ERANGE;
 	}
+	data->rx.pit_ring.wr_idx = hw_pit_widx;
 
 	asm_pkt = &data->rx.asm_pkt;
 
@@ -894,15 +1023,7 @@ int mtk_dpmaif_data_rx_poll(void *priv, u32 rxq_idx, int budget, bool *more)
 				asm_pkt->err_payload = true;
 		} else {
 			asm_pkt->pd_started = true;
-			if (!asm_pkt->msg_received || asm_pkt->err_payload) {
-				if (pit.pd.buffer_type == MTK_DPMAIF_BUF_NORMAL)
-					(void)dpmaif_data_consume_normal_pd(data,
-									    &pit.pd);
-				else
-					(void)dpmaif_data_consume_frag_pd(data,
-									  &pit.pd);
-				asm_pkt->err_payload = true;
-			} else if (pit.pd.buffer_type == MTK_DPMAIF_BUF_NORMAL) {
+			if (pit.pd.buffer_type == MTK_DPMAIF_BUF_NORMAL) {
 				if (dpmaif_data_consume_normal_pd(data, &pit.pd))
 					asm_pkt->err_payload = true;
 			} else {
@@ -924,7 +1045,7 @@ int mtk_dpmaif_data_rx_poll(void *priv, u32 rxq_idx, int budget, bool *more)
 		data->rx.pit_remain_rel++;
 		processed++;
 
-		if ((processed % data->cfg.pit_notify_batch) == 0U) {
+		if (data->rx.pit_remain_rel >= data->cfg.pit_notify_batch) {
 			if (dpmaif_data_release_pit(data)) {
 				data->rx.rx_errors++;
 				break;
@@ -1120,8 +1241,24 @@ int mtk_dpmaif_data_tx_submit(void *priv, u8 if_id, u8 txq_idx,
 		notify_full = true;
 	spin_unlock_irqrestore(&txq->lock, flags);
 
-	if (notify_full)
+	if (notify_full) {
+		bool re_wake = false;
+		u32 cur_free = 0U;
+
 		(void)mtk_dpmaif_net_tx_full_notify(data->net, txq_idx);
+		spin_lock_irqsave(&txq->lock, flags);
+		if (txq->started && !data->tearing_down &&
+		    mtk_dpmaif_ring_writeable(txq->ring.size,
+					      txq->ring.rel_idx,
+					      txq->ring.wr_idx,
+					      &cur_free) == 0 &&
+		    cur_free > data->cfg.tx_stop_thres)
+			re_wake = true;
+		spin_unlock_irqrestore(&txq->lock, flags);
+		if (re_wake)
+			(void)mtk_dpmaif_net_tx_done_notify(data->net, txq_idx,
+							    0U);
+	}
 
 	return 0;
 
@@ -1165,7 +1302,10 @@ int mtk_dpmaif_data_tx_done(struct mtk_dpmaif_data_state *data, u8 txq_idx,
 
 	ret = mtk_dpmaif_plat_read_ul_drb_ridx(data->plat, txq_idx, &hw_ridx);
 	if (ret) {
-		txq->tx_errors++;
+		spin_lock_irqsave(&txq->lock, flags);
+		if (txq->started && !data->tearing_down)
+			txq->tx_errors++;
+		spin_unlock_irqrestore(&txq->lock, flags);
 		return ret;
 	}
 
@@ -1264,6 +1404,7 @@ int mtk_dpmaif_data_init(struct mtk_dpmaif_data_state *data,
 	data->ops = &data->ops_copy;
 	data->plat = plat;
 	data->net = net;
+	spin_lock_init(&data->rx.refill_lock);
 	for (q = 0U; q < MTK_DPMAIF_V3_TXQ_NUM; q++)
 		spin_lock_init(&data->txq[q].lock);
 

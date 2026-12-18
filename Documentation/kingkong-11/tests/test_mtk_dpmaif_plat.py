@@ -157,6 +157,7 @@ struct sim_hw {
 	int dma_total_frees;
 	u64 next_dma_addr;
 	u32 udelay_calls;
+	u32 dma_sync_dev_calls;
 
 	int fail_get_clks_rc;
 	int fail_en_clks_rc;
@@ -339,6 +340,14 @@ static void sim_dma_free(void *priv, struct mtk_dpmaif_dma_buf *buf)
 		free(buf->va);
 }
 
+static void sim_dma_sync_dev(void *priv, const struct mtk_dpmaif_dma_buf *buf)
+{
+	struct sim_hw *hw = priv;
+
+	assert(buf != NULL && buf->cacheable && buf->va != NULL);
+	hw->dma_sync_dev_calls++;
+}
+
 static u32 sim_read32(void *priv, enum mtk_dpmaif_mmio_win win, u32 off)
 {
 	struct sim_hw *hw = priv;
@@ -480,6 +489,7 @@ static struct mtk_dpmaif_plat_ops make_ops(struct sim_hw *hw)
 		.disable_irq = sim_disable_irq,
 		.dma_alloc = sim_dma_alloc,
 		.dma_free = sim_dma_free,
+		.dma_sync_dev = sim_dma_sync_dev,
 		.read32 = sim_read32,
 		.write32 = sim_write32,
 		.udelay = sim_udelay,
@@ -747,6 +757,7 @@ static void test_doorbells_status_and_irq(void)
 	cfg.poll_max_iters = 16U;
 
 	assert(mtk_dpmaif_plat_probe_setup(&st, &cfg, &ops) == 0);
+	assert(hw.dma_sync_dev_calls == 1U); /* cacheable PIT synced for device */
 
 	/* BAT & FRG doorbells + ring bounds */
 	assert(mtk_dpmaif_plat_add_dl_bat(&st, 8191U, false) == 0);
@@ -831,6 +842,22 @@ static void test_doorbells_status_and_irq(void)
 	hw.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_PD_AP_IP_BUSY / 4U] = 0x3U;
 	assert(mtk_dpmaif_plat_clr_ip_busy(&st) == 0);
 	assert(hw.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_PD_AP_IP_BUSY / 4U] == 0U);
+
+	/* Post-write BAT doorbell NOT_READY timeout does not advance wr_idx */
+	hw.stick_mask_win = MTK_DPMAIF_WIN_PD_UL;
+	hw.stick_mask_off = MTK_DPMAIF_PD_DL_BAT_ADD;
+	hw.stick_mask_val = MTK_DPMAIF_DL_ADD_NOT_READY;
+	hw.stick_mask_active = true;
+	assert(mtk_dpmaif_plat_add_dl_bat(&st, 1U, false) == -ETIMEDOUT);
+	assert(st.bat_ring.wr_idx == 99U);
+	hw.stick_mask_active = false;
+	hw.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_PD_DL_BAT_ADD / 4U] = 0U;
+
+	/* Explicit disable_irq is idempotent with teardown */
+	mtk_dpmaif_plat_disable_irq(&st);
+	assert(hw.irq_enabled == 0 && !st.irq_enabled);
+	mtk_dpmaif_plat_disable_irq(&st);
+	assert(hw.irq_enabled == 0);
 
 	mtk_dpmaif_plat_teardown(&st);
 	assert_zero_leaks(&hw);

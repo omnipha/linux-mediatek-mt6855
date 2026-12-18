@@ -131,6 +131,7 @@ static void mtk_dpmaif_net_enable_napi(struct mtk_dpmaif_net_state *net)
 
 	for (i = 0U; i < net->cfg.rxq_num; i++) {
 		struct mtk_dpmaif_net_rxq_state *rxq = &net->rxq[i];
+		bool sched = false;
 
 		if (!rxq->napi_added || rxq->napi_enabled)
 			continue;
@@ -139,12 +140,14 @@ static void mtk_dpmaif_net_enable_napi(struct mtk_dpmaif_net_state *net)
 		spin_lock_irqsave(&net->lock, flags);
 		rxq->napi_enabled = true;
 		rxq->que_started = true;
-		spin_unlock_irqrestore(&net->lock, flags);
-
 		if (net->cfg.schedule_napi_on_open) {
 			rxq->schedule_calls++;
-			napi_schedule(&rxq->napi);
+			sched = true;
 		}
+		spin_unlock_irqrestore(&net->lock, flags);
+
+		if (sched)
+			napi_schedule(&rxq->napi);
 	}
 }
 
@@ -240,6 +243,7 @@ static netdev_tx_t mtk_dpmaif_net_start_xmit(struct sk_buff *skb,
 	struct mtk_dpmaif_net_txq_state *txq;
 	unsigned long flags;
 	u32 skb_len;
+	u64 done_seq;
 	u8 ip_nibble;
 	u8 txq_idx = 0U;
 	int ret;
@@ -270,11 +274,15 @@ static netdev_tx_t mtk_dpmaif_net_start_xmit(struct sk_buff *skb,
 	txq = &net->txq[txq_idx];
 
 	spin_lock_irqsave(&net->lock, flags);
+	if (net->tearing_down || !net->wwan_registered) {
+		spin_unlock_irqrestore(&net->lock, flags);
+		goto drop_skb;
+	}
 	if (txq->queued_pkts >= txq->max_pkts) {
 		txq->stopped = true;
 		txq->full_cnt++;
-		spin_unlock_irqrestore(&net->lock, flags);
 		mtk_dpmaif_net_stop_ndev_queue(dev, txq_idx);
+		spin_unlock_irqrestore(&net->lock, flags);
 		return NETDEV_TX_BUSY;
 	}
 
@@ -285,6 +293,7 @@ static netdev_tx_t mtk_dpmaif_net_start_xmit(struct sk_buff *skb,
 	}
 
 	txq->queued_pkts++;
+	done_seq = txq->done_seq;
 	spin_unlock_irqrestore(&net->lock, flags);
 
 	ret = net->ops->tx_submit(net->ops->priv, link->if_id, txq_idx, skb);
@@ -302,10 +311,12 @@ static netdev_tx_t mtk_dpmaif_net_start_xmit(struct sk_buff *skb,
 	if (txq->queued_pkts > 0U)
 		txq->queued_pkts--;
 	if (ret == -EBUSY) {
-		txq->stopped = true;
-		txq->full_cnt++;
+		if (txq->done_seq == done_seq) {
+			txq->stopped = true;
+			txq->full_cnt++;
+			mtk_dpmaif_net_stop_ndev_queue(dev, txq_idx);
+		}
 		spin_unlock_irqrestore(&net->lock, flags);
-		mtk_dpmaif_net_stop_ndev_queue(dev, txq_idx);
 		return NETDEV_TX_BUSY;
 	}
 	txq->tx_dropped++;
@@ -466,14 +477,16 @@ static int mtk_dpmaif_net_napi_poll(struct napi_struct *napi, int budget)
 	unsigned long flags;
 
 	if (!net) {
-		napi_complete_done(napi, 0);
+		if (budget > 0)
+			napi_complete_done(napi, 0);
 		return 0;
 	}
 
+	if (budget <= 0)
+		return 0;
+
 	eff_budget = budget;
-	if (eff_budget < 0)
-		eff_budget = 0;
-	else if ((u32)eff_budget > net->cfg.napi_budget)
+	if ((u32)eff_budget > net->cfg.napi_budget)
 		eff_budget = (int)net->cfg.napi_budget;
 
 	spin_lock_irqsave(&net->lock, flags);
@@ -486,7 +499,7 @@ static int mtk_dpmaif_net_napi_poll(struct napi_struct *napi, int budget)
 		return 0;
 	}
 
-	if (eff_budget > 0 && net->ops && net->ops->rx_poll) {
+	if (net->ops && net->ops->rx_poll) {
 		int rc = net->ops->rx_poll(net->ops->priv, rxq->index,
 					   eff_budget, &more);
 
@@ -504,9 +517,16 @@ static int mtk_dpmaif_net_napi_poll(struct napi_struct *napi, int budget)
 		napi_complete_done(napi, work_done);
 		if (net->ops && net->ops->rx_unmask)
 			net->ops->rx_unmask(net->ops->priv, rxq->index);
-	} else if (eff_budget == 0) {
-		napi_complete_done(napi, 0);
+		return work_done;
 	}
+
+	/*
+	 * When more work remains (e.g. pit_seq timeout with work_done < budget),
+	 * return budget so net_rx_action() reschedules NAPI instead of leaving
+	 * NAPI_STATE_SCHED wedged with the RX IRQ masked (t7xx_hif_dpmaif_rx.c:878).
+	 */
+	if (more && work_done < eff_budget)
+		return budget;
 
 	return work_done;
 }
@@ -593,6 +613,7 @@ void mtk_dpmaif_net_teardown(struct mtk_dpmaif_net_state *net)
 
 	spin_lock_irqsave(&net->lock, flags);
 	net->tearing_down = true;
+	net->initialized = false;
 	for (i = 0U; i < MTK_DPMAIF_V3_RXQ_NUM; i++)
 		net->rxq[i].que_started = false;
 	spin_unlock_irqrestore(&net->lock, flags);
@@ -637,15 +658,14 @@ int mtk_dpmaif_net_schedule_rx(struct mtk_dpmaif_net_state *net, u32 rxq_idx)
 	rxq = &net->rxq[rxq_idx];
 
 	spin_lock_irqsave(&net->lock, flags);
-	if (net->tearing_down || !rxq->napi_added || !rxq->napi_enabled ||
-	    !rxq->que_started) {
+	if (!net->initialized || net->tearing_down || !rxq->napi_added ||
+	    !rxq->napi_enabled || !rxq->que_started) {
 		spin_unlock_irqrestore(&net->lock, flags);
 		return 0;
 	}
 	rxq->schedule_calls++;
-	spin_unlock_irqrestore(&net->lock, flags);
-
 	napi_schedule(&rxq->napi);
+	spin_unlock_irqrestore(&net->lock, flags);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(mtk_dpmaif_net_schedule_rx);
@@ -748,7 +768,6 @@ int mtk_dpmaif_net_tx_done_notify(struct mtk_dpmaif_net_state *net,
 				  u8 txq_idx, u32 released_pkts)
 {
 	struct mtk_dpmaif_net_txq_state *txq;
-	bool should_wake = false;
 	unsigned long flags;
 
 	if (!net || !net->initialized || txq_idx >= net->cfg.txq_num)
@@ -757,6 +776,8 @@ int mtk_dpmaif_net_tx_done_notify(struct mtk_dpmaif_net_state *net,
 	txq = &net->txq[txq_idx];
 
 	spin_lock_irqsave(&net->lock, flags);
+	if (released_pkts > 0U)
+		txq->done_seq++;
 	if (released_pkts >= txq->queued_pkts)
 		txq->queued_pkts = 0U;
 	else
@@ -766,12 +787,9 @@ int mtk_dpmaif_net_tx_done_notify(struct mtk_dpmaif_net_state *net,
 	    !net->tearing_down) {
 		txq->stopped = false;
 		txq->wake_cnt++;
-		should_wake = true;
+		mtk_dpmaif_net_wake_all_links_txq(net, txq_idx);
 	}
 	spin_unlock_irqrestore(&net->lock, flags);
-
-	if (should_wake)
-		mtk_dpmaif_net_wake_all_links_txq(net, txq_idx);
 
 	return 0;
 }
@@ -791,7 +809,6 @@ int mtk_dpmaif_net_tx_full_notify(struct mtk_dpmaif_net_state *net, u8 txq_idx)
 	spin_lock_irqsave(&net->lock, flags);
 	txq->stopped = true;
 	txq->full_cnt++;
-	spin_unlock_irqrestore(&net->lock, flags);
 
 	for (i = 0U; i < net->cfg.max_links; i++) {
 		struct mtk_dpmaif_net_link *link = net->links[i];
@@ -801,6 +818,7 @@ int mtk_dpmaif_net_tx_full_notify(struct mtk_dpmaif_net_state *net, u8 txq_idx)
 
 		mtk_dpmaif_net_stop_ndev_queue(link->dev, txq_idx);
 	}
+	spin_unlock_irqrestore(&net->lock, flags);
 
 	return 0;
 }

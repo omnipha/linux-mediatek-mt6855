@@ -269,6 +269,7 @@ struct mtk_dpmaif_plat_ops {
 	int (*dma_alloc)(void *priv, size_t size, bool cacheable,
 			 struct mtk_dpmaif_dma_buf *buf);
 	void (*dma_free)(void *priv, struct mtk_dpmaif_dma_buf *buf);
+	void (*dma_sync_dev)(void *priv, const struct mtk_dpmaif_dma_buf *buf);
 	u32 (*read32)(void *priv, enum mtk_dpmaif_mmio_win win, u32 off);
 	void (*write32)(void *priv, enum mtk_dpmaif_mmio_win win, u32 off,
 			u32 val);
@@ -334,6 +335,7 @@ int mtk_dpmaif_plat_encode_bus_remap(u64 md_bank0_base,
 int mtk_dpmaif_plat_probe_setup(struct mtk_dpmaif_plat_state *st,
 				const struct mtk_dpmaif_plat_cfg *cfg,
 				const struct mtk_dpmaif_plat_ops *ops);
+void mtk_dpmaif_plat_disable_irq(struct mtk_dpmaif_plat_state *st);
 void mtk_dpmaif_plat_teardown(struct mtk_dpmaif_plat_state *st);
 int mtk_dpmaif_plat_hw_reset(struct mtk_dpmaif_plat_state *st);
 

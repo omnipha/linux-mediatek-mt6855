@@ -265,6 +265,8 @@ static int dpmaif_alloc_ring_buf(struct mtk_dpmaif_plat_state *st,
 	}
 
 	memset(buf->va, 0, bytes);
+	if (cacheable && st->ops->dma_sync_dev)
+		st->ops->dma_sync_dev(st->ops->priv, buf);
 	ret = mtk_dpmaif_ring_init(ring, (u32)entries);
 	if (ret) {
 		st->ops->dma_free(st->ops->priv, buf);
@@ -728,6 +730,18 @@ static void dpmaif_stop_hw_quiesce(struct mtk_dpmaif_plat_state *st)
 				   MTK_DPMAIF_DL_IDLE_STS);
 }
 
+void mtk_dpmaif_plat_disable_irq(struct mtk_dpmaif_plat_state *st)
+{
+	if (!st || !dpmaif_ops_valid(st->ops))
+		return;
+
+	if (st->irq_enabled) {
+		st->ops->disable_irq(st->ops->priv);
+		st->irq_enabled = false;
+	}
+}
+EXPORT_SYMBOL_GPL(mtk_dpmaif_plat_disable_irq);
+
 void mtk_dpmaif_plat_teardown(struct mtk_dpmaif_plat_state *st)
 {
 	const struct mtk_dpmaif_plat_ops *ops;
@@ -737,10 +751,7 @@ void mtk_dpmaif_plat_teardown(struct mtk_dpmaif_plat_state *st)
 
 	ops = st->ops;
 
-	if (st->irq_enabled) {
-		ops->disable_irq(ops->priv);
-		st->irq_enabled = false;
-	}
+	mtk_dpmaif_plat_disable_irq(st);
 
 	if (st->mmio_mapped && st->clks_enabled && st->hw_touched)
 		dpmaif_stop_hw_quiesce(st);
@@ -928,6 +939,12 @@ int mtk_dpmaif_plat_add_dl_bat(struct mtk_dpmaif_plat_state *st, u16 count,
 		val |= MTK_DPMAIF_DL_BAT_FRG_ADD;
 
 	dpmaif_wr32(st, MTK_DPMAIF_WIN_PD_UL, MTK_DPMAIF_PD_DL_BAT_ADD, val);
+
+	ret = dpmaif_poll_mask_clear(st, MTK_DPMAIF_WIN_PD_UL,
+				     MTK_DPMAIF_PD_DL_BAT_ADD,
+				     MTK_DPMAIF_DL_ADD_NOT_READY);
+	if (ret)
+		return ret;
 
 	ring->rel_idx = hw_ridx;
 	ring->rd_idx = hw_ridx;

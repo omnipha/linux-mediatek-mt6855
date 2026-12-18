@@ -62,6 +62,7 @@ struct mtk_dpmaif_net_txq_state {
 	u32 max_pkts;
 	u32 queued_pkts;
 	bool stopped;
+	u64 done_seq;
 	u64 tx_packets;
 	u64 tx_bytes;
 	u64 tx_dropped;

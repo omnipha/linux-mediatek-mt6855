@@ -135,6 +135,13 @@ class TestMtkMd1Boot(unittest.TestCase):
         self.assertIn("!ctx->dpmaif_active || !ctx->dpmaif.hw_initialized", dpmaif_net_fn)
         self.assertIn("!ctx->dpmaif_data_active", dpmaif_net_fn)
         self.assertIn("!ctx->dpmaif_data.initialized", dpmaif_net_fn)
+        self.assertIn("net_cfg.schedule_napi_on_open = true;", dpmaif_net_fn)
+
+        td_fn = src.split("mtk_md1_teardown_dpmaif(", 1)[1].split("\n}\n", 1)[0]
+        p_dis = td_fn.find("mtk_dpmaif_plat_disable_irq")
+        p_net = td_fn.find("mtk_md1_teardown_dpmaif_net")
+        self.assertGreater(p_dis, -1)
+        self.assertGreater(p_net, p_dis)
 
     def test_c_boot_status_helpers(self):
         src = DRV.read_text()

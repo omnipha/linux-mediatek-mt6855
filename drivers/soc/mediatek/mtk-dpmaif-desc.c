@@ -754,7 +754,7 @@ int mtk_dpmaif_validate_tx_pkt(u32 pkt_len, const u16 *seg_lens,
 			       bool csum_partial, bool *need_ipv4_csum,
 			       bool *need_l4_csum)
 {
-	u32 seg_sum = 0U;
+	u64 seg_sum = 0ULL;
 	size_t i;
 
 	if (!seg_lens || seg_cnt == 0U || mtu == 0U || mtu > 0xffffU)
@@ -769,7 +769,7 @@ int mtk_dpmaif_validate_tx_pkt(u32 pkt_len, const u16 *seg_lens,
 			return -EINVAL;
 		seg_sum += seg_lens[i];
 	}
-	if (seg_sum != pkt_len)
+	if (seg_sum != (u64)pkt_len)
 		return -EINVAL;
 
 	if (need_ipv4_csum)
@@ -797,7 +797,7 @@ int mtk_dpmaif_validate_rx_pkt(const struct mtk_dpmaif_pit_msg *msg,
 			       size_t pd_cnt, u32 bat_buf_sz, u32 frg_buf_sz,
 			       u32 mtu, u32 *total_len_out)
 {
-	u32 total_len = 0U;
+	u64 total_len = 0ULL;
 	size_t i;
 
 	if (!pds || pd_cnt == 0U || bat_buf_sz == 0U || mtu == 0U ||
@@ -830,11 +830,11 @@ int mtk_dpmaif_validate_rx_pkt(const struct mtk_dpmaif_pit_msg *msg,
 		total_len += pds[i].data_len;
 	}
 
-	if (total_len > mtu)
+	if (total_len > (u64)mtu)
 		return -EMSGSIZE;
 
 	if (total_len_out)
-		*total_len_out = total_len;
+		*total_len_out = (u32)total_len;
 	return 0;
 }
 EXPORT_SYMBOL_GPL(mtk_dpmaif_validate_rx_pkt);
