@@ -1377,70 +1377,88 @@ int mtk_ccci_ringbuf_enqueue_tx(void *buf, size_t buf_len, const void *pkt,
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_ringbuf_enqueue_tx);
 
-int mtk_ccci_rpc_parse_req(const void *buf, size_t len,
-			   struct mtk_ccci_rpc_req *out)
+static int parse_tlv_req_common(const void *buf, size_t len,
+				u16 expected_ch, u32 max_reserved,
+				u32 max_args, size_t max_buf_len,
+				bool reject_send_again, bool check_data1_len,
+				bool reject_zero_arg,
+				u32 *data0_out, u32 *data1_out,
+				u16 *ch_out, u16 *seq_out, bool *assert_out,
+				u32 *reserved_out, u32 *op_id_out,
+				u32 *argc_out, struct mtk_ccci_rpc_arg *args_out)
 {
 	const u8 *p = buf;
-	size_t off;
-	u32 data0, data1, reserved, op_id, para_num, i;
+	size_t off, parse_end;
+	u32 data0, data1, reserved, op_id, argc, i;
 	u16 ch, seq;
 	bool assert_bit;
 
-	if (!buf || !out)
+	if (!buf || !args_out)
 		return -EINVAL;
 
-	if (len < MTK_CCCI_RPC_HDR_SIZE || len > MTK_CCCI_RPC_MAX_BUF_SIZE)
+	if (len < MTK_CCCI_RPC_HDR_SIZE || len > max_buf_len)
 		return -EINVAL;
 
 	read_ccci_hdr(buf, &data0, &data1, &ch, &seq, &assert_bit, &reserved);
-	if (ch != MTK_CCCI_CH_RPC_RX || reserved > MTK_CCCI_RPC_REQ_BUF_NUM)
+	if (ch != expected_ch || reserved > max_reserved)
 		return -EPROTO;
+
+	if (reject_send_again && (data0 & MTK_CCCI_FS_REQ_SEND_AGAIN))
+		return -EOPNOTSUPP;
+
+	if (check_data1_len &&
+	    (data1 < MTK_CCCI_FS_HDR_SIZE || (size_t)data1 > len))
+		return -EPROTO;
+
+	parse_end = check_data1_len ? (size_t)data1 : len;
 
 	op_id = get_unaligned_le32(p + 0x10);
-	para_num = get_unaligned_le32(p + 0x14);
-	if (para_num > MTK_CCCI_RPC_MAX_ARG_NUM)
+	argc = get_unaligned_le32(p + 0x14);
+	if (argc > max_args)
 		return -EPROTO;
 
-	memset(out, 0, sizeof(*out));
-	out->data0 = data0;
-	out->data1 = data1;
-	out->channel = ch;
-	out->seq_num = seq;
-	out->assert_bit = assert_bit;
-	out->reserved = reserved;
-	out->op_id = op_id;
-	out->para_num = para_num;
+	*data0_out = data0;
+	*data1_out = data1;
+	*ch_out = ch;
+	*seq_out = seq;
+	*assert_out = assert_bit;
+	*reserved_out = reserved;
+	*op_id_out = op_id;
+	*argc_out = argc;
 
 	off = MTK_CCCI_RPC_HDR_SIZE;
-	for (i = 0; i < para_num; i++) {
+	for (i = 0; i < argc; i++) {
 		u32 arg_len, aligned_len;
 
-		if (len - off < 4U)
+		if (parse_end - off < 4U)
 			return -EPROTO;
 		arg_len = get_unaligned_le32(p + off);
 		off += 4U;
 
-		if (arg_len >= len || arg_len > len - off)
+		if (reject_zero_arg && arg_len == 0U)
+			return -EPROTO;
+		if (arg_len >= parse_end || arg_len > parse_end - off)
 			return -EPROTO;
 		aligned_len = (arg_len + 3U) & ~3U;
-		if (aligned_len > len - off)
+		if (aligned_len > parse_end - off)
 			return -EPROTO;
 
-		out->args[i].len = arg_len;
-		out->args[i].data = p + off;
+		args_out[i].len = arg_len;
+		args_out[i].data = p + off;
 		off += aligned_len;
 	}
 
 	return 0;
 }
-EXPORT_SYMBOL_GPL(mtk_ccci_rpc_parse_req);
 
-int mtk_ccci_rpc_build_reply(const struct mtk_ccci_rpc_req *req,
-			     u16 tx_seq, bool assert_bit,
-			     const struct mtk_ccci_rpc_arg *out_args,
-			     u32 out_para_num,
-			     void *reply_buf, size_t reply_cap,
-			     size_t *reply_len_out)
+static int build_tlv_reply_common(u32 data0, u32 reserved, u16 tx_ch,
+				  u16 tx_seq, bool assert_bit,
+				  u32 resp_op_id,
+				  const struct mtk_ccci_rpc_arg *out_args,
+				  u32 out_argc, u32 max_args,
+				  size_t max_pkt_size,
+				  void *reply_buf, size_t reply_cap,
+				  size_t *reply_len_out)
 {
 	u8 *dst = reply_buf;
 	size_t off;
@@ -1449,24 +1467,24 @@ int mtk_ccci_rpc_build_reply(const struct mtk_ccci_rpc_req *req,
 	if (reply_len_out)
 		*reply_len_out = 0;
 
-	if (!req || !reply_buf || !reply_len_out)
+	if (!reply_buf || !reply_len_out)
 		return -EINVAL;
-	if (out_para_num > MTK_CCCI_RPC_MAX_ARG_NUM)
+	if (out_argc > max_args)
 		return -EINVAL;
-	if (out_para_num > 0 && !out_args)
+	if (out_argc > 0 && !out_args)
 		return -EINVAL;
 
 	off = MTK_CCCI_RPC_HDR_SIZE;
-	for (i = 0; i < out_para_num; i++) {
+	for (i = 0; i < out_argc; i++) {
 		u32 arg_len = out_args[i].len;
 		u32 aligned_len;
 
-		if (arg_len > MTK_CCCI_RPC_MAX_BUF_SIZE)
+		if (arg_len > max_pkt_size)
 			return -ENOSPC;
 		if (arg_len > 0 && !out_args[i].data)
 			return -EINVAL;
 		aligned_len = (arg_len + 3U) & ~3U;
-		if (off + 4U + aligned_len > MTK_CCCI_RPC_MAX_BUF_SIZE)
+		if (off + 4U + aligned_len > max_pkt_size)
 			return -ENOSPC;
 		if (off + 4U + aligned_len > reply_cap)
 			return -ENOSPC;
@@ -1476,13 +1494,13 @@ int mtk_ccci_rpc_build_reply(const struct mtk_ccci_rpc_req *req,
 	if (off > reply_cap)
 		return -ENOSPC;
 
-	write_ccci_hdr(dst, req->data0, (u32)off, MTK_CCCI_CH_RPC_TX,
-		       tx_seq, assert_bit, req->reserved);
-	put_le32_at(dst, 0x10, req->op_id | MTK_CCCI_RPC_API_RESP_ID);
-	put_le32_at(dst, 0x14, out_para_num);
+	write_ccci_hdr(dst, data0, (u32)off, tx_ch, tx_seq, assert_bit,
+		       reserved);
+	put_le32_at(dst, 0x10, resp_op_id);
+	put_le32_at(dst, 0x14, out_argc);
 
 	off = MTK_CCCI_RPC_HDR_SIZE;
-	for (i = 0; i < out_para_num; i++) {
+	for (i = 0; i < out_argc; i++) {
 		u32 arg_len = out_args[i].len;
 		u32 aligned_len = (arg_len + 3U) & ~3U;
 
@@ -1497,6 +1515,47 @@ int mtk_ccci_rpc_build_reply(const struct mtk_ccci_rpc_req *req,
 
 	*reply_len_out = off;
 	return 0;
+}
+
+int mtk_ccci_rpc_parse_req(const void *buf, size_t len,
+			   struct mtk_ccci_rpc_req *out)
+{
+	if (!out)
+		return -EINVAL;
+
+	memset(out, 0, sizeof(*out));
+	return parse_tlv_req_common(buf, len, MTK_CCCI_CH_RPC_RX,
+				    MTK_CCCI_RPC_REQ_BUF_NUM,
+				    MTK_CCCI_RPC_MAX_ARG_NUM,
+				    MTK_CCCI_RPC_MAX_BUF_SIZE,
+				    false, false, false,
+				    &out->data0, &out->data1,
+				    &out->channel, &out->seq_num,
+				    &out->assert_bit, &out->reserved,
+				    &out->op_id, &out->para_num, out->args);
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_rpc_parse_req);
+
+int mtk_ccci_rpc_build_reply(const struct mtk_ccci_rpc_req *req,
+			     u16 tx_seq, bool assert_bit,
+			     const struct mtk_ccci_rpc_arg *out_args,
+			     u32 out_para_num,
+			     void *reply_buf, size_t reply_cap,
+			     size_t *reply_len_out)
+{
+	if (!req) {
+		if (reply_len_out)
+			*reply_len_out = 0;
+		return -EINVAL;
+	}
+
+	return build_tlv_reply_common(req->data0, req->reserved,
+				      MTK_CCCI_CH_RPC_TX, tx_seq, assert_bit,
+				      req->op_id | MTK_CCCI_RPC_API_RESP_ID,
+				      out_args, out_para_num,
+				      MTK_CCCI_RPC_MAX_ARG_NUM,
+				      MTK_CCCI_RPC_MAX_BUF_SIZE,
+				      reply_buf, reply_cap, reply_len_out);
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_rpc_build_reply);
 
@@ -1610,6 +1669,228 @@ int mtk_ccci_rpc_eint_attr_val(const struct mtk_ccci_rpc_sim_eint_attr *attr,
 	return val >= 0 ? 0 : MTK_CCCI_ERR_SIM_EINT_QUERY_STRING;
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_rpc_eint_attr_val);
+
+int mtk_ccci_fs_parse_req(const void *buf, size_t len,
+			  struct mtk_ccci_fs_req *out)
+{
+	if (!out)
+		return -EINVAL;
+
+	memset(out, 0, sizeof(*out));
+	return parse_tlv_req_common(buf, len, MTK_CCCI_CH_FS_RX,
+				    MTK_CCCI_FS_REQ_BUF_NUM - 1U,
+				    MTK_CCCI_FS_MAX_ARG_NUM,
+				    MTK_CCCI_FS_MAX_BUF_SIZE,
+				    true, true, true,
+				    &out->data0, &out->data1,
+				    &out->channel, &out->seq_num,
+				    &out->assert_bit, &out->reserved,
+				    &out->op_id, &out->argc, out->args);
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_fs_parse_req);
+
+int mtk_ccci_fs_build_reply(const struct mtk_ccci_fs_req *req,
+			    u16 tx_seq, bool assert_bit,
+			    const struct mtk_ccci_rpc_arg *out_args,
+			    u32 out_argc,
+			    void *reply_buf, size_t reply_cap,
+			    size_t *reply_len_out)
+{
+	if (!req) {
+		if (reply_len_out)
+			*reply_len_out = 0;
+		return -EINVAL;
+	}
+
+	return build_tlv_reply_common(req->data0 & ~MTK_CCCI_FS_REQ_SEND_AGAIN,
+				      req->reserved, MTK_CCCI_CH_FS_TX,
+				      tx_seq, assert_bit,
+				      req->op_id | MTK_CCCI_FS_API_RESP_ID,
+				      out_args, out_argc,
+				      MTK_CCCI_FS_MAX_ARG_NUM,
+				      MTK_CCCI_FS_MAX_PKT_SIZE,
+				      reply_buf, reply_cap, reply_len_out);
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_fs_build_reply);
+
+static char ascii_tolower(char c)
+{
+	if (c >= 'A' && c <= 'Z')
+		return (char)(c + ('a' - 'A'));
+	return c;
+}
+
+static bool ascii_contains_icase(const char *haystack, const char *needle)
+{
+	size_t i, j;
+
+	if (!haystack || !needle || !needle[0])
+		return false;
+
+	for (i = 0; haystack[i] != '\0'; i++) {
+		for (j = 0; needle[j] != '\0'; j++) {
+			if (haystack[i + j] == '\0')
+				return false;
+			if (ascii_tolower(haystack[i + j]) !=
+			    ascii_tolower(needle[j]))
+				break;
+		}
+		if (needle[j] == '\0')
+			return true;
+	}
+	return false;
+}
+
+static bool fs_path_has_sensitive_token(const char *path)
+{
+	static const char *const tokens[] = {
+		"nvram",
+		"nvdata",
+		"nvcfg",
+		"protect",
+		"imei",
+		"imsi",
+		"iccid",
+		"serial",
+		"calib",
+		"otp",
+		"secro",
+		"mp0b",
+	};
+	size_t i;
+
+	for (i = 0; i < (sizeof(tokens) / sizeof((tokens)[0])); i++) {
+		if (ascii_contains_icase(path, tokens[i]))
+			return true;
+	}
+	return false;
+}
+
+enum mtk_ccci_fs_path_class
+mtk_ccci_fs_classify_wpath(const u8 *utf16le, size_t byte_len,
+			   char *host_path_out, size_t host_cap,
+			   int *fs_err_out)
+{
+	static const char *const sensitive_drives = "ZXYVUS";
+	char conv[MTK_CCCI_FS_PATH_MAX];
+	const char *root = NULL;
+	const char *sub;
+	size_t nchars, i, out_len = 0, root_len, sub_len;
+	bool nul_found = false;
+	char drv;
+
+	if (host_path_out && host_cap > 0)
+		host_path_out[0] = '\0';
+	if (fs_err_out)
+		*fs_err_out = MTK_CCCI_FS_INVALID_FILENAME;
+
+	if (!utf16le || byte_len < 2U || (byte_len % 2U) != 0 ||
+	    byte_len > MTK_CCCI_FS_PATH_MAX * 2U)
+		return MTK_CCCI_FS_PATH_INVALID;
+
+	nchars = byte_len / 2U;
+	for (i = 0; i < nchars; i++) {
+		u16 wc = get_unaligned_le16(utf16le + i * 2U);
+
+		if (wc == 0U) {
+			nul_found = true;
+			break;
+		}
+		if (wc < 0x20U || wc > 0x7eU)
+			return MTK_CCCI_FS_PATH_INVALID;
+		if (out_len + 1U >= sizeof(conv))
+			return MTK_CCCI_FS_PATH_INVALID;
+		conv[out_len++] = (wc == '\\') ? '/' : (char)wc;
+	}
+	if (!nul_found || out_len == 0U)
+		return MTK_CCCI_FS_PATH_INVALID;
+	conv[out_len] = '\0';
+
+	/* Reject parent-directory traversal and dot-segments (ccci_fsd.c:284-289) */
+	for (i = 0; i < out_len; i++) {
+		if (conv[i] == '.' && i + 1U < out_len && conv[i + 1U] == '.') {
+			if (fs_err_out)
+				*fs_err_out = MTK_CCCI_FS_ACCESS_DENIED;
+			return MTK_CCCI_FS_PATH_INVALID;
+		}
+		if (conv[i] == '/' && i + 1U < out_len && conv[i + 1U] == '.' &&
+		    (i + 2U == out_len || conv[i + 2U] == '/')) {
+			if (fs_err_out)
+				*fs_err_out = MTK_CCCI_FS_ACCESS_DENIED;
+			return MTK_CCCI_FS_PATH_INVALID;
+		}
+	}
+
+	if (out_len < 2U || conv[1] != ':') {
+		if (fs_err_out)
+			*fs_err_out = MTK_CCCI_FS_PATH_NOT_FOUND;
+		return MTK_CCCI_FS_PATH_INVALID;
+	}
+
+	drv = conv[0];
+	if (drv >= 'a' && drv <= 'z')
+		drv = (char)(drv - ('a' - 'A'));
+	if (drv < 'A' || drv > 'Z') {
+		if (fs_err_out)
+			*fs_err_out = MTK_CCCI_FS_PATH_NOT_FOUND;
+		return MTK_CCCI_FS_PATH_INVALID;
+	}
+
+	if (fs_path_has_sensitive_token(conv)) {
+		if (fs_err_out)
+			*fs_err_out = MTK_CCCI_FS_ACCESS_DENIED;
+		return MTK_CCCI_FS_PATH_SENSITIVE;
+	}
+
+	for (i = 0; sensitive_drives[i] != '\0'; i++) {
+		if (drv == sensitive_drives[i]) {
+			if (fs_err_out)
+				*fs_err_out = MTK_CCCI_FS_ACCESS_DENIED;
+			return MTK_CCCI_FS_PATH_SENSITIVE;
+		}
+	}
+
+	/*
+	 * Non-identifying read-only configuration/firmware roots designated in
+	 * ccci_fsd.h:36,59,333,335 and ccci_fsd.c:48,52.
+	 */
+	if (drv == 'T') {
+		root = "/vendor/etc/mdota";
+	} else if (drv == 'W') {
+		root = "/vendor/firmware";
+	} else {
+		if (fs_err_out)
+			*fs_err_out = MTK_CCCI_FS_PATH_NOT_FOUND;
+		return MTK_CCCI_FS_PATH_UNKNOWN_DRIVE;
+	}
+
+	sub = conv + 2U;
+	if (sub[0] == '/')
+		sub++;
+	if (sub[0] == '\0' || sub[0] == '/') {
+		if (fs_err_out)
+			*fs_err_out = MTK_CCCI_FS_INVALID_FILENAME;
+		return MTK_CCCI_FS_PATH_INVALID;
+	}
+
+	root_len = strlen(root);
+	sub_len = strlen(sub);
+	if (host_path_out && host_cap > 0) {
+		if (root_len + 1U + sub_len + 1U > host_cap) {
+			if (fs_err_out)
+				*fs_err_out = MTK_CCCI_FS_PATH_OVER_LEN;
+			return MTK_CCCI_FS_PATH_INVALID;
+		}
+		memcpy(host_path_out, root, root_len);
+		host_path_out[root_len] = '/';
+		memcpy(host_path_out + root_len + 1U, sub, sub_len + 1U);
+	}
+
+	if (fs_err_out)
+		*fs_err_out = MTK_CCCI_FS_NO_ERROR;
+	return MTK_CCCI_FS_PATH_ALLOWED_RO;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_fs_classify_wpath);
 
 MODULE_AUTHOR("Omnipha");
 MODULE_DESCRIPTION("Pure MT6855 Gen97 CCCI HS1-HS3 handshake helpers");

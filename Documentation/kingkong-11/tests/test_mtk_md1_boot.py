@@ -99,8 +99,9 @@ class TestMtkMd1Boot(unittest.TestCase):
             "mtk_md1_init_ccism_and_dbg_smem",
             "mtk_md1_ccif_wait_hs1",
             "mtk_md1_ccif_send_hs2",
-            "mtk_md1_ccif_send_q1",
+            "mtk_md1_ccif_send_q",
             "mtk_md1_ccif_poll_rpc",
+            "mtk_md1_ccif_poll_fs",
             "mtk_md1_ccif_wait_ctrl_msg",
             "release_md1_and_verify_hs1",
         ):
@@ -224,6 +225,7 @@ typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
+typedef int32_t s32;
 typedef uint32_t __le32;
 typedef uint64_t __le64;
 #ifndef __packed
@@ -242,6 +244,7 @@ SHIM_ERRNO_H = """#ifndef _SHIM_LINUX_ERRNO_H
 #define EIO 5
 #define EAGAIN 11
 #define ENOMEM 12
+#define EACCES 13
 #define EFAULT 14
 #define EBUSY 16
 #define EINVAL 22
@@ -293,6 +296,18 @@ INTEGRATION_HARNESS_C = r"""
 #include <linux/errno.h>
 #include <linux/unaligned.h>
 #include "mtk-ccci-hs.h"
+
+static inline int strscpy(char *dst, const char *src, size_t size)
+{
+	size_t i;
+
+	if (size == 0)
+		return -7;
+	for (i = 0; i + 1U < size && src[i] != '\0'; i++)
+		dst[i] = src[i];
+	dst[i] = '\0';
+	return src[i] == '\0' ? (int)i : -7;
+}
 
 {TYPES_BLOCK}
 
@@ -1490,6 +1505,557 @@ static void test_q1_rpc_to_hs3(void)
 	free(smem_0x13);
 }
 
+struct synth_fs_file {
+	const char *path;
+	const u8 *data;
+	size_t size;
+};
+
+struct synth_fs_handle {
+	bool active;
+	size_t file_idx;
+	size_t pos;
+};
+
+struct synth_fs_hs_env {
+	struct synth_ccif_env base;
+	u8 *smem_0x13;
+	u32 q0_cursor;
+	u32 q4_off;
+	u32 q4_span;
+	u16 tx_seq;
+	u32 step;
+	u32 open_ro_calls;
+	u32 denied_cnt;
+	bool deny_mode;
+	struct synth_fs_file files[2];
+	struct synth_fs_handle handles[8];
+};
+
+static int synth_fs_open_ro(void *priv, const char *host_path, u32 flags,
+			    s32 *handle_out)
+{
+	struct synth_fs_hs_env *fenv = priv;
+	size_t i;
+
+	(void)flags;
+	fenv->open_ro_calls++;
+	for (i = 0; i < 2U; i++) {
+		if (fenv->files[i].path &&
+		    strcmp(fenv->files[i].path, host_path) == 0) {
+			size_t h;
+
+			for (h = 1U; h < 8U; h++) {
+				if (!fenv->handles[h].active) {
+					fenv->handles[h].active = true;
+					fenv->handles[h].file_idx = i;
+					fenv->handles[h].pos = 0U;
+					*handle_out = (s32)h;
+					return MTK_CCCI_FS_NO_ERROR;
+				}
+			}
+			*handle_out = MTK_CCCI_FS_TOO_MANY_FILES;
+			return MTK_CCCI_FS_TOO_MANY_FILES;
+		}
+	}
+	*handle_out = MTK_CCCI_FS_FILE_NOT_FOUND;
+	return MTK_CCCI_FS_FILE_NOT_FOUND;
+}
+
+static int synth_fs_get_size(void *priv, u32 handle, u32 *size_out)
+{
+	struct synth_fs_hs_env *fenv = priv;
+
+	if (handle == 0U || handle >= 8U || !fenv->handles[handle].active) {
+		*size_out = 0U;
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+	}
+	*size_out = (u32)fenv->files[fenv->handles[handle].file_idx].size;
+	return MTK_CCCI_FS_NO_ERROR;
+}
+
+static int synth_fs_seek(void *priv, u32 handle, s32 offset, u32 whence,
+			 s32 *pos_out)
+{
+	struct synth_fs_hs_env *fenv = priv;
+	size_t sz, cur, target;
+
+	if (handle == 0U || handle >= 8U || !fenv->handles[handle].active) {
+		*pos_out = MTK_CCCI_FS_INVALID_FILE_HANDLE;
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+	}
+	sz = fenv->files[fenv->handles[handle].file_idx].size;
+	cur = fenv->handles[handle].pos;
+	if (whence == MTK_CCCI_FS_SEEK_SET) {
+		if (offset < 0)
+			return (*pos_out = MTK_CCCI_FS_INVALID_FILE_POS);
+		target = (size_t)offset;
+	} else if (whence == MTK_CCCI_FS_SEEK_CUR) {
+		if (offset < 0 && (size_t)(-offset) > cur)
+			return (*pos_out = MTK_CCCI_FS_INVALID_FILE_POS);
+		target = (size_t)((s32)cur + offset);
+	} else if (whence == MTK_CCCI_FS_SEEK_END) {
+		if (offset < 0 && (size_t)(-offset) > sz)
+			return (*pos_out = MTK_CCCI_FS_INVALID_FILE_POS);
+		target = (size_t)((s32)sz + offset);
+	} else {
+		*pos_out = MTK_CCCI_FS_PARAM_ERROR;
+		return MTK_CCCI_FS_PARAM_ERROR;
+	}
+	if (target > sz)
+		return (*pos_out = MTK_CCCI_FS_INVALID_FILE_POS);
+	fenv->handles[handle].pos = target;
+	*pos_out = (s32)target;
+	return MTK_CCCI_FS_NO_ERROR;
+}
+
+static int synth_fs_read(void *priv, u32 handle, u8 *buf, u32 len,
+			 u32 *read_out)
+{
+	struct synth_fs_hs_env *fenv = priv;
+	const struct synth_fs_file *f;
+	size_t avail, take;
+
+	if (handle == 0U || handle >= 8U || !fenv->handles[handle].active) {
+		*read_out = 0U;
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+	}
+	f = &fenv->files[fenv->handles[handle].file_idx];
+	avail = f->size - fenv->handles[handle].pos;
+	take = avail < len ? avail : len;
+	if (take > 0U)
+		memcpy(buf, f->data + fenv->handles[handle].pos, take);
+	fenv->handles[handle].pos += take;
+	*read_out = (u32)take;
+	return MTK_CCCI_FS_NO_ERROR;
+}
+
+static int synth_fs_close(void *priv, u32 handle)
+{
+	struct synth_fs_hs_env *fenv = priv;
+
+	if (handle == 0U || handle >= 8U || !fenv->handles[handle].active)
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+	fenv->handles[handle].active = false;
+	return MTK_CCCI_FS_NO_ERROR;
+}
+
+static int synth_fs_close_all(void *priv)
+{
+	struct synth_fs_hs_env *fenv = priv;
+	size_t h;
+
+	for (h = 1U; h < 8U; h++)
+		fenv->handles[h].active = false;
+	return MTK_CCCI_FS_NO_ERROR;
+}
+
+static void q4_write_fs_req(u8 *q4_buf, u32 op_id, u16 seq,
+			    const void *a0, u32 a0_len,
+			    const void *a1, u32 a1_len,
+			    const void *a2, u32 a2_len, u32 argc)
+{
+	u8 pkt[512];
+	size_t off = MTK_CCCI_FS_HDR_SIZE;
+	const void *ptrs[3] = { a0, a1, a2 };
+	u32 lens[3] = { a0_len, a1_len, a2_len };
+	u32 i;
+
+	memset(pkt, 0, sizeof(pkt));
+	for (i = 0; i < argc && i < 3U; i++) {
+		u32 aligned = (lens[i] + 3U) & ~3U;
+
+		put_unaligned_le32(lens[i], pkt + off);
+		off += 4U;
+		if (lens[i] > 0 && ptrs[i])
+			memcpy(pkt + off, ptrs[i], lens[i]);
+		off += aligned;
+	}
+	write_ccci_hdr_le(pkt, 0U, (u32)off, MTK_CCCI_CH_FS_RX, seq, true, 0U);
+	put_unaligned_le32(op_id, pkt + 0x10);
+	put_unaligned_le32(argc, pkt + 0x14);
+
+	{
+		u32 rx_len = get_unaligned_le32(q4_buf + 0x10);
+		u32 w = get_unaligned_le32(q4_buf + 0x0c);
+		u32 padded = ((u32)off + 16U + 7U) & ~7U;
+
+		assert(w + padded < rx_len);
+		put_unaligned_le32(MTK_CCCI_RB_PKT_HDR_MAGIC, q4_buf + 0x20 + w);
+		put_unaligned_le32((u32)off, q4_buf + 0x20 + w + 4U);
+		memcpy(q4_buf + 0x20 + w + 8U, pkt, off);
+		put_unaligned_le32(MTK_CCCI_RB_PKT_FTR_MAGIC, q4_buf + 0x20 + w + padded - 8U);
+		put_unaligned_le32(MTK_CCCI_RB_PKT_FTR_MAGIC, q4_buf + 0x20 + w + padded - 4U);
+		put_unaligned_le32((w + padded) % rx_len, q4_buf + 0x0c);
+	}
+}
+
+static size_t encode_ascii_utf16le(const char *s, u8 *out, size_t cap)
+{
+	size_t i = 0;
+
+	while (s[i] != '\0') {
+		assert((i + 2U) * 2U <= cap);
+		out[i * 2U] = (u8)s[i];
+		out[i * 2U + 1U] = 0U;
+		i++;
+	}
+	out[i * 2U] = 0U;
+	out[i * 2U + 1U] = 0U;
+	return (i + 1U) * 2U;
+}
+
+static size_t q4_pop_tx_pkt(u8 *q4_buf, u8 *out_pkt, size_t cap)
+{
+	u32 rx_len = get_unaligned_le32(q4_buf + 0x10);
+	u32 tx_read = get_unaligned_le32(q4_buf + 0x14);
+	u32 tx_write = get_unaligned_le32(q4_buf + 0x18);
+	u32 tx_len = get_unaligned_le32(q4_buf + 0x1c);
+	u8 *tx_base = q4_buf + 0x20 + rx_len;
+	u32 pkt_len, aligned;
+
+	assert(tx_read != tx_write);
+	assert(get_unaligned_le32(tx_base + tx_read) == MTK_CCCI_RB_PKT_HDR_MAGIC);
+	pkt_len = get_unaligned_le32(tx_base + tx_read + 4U);
+	assert(pkt_len <= cap);
+	memcpy(out_pkt, tx_base + tx_read + 8U, pkt_len);
+	aligned = (pkt_len + 3U) & ~3U;
+	tx_read = (tx_read + 8U + aligned + 8U) % tx_len;
+	put_unaligned_le32(tx_read, q4_buf + 0x14);
+	return pkt_len;
+}
+
+static int synth_poll_fs(void *priv, u32 *handled_out, bool *policy_stop_out)
+{
+	struct synth_fs_hs_env *fenv = priv;
+	const struct mtk_md1_fs_env fs_env = {
+		.priv = fenv,
+		.open_ro = synth_fs_open_ro,
+		.get_size = synth_fs_get_size,
+		.seek = synth_fs_seek,
+		.read = synth_fs_read,
+		.close = synth_fs_close,
+		.close_all = synth_fs_close_all,
+	};
+	u8 req_buf[MTK_CCCI_FS_MAX_BUF_SIZE];
+	u8 read_scratch[MTK_CCCI_FS_MAX_READ_CHUNK];
+	u8 rep_buf[MTK_CCCI_FS_MAX_BUF_SIZE];
+	u32 handled = 0U;
+
+	*handled_out = 0U;
+	*policy_stop_out = false;
+
+	for (;;) {
+		struct mtk_ccci_fs_req req;
+		char allowed_path[MTK_CCCI_FS_PATH_MAX];
+		size_t req_len = 0U, rep_len = 0U;
+		int fs_status = 0;
+		bool denied = false;
+		int rc;
+
+		rc = mtk_ccci_ringbuf_dequeue_rx(fenv->smem_0x13 + fenv->q4_off,
+						 fenv->q4_span, req_buf,
+						 sizeof(req_buf), &req_len);
+		if (rc == -EAGAIN)
+			break;
+		if (rc)
+			return rc;
+		rc = mtk_ccci_fs_parse_req(req_buf, req_len, &req);
+		if (rc)
+			return rc;
+		rc = mtk_md1_dispatch_fs_req(&req, &fs_env, &fenv->tx_seq,
+					     true, read_scratch,
+					     sizeof(read_scratch),
+					     rep_buf, sizeof(rep_buf),
+					     &rep_len, &fs_status, &denied,
+					     allowed_path,
+					     sizeof(allowed_path));
+		if (rc)
+			return rc;
+		rc = mtk_ccci_ringbuf_enqueue_tx(fenv->smem_0x13 + fenv->q4_off,
+						 fenv->q4_span, rep_buf, rep_len);
+		if (rc)
+			return rc;
+		handled++;
+		if (denied) {
+			fenv->denied_cnt++;
+			if (fenv->denied_cnt >= MD1_FS_MAX_DENIED_PKTS) {
+				*policy_stop_out = true;
+				break;
+			}
+		}
+	}
+
+	*handled_out = handled;
+	return 0;
+}
+
+static int synth_fs_wait_ctrl(void *priv, void *buf, size_t cap,
+			      size_t *out_len, u32 timeout_ms)
+{
+	struct synth_fs_hs_env *fenv = priv;
+	u8 *q4_buf = fenv->smem_0x13 + fenv->q4_off;
+	u8 tx_pkt[512];
+	size_t tx_len;
+	u32 cursor = 0U;
+
+	(void)timeout_ms;
+	fenv->base.now_ms += 20ULL;
+
+	if (!fenv->deny_mode) {
+		u8 hword[4], offw[4], whw[4], rlenw[4];
+
+		if (fenv->step == 0U) {
+			/* Verify OPEN reply -> send GETFILESIZE(1) */
+			tx_len = q4_pop_tx_pkt(q4_buf, tx_pkt, sizeof(tx_pkt));
+			assert(tx_len == 32U);
+			assert((get_unaligned_le32(tx_pkt + 0x08) & MTK_CCCI_HDR_CH_MASK) == MTK_CCCI_CH_FS_TX);
+			assert(get_unaligned_le32(tx_pkt + 0x10) == (MTK_CCCI_FS_API_RESP_ID | MTK_CCCI_FS_OP_OPEN));
+			assert(get_unaligned_le32(tx_pkt + 0x1c) == 1U);
+
+			put_unaligned_le32(1U, hword);
+			q4_write_fs_req(q4_buf, MTK_CCCI_FS_OP_GETFILESIZE, 1U,
+					hword, 4U, NULL, 0U, NULL, 0U, 1U);
+			fenv->step = 1U;
+			return -EAGAIN;
+		}
+		if (fenv->step == 1U) {
+			/* Verify GETFILESIZE(13) -> send SEEK(1, 4, SET) + READ(1, 16) */
+			tx_len = q4_pop_tx_pkt(q4_buf, tx_pkt, sizeof(tx_pkt));
+			assert(tx_len == 40U);
+			assert(get_unaligned_le32(tx_pkt + 0x10) == (MTK_CCCI_FS_API_RESP_ID | MTK_CCCI_FS_OP_GETFILESIZE));
+			assert((s32)get_unaligned_le32(tx_pkt + 0x1c) == 0);
+			assert(get_unaligned_le32(tx_pkt + 0x24) == 13U);
+
+			put_unaligned_le32(1U, hword);
+			put_unaligned_le32(4U, offw);
+			put_unaligned_le32(MTK_CCCI_FS_SEEK_SET, whw);
+			q4_write_fs_req(q4_buf, MTK_CCCI_FS_OP_SEEK, 2U,
+					hword, 4U, offw, 4U, whw, 4U, 3U);
+			put_unaligned_le32(16U, rlenw);
+			q4_write_fs_req(q4_buf, MTK_CCCI_FS_OP_READ, 3U,
+					hword, 4U, rlenw, 4U, NULL, 0U, 2U);
+			fenv->step = 2U;
+			return -EAGAIN;
+		}
+		if (fenv->step == 2U) {
+			/* Verify SEEK(pos=4) + READ(9, "55_CFG_OK") -> send CLOSE(1) */
+			tx_len = q4_pop_tx_pkt(q4_buf, tx_pkt, sizeof(tx_pkt));
+			assert(tx_len == 32U);
+			assert(get_unaligned_le32(tx_pkt + 0x10) == (MTK_CCCI_FS_API_RESP_ID | MTK_CCCI_FS_OP_SEEK));
+			assert(get_unaligned_le32(tx_pkt + 0x1c) == 4U);
+
+			tx_len = q4_pop_tx_pkt(q4_buf, tx_pkt, sizeof(tx_pkt));
+			assert(tx_len == 56U);
+			assert(get_unaligned_le32(tx_pkt + 0x10) == (MTK_CCCI_FS_API_RESP_ID | MTK_CCCI_FS_OP_READ));
+			assert((s32)get_unaligned_le32(tx_pkt + 0x1c) == 0);
+			assert(get_unaligned_le32(tx_pkt + 0x24) == 9U);
+			assert(memcmp(tx_pkt + 0x2c, "55_CFG_OK", 9U) == 0);
+
+			put_unaligned_le32(1U, hword);
+			q4_write_fs_req(q4_buf, MTK_CCCI_FS_OP_CLOSE, 4U,
+					hword, 4U, NULL, 0U, NULL, 0U, 1U);
+			fenv->step = 3U;
+			return -EAGAIN;
+		}
+		if (fenv->step == 3U) {
+			tx_len = q4_pop_tx_pkt(q4_buf, tx_pkt, sizeof(tx_pkt));
+			assert(tx_len == 32U);
+			assert(get_unaligned_le32(tx_pkt + 0x10) == (MTK_CCCI_FS_API_RESP_ID | MTK_CCCI_FS_OP_CLOSE));
+			assert((s32)get_unaligned_le32(tx_pkt + 0x1c) == 0);
+			q0_write_hs3_pkt_into_ring(fenv->smem_0x13, 0U, 16U);
+			fenv->step = 4U;
+		}
+	} else {
+		/* Policy-deny sequence */
+		if (fenv->step == 0U) {
+			u8 wp[128], fl[4], d1[8];
+			size_t wp_len;
+
+			tx_len = q4_pop_tx_pkt(q4_buf, tx_pkt, sizeof(tx_pkt));
+			assert(tx_len == 32U);
+			assert(get_unaligned_le32(tx_pkt + 0x10) == (MTK_CCCI_FS_API_RESP_ID | MTK_CCCI_FS_OP_OPEN));
+			assert((s32)get_unaligned_le32(tx_pkt + 0x1c) == MTK_CCCI_FS_ACCESS_DENIED);
+
+			/* WRITE -> READ_ONLY_ERROR (-45) */
+			put_unaligned_le32(1U, d1);
+			put_unaligned_le32(4U, d1 + 4U);
+			q4_write_fs_req(q4_buf, MTK_CCCI_FS_OP_WRITE, 1U,
+					d1, 4U, d1 + 4U, 4U, d1, 4U, 3U);
+			/* DELETE -> READ_ONLY_ERROR (-45) */
+			wp_len = encode_ascii_utf16le("T:\\config\\modem_cfg.xml", wp, sizeof(wp));
+			q4_write_fs_req(q4_buf, MTK_CCCI_FS_OP_DELETE, 2U,
+					wp, (u32)wp_len, NULL, 0U, NULL, 0U, 1U);
+			/* CMPT_READ -> ACCESS_DENIED (-16) */
+			q4_write_fs_req(q4_buf, MTK_CCCI_FS_OP_CMPT_READ, 3U,
+					wp, (u32)wp_len, NULL, 0U, NULL, 0U, 1U);
+			/* OPEN(T:, RW=0) -> ACCESS_DENIED (-16) */
+			put_unaligned_le32(0U, fl);
+			q4_write_fs_req(q4_buf, MTK_CCCI_FS_OP_OPEN, 4U,
+					wp, (u32)wp_len, fl, 4U, NULL, 0U, 2U);
+			/* OPEN(W:\WIFI_NVRAM.bin, RO) -> ACCESS_DENIED (-16) */
+			wp_len = encode_ascii_utf16le("W:\\WIFI_NVRAM.bin", wp, sizeof(wp));
+			put_unaligned_le32(MTK_CCCI_FS_READ_ONLY, fl);
+			q4_write_fs_req(q4_buf, MTK_CCCI_FS_OP_OPEN, 5U,
+					wp, (u32)wp_len, fl, 4U, NULL, 0U, 2U);
+			/* Trigger limit of 8 denials */
+			q4_write_fs_req(q4_buf, MTK_CCCI_FS_OP_WRITE, 6U,
+					d1, 4U, d1 + 4U, 4U, d1, 4U, 3U);
+			q4_write_fs_req(q4_buf, MTK_CCCI_FS_OP_WRITE, 7U,
+					d1, 4U, d1 + 4U, 4U, d1, 4U, 3U);
+			fenv->step = 1U;
+			return -EAGAIN;
+		}
+	}
+
+	cursor = fenv->q0_cursor;
+	{
+		int rc = mtk_ccci_q0_ringbuf_dequeue_ro(fenv->smem_0x13,
+							MTK_CCIF_GEN97_Q0_TOTAL_SIZE,
+							&cursor, buf, cap, out_len);
+		if (rc == 0)
+			fenv->q0_cursor = cursor;
+		return rc;
+	}
+}
+
+static void init_synth_fs_env(struct synth_fs_hs_env *fenv, u8 *smem_0x13,
+			      struct mtk_md1_lk_layout *layout, u8 *feats)
+{
+	u8 tag_buf[2048], atag_boot[16];
+	u32 total_bytes = 0, q4_rx = 0, q4_tx = 0;
+
+	build_synth_lk_tags(tag_buf, true, MTK_CCCI_SMEM_RUNTIME_TOTAL_SZ);
+	assert(mtk_md1_parse_lk_layout_buf(tag_buf, sizeof(tag_buf), 3U, layout) == 0);
+	put_unaligned_le32(16U, atag_boot + 0U);
+	put_unaligned_le32(MD1_ATAG_BOOT_MAGIC, atag_boot + 4U);
+	put_unaligned_le32(0U, atag_boot + 8U);
+	put_unaligned_le32(2U, atag_boot + 12U);
+	mtk_md1_apply_dt_and_gen97_defaults(atag_boot, sizeof(atag_boot), layout);
+	layout->has_unix_time = true;
+	layout->unix_sec = 1797535200ULL;
+	layout->has_random_seed = true;
+	layout->random_seed = 0x13572468U;
+
+	memset(feats, 0, MTK_CCCI_FEATURE_COUNT);
+	feats[MTK_CCCI_FT_BOOT_INFO] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_CCIF_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+
+	assert(mtk_ccci_ccism_ringbuf_init_gen97(smem_0x13, 0xB4400U, false,
+						 &total_bytes) == 0);
+	memset(fenv, 0, sizeof(*fenv));
+	assert(mtk_ccci_ccism_queue_geom_gen97(MTK_CCCI_FS_Q_IDX, false,
+					       &fenv->q4_off, &q4_rx, &q4_tx) == 0);
+	fenv->q4_span = MTK_CCCI_RINGBUF_CTL_LEN + q4_rx + q4_tx;
+	fenv->smem_0x13 = smem_0x13;
+	fenv->q0_cursor = MTK_CCCI_RB_CURSOR_INIT;
+	fenv->base.now_ms = 1000ULL;
+	fenv->base.hs1_advance_ms = 100ULL;
+	fenv->base.hs1_len = MTK_CCCI_HS1_FULL_SIZE;
+	build_synth_hs1(fenv->base.hs1_pkt, feats, MTK_CCCI_MD_FEATURE_PATTERN,
+			MTK_CCCI_MD_FEATURE_PATTERN);
+}
+
+static void test_q4_fs_ro_to_hs3(void)
+{
+	struct mtk_md1_lk_layout layout;
+	struct mtk_md1_hs_ctx hs;
+	struct synth_fs_hs_env fenv;
+	struct mtk_md1_ccif_ops ops;
+	u8 feats[MTK_CCCI_FEATURE_COUNT];
+	u8 *smem_0x13 = calloc(1U, 0xB4400U);
+	static const u8 cfg_bytes[] = "MT6855_CFG_OK";
+	u8 wp[128], fl[4];
+	size_t wp_len;
+
+	assert(smem_0x13 != NULL);
+	init_synth_fs_env(&fenv, smem_0x13, &layout, feats);
+	fenv.files[0].path = "/vendor/etc/mdota/config/mcfg_ro.xml";
+	fenv.files[0].data = cfg_bytes;
+	fenv.files[0].size = 13U;
+
+	/* Exact 80B OPEN packet on Q4 matching live cycle frame length */
+	wp_len = encode_ascii_utf16le("T:\\config\\mcfg_ro.xml", wp, sizeof(wp));
+	assert(MTK_CCCI_FS_HDR_SIZE + 4U + wp_len + 8U == 80U);
+	put_unaligned_le32(MTK_CCCI_FS_READ_ONLY, fl);
+	q4_write_fs_req(smem_0x13 + fenv.q4_off, MTK_CCCI_FS_OP_OPEN, 0U,
+			wp, (u32)wp_len, fl, 4U, NULL, 0U, 2U);
+
+	init_default_ops(&fenv.base, &ops);
+	ops.priv = &fenv;
+	ops.poll_fs = synth_poll_fs;
+	ops.wait_ctrl_msg = synth_fs_wait_ctrl;
+
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == 0);
+	assert(hs.hs3_verified && hs.fsm.state == MTK_CCCI_HS_READY);
+	assert(hs.fs_req_observed && hs.fs_handled_cnt == 5U);
+	assert(!hs.fs_unhandled && !hs.fs_policy_stopped);
+	assert(fenv.open_ro_calls == 1U && fenv.denied_cnt == 0U);
+	assert(!fenv.handles[1].active);
+
+	free(smem_0x13);
+}
+
+static void test_q4_fs_policy_deny(void)
+{
+	struct mtk_md1_lk_layout layout;
+	struct mtk_md1_hs_ctx hs;
+	struct synth_fs_hs_env fenv;
+	struct mtk_md1_ccif_ops ops;
+	u8 feats[MTK_CCCI_FEATURE_COUNT];
+	u8 *smem_0x13 = calloc(1U, 0xB4400U);
+	u8 wp[128], fl[4], tx_pkt[512], unk_pkt[64], rep_pkt[256];
+	size_t wp_len, rep_len = 0U;
+	struct mtk_ccci_fs_req req;
+	u16 tx_seq = 0U;
+	int fs_status = 0;
+	bool denied = false;
+
+	assert(smem_0x13 != NULL);
+	init_synth_fs_env(&fenv, smem_0x13, &layout, feats);
+	fenv.deny_mode = true;
+
+	/* Exact 80B sensitive NVRAM OPEN on Z: */
+	wp_len = encode_ascii_utf16le("Z:\\NVRAM\\NVD\\MP0B_001", wp, sizeof(wp));
+	assert(MTK_CCCI_FS_HDR_SIZE + 4U + wp_len + 8U == 80U);
+	put_unaligned_le32(MTK_CCCI_FS_READ_ONLY, fl);
+	q4_write_fs_req(smem_0x13 + fenv.q4_off, MTK_CCCI_FS_OP_OPEN, 0U,
+			wp, (u32)wp_len, fl, 4U, NULL, 0U, 2U);
+
+	init_default_ops(&fenv.base, &ops);
+	ops.priv = &fenv;
+	ops.poll_fs = synth_poll_fs;
+	ops.wait_ctrl_msg = synth_fs_wait_ctrl;
+
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -EACCES);
+	assert(hs.fs_policy_stopped && fenv.open_ro_calls == 0U);
+	assert(fenv.denied_cnt == MD1_FS_MAX_DENIED_PKTS);
+
+	/* Verify exact failure codes queued in TX before policy stop */
+	assert(q4_pop_tx_pkt(smem_0x13 + fenv.q4_off, tx_pkt, sizeof(tx_pkt)) == 40U);
+	assert((s32)get_unaligned_le32(tx_pkt + 0x1c) == MTK_CCCI_FS_READ_ONLY_ERROR);
+	assert(q4_pop_tx_pkt(smem_0x13 + fenv.q4_off, tx_pkt, sizeof(tx_pkt)) == 32U);
+	assert((s32)get_unaligned_le32(tx_pkt + 0x1c) == MTK_CCCI_FS_READ_ONLY_ERROR);
+	assert(q4_pop_tx_pkt(smem_0x13 + fenv.q4_off, tx_pkt, sizeof(tx_pkt)) == 56U);
+	assert(get_unaligned_le32(tx_pkt + 0x10) == (MTK_CCCI_FS_API_RESP_ID | MTK_CCCI_FS_OP_CMPT_READ));
+	assert((s32)get_unaligned_le32(tx_pkt + 0x20) == MTK_CCCI_FS_ACCESS_DENIED);
+	assert(q4_pop_tx_pkt(smem_0x13 + fenv.q4_off, tx_pkt, sizeof(tx_pkt)) == 32U);
+	assert((s32)get_unaligned_le32(tx_pkt + 0x1c) == MTK_CCCI_FS_ACCESS_DENIED);
+	assert(q4_pop_tx_pkt(smem_0x13 + fenv.q4_off, tx_pkt, sizeof(tx_pkt)) == 32U);
+	assert((s32)get_unaligned_le32(tx_pkt + 0x1c) == MTK_CCCI_FS_ACCESS_DENIED);
+
+	/* Unknown FS opcode stops cleanly with -EOPNOTSUPP */
+	write_ccci_hdr_le(unk_pkt, 0U, MTK_CCCI_FS_HDR_SIZE, MTK_CCCI_CH_FS_RX, 9U, false, 0U);
+	put_unaligned_le32(0x1099U, unk_pkt + 0x10);
+	put_unaligned_le32(0U, unk_pkt + 0x14);
+	assert(mtk_ccci_fs_parse_req(unk_pkt, MTK_CCCI_FS_HDR_SIZE, &req) == 0);
+	assert(mtk_md1_dispatch_fs_req(&req, NULL, &tx_seq, false, NULL, 0U,
+				       rep_pkt, sizeof(rep_pkt), &rep_len,
+				       &fs_status, &denied, NULL, 0U) == -EOPNOTSUPP);
+
+	free(smem_0x13);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -1510,6 +2076,10 @@ int main(int argc, char **argv)
 		test_kingkong11_lk_dt_and_q0_ring();
 	} else if (strcmp(argv[1], "q1_rpc_to_hs3") == 0) {
 		test_q1_rpc_to_hs3();
+	} else if (strcmp(argv[1], "q4_fs_ro_to_hs3") == 0) {
+		test_q4_fs_ro_to_hs3();
+	} else if (strcmp(argv[1], "q4_fs_policy_deny") == 0) {
+		test_q4_fs_policy_deny();
 	} else {
 		return 2;
 	}
@@ -1600,6 +2170,12 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
 
     def test_hs_integration_q1_rpc_to_hs3(self):
         subprocess.run([str(self.bin_path), "q1_rpc_to_hs3"], check=True)
+
+    def test_hs_integration_q4_fs_ro_to_hs3(self):
+        subprocess.run([str(self.bin_path), "q4_fs_ro_to_hs3"], check=True)
+
+    def test_hs_integration_q4_fs_policy_deny(self):
+        subprocess.run([str(self.bin_path), "q4_fs_policy_deny"], check=True)
 
 
 if __name__ == "__main__":

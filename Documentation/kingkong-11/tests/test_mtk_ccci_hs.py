@@ -32,8 +32,32 @@ DEFCONFIG = REPO_ROOT / "arch/arm64/configs/omnipha_mt6855_defconfig"
 
 CH_CONTROL_RX = 0
 CH_CONTROL_TX = 1
+CH_FS_RX = 14
+CH_FS_TX = 15
 CH_RPC_RX = 32
 CH_RPC_TX = 33
+
+FS_API_RESP_ID = 0xFFFF0000
+FS_REQ_SEND_AGAIN = 0x80000000
+FS_OP_OPEN = 0x1001
+FS_OP_SEEK = 0x1002
+FS_OP_READ = 0x1003
+FS_OP_WRITE = 0x1004
+FS_OP_CLOSE = 0x1005
+FS_OP_GETFILESIZE = 0x1009
+
+FS_PATH_INVALID = 0
+FS_PATH_ALLOWED_RO = 1
+FS_PATH_SENSITIVE = 2
+FS_PATH_UNKNOWN_DRIVE = 3
+
+FS_NO_ERROR = 0
+FS_PARAM_ERROR = -2
+FS_INVALID_FILENAME = -3
+FS_ACCESS_DENIED = -16
+FS_PATH_NOT_FOUND = -19
+FS_READ_ONLY_ERROR = -45
+FS_PATH_OVER_LEN = -49
 
 MSG_MD_INIT_START_BOOT = 0
 MSG_MD_NORMAL_BOOT = 0
@@ -297,6 +321,20 @@ class RpcReq(ctypes.Structure):
         ("reserved", ctypes.c_uint32),
         ("op_id", ctypes.c_uint32),
         ("para_num", ctypes.c_uint32),
+        ("args", RpcArg * 6),
+    ]
+
+
+class FsReq(ctypes.Structure):
+    _fields_ = [
+        ("data0", ctypes.c_uint32),
+        ("data1", ctypes.c_uint32),
+        ("channel", ctypes.c_uint16),
+        ("seq_num", ctypes.c_uint16),
+        ("assert_bit", ctypes.c_bool),
+        ("reserved", ctypes.c_uint32),
+        ("op_id", ctypes.c_uint32),
+        ("argc", ctypes.c_uint32),
         ("args", RpcArg * 6),
     ]
 
@@ -593,6 +631,34 @@ def _compile_hs_library(tmpdir: Path) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_int),
     ]
     lib.mtk_ccci_rpc_eint_attr_val.restype = ctypes.c_int
+
+    lib.mtk_ccci_fs_parse_req.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(FsReq),
+    ]
+    lib.mtk_ccci_fs_parse_req.restype = ctypes.c_int
+
+    lib.mtk_ccci_fs_build_reply.argtypes = [
+        ctypes.POINTER(FsReq),
+        ctypes.c_uint16,
+        ctypes.c_bool,
+        ctypes.POINTER(RpcArg),
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.mtk_ccci_fs_build_reply.restype = ctypes.c_int
+
+    lib.mtk_ccci_fs_classify_wpath.argtypes = [
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.mtk_ccci_fs_classify_wpath.restype = ctypes.c_int
     return lib
 
 
@@ -1588,6 +1654,124 @@ class TestMtkCcciHs(unittest.TestCase):
         self.assertEqual(self.lib.mtk_ccci_rpc_eint_attr_val(ctypes.byref(attr), 3, ctypes.byref(val)), 0)
         self.assertEqual(val.value, 0)
         self.assertEqual(self.lib.mtk_ccci_rpc_eint_attr_val(ctypes.byref(attr), 7, ctypes.byref(val)), -12)
+
+    def test_fs_parse_build_and_wpath_classification(self) -> None:
+        # Realistic 80B CCCI_FS_RX OPEN request (ch=14, data1=80, op=0x1001, argc=2):
+        # arg0: UTF-16LE "T:\\mddb.txt\0" (24B), arg1: flags=0x00000100 (4B)
+        # Total = 16 (hdr) + 8 (op, argc) + (4 + 24) + (4 + 4) = 60B; or 44B wpath = 80B.
+        wpath_80 = "T:\\config\\mcfg_ro.xml\x00".encode("utf-16-le")  # 44B
+        self.assertEqual(len(wpath_80), 44)
+        req_pkt = (
+            make_ccci_hdr(0, 80, CH_FS_RX, 0, True, 0)
+            + struct.pack("<II", FS_OP_OPEN, 2)
+            + struct.pack("<I", len(wpath_80))
+            + wpath_80
+            + struct.pack("<II", 4, 0x00000100)
+        )
+        self.assertEqual(len(req_pkt), 80)
+
+        req = FsReq()
+        c_req = (ctypes.c_uint8 * len(req_pkt)).from_buffer_copy(req_pkt)
+        self.assertEqual(self.lib.mtk_ccci_fs_parse_req(c_req, len(req_pkt), ctypes.byref(req)), 0)
+        self.assertEqual((req.channel, req.seq_num, req.assert_bit, req.reserved), (CH_FS_RX, 0, True, 0))
+        self.assertEqual((req.op_id, req.argc), (FS_OP_OPEN, 2))
+        self.assertEqual((req.args[0].len, req.args[1].len), (44, 4))
+
+        # Reply checks: ch=15, op=0xFFFF1001, data1=32, READ_ONLY / handle return
+        ret_word = (ctypes.c_uint8 * 4)(*struct.pack("<i", 1))
+        out_args = (RpcArg * 1)(RpcArg(4, ret_word))
+        rep_buf = (ctypes.c_uint8 * 4096)()
+        rep_len = ctypes.c_size_t(0)
+        self.assertEqual(
+            self.lib.mtk_ccci_fs_build_reply(
+                ctypes.byref(req), 3, False, out_args, 1, rep_buf, len(rep_buf), ctypes.byref(rep_len)
+            ),
+            0,
+        )
+        self.assertEqual(rep_len.value, 32)
+        d0, d1, w2, rsv, op, argc, l0, v0 = struct.unpack("<IIIIIIII", bytes(rep_buf[:32]))
+        self.assertEqual((d0, d1, w2, rsv), (0, 32, CH_FS_TX | (3 << 16), 0))
+        self.assertEqual((op, argc, l0, v0), (FS_API_RESP_ID | FS_OP_OPEN, 1, 4, 1))
+
+        # FS_READ padded reply (odd arg2 length aligns cleanly to 4B)
+        req_read = (
+            make_ccci_hdr(0x1234, 40, CH_FS_RX, 1, False, 4)
+            + struct.pack("<IIIIII", FS_OP_READ, 2, 4, 1, 4, 5)
+        )
+        self.assertEqual(self.lib.mtk_ccci_fs_parse_req((ctypes.c_uint8 * len(req_read)).from_buffer_copy(req_read), len(req_read), ctypes.byref(req)), 0)
+        w_ret = (ctypes.c_uint8 * 4)(*struct.pack("<i", 0))
+        w_n = (ctypes.c_uint8 * 4)(*struct.pack("<I", 5))
+        payload = (ctypes.c_uint8 * 5)(*b"ABCDE")
+        read_args = (RpcArg * 3)(RpcArg(4, w_ret), RpcArg(4, w_n), RpcArg(5, payload))
+        self.assertEqual(
+            self.lib.mtk_ccci_fs_build_reply(
+                ctypes.byref(req), 4, False, read_args, 3, rep_buf, len(rep_buf), ctypes.byref(rep_len)
+            ),
+            0,
+        )
+        # 24 + (4+4) + (4+4) + (4+8) = 52B
+        self.assertEqual(rep_len.value, 52)
+        self.assertEqual(bytes(rep_buf[44:52]), b"ABCDE\x00\x00\x00")
+
+        # SEND_AGAIN packet -> -EOPNOTSUPP; malformed header/TLV errors -> -EPROTO / -ENOSPC
+        send_again = make_ccci_hdr(FS_REQ_SEND_AGAIN, 24, CH_FS_RX, 0, False, 0) + struct.pack("<II", FS_OP_OPEN, 0)
+        self.assertEqual(
+            self.lib.mtk_ccci_fs_parse_req((ctypes.c_uint8 * len(send_again)).from_buffer_copy(send_again), len(send_again), ctypes.byref(req)),
+            -errno.EOPNOTSUPP,
+        )
+        for bad_pkt in (
+            make_ccci_hdr(0, 24, CH_FS_TX, 0, False, 0) + struct.pack("<II", FS_OP_OPEN, 0),
+            make_ccci_hdr(0, 24, CH_FS_RX, 0, False, 5) + struct.pack("<II", FS_OP_OPEN, 0),
+            make_ccci_hdr(0, 80, CH_FS_RX, 0, False, 0) + struct.pack("<II", FS_OP_OPEN, 0),
+            make_ccci_hdr(0, 32, CH_FS_RX, 0, False, 0) + struct.pack("<IIII", FS_OP_OPEN, 1, 0, 0),
+            make_ccci_hdr(0, 24, CH_FS_RX, 0, False, 0) + struct.pack("<II", FS_OP_OPEN, 7),
+        ):
+            c_bad = (ctypes.c_uint8 * len(bad_pkt)).from_buffer_copy(bad_pkt)
+            self.assertEqual(self.lib.mtk_ccci_fs_parse_req(c_bad, len(bad_pkt), ctypes.byref(req)), -errno.EPROTO)
+
+        self.assertEqual(
+            self.lib.mtk_ccci_fs_build_reply(
+                ctypes.byref(req), 4, False, read_args, 3, rep_buf, 16, ctypes.byref(rep_len)
+            ),
+            -errno.ENOSPC,
+        )
+
+        # Wide-path classification policy checks (non-identifying RO only)
+        host_buf = ctypes.create_string_buffer(256)
+        fs_err = ctypes.c_int(0)
+        for wpath, exp_cls, exp_err, exp_host in (
+            ("T:\\mddb_info.txt\x00", FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"/vendor/etc/mdota/mddb_info.txt"),
+            ("W:\\mt6855_cfg.bin\x00", FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"/vendor/firmware/mt6855_cfg.bin"),
+            ("W:\\WIFI_NVRAM.bin\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b""),
+            ("T:\\sub\\imei_chk.bin\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b""),
+            ("Z:\\NVRAM\\NVD_IMEI\\MP0B_001\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b""),
+            ("X:\\nvdata\\md\\NVRAM\\CALIB\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b""),
+            ("Y:\\nvcfg\\test\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b""),
+            ("V:\\protect_s\\file\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b""),
+            ("U:\\mdlpm.cfg\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b""),
+            ("S:\\sec_test\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b""),
+            ("T:\\..\\nvdata\\secret\x00", FS_PATH_INVALID, FS_ACCESS_DENIED, b""),
+            ("W:\\.\\file.bin\x00", FS_PATH_INVALID, FS_ACCESS_DENIED, b""),
+            ("R:\\other\\cfg.bin\x00", FS_PATH_UNKNOWN_DRIVE, FS_PATH_NOT_FOUND, b""),
+            ("T:\\cfg", FS_PATH_INVALID, FS_INVALID_FILENAME, b""),
+        ):
+            raw = wpath.encode("utf-16-le")
+            c_w = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+            host_buf.value = b""
+            cls = self.lib.mtk_ccci_fs_classify_wpath(
+                c_w, len(raw), host_buf, 256, ctypes.byref(fs_err)
+            )
+            self.assertEqual((wpath, cls, fs_err.value, host_buf.value), (wpath, exp_cls, exp_err, exp_host))
+
+        # Invalid UTF-16LE non-ASCII / odd length -> INVALID / INVALID_FILENAME
+        non_ascii = bytes([0xE9, 0x00, 0x00, 0x00])
+        self.assertEqual(
+            self.lib.mtk_ccci_fs_classify_wpath(
+                (ctypes.c_uint8 * 4).from_buffer_copy(non_ascii), 4, host_buf, 256, ctypes.byref(fs_err)
+            ),
+            FS_PATH_INVALID,
+        )
+        self.assertEqual(fs_err.value, FS_INVALID_FILENAME)
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@
 #include <linux/bits.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
+#include <linux/fs.h>
 #include <linux/gpio/consumer.h>
 #include <linux/gpio/driver.h>
 #include <linux/io.h>
@@ -152,6 +153,9 @@ MODULE_PARM_DESC(allow_md1_release,
 #define MD1_BOOT_ATTR_PHONE		(1U << 1)
 #define MD1_HS_MAX_CTRL_MSGS		64U
 #define MD1_RPC_MAX_POLL_PKTS		32U
+#define MD1_FS_MAX_POLL_PKTS		16U
+#define MD1_FS_MAX_DENIED_PKTS		8U
+#define MD1_FS_MAX_HANDLES		16U
 #define MD1_RPC_TRNG_SMC_ID		0xc200026aU
 
 struct mtk_md1_smem_entry_info {
@@ -247,6 +251,25 @@ struct mtk_md1_hs_ctx {
 	u32 last_rpc_op;
 	bool fs_req_observed;
 	bool rpc_unhandled;
+	u32 fs_handled_cnt;
+	u32 fs_denied_cnt;
+	u32 last_fs_op;
+	int last_fs_status;
+	bool fs_unhandled;
+	bool fs_policy_stopped;
+};
+
+struct mtk_md1_fs_env {
+	void *priv;
+	int (*open_ro)(void *priv, const char *host_path, u32 flags,
+		       s32 *handle_out);
+	int (*get_size)(void *priv, u32 handle, u32 *size_out);
+	int (*seek)(void *priv, u32 handle, s32 offset, u32 whence,
+		    s32 *pos_out);
+	int (*read)(void *priv, u32 handle, u8 *buf, u32 num_bytes,
+		    u32 *read_bytes_out);
+	int (*close)(void *priv, u32 handle);
+	int (*close_all)(void *priv);
 };
 
 struct mtk_md1_rpc_env {
@@ -271,6 +294,7 @@ struct mtk_md1_ccif_ops {
 			const void *sram_pkt, size_t sram_len,
 			const void *smem_tlv, size_t smem_len);
 	int (*poll_rpc)(void *priv, u32 *handled_out, bool *fs_seen_out);
+	int (*poll_fs)(void *priv, u32 *handled_out, bool *policy_stop_out);
 	int (*wait_ctrl_msg)(void *priv, void *buf, size_t cap, size_t *out_len,
 			     u32 timeout_ms);
 };
@@ -283,6 +307,12 @@ struct lk_modem_info_v2 {
 	__le32 tag_num;
 	__le32 md_enable_bitmap;
 } __packed;
+
+struct mtk_md1_fs_handle {
+	struct file *filp;
+	loff_t pos;
+	bool in_use;
+};
 
 struct mtk_md1_boot {
 	struct device *dev;
@@ -315,10 +345,17 @@ struct mtk_md1_boot {
 	u32 ccism_q0_rx_cursor;
 	u16 rpc_tx_seq;
 	u32 rpc_handled_cnt;
+	u16 fs_tx_seq;
+	u32 fs_handled_cnt;
+	u32 fs_denied_cnt;
 	bool fs_observed;
 	bool fs_logged;
 	u8 rpc_req_buf[MTK_CCCI_RPC_MAX_BUF_SIZE];
 	u8 rpc_reply_buf[MTK_CCCI_RPC_MAX_BUF_SIZE];
+	u8 fs_req_buf[MTK_CCCI_FS_MAX_BUF_SIZE];
+	u8 fs_reply_buf[MTK_CCCI_FS_MAX_PKT_SIZE];
+	u8 fs_read_buf[MTK_CCCI_FS_MAX_READ_CHUNK];
+	struct mtk_md1_fs_handle fs_handles[MD1_FS_MAX_HANDLES];
 	u8 hs1_buf[MTK_CCCI_HS1_FULL_SIZE];
 	bool hs1_captured;
 };
@@ -1294,6 +1331,25 @@ static int mtk_md1_run_hs_sequence(struct mtk_md1_hs_ctx *hs,
 			}
 		}
 
+		if (ops->poll_fs) {
+			u32 fs_cnt = 0;
+			bool policy_stop = false;
+
+			ret = ops->poll_fs(ops->priv, &fs_cnt, &policy_stop);
+			hs->fs_handled_cnt += fs_cnt;
+			if (fs_cnt > 0)
+				hs->fs_req_observed = true;
+			if (ret) {
+				if (ret == -EOPNOTSUPP)
+					hs->fs_unhandled = true;
+				return ret;
+			}
+			if (policy_stop) {
+				hs->fs_policy_stopped = true;
+				return -EACCES;
+			}
+		}
+
 		now_ms = ops->now_ms(ops->priv);
 		tick_ret = mtk_ccci_hs_fsm_tick(&hs->fsm, now_ms);
 		if (tick_ret)
@@ -1561,6 +1617,317 @@ static int mtk_md1_dispatch_rpc_req(const struct mtk_ccci_rpc_req *req,
 	ret = mtk_ccci_rpc_build_reply(req, *tx_seq_io, assert_bit,
 				       out_args, out_n,
 				       reply_buf, reply_cap, reply_len_out);
+	if (ret == 0)
+		*tx_seq_io = (u16)((*tx_seq_io + 1U) & 0x7fffU);
+	return ret;
+}
+
+static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
+				   const struct mtk_md1_fs_env *env,
+				   u16 *tx_seq_io, bool assert_bit,
+				   u8 *read_scratch, size_t read_scratch_cap,
+				   void *reply_buf, size_t reply_cap,
+				   size_t *reply_len_out,
+				   int *fs_status_out,
+				   bool *policy_denied_out,
+				   char *allowed_path_out,
+				   size_t allowed_path_cap)
+{
+	struct mtk_ccci_rpc_arg out_args[MTK_CCCI_FS_MAX_ARG_NUM];
+	u8 words[4][4];
+	u8 zero_cmpt_ret[8];
+	u32 out_n = 0;
+	int fs_ret = MTK_CCCI_FS_PARAM_ERROR;
+	bool denied = false;
+	int ret;
+
+	if (fs_status_out)
+		*fs_status_out = fs_ret;
+	if (policy_denied_out)
+		*policy_denied_out = false;
+	if (allowed_path_out && allowed_path_cap > 0)
+		allowed_path_out[0] = '\0';
+
+	if (!req || !tx_seq_io || !reply_buf || !reply_len_out)
+		return -EINVAL;
+
+	memset(out_args, 0, sizeof(out_args));
+	memset(words, 0, sizeof(words));
+	memset(zero_cmpt_ret, 0, sizeof(zero_cmpt_ret));
+
+	/*
+	 * Bounded read-only CCCI_FS responder derived from GPL
+	 * drivers/misc/mediatek/eemcs/eemcs_fs_ut.c:94-290,1149-1389 and
+	 * external/ccci_fsd/ccci_fsd.h:71-286, ccci_fsd.c:3724-4187.
+	 * Writes, erases, NVRAM/NVDATA/NVCFG/protect/OTP/bin-region ops,
+	 * and unverified drives fail with documented FS error codes without
+	 * logging paths or accessing storage.
+	 */
+	switch (req->op_id) {
+	case MTK_CCCI_FS_OP_OPEN:
+	case MTK_CCCI_FS_OP_OPENHINT: {
+		char host_path[MTK_CCCI_FS_PATH_MAX];
+		enum mtk_ccci_fs_path_class pcls;
+		int path_err = MTK_CCCI_FS_PARAM_ERROR;
+
+		if (req->argc < 2U || req->args[1].len < 4U) {
+			fs_ret = MTK_CCCI_FS_PARAM_ERROR;
+		} else {
+			u32 flags = get_unaligned_le32(req->args[1].data);
+
+			pcls = mtk_ccci_fs_classify_wpath(
+				req->args[0].data, req->args[0].len,
+				host_path, sizeof(host_path), &path_err);
+			if (pcls != MTK_CCCI_FS_PATH_ALLOWED_RO) {
+				fs_ret = path_err;
+				denied = true;
+			} else if (!(flags & MTK_CCCI_FS_READ_ONLY) ||
+				   (flags & (MTK_CCCI_FS_CREATE |
+					     MTK_CCCI_FS_CREATE_ALWAYS |
+					     MTK_CCCI_FS_OPEN_DIR))) {
+				fs_ret = MTK_CCCI_FS_ACCESS_DENIED;
+				denied = true;
+			} else {
+				if (allowed_path_out && allowed_path_cap > 0)
+					strscpy(allowed_path_out, host_path,
+						allowed_path_cap);
+				if (req->op_id == MTK_CCCI_FS_OP_OPENHINT) {
+					fs_ret = MTK_CCCI_FS_UNSUPPORTED_FUNC;
+				} else if (env && env->open_ro) {
+					s32 hval = MTK_CCCI_FS_GENERAL_FAILURE;
+
+					env->open_ro(env->priv, host_path,
+						     flags, &hval);
+					fs_ret = hval;
+				} else {
+					fs_ret = MTK_CCCI_FS_FILE_NOT_FOUND;
+				}
+			}
+		}
+
+		put_unaligned_le32((u32)fs_ret, words[0]);
+		out_args[0].len = 4U;
+		out_args[0].data = words[0];
+		out_n = 1U;
+		if (req->op_id == MTK_CCCI_FS_OP_OPENHINT) {
+			if (req->argc >= 3U && req->args[2].len >= 8U) {
+				out_args[1].len = 8U;
+				out_args[1].data = req->args[2].data;
+			} else {
+				out_args[1].len = 8U;
+				out_args[1].data = zero_cmpt_ret;
+			}
+			out_n = 2U;
+		}
+		break;
+	}
+	case MTK_CCCI_FS_OP_GETFILESIZE: {
+		u32 file_sz = 0U;
+
+		if (req->argc < 1U || req->args[0].len < 4U) {
+			fs_ret = MTK_CCCI_FS_PARAM_ERROR;
+		} else if (env && env->get_size) {
+			u32 handle = get_unaligned_le32(req->args[0].data);
+
+			fs_ret = env->get_size(env->priv, handle, &file_sz);
+		} else {
+			fs_ret = MTK_CCCI_FS_INVALID_FILE_HANDLE;
+		}
+		put_unaligned_le32((u32)fs_ret, words[0]);
+		put_unaligned_le32(file_sz, words[1]);
+		out_args[0].len = 4U;
+		out_args[0].data = words[0];
+		out_args[1].len = 4U;
+		out_args[1].data = words[1];
+		out_n = 2U;
+		break;
+	}
+	case MTK_CCCI_FS_OP_SEEK: {
+		s32 pos_ret = MTK_CCCI_FS_INVALID_FILE_HANDLE;
+
+		if (req->argc < 3U || req->args[0].len < 4U ||
+		    req->args[1].len < 4U || req->args[2].len < 4U) {
+			fs_ret = MTK_CCCI_FS_PARAM_ERROR;
+		} else if (env && env->seek) {
+			u32 handle = get_unaligned_le32(req->args[0].data);
+			s32 offset = (s32)get_unaligned_le32(req->args[1].data);
+			u32 whence = get_unaligned_le32(req->args[2].data);
+
+			env->seek(env->priv, handle, offset, whence, &pos_ret);
+			fs_ret = pos_ret;
+		} else {
+			fs_ret = MTK_CCCI_FS_INVALID_FILE_HANDLE;
+		}
+		put_unaligned_le32((u32)fs_ret, words[0]);
+		out_args[0].len = 4U;
+		out_args[0].data = words[0];
+		out_n = 1U;
+		break;
+	}
+	case MTK_CCCI_FS_OP_READ: {
+		u32 read_bytes = 0U;
+
+		if (req->argc < 2U || req->args[0].len < 4U ||
+		    req->args[1].len < 4U) {
+			fs_ret = MTK_CCCI_FS_PARAM_ERROR;
+		} else if (!read_scratch || read_scratch_cap == 0U) {
+			fs_ret = MTK_CCCI_FS_GENERAL_FAILURE;
+		} else if (env && env->read) {
+			u32 handle = get_unaligned_le32(req->args[0].data);
+			u32 req_bytes = get_unaligned_le32(req->args[1].data);
+			u32 cap_bytes = req_bytes;
+
+			if (cap_bytes > MTK_CCCI_FS_MAX_READ_CHUNK)
+				cap_bytes = MTK_CCCI_FS_MAX_READ_CHUNK;
+			if (cap_bytes > read_scratch_cap)
+				cap_bytes = (u32)read_scratch_cap;
+			fs_ret = env->read(env->priv, handle, read_scratch,
+					   cap_bytes, &read_bytes);
+			if (fs_ret < 0 || read_bytes > cap_bytes)
+				read_bytes = 0U;
+		} else {
+			fs_ret = MTK_CCCI_FS_INVALID_FILE_HANDLE;
+		}
+		put_unaligned_le32((u32)fs_ret, words[0]);
+		put_unaligned_le32(read_bytes, words[1]);
+		out_args[0].len = 4U;
+		out_args[0].data = words[0];
+		out_args[1].len = 4U;
+		out_args[1].data = words[1];
+		out_args[2].len = read_bytes;
+		out_args[2].data = read_bytes > 0U ? read_scratch : NULL;
+		out_n = 3U;
+		break;
+	}
+	case MTK_CCCI_FS_OP_CLOSE: {
+		if (req->argc < 1U || req->args[0].len < 4U)
+			fs_ret = MTK_CCCI_FS_PARAM_ERROR;
+		else if (env && env->close)
+			fs_ret = env->close(env->priv,
+					    get_unaligned_le32(req->args[0].data));
+		else
+			fs_ret = MTK_CCCI_FS_INVALID_FILE_HANDLE;
+		put_unaligned_le32((u32)fs_ret, words[0]);
+		out_args[0].len = 4U;
+		out_args[0].data = words[0];
+		out_n = 1U;
+		break;
+	}
+	case MTK_CCCI_FS_OP_CLOSEALL:
+		fs_ret = (env && env->close_all) ?
+			env->close_all(env->priv) : MTK_CCCI_FS_NO_ERROR;
+		put_unaligned_le32((u32)fs_ret, words[0]);
+		out_args[0].len = 4U;
+		out_args[0].data = words[0];
+		out_n = 1U;
+		break;
+	case MTK_CCCI_FS_OP_WRITE:
+		denied = true;
+		fs_ret = MTK_CCCI_FS_READ_ONLY_ERROR;
+		put_unaligned_le32((u32)fs_ret, words[0]);
+		put_unaligned_le32(0U, words[1]);
+		out_args[0].len = 4U;
+		out_args[0].data = words[0];
+		out_args[1].len = 4U;
+		out_args[1].data = words[1];
+		out_n = 2U;
+		break;
+	case MTK_CCCI_FS_OP_CREATEDIR:
+	case MTK_CCCI_FS_OP_REMOVEDIR:
+	case MTK_CCCI_FS_OP_RENAME:
+	case MTK_CCCI_FS_OP_MOVE:
+	case MTK_CCCI_FS_OP_DELETE:
+	case MTK_CCCI_FS_OP_XDELETE:
+	case MTK_CCCI_FS_OP_CLEARDISKFLAG:
+	case MTK_CCCI_FS_OP_SETDISKFLAG:
+	case MTK_CCCI_FS_OP_OTP_WRITE:
+	case MTK_CCCI_FS_OP_OTP_LOCK:
+		denied = true;
+		fs_ret = MTK_CCCI_FS_READ_ONLY_ERROR;
+		put_unaligned_le32((u32)fs_ret, words[0]);
+		out_args[0].len = 4U;
+		out_args[0].data = words[0];
+		out_n = 1U;
+		break;
+	case MTK_CCCI_FS_OP_RESTORE:
+	case MTK_CCCI_FS_OP_BIN_REGION_ACCESS:
+		denied = true;
+		fs_ret = MTK_CCCI_FS_ACCESS_DENIED;
+		put_unaligned_le32((u32)fs_ret, words[0]);
+		out_args[0].len = 4U;
+		out_args[0].data = words[0];
+		out_n = 1U;
+		break;
+	case MTK_CCCI_FS_OP_OTP_READ:
+	case MTK_CCCI_FS_OP_OTP_QUERYLEN:
+		denied = true;
+		fs_ret = MTK_CCCI_FS_ACCESS_DENIED;
+		put_unaligned_le32((u32)fs_ret, words[0]);
+		put_unaligned_le32(0U, words[1]);
+		out_args[0].len = 4U;
+		out_args[0].data = words[0];
+		out_args[1].len = 4U;
+		out_args[1].data = words[1];
+		out_n = 2U;
+		break;
+	case MTK_CCCI_FS_OP_CMPT_READ:
+		denied = true;
+		fs_ret = MTK_CCCI_FS_ACCESS_DENIED;
+		put_unaligned_le32(0U, zero_cmpt_ret);
+		put_unaligned_le32((u32)fs_ret, zero_cmpt_ret + 4U);
+		put_unaligned_le32(0U, words[0]);
+		put_unaligned_le32(0U, words[1]);
+		out_args[0].len = 8U;
+		out_args[0].data = zero_cmpt_ret;
+		out_args[1].len = 4U;
+		out_args[1].data = words[0];
+		out_args[2].len = 4U;
+		out_args[2].data = words[1];
+		out_args[3].len = 0U;
+		out_args[3].data = NULL;
+		out_n = 4U;
+		break;
+	case MTK_CCCI_FS_OP_CMPT_WRITE:
+		denied = true;
+		fs_ret = MTK_CCCI_FS_READ_ONLY_ERROR;
+		put_unaligned_le32(0U, zero_cmpt_ret);
+		put_unaligned_le32((u32)fs_ret, zero_cmpt_ret + 4U);
+		put_unaligned_le32((u32)-1, words[0]);
+		put_unaligned_le32(0U, words[1]);
+		out_args[0].len = 8U;
+		out_args[0].data = zero_cmpt_ret;
+		out_args[1].len = 4U;
+		out_args[1].data = words[0];
+		out_args[2].len = 4U;
+		out_args[2].data = words[1];
+		out_n = 3U;
+		break;
+	case MTK_CCCI_FS_OP_GETFOLDERSIZE:
+	case MTK_CCCI_FS_OP_COUNT:
+	case MTK_CCCI_FS_OP_GETATTRIBUTES:
+	case MTK_CCCI_FS_OP_FINDCLOSE:
+	case MTK_CCCI_FS_OP_LOCKFAT:
+	case MTK_CCCI_FS_OP_UNLOCKALL:
+	case MTK_CCCI_FS_OP_GETDRIVE:
+	case MTK_CCCI_FS_OP_GETCLUSTERSIZE:
+		fs_ret = MTK_CCCI_FS_UNSUPPORTED_FUNC;
+		put_unaligned_le32((u32)fs_ret, words[0]);
+		out_args[0].len = 4U;
+		out_args[0].data = words[0];
+		out_n = 1U;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	if (fs_status_out)
+		*fs_status_out = fs_ret;
+	if (policy_denied_out)
+		*policy_denied_out = denied;
+
+	ret = mtk_ccci_fs_build_reply(req, *tx_seq_io, assert_bit,
+				      out_args, out_n,
+				      reply_buf, reply_cap, reply_len_out);
 	if (ret == 0)
 		*tx_seq_io = (u16)((*tx_seq_io + 1U) & 0x7fffU);
 	return ret;
@@ -2548,74 +2915,337 @@ static int mtk_md1_rpc_get_trng_u32(void *priv, u32 *rnd_out)
 	return 0;
 }
 
-static int mtk_md1_ccif_send_q1(struct mtk_md1_boot *ctx)
+static int mtk_md1_ccif_send_q(struct mtk_md1_boot *ctx, u32 ccif_ch)
 {
 	u32 busy_val;
 	int ret;
 
 	if (!allow_md1_release)
 		return -EPERM;
+	if (ccif_ch >= MTK_CCIF_CH_NUM)
+		return -EINVAL;
 
 	ret = readl_poll_timeout(ctx->ap_ccif + CCIF_BUSY, busy_val,
-				 !(busy_val & BIT(MTK_CCIF_H2D_RINGQ1)),
-				 10, 10000);
+				 !(busy_val & BIT(ccif_ch)), 10, 10000);
 	if (ret)
 		return ret;
 
-	writel(BIT(MTK_CCIF_H2D_RINGQ1), ctx->ap_ccif + CCIF_BUSY);
-	wmb(); /* Publish Q1 TX ring write before ringing H2D_RINGQ1 */
-	writel(MTK_CCIF_H2D_RINGQ1, ctx->ap_ccif + CCIF_TCHNUM);
+	writel(BIT(ccif_ch), ctx->ap_ccif + CCIF_BUSY);
+	wmb(); /* Publish TX ring write before ringing CCIF channel */
+	writel(ccif_ch, ctx->ap_ccif + CCIF_TCHNUM);
 	return 0;
 }
 
-static void mtk_md1_peek_q4_fs_ro(struct mtk_md1_boot *ctx, void *smem_va,
-				  size_t smem_size, bool *fs_seen_out)
+static int mtk_md1_fs_close_all_handles(void *priv)
 {
-	struct mtk_ccci_ringbuf_info info;
+	struct mtk_md1_boot *ctx = priv;
+	u32 i;
+
+	if (!ctx)
+		return MTK_CCCI_FS_PARAM_ERROR;
+
+	for (i = 1U; i < MD1_FS_MAX_HANDLES; i++) {
+		if (ctx->fs_handles[i].in_use && ctx->fs_handles[i].filp) {
+			filp_close(ctx->fs_handles[i].filp, NULL);
+			ctx->fs_handles[i].filp = NULL;
+			ctx->fs_handles[i].pos = 0;
+			ctx->fs_handles[i].in_use = false;
+		}
+	}
+	return MTK_CCCI_FS_NO_ERROR;
+}
+
+static int mtk_md1_fs_open_ro(void *priv, const char *host_path, u32 flags,
+			      s32 *handle_out)
+{
+	struct mtk_md1_boot *ctx = priv;
+	struct file *filp;
+	u32 i, free_idx = 0U;
+
+	(void)flags;
+	if (!ctx || !host_path || !handle_out)
+		return -EINVAL;
+
+	for (i = 1U; i < MD1_FS_MAX_HANDLES; i++) {
+		if (!ctx->fs_handles[i].in_use) {
+			free_idx = i;
+			break;
+		}
+	}
+	if (free_idx == 0U) {
+		*handle_out = MTK_CCCI_FS_TOO_MANY_FILES;
+		return 0;
+	}
+
+	filp = filp_open(host_path, O_RDONLY | O_NOFOLLOW, 0);
+	if (IS_ERR(filp)) {
+		long err = PTR_ERR(filp);
+
+		if (err == -ENOENT || err == -ENOTDIR || err == -ELOOP)
+			*handle_out = MTK_CCCI_FS_FILE_NOT_FOUND;
+		else if (err == -EACCES || err == -EPERM)
+			*handle_out = MTK_CCCI_FS_ACCESS_DENIED;
+		else
+			*handle_out = MTK_CCCI_FS_GENERAL_FAILURE;
+		return 0;
+	}
+
+	if (!S_ISREG(file_inode(filp)->i_mode)) {
+		filp_close(filp, NULL);
+		*handle_out = MTK_CCCI_FS_ACCESS_DENIED;
+		return 0;
+	}
+
+	ctx->fs_handles[free_idx].filp = filp;
+	ctx->fs_handles[free_idx].pos = 0;
+	ctx->fs_handles[free_idx].in_use = true;
+	*handle_out = (s32)free_idx;
+	return 0;
+}
+
+static int mtk_md1_fs_get_size(void *priv, u32 handle, u32 *size_out)
+{
+	struct mtk_md1_boot *ctx = priv;
+	loff_t sz;
+
+	if (!ctx || !size_out)
+		return MTK_CCCI_FS_PARAM_ERROR;
+	*size_out = 0U;
+
+	if (handle == 0U || handle >= MD1_FS_MAX_HANDLES ||
+	    !ctx->fs_handles[handle].in_use || !ctx->fs_handles[handle].filp)
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+
+	sz = i_size_read(file_inode(ctx->fs_handles[handle].filp));
+	if (sz < 0 || sz > U32_MAX)
+		return MTK_CCCI_FS_GENERAL_FAILURE;
+
+	*size_out = (u32)sz;
+	return MTK_CCCI_FS_NO_ERROR;
+}
+
+static int mtk_md1_fs_seek(void *priv, u32 handle, s32 offset, u32 whence,
+			   s32 *pos_out)
+{
+	struct mtk_md1_boot *ctx = priv;
+	loff_t new_pos;
+	int linux_whence;
+
+	if (!ctx || !pos_out)
+		return -EINVAL;
+
+	if (handle == 0U || handle >= MD1_FS_MAX_HANDLES ||
+	    !ctx->fs_handles[handle].in_use || !ctx->fs_handles[handle].filp) {
+		*pos_out = MTK_CCCI_FS_INVALID_FILE_HANDLE;
+		return 0;
+	}
+
+	switch (whence) {
+	case MTK_CCCI_FS_SEEK_SET:
+		linux_whence = SEEK_SET;
+		break;
+	case MTK_CCCI_FS_SEEK_CUR:
+		linux_whence = SEEK_CUR;
+		break;
+	case MTK_CCCI_FS_SEEK_END:
+		linux_whence = SEEK_END;
+		break;
+	default:
+		*pos_out = MTK_CCCI_FS_PARAM_ERROR;
+		return 0;
+	}
+
+	new_pos = vfs_llseek(ctx->fs_handles[handle].filp, (loff_t)offset,
+			     linux_whence);
+	if (new_pos < 0 || new_pos > INT_MAX) {
+		*pos_out = MTK_CCCI_FS_INVALID_FILE_POS;
+		return 0;
+	}
+
+	ctx->fs_handles[handle].pos = new_pos;
+	*pos_out = (s32)new_pos;
+	return 0;
+}
+
+static int mtk_md1_fs_read(void *priv, u32 handle, u8 *buf, u32 num_bytes,
+			   u32 *read_bytes_out)
+{
+	struct mtk_md1_boot *ctx = priv;
+	ssize_t n;
+
+	if (!ctx || !buf || !read_bytes_out)
+		return MTK_CCCI_FS_PARAM_ERROR;
+	*read_bytes_out = 0U;
+
+	if (handle == 0U || handle >= MD1_FS_MAX_HANDLES ||
+	    !ctx->fs_handles[handle].in_use || !ctx->fs_handles[handle].filp)
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+
+	if (num_bytes == 0U)
+		return MTK_CCCI_FS_NO_ERROR;
+
+	n = kernel_read(ctx->fs_handles[handle].filp, buf, num_bytes,
+			&ctx->fs_handles[handle].pos);
+	if (n < 0)
+		return MTK_CCCI_FS_GENERAL_FAILURE;
+
+	*read_bytes_out = (u32)n;
+	return MTK_CCCI_FS_NO_ERROR;
+}
+
+static int mtk_md1_fs_close(void *priv, u32 handle)
+{
+	struct mtk_md1_boot *ctx = priv;
+
+	if (!ctx)
+		return MTK_CCCI_FS_PARAM_ERROR;
+
+	if (handle == 0U || handle >= MD1_FS_MAX_HANDLES ||
+	    !ctx->fs_handles[handle].in_use || !ctx->fs_handles[handle].filp)
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+
+	filp_close(ctx->fs_handles[handle].filp, NULL);
+	ctx->fs_handles[handle].filp = NULL;
+	ctx->fs_handles[handle].pos = 0;
+	ctx->fs_handles[handle].in_use = false;
+	return MTK_CCCI_FS_NO_ERROR;
+}
+
+static int mtk_md1_ccif_poll_fs(void *priv, u32 *handled_out,
+				bool *policy_stop_out)
+{
+	struct mtk_md1_boot *ctx = priv;
+	const struct mtk_md1_smem_entry_info *ccism_smem;
+	const struct mtk_md1_fs_env fs_env = {
+		.priv = ctx,
+		.open_ro = mtk_md1_fs_open_ro,
+		.get_size = mtk_md1_fs_get_size,
+		.seek = mtk_md1_fs_seek,
+		.read = mtk_md1_fs_read,
+		.close = mtk_md1_fs_close,
+		.close_all = mtk_md1_fs_close_all_handles,
+	};
+	void *smem_va;
 	u32 q4_off = 0, q4_rx = 0, q4_tx = 0, q4_span;
-	u8 pkt[64];
-	size_t pkt_len = 0;
-	u32 cursor = MTK_CCCI_RB_CURSOR_INIT;
+	u32 i, handled = 0;
+	int rc = 0;
+
+	if (handled_out)
+		*handled_out = 0;
+	if (policy_stop_out)
+		*policy_stop_out = false;
+
+	if (!allow_md1_release)
+		return -EPERM;
+
+	ccism_smem = &ctx->lk_layout.nc_smem[MTK_SMEM_USER_CCISM_MCU];
+	if (!ccism_smem->valid || !ccism_smem->ap_phy ||
+	    ccism_smem->size < MTK_CCIF_GEN97_SMEM_TOTAL_SIZE)
+		return -ENODATA;
 
 	if (mtk_ccci_ccism_queue_geom_gen97(MTK_CCCI_FS_Q_IDX, false,
 					    &q4_off, &q4_rx, &q4_tx))
-		return;
+		return -EINVAL;
 	q4_span = MTK_CCCI_RINGBUF_CTL_LEN + q4_rx + q4_tx;
-	if (q4_off > smem_size || q4_span > smem_size - q4_off)
-		return;
+	if (q4_off > ccism_smem->size || q4_span > ccism_smem->size - q4_off)
+		return -EINVAL;
 
-	if (mtk_ccci_q0_ringbuf_inspect((const u8 *)smem_va + q4_off,
-					q4_span, &info) != 0)
-		return;
-	if (info.rx_read == info.rx_write)
-		return;
+	smem_va = memremap((resource_size_t)ccism_smem->ap_phy,
+			   ccism_smem->size, MEMREMAP_WC);
+	if (!smem_va)
+		return -ENOMEM;
 
-	ctx->fs_observed = true;
-	if (fs_seen_out)
-		*fs_seen_out = true;
+	rmb(); /* Observe latest MD1 writes in Q4 before reading */
+	for (i = 0; i < MD1_FS_MAX_POLL_PKTS; i++) {
+		struct mtk_ccci_fs_req req;
+		char allowed_path[MTK_CCCI_FS_PATH_MAX];
+		size_t req_len = 0, reply_len = 0;
+		int fs_status = 0;
+		bool denied = false;
+		bool assert_bit;
 
-	if (ctx->fs_logged)
-		return;
+		rc = mtk_ccci_ringbuf_dequeue_rx((u8 *)smem_va + q4_off,
+						 q4_span, ctx->fs_req_buf,
+						 sizeof(ctx->fs_req_buf),
+						 &req_len);
+		if (rc == -EAGAIN) {
+			rc = 0;
+			break;
+		}
+		if (rc) {
+			dev_warn(ctx->dev, "Q4 FS RX dequeue err=%d\n", rc);
+			break;
+		}
 
-	if (mtk_ccci_q0_ringbuf_dequeue_ro((const u8 *)smem_va + q4_off,
-					   q4_span, &cursor,
-					   pkt, sizeof(pkt), &pkt_len) == 0 &&
-	    pkt_len >= MTK_CCCI_HDR_SIZE) {
-		u32 word2 = get_unaligned_le32(pkt + 0x08);
-		u32 fs_op = pkt_len >= 20U ? get_unaligned_le32(pkt + 0x10) : 0U;
+		ctx->fs_observed = true;
+		rc = mtk_ccci_fs_parse_req(ctx->fs_req_buf, req_len, &req);
+		if (rc) {
+			dev_warn(ctx->dev,
+				 "Q4 FS RX parse err=%d len=%zu\n",
+				 rc, req_len);
+			break;
+		}
 
-		dev_info(ctx->dev,
-			 "CCISM Q4 (CCCI_FS_RX) observed: len=%zu ch=%u seq=%u assert=%d fs_op=0x%08x\n",
-			 pkt_len, word2 & MTK_CCCI_HDR_CH_MASK,
-			 (word2 & MTK_CCCI_HDR_SEQ_MASK) >>
-			 MTK_CCCI_HDR_SEQ_SHIFT,
-			 !!(word2 & MTK_CCCI_HDR_ASSERT_BIT), fs_op);
-	} else {
-		dev_info(ctx->dev,
-			 "CCISM Q4 (CCCI_FS_RX) non-empty: rx=(r=%u w=%u len=0x%x)\n",
-			 info.rx_read, info.rx_write, info.rx_len);
+		ctx->hs_ctx.last_fs_op = req.op_id;
+		assert_bit = (ctx->hs_ctx.fsm.state == MTK_CCCI_HS_WAIT_HS3);
+		rc = mtk_md1_dispatch_fs_req(&req, &fs_env, &ctx->fs_tx_seq,
+					     assert_bit, ctx->fs_read_buf,
+					     sizeof(ctx->fs_read_buf),
+					     ctx->fs_reply_buf,
+					     sizeof(ctx->fs_reply_buf),
+					     &reply_len, &fs_status, &denied,
+					     allowed_path,
+					     sizeof(allowed_path));
+		if (rc) {
+			dev_warn(ctx->dev,
+				 "Q4 FS op=0x%04x unsupported/err (%d); stopping without guessing\n",
+				 req.op_id, rc);
+			break;
+		}
+
+		ctx->hs_ctx.last_fs_status = fs_status;
+		rc = mtk_ccci_ringbuf_enqueue_tx((u8 *)smem_va + q4_off,
+						 q4_span, ctx->fs_reply_buf,
+						 reply_len);
+		if (rc) {
+			dev_err(ctx->dev, "Q4 FS TX ring enqueue err=%d\n", rc);
+			break;
+		}
+		wmb(); /* Ensure Q4 TX ringbuf payload & write ptr land first */
+
+		rc = mtk_md1_ccif_send_q(ctx, MTK_CCIF_H2D_RINGQ4);
+		if (rc) {
+			dev_err(ctx->dev, "Q4 CCIF H2D_RINGQ4 trigger err=%d\n",
+				rc);
+			break;
+		}
+
+		handled++;
+		ctx->fs_handled_cnt++;
+		if (denied) {
+			ctx->fs_denied_cnt++;
+			ctx->hs_ctx.fs_denied_cnt = ctx->fs_denied_cnt;
+			dev_info(ctx->dev,
+				 "Q4 FS RX/TX: op=0x%04x status=%d (policy-denied)\n",
+				 req.op_id, fs_status);
+			if (ctx->fs_denied_cnt >= MD1_FS_MAX_DENIED_PKTS) {
+				if (policy_stop_out)
+					*policy_stop_out = true;
+				break;
+			}
+		} else {
+			dev_info(ctx->dev,
+				 "Q4 FS RX/TX: len=%zu seq=%u op=0x%04x status=%d reply_len=%zu path=%s\n",
+				 req_len, req.seq_num, req.op_id, fs_status,
+				 reply_len,
+				 allowed_path[0] ? allowed_path : "-");
+		}
 	}
-	ctx->fs_logged = true;
+
+	memunmap(smem_va);
+	if (handled_out)
+		*handled_out = handled;
+	return rc;
 }
 
 static int mtk_md1_ccif_poll_rpc(void *priv, u32 *handled_out,
@@ -2739,7 +3369,7 @@ static int mtk_md1_ccif_poll_rpc(void *priv, u32 *handled_out,
 		}
 		wmb(); /* Ensure Q1 TX ringbuf payload & write ptr land first */
 
-		rc = mtk_md1_ccif_send_q1(ctx);
+		rc = mtk_md1_ccif_send_q(ctx, MTK_CCIF_H2D_RINGQ1);
 		if (rc) {
 			dev_err(ctx->dev, "Q1 CCIF H2D_RINGQ1 trigger err=%d\n",
 				rc);
@@ -2754,7 +3384,6 @@ static int mtk_md1_ccif_poll_rpc(void *priv, u32 *handled_out,
 			 redact_val ? "<redacted>" : "ok");
 	}
 
-	mtk_md1_peek_q4_fs_ro(ctx, smem_va, ccism_smem->size, fs_seen_out);
 	memunmap(smem_va);
 
 	if (handled_out)
@@ -2845,8 +3474,7 @@ static int mtk_md1_ccif_wait_ctrl_msg(void *priv, void *buf, size_t cap,
 			break;
 		}
 
-		if (!ctx->fs_logged &&
-		    mtk_ccci_ringbuf_inspect_q((const u8 *)smem_va + q4_off,
+		if (mtk_ccci_ringbuf_inspect_q((const u8 *)smem_va + q4_off,
 					       q4_span, &q4_info) == 0 &&
 		    q4_info.rx_read != q4_info.rx_write) {
 			rc = -EAGAIN;
@@ -2892,6 +3520,7 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 		.wait_hs1 = mtk_md1_ccif_wait_hs1,
 		.send_hs2 = mtk_md1_ccif_send_hs2,
 		.poll_rpc = mtk_md1_ccif_poll_rpc,
+		.poll_fs = mtk_md1_ccif_poll_fs,
 		.wait_ctrl_msg = mtk_md1_ccif_wait_ctrl_msg,
 	};
 	unsigned long flags;
@@ -2906,6 +3535,9 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 	ctx->ccism_q0_rx_cursor = MTK_CCCI_RB_CURSOR_INIT;
 	ctx->rpc_tx_seq = 0;
 	ctx->rpc_handled_cnt = 0;
+	ctx->fs_tx_seq = 0;
+	ctx->fs_handled_cnt = 0;
+	ctx->fs_denied_cnt = 0;
 	ctx->fs_observed = false;
 	ctx->fs_logged = false;
 
@@ -2917,6 +3549,7 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 
 	hs_rc = mtk_md1_run_hs_sequence(&ctx->hs_ctx, &ctx->lk_layout, &ops,
 					allow_md1_release);
+	mtk_md1_fs_close_all_handles(ctx);
 
 	spin_lock_irqsave(&ctx->lock, flags);
 	got_hs1 = ctx->hs1_captured;
@@ -2958,13 +3591,16 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 		 sram[8], sram[9], sram[10], sram[11],
 		 sram[12], sram[13], sram[14], sram[15]);
 	dev_info(ctx->dev,
-		 "HS1 match=%d parsed=%d (data0=0x%08x seq=%u feat_q=%d) hs2_sent=%d (sram=%u smem=%u) hs3=%d rpc=%u last_rpc=0x%04x rpc_unhandled=%d fs_seen=%d\n",
+		 "HS1 match=%d parsed=%d (data0=0x%08x seq=%u feat_q=%d) hs2_sent=%d (sram=%u smem=%u) hs3=%d rpc=%u last_rpc=0x%04x rpc_unhandled=%d fs_seen=%d fs=%u fs_denied=%u last_fs=0x%04x fs_st=%d fs_unhandled=%d fs_pol_stop=%d\n",
 		 got_hs1, ctx->hs_ctx.hs1_parsed, sram[0],
 		 ctx->hs_ctx.hs1.seq_num, ctx->hs_ctx.hs1.has_feature_query,
 		 ctx->hs_ctx.hs2_sent, ctx->hs_ctx.hs2_res.sram_len,
 		 ctx->hs_ctx.hs2_res.smem_len, ctx->hs_ctx.hs3_verified,
 		 ctx->hs_ctx.rpc_handled_cnt, ctx->hs_ctx.last_rpc_op,
-		 ctx->hs_ctx.rpc_unhandled, ctx->hs_ctx.fs_req_observed);
+		 ctx->hs_ctx.rpc_unhandled, ctx->hs_ctx.fs_req_observed,
+		 ctx->hs_ctx.fs_handled_cnt, ctx->hs_ctx.fs_denied_cnt,
+		 ctx->hs_ctx.last_fs_op, ctx->hs_ctx.last_fs_status,
+		 ctx->hs_ctx.fs_unhandled, ctx->hs_ctx.fs_policy_stopped);
 
 	if (hs_rc == 0) {
 		dev_info(ctx->dev,
@@ -3015,6 +3651,7 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 
 static void unmap_all_resources(struct mtk_md1_boot *ctx)
 {
+	mtk_md1_fs_close_all_handles(ctx);
 	if (ctx->wdt_irq > 0 && ctx->wdt_irq_requested) {
 		free_irq(ctx->wdt_irq, ctx);
 		ctx->wdt_irq_requested = false;

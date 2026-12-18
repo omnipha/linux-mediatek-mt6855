@@ -21,6 +21,8 @@
 #define MTK_CCIF_D2H_RINGQ0		0U
 #define MTK_CCIF_H2D_RINGQ1		1U
 #define MTK_CCIF_D2H_RINGQ1		1U
+#define MTK_CCIF_H2D_RINGQ4		4U
+#define MTK_CCIF_D2H_RINGQ4		4U
 #define MTK_CCIF_H2D_SRAM		15U
 #define MTK_CCIF_D2H_SRAM		15U
 #define MTK_CCIF_D2H_EX_INIT		16U
@@ -555,6 +557,124 @@ int mtk_ccci_rpc_build_reply(const struct mtk_ccci_rpc_req *req,
 const char *mtk_ccci_rpc_map_gpio_name(const char *md_name, size_t len);
 int mtk_ccci_rpc_eint_attr_val(const struct mtk_ccci_rpc_sim_eint_attr *attr,
 			       u32 query_type, int *val_out);
+
+/*
+ * CCCI_FS wire protocol constants and helpers (Q4 mapped via
+ * eccci/port/port_cfg.c:22,111,368 and eccci/inc/ccci_core.h:324-325;
+ * opcodes, flags, error codes, and FS_STREAMBUFFER LV layout from GPL
+ * drivers/misc/mediatek/eemcs/eemcs_fs_ut.c:55-290,315-319,561-585,826-947
+ * and external/ccci_fsd/ccci_fsd.h:33-60,71-286,330-339, ccci_fsd.c:48-53).
+ */
+#define MTK_CCCI_FS_API_RESP_ID		0xFFFF0000U
+#define MTK_CCCI_FS_REQ_SEND_AGAIN	0x80000000U
+#define MTK_CCCI_FS_AP_CCCI_WAKEUP	0x40000000U
+#define MTK_CCCI_FS_REQ_BUF_NUM		5U
+#define MTK_CCCI_FS_MAX_ARG_NUM		6U
+#define MTK_CCCI_FS_HDR_SIZE		24U
+#define MTK_CCCI_FS_MAX_BUF_SIZE	4096U
+#define MTK_CCCI_FS_MAX_PKT_SIZE	(3584U - 128U)
+#define MTK_CCCI_FS_MAX_READ_CHUNK	3072U
+#define MTK_CCCI_FS_PATH_MAX		256U
+
+#define MTK_CCCI_FS_OP_OPEN		0x1001U
+#define MTK_CCCI_FS_OP_SEEK		0x1002U
+#define MTK_CCCI_FS_OP_READ		0x1003U
+#define MTK_CCCI_FS_OP_WRITE		0x1004U
+#define MTK_CCCI_FS_OP_CLOSE		0x1005U
+#define MTK_CCCI_FS_OP_CLOSEALL		0x1006U
+#define MTK_CCCI_FS_OP_CREATEDIR	0x1007U
+#define MTK_CCCI_FS_OP_REMOVEDIR	0x1008U
+#define MTK_CCCI_FS_OP_GETFILESIZE	0x1009U
+#define MTK_CCCI_FS_OP_GETFOLDERSIZE	0x100AU
+#define MTK_CCCI_FS_OP_RENAME		0x100BU
+#define MTK_CCCI_FS_OP_MOVE		0x100CU
+#define MTK_CCCI_FS_OP_COUNT		0x100DU
+#define MTK_CCCI_FS_OP_GETDISKINFO	0x100EU
+#define MTK_CCCI_FS_OP_DELETE		0x100FU
+#define MTK_CCCI_FS_OP_GETATTRIBUTES	0x1010U
+#define MTK_CCCI_FS_OP_OPENHINT		0x1011U
+#define MTK_CCCI_FS_OP_FINDFIRST	0x1012U
+#define MTK_CCCI_FS_OP_FINDNEXT		0x1013U
+#define MTK_CCCI_FS_OP_FINDCLOSE	0x1014U
+#define MTK_CCCI_FS_OP_LOCKFAT		0x1015U
+#define MTK_CCCI_FS_OP_UNLOCKALL	0x1016U
+#define MTK_CCCI_FS_OP_SHUTDOWN		0x1017U
+#define MTK_CCCI_FS_OP_XDELETE		0x1018U
+#define MTK_CCCI_FS_OP_CLEARDISKFLAG	0x1019U
+#define MTK_CCCI_FS_OP_GETDRIVE		0x101AU
+#define MTK_CCCI_FS_OP_GETCLUSTERSIZE	0x101BU
+#define MTK_CCCI_FS_OP_SETDISKFLAG	0x101CU
+#define MTK_CCCI_FS_OP_OTP_WRITE	0x101DU
+#define MTK_CCCI_FS_OP_OTP_READ		0x101EU
+#define MTK_CCCI_FS_OP_OTP_QUERYLEN	0x101FU
+#define MTK_CCCI_FS_OP_OTP_LOCK		0x1020U
+#define MTK_CCCI_FS_OP_RESTORE		0x1021U
+#define MTK_CCCI_FS_OP_CMPT_READ	0x1022U
+#define MTK_CCCI_FS_OP_BIN_REGION_ACCESS 0x1023U
+#define MTK_CCCI_FS_OP_CMPT_WRITE	0x1024U
+#define MTK_CCCI_FS_OP_GETFILEDETAIL	0x1025U
+
+#define MTK_CCCI_FS_READ_ONLY		0x00000100U
+#define MTK_CCCI_FS_OPEN_SHARED		0x00000200U
+#define MTK_CCCI_FS_OPEN_NO_DIR		0x00000400U
+#define MTK_CCCI_FS_OPEN_DIR		0x00000800U
+#define MTK_CCCI_FS_CREATE		0x00010000U
+#define MTK_CCCI_FS_CREATE_ALWAYS	0x00020000U
+#define MTK_CCCI_FS_NONBLOCK_MODE	0x10000000U
+#define MTK_CCCI_FS_PROTECTION_MODE	0x20000000U
+
+#define MTK_CCCI_FS_SEEK_SET		0U
+#define MTK_CCCI_FS_SEEK_CUR		1U
+#define MTK_CCCI_FS_SEEK_END		2U
+
+#define MTK_CCCI_FS_NO_ERROR		0
+#define MTK_CCCI_FS_ERROR_RESERVED	(-1)
+#define MTK_CCCI_FS_PARAM_ERROR		(-2)
+#define MTK_CCCI_FS_INVALID_FILENAME	(-3)
+#define MTK_CCCI_FS_DRIVE_NOT_FOUND	(-4)
+#define MTK_CCCI_FS_TOO_MANY_FILES	(-5)
+#define MTK_CCCI_FS_NO_MORE_FILES	(-6)
+#define MTK_CCCI_FS_FILE_NOT_FOUND	(-9)
+#define MTK_CCCI_FS_INVALID_FILE_HANDLE	(-10)
+#define MTK_CCCI_FS_UNSUPPORTED_FUNC	(-12)
+#define MTK_CCCI_FS_INVALID_FILE_POS	(-15)
+#define MTK_CCCI_FS_ACCESS_DENIED	(-16)
+#define MTK_CCCI_FS_GENERAL_FAILURE	(-18)
+#define MTK_CCCI_FS_PATH_NOT_FOUND	(-19)
+#define MTK_CCCI_FS_PATH_OVER_LEN	(-49)
+#define MTK_CCCI_FS_READ_ONLY_ERROR	(-45)
+
+struct mtk_ccci_fs_req {
+	u32 data0;
+	u32 data1;
+	u16 channel;
+	u16 seq_num;
+	bool assert_bit;
+	u32 reserved;
+	u32 op_id;
+	u32 argc;
+	struct mtk_ccci_rpc_arg args[MTK_CCCI_FS_MAX_ARG_NUM];
+};
+
+enum mtk_ccci_fs_path_class {
+	MTK_CCCI_FS_PATH_INVALID = 0,
+	MTK_CCCI_FS_PATH_ALLOWED_RO,
+	MTK_CCCI_FS_PATH_SENSITIVE,
+	MTK_CCCI_FS_PATH_UNKNOWN_DRIVE,
+};
+
+int mtk_ccci_fs_parse_req(const void *buf, size_t len,
+			  struct mtk_ccci_fs_req *out);
+int mtk_ccci_fs_build_reply(const struct mtk_ccci_fs_req *req,
+			    u16 tx_seq, bool assert_bit,
+			    const struct mtk_ccci_rpc_arg *out_args,
+			    u32 out_argc,
+			    void *reply_buf, size_t reply_cap,
+			    size_t *reply_len_out);
+enum mtk_ccci_fs_path_class
+mtk_ccci_fs_classify_wpath(const u8 *utf16le, size_t byte_len,
+			   char *host_path_out, size_t host_cap,
+			   int *fs_err_out);
 
 void mtk_ccci_hs_fsm_init(struct mtk_ccci_hs_fsm *fsm);
 int mtk_ccci_hs_fsm_step(struct mtk_ccci_hs_fsm *fsm,

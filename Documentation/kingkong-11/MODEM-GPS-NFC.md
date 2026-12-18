@@ -605,6 +605,16 @@ Design points and **Unknowns**:
   - MD1 then raised `H2D_RINGQ4` (`irq=(28,0)`, `rchnum=0x00008012`) and queued an `80 B` packet in `CCISM_0x13` **Q4** (`off=0x7c0a0`, `rx=(r=0 w=96 len=0x5000)`): `rx_head: 00000000 00000050 8000000e 00000000` (`ch=14 = CCCI_FS_RX`, `eccci/port/port_cfg.c:22,111,368`), `fs_op=0x00001001`, blocking HS3 (`-110` at `fsm=5`, `boot1=0x53320000`). Teardown and reverse `rmmod` exited `0`.
 - **Exact next measurement (`#96` remains OPEN):** Decode the full 80-byte Q4 `CCCI_FS_RX` (`fs_op=0x00001001`) request and add bounded `CCCI_FS` (`Q4` `ch=14->15`) handling before the next controlled live cycle to reach `MTK_CCCI_CTRL_HS3_READY`.
 
+### 11. Bounded Q4 `CCCI_FS` Responder & Live `op=0x1001→0x100e` Measurement (`2026-12-18`)
+
+- **GPL/AOSP-derived Q4 responder:** Implemented Q4 (`CCCI_FS_RX=14 -> CCCI_FS_TX=15`, `H2D_RINGQ4=4`, `DATA_FSD_Q=4` per `MiCode` `beryl-u-oss` `eccci/port/port_cfg.c:22,111,368` and `eccci/hif/ccci_hif_ccif.c:186-207,1131-1155,1699-1702`) codec & path policy (`eemcs_fs_ut.c:55-290,561-585,826-947,1149-1389`; `ccci_fsd.{c,h}`: `48-53,284-289`) in `mtk-ccci-hs.[ch]` and `mtk-md1-boot.c`. Only non-identifying read-only roots (`T:` `/vendor/etc/mdota`, `W:` `/vendor/firmware` minus sensitive tokens) may open read-only via `filp_open(..., O_RDONLY | O_NOFOLLOW, 0)`; write/erase/NVRAM/NVDATA/NVCFG/protect/traversal requests answer with `FS_ACCESS_DENIED (-16)` / `FS_READ_ONLY_ERROR (-45)` (logging only `op` and `status`, never path or data), and unverified ops return `-EOPNOTSUPP`.
+- **Host validation (`7.3.8-gbaaaa3604772`):** `checkpatch.pl` `0 errors, 0 warnings`; full suite `104/104` passed (`18.241 s`); `mtk-ccci-hs.ko` (`e8820185...337041`) and `mtk-md1-boot.ko` (`a6c265f7...2089176`) built with `LLVM=1 W=1` (`0` compiler warnings, matching `vermagic`).
+- **Measured live outcome (ONE cycle, `2026-12-18 00:02:46..00:02:47 UTC`, `boot_id=09d16dfd-b654-479d-89b9-769a9bc49c02`):**
+  - `HS1` + `HS2` (`"HS20"`, `ex=0`) + all `26` `Q1` `CCCI_RPC` replies (`rpc=26`, `rpc_unhandled=0`) succeeded.
+  - **`Q4` `op=0x1001` (`OPEN`):** Answered on `Q4` (`ch=15`, `status=-16 policy-denied`, `fs=1 fs_denied=1`) without exposing paths or NVRAM/NVDATA contents.
+  - **`Q4` `op=0x100e` (`GETDISKINFO`, blocker):** MD1 accepted the `0x1001` reply and `~100 us` later sent `op=0x100e` (`MTK_CCCI_FS_OP_GETDISKINFO`), where `mtk_md1_dispatch_fs_req` returned `-95` (`-EOPNOTSUPP`, `fsm=3 WAIT_HS3`, `boot1=0x53320000`, `irq=(29,0)`, `rchnum=0x00008012`, `ex=0`). Clean MTCMOS OFF and reverse `rmmod`.
+- **Exact next measurement (`#96` remains OPEN):** Implement bounded `MTK_CCCI_FS_OP_GETDISKINFO` (`0x100e`, `ccci_fsd.c:3943-3954`) handling with host unit/integration tests before the next single `allow_md1_release=1` cycle to advance toward `MTK_CCCI_CTRL_HS3_READY`.
+
 ---
 
 ## DPMAIF v3 and CCMNI data path (MT6855 / Gen97, issue #97) · `2026-12-17`
