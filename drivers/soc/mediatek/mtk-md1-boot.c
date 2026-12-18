@@ -23,8 +23,10 @@
 #include <linux/iopoll.h>
 #include <linux/interrupt.h>
 #include <linux/ktime.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/namei.h>
+#include <linux/netdevice.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
@@ -33,6 +35,7 @@
 #include <linux/random.h>
 #include <linux/regulator/consumer.h>
 #include <linux/sizes.h>
+#include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/statfs.h>
@@ -40,10 +43,12 @@
 #include <linux/timekeeping.h>
 #include <linux/unaligned.h>
 #include <linux/wait.h>
+#include <linux/workqueue.h>
 
 #include "mtk-ccci-hs.h"
 #include "mtk-dpmaif-plat.h"
 #include "mtk-dpmaif-net.h"
+#include "mtk-dpmaif-data.h"
 
 #define DRV_NAME			"mtk-md1-boot"
 
@@ -382,8 +387,14 @@ struct mtk_md1_boot {
 	int dpmaif_irq_aux;
 	struct mtk_dpmaif_plat_state dpmaif;
 	bool dpmaif_active;
+	struct mtk_dpmaif_data_state dpmaif_data;
+	bool dpmaif_data_active;
+	struct mtk_dpmaif_net_ops dpmaif_net_ops;
 	struct mtk_dpmaif_net_state dpmaif_net;
 	bool dpmaif_net_active;
+	struct workqueue_struct *dpmaif_wq;
+	struct work_struct dpmaif_rx_refill_work;
+	struct work_struct dpmaif_tx_work[MTK_DPMAIF_V3_TXQ_NUM];
 };
 
 static struct platform_device *mtk_md1_boot_pdev;
@@ -3884,6 +3895,7 @@ static irqreturn_t mtk_md1_dpmaif_irq_handler(int irq, void *data)
 	unsigned long flags;
 	bool sched_rx = false;
 	u32 ul_qdone = 0U;
+	struct workqueue_struct *wq = NULL;
 
 	spin_lock_irqsave(&ctx->lock, flags);
 	if (ctx->dpmaif_active && ctx->dpmaif.hw_initialized &&
@@ -3893,23 +3905,34 @@ static irqreturn_t mtk_md1_dpmaif_irq_handler(int irq, void *data)
 					     "DPMAIF L2 err irq=%d ul=0x%08x/0x%08x dl=0x%08x/0x%08x\n",
 					     irq, snap.ul_isr, snap.ul_mask,
 					     snap.dl_isr, snap.dl_mask);
-		if (ctx->dpmaif_net_active) {
-			if (snap.dl_isr & MTK_DPMAIF_DL_INT_QDONE_MSK)
+		if (ctx->dpmaif_net_active && ctx->dpmaif_data_active &&
+		    ctx->dpmaif_data.started) {
+			if (snap.dl_isr & MTK_DPMAIF_DL_INT_QDONE_MSK) {
+				(void)mtk_dpmaif_plat_mask_dl_rx(&ctx->dpmaif);
 				sched_rx = true;
+			}
 			ul_qdone = snap.ul_isr & MTK_DPMAIF_UL_INT_QDONE_MSK;
+			if (ul_qdone) {
+				u8 q;
+
+				for (q = 0U; q < ctx->dpmaif_data.cfg.txq_num; q++) {
+					if (ul_qdone & BIT(q))
+						(void)mtk_dpmaif_plat_mask_ul_tx(&ctx->dpmaif, q);
+				}
+				wq = ctx->dpmaif_wq;
+			}
 		}
 	}
 	spin_unlock_irqrestore(&ctx->lock, flags);
 
 	if (sched_rx)
 		(void)mtk_dpmaif_net_schedule_rx(&ctx->dpmaif_net, 0U);
-	if (ul_qdone) {
+	if (ul_qdone && wq) {
 		u8 q;
 
 		for (q = 0U; q < MTK_DPMAIF_V3_TXQ_NUM; q++) {
 			if (ul_qdone & BIT(q))
-				(void)mtk_dpmaif_net_tx_done_notify(
-					&ctx->dpmaif_net, q, 0U);
+				queue_work(wq, &ctx->dpmaif_tx_work[q]);
 		}
 	}
 	return IRQ_HANDLED;
@@ -4082,10 +4105,10 @@ static int mtk_md1_dpmaif_dma_alloc(void *priv, size_t size, bool cacheable,
 	void *va;
 
 	if (cacheable) {
-		va = kmalloc(size, GFP_KERNEL);
+		va = kzalloc(size, GFP_KERNEL);
 		if (!va)
 			return -ENOMEM;
-		dma_handle = dma_map_single(dma_dev, va, size, DMA_TO_DEVICE);
+		dma_handle = dma_map_single(dma_dev, va, size, DMA_BIDIRECTIONAL);
 		if (dma_mapping_error(dma_dev, dma_handle)) {
 			kfree(va);
 			return -ENOMEM;
@@ -4113,7 +4136,7 @@ static void mtk_md1_dpmaif_dma_free(void *priv, struct mtk_dpmaif_dma_buf *buf)
 
 	if (buf->cacheable) {
 		dma_unmap_single(dma_dev, (dma_addr_t)buf->dma_addr, buf->size,
-				 DMA_TO_DEVICE);
+				 DMA_BIDIRECTIONAL);
 		kfree(buf->va);
 	} else {
 		dma_free_coherent(dma_dev, buf->size, buf->va,
@@ -4158,6 +4181,275 @@ static void mtk_md1_dpmaif_udelay(void *priv, unsigned int usecs)
 	udelay(usecs);
 }
 
+static void *mtk_md1_dpmaif_mem_alloc(void *priv, size_t size)
+{
+	(void)priv;
+	return kvzalloc(size, GFP_KERNEL);
+}
+
+static void mtk_md1_dpmaif_mem_free(void *priv, void *ptr)
+{
+	(void)priv;
+	kvfree(ptr);
+}
+
+static struct sk_buff *mtk_md1_dpmaif_rx_skb_alloc(void *priv, u32 size)
+{
+	(void)priv;
+	return __dev_alloc_skb(size, GFP_ATOMIC);
+}
+
+static void mtk_md1_dpmaif_skb_free(void *priv, struct sk_buff *skb)
+{
+	(void)priv;
+	dev_kfree_skb_any(skb);
+}
+
+static int mtk_md1_dpmaif_rx_skb_set_data(void *priv, struct sk_buff *skb,
+					  u32 offset, u32 len)
+{
+	(void)priv;
+
+	skb->len = 0;
+	skb_reset_tail_pointer(skb);
+	skb_reserve(skb, offset);
+	if (skb_tailroom(skb) < (int)len)
+		return -ENOBUFS;
+
+	skb_put(skb, len);
+	return 0;
+}
+
+static struct page *mtk_md1_dpmaif_rx_frag_alloc(void *priv, u32 size,
+						 u32 *offset_out)
+{
+	struct page *page;
+	void *vaddr;
+
+	(void)priv;
+	vaddr = netdev_alloc_frag(size);
+	if (!vaddr)
+		return NULL;
+
+	page = virt_to_head_page(vaddr);
+	*offset_out = (u32)((u8 *)vaddr - (u8 *)page_address(page));
+	return page;
+}
+
+static void mtk_md1_dpmaif_rx_frag_free(void *priv, struct page *page)
+{
+	(void)priv;
+	put_page(page);
+}
+
+static int mtk_md1_dpmaif_rx_skb_add_frag(void *priv, struct sk_buff *skb,
+					  struct page *page, u32 offset,
+					  u32 len, u32 truesize)
+{
+	struct skb_shared_info *shinfo = skb_shinfo(skb);
+
+	(void)priv;
+	if (shinfo->nr_frags >= MAX_SKB_FRAGS)
+		return -EINVAL;
+
+	skb_add_rx_frag(skb, shinfo->nr_frags, page, offset, len, truesize);
+	return 0;
+}
+
+static int mtk_md1_dpmaif_dma_map_rx_skb(void *priv, struct sk_buff *skb,
+					 u32 size, u64 *dma_addr_out)
+{
+	struct mtk_md1_boot *ctx = priv;
+	struct device *dma_dev = &ctx->dpmaif_pdev->dev;
+	dma_addr_t addr;
+
+	addr = dma_map_single(dma_dev, skb->data, size, DMA_FROM_DEVICE);
+	if (dma_mapping_error(dma_dev, addr))
+		return -ENOMEM;
+
+	*dma_addr_out = (u64)addr;
+	return 0;
+}
+
+static void mtk_md1_dpmaif_dma_unmap_rx_skb(void *priv, u64 dma_addr, u32 size)
+{
+	struct mtk_md1_boot *ctx = priv;
+
+	dma_unmap_single(&ctx->dpmaif_pdev->dev, (dma_addr_t)dma_addr, size,
+			 DMA_FROM_DEVICE);
+}
+
+static int mtk_md1_dpmaif_dma_map_rx_frag(void *priv, struct page *page,
+					  u32 offset, u32 size,
+					  u64 *dma_addr_out)
+{
+	struct mtk_md1_boot *ctx = priv;
+	struct device *dma_dev = &ctx->dpmaif_pdev->dev;
+	dma_addr_t addr;
+
+	addr = dma_map_page(dma_dev, page, offset, size, DMA_FROM_DEVICE);
+	if (dma_mapping_error(dma_dev, addr))
+		return -ENOMEM;
+
+	*dma_addr_out = (u64)addr;
+	return 0;
+}
+
+static void mtk_md1_dpmaif_dma_unmap_rx_frag(void *priv, u64 dma_addr,
+					     u32 size)
+{
+	struct mtk_md1_boot *ctx = priv;
+
+	dma_unmap_page(&ctx->dpmaif_pdev->dev, (dma_addr_t)dma_addr, size,
+		       DMA_FROM_DEVICE);
+}
+
+static void mtk_md1_dpmaif_dma_sync_pit_cpu(void *priv,
+					    const struct mtk_dpmaif_dma_buf *buf,
+					    size_t offset, size_t len)
+{
+	struct mtk_md1_boot *ctx = priv;
+
+	dma_sync_single_range_for_cpu(&ctx->dpmaif_pdev->dev,
+				      (dma_addr_t)buf->dma_addr, offset, len,
+				      DMA_FROM_DEVICE);
+}
+
+static int mtk_md1_dpmaif_tx_skb_inspect(void *priv, const struct sk_buff *skb,
+					 u32 *pkt_len_out, u8 *ip_ver_out,
+					 bool *csum_partial_out,
+					 bool *high_prio_out,
+					 u16 *seg_lens_out, size_t max_segs,
+					 size_t *seg_cnt_out)
+{
+	const struct skb_shared_info *shinfo = skb_shinfo(skb);
+	u32 headlen = skb_headlen(skb);
+	u8 nibble;
+	size_t i;
+
+	(void)priv;
+	if (shinfo->frag_list)
+		return -EOPNOTSUPP;
+	if (headlen == 0U || headlen > 0xffffU)
+		return -EINVAL;
+	if (1U + shinfo->nr_frags > max_segs)
+		return -EMSGSIZE;
+
+	nibble = skb->data[0] & 0xf0U;
+	if (nibble == 0x40U)
+		*ip_ver_out = 4U;
+	else if (nibble == 0x60U)
+		*ip_ver_out = 6U;
+	else
+		return -EPROTONOSUPPORT;
+
+	*pkt_len_out = skb->len;
+	*csum_partial_out = (skb->ip_summed == CHECKSUM_PARTIAL);
+	*high_prio_out = !!(skb->mark & MTK_DPMAIF_DATA_TX_PRIO_MARK);
+	seg_lens_out[0] = (u16)headlen;
+
+	for (i = 0U; i < shinfo->nr_frags; i++) {
+		u32 flen = skb_frag_size(&shinfo->frags[i]);
+
+		if (flen == 0U || flen > 0xffffU)
+			return -EINVAL;
+		seg_lens_out[i + 1U] = (u16)flen;
+	}
+
+	*seg_cnt_out = 1U + shinfo->nr_frags;
+	return 0;
+}
+
+static int mtk_md1_dpmaif_tx_dma_map_seg(void *priv, const struct sk_buff *skb,
+					 size_t seg_idx, u64 *dma_addr_out)
+{
+	struct mtk_md1_boot *ctx = priv;
+	struct device *dma_dev = &ctx->dpmaif_pdev->dev;
+	dma_addr_t addr;
+
+	if (seg_idx == 0U) {
+		addr = dma_map_single(dma_dev, skb->data, skb_headlen(skb),
+				      DMA_TO_DEVICE);
+	} else {
+		const skb_frag_t *frag = &skb_shinfo(skb)->frags[seg_idx - 1U];
+
+		addr = skb_frag_dma_map(dma_dev, frag, 0, skb_frag_size(frag),
+					DMA_TO_DEVICE);
+	}
+
+	if (dma_mapping_error(dma_dev, addr))
+		return -ENOMEM;
+
+	*dma_addr_out = (u64)addr;
+	return 0;
+}
+
+static void mtk_md1_dpmaif_tx_dma_unmap_seg(void *priv, u64 dma_addr, u32 len,
+					    bool is_frag)
+{
+	struct mtk_md1_boot *ctx = priv;
+	struct device *dma_dev = &ctx->dpmaif_pdev->dev;
+
+	if (is_frag)
+		dma_unmap_page(dma_dev, (dma_addr_t)dma_addr, len,
+			       DMA_TO_DEVICE);
+	else
+		dma_unmap_single(dma_dev, (dma_addr_t)dma_addr, len,
+				 DMA_TO_DEVICE);
+}
+
+static void mtk_md1_dpmaif_schedule_rx_refill(void *priv)
+{
+	struct mtk_md1_boot *ctx = priv;
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctx->lock, flags);
+	if (ctx->dpmaif_data_active && !ctx->dpmaif_data.tearing_down &&
+	    ctx->dpmaif_wq)
+		queue_work(ctx->dpmaif_wq, &ctx->dpmaif_rx_refill_work);
+	spin_unlock_irqrestore(&ctx->lock, flags);
+}
+
+static void mtk_md1_dpmaif_rx_refill_work_fn(struct work_struct *work)
+{
+	struct mtk_md1_boot *ctx =
+		container_of(work, struct mtk_md1_boot, dpmaif_rx_refill_work);
+
+	if (ctx->dpmaif_data_active && !ctx->dpmaif_data.tearing_down)
+		(void)mtk_dpmaif_data_refill_rx(&ctx->dpmaif_data);
+}
+
+static void mtk_md1_dpmaif_tx_done_work_fn(struct work_struct *work)
+{
+	struct mtk_md1_boot *ctx;
+	u8 q_idx = 0U;
+	int ret;
+
+	for (q_idx = 0U; q_idx < MTK_DPMAIF_V3_TXQ_NUM; q_idx++) {
+		ctx = container_of(work, struct mtk_md1_boot,
+				   dpmaif_tx_work[q_idx]);
+		if (ctx->dpmaif_tx_work + q_idx == work)
+			break;
+	}
+	if (q_idx >= MTK_DPMAIF_V3_TXQ_NUM)
+		return;
+
+	if (!ctx->dpmaif_data_active || ctx->dpmaif_data.tearing_down)
+		return;
+
+	ret = mtk_dpmaif_data_tx_done(&ctx->dpmaif_data, q_idx,
+				      ctx->dpmaif_data.cfg.drb_cnt);
+	if (ret == -EAGAIN) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&ctx->lock, flags);
+		if (ctx->dpmaif_data_active && !ctx->dpmaif_data.tearing_down &&
+		    ctx->dpmaif_wq)
+			queue_work(ctx->dpmaif_wq, work);
+		spin_unlock_irqrestore(&ctx->lock, flags);
+	}
+}
+
 static void mtk_md1_teardown_dpmaif_net(struct mtk_md1_boot *ctx)
 {
 	if (ctx->dpmaif_net_active) {
@@ -4166,9 +4458,34 @@ static void mtk_md1_teardown_dpmaif_net(struct mtk_md1_boot *ctx)
 	}
 }
 
+static void mtk_md1_teardown_dpmaif_data(struct mtk_md1_boot *ctx)
+{
+	struct workqueue_struct *wq;
+	unsigned long flags;
+	bool was_active;
+
+	spin_lock_irqsave(&ctx->lock, flags);
+	was_active = ctx->dpmaif_data_active;
+	ctx->dpmaif_data_active = false;
+	wq = ctx->dpmaif_wq;
+	ctx->dpmaif_wq = NULL;
+	spin_unlock_irqrestore(&ctx->lock, flags);
+
+	if (was_active)
+		mtk_dpmaif_data_stop(&ctx->dpmaif_data);
+	if (wq) {
+		flush_workqueue(wq);
+		destroy_workqueue(wq);
+	}
+	if (was_active)
+		mtk_dpmaif_data_teardown(&ctx->dpmaif_data);
+	memset(&ctx->dpmaif_net_ops, 0, sizeof(ctx->dpmaif_net_ops));
+}
+
 static void mtk_md1_teardown_dpmaif(struct mtk_md1_boot *ctx)
 {
 	mtk_md1_teardown_dpmaif_net(ctx);
+	mtk_md1_teardown_dpmaif_data(ctx);
 	if (ctx->dpmaif_active) {
 		mtk_dpmaif_plat_teardown(&ctx->dpmaif);
 		ctx->dpmaif_active = false;
@@ -4183,9 +4500,32 @@ static void mtk_md1_teardown_dpmaif(struct mtk_md1_boot *ctx)
 	}
 }
 
-static int mtk_md1_setup_dpmaif_net(struct mtk_md1_boot *ctx)
+static int mtk_md1_setup_dpmaif_data(struct mtk_md1_boot *ctx)
 {
 	struct mtk_dpmaif_net_cfg net_cfg;
+	struct mtk_dpmaif_data_cfg data_cfg;
+	static const struct mtk_dpmaif_data_ops ops = {
+		.mem_alloc = mtk_md1_dpmaif_mem_alloc,
+		.mem_free = mtk_md1_dpmaif_mem_free,
+		.rx_skb_alloc = mtk_md1_dpmaif_rx_skb_alloc,
+		.skb_free = mtk_md1_dpmaif_skb_free,
+		.rx_skb_set_data = mtk_md1_dpmaif_rx_skb_set_data,
+		.rx_frag_alloc = mtk_md1_dpmaif_rx_frag_alloc,
+		.rx_frag_free = mtk_md1_dpmaif_rx_frag_free,
+		.rx_skb_add_frag = mtk_md1_dpmaif_rx_skb_add_frag,
+		.dma_map_rx_skb = mtk_md1_dpmaif_dma_map_rx_skb,
+		.dma_unmap_rx_skb = mtk_md1_dpmaif_dma_unmap_rx_skb,
+		.dma_map_rx_frag = mtk_md1_dpmaif_dma_map_rx_frag,
+		.dma_unmap_rx_frag = mtk_md1_dpmaif_dma_unmap_rx_frag,
+		.dma_sync_pit_cpu = mtk_md1_dpmaif_dma_sync_pit_cpu,
+		.tx_skb_inspect = mtk_md1_dpmaif_tx_skb_inspect,
+		.tx_dma_map_seg = mtk_md1_dpmaif_tx_dma_map_seg,
+		.tx_dma_unmap_seg = mtk_md1_dpmaif_tx_dma_unmap_seg,
+		.udelay = mtk_md1_dpmaif_udelay,
+		.schedule_rx_refill = mtk_md1_dpmaif_schedule_rx_refill,
+	};
+	struct mtk_dpmaif_data_ops ctx_ops;
+	u32 q;
 	int ret;
 
 	if (!allow_md1_release || !allow_dpmaif_probe)
@@ -4195,21 +4535,72 @@ static int mtk_md1_setup_dpmaif_net(struct mtk_md1_boot *ctx)
 	    !ctx->dpmaif_pdev)
 		return -ENODEV;
 
+	ctx->dpmaif_wq = alloc_workqueue("mtk_dpmaif_wq", WQ_MEM_RECLAIM, 0);
+	if (!ctx->dpmaif_wq)
+		return -ENOMEM;
+
+	INIT_WORK(&ctx->dpmaif_rx_refill_work, mtk_md1_dpmaif_rx_refill_work_fn);
+	for (q = 0U; q < MTK_DPMAIF_V3_TXQ_NUM; q++)
+		INIT_WORK(&ctx->dpmaif_tx_work[q],
+			  mtk_md1_dpmaif_tx_done_work_fn);
+
 	mtk_dpmaif_net_cfg_init_defaults(&net_cfg, &ctx->dpmaif.cfg);
+	mtk_dpmaif_data_cfg_init_defaults(&data_cfg, &ctx->dpmaif.cfg,
+					  &net_cfg);
+	ctx_ops = ops;
+	ctx_ops.priv = ctx;
+
+	ctx->dpmaif_data_active = true;
+	ret = mtk_dpmaif_data_init(&ctx->dpmaif_data, &ctx->dpmaif,
+				   &ctx->dpmaif_net, allow_md1_release,
+				   allow_dpmaif_probe, &data_cfg, &ctx_ops);
+	if (ret) {
+		ctx->dpmaif_data_active = false;
+		destroy_workqueue(ctx->dpmaif_wq);
+		ctx->dpmaif_wq = NULL;
+		return ret;
+	}
+
+	mtk_dpmaif_data_get_net_ops(&ctx->dpmaif_net_ops, &ctx->dpmaif_data);
+	return 0;
+}
+
+static int mtk_md1_setup_dpmaif_net(struct mtk_md1_boot *ctx)
+{
+	struct mtk_dpmaif_net_cfg net_cfg;
+	int ret;
+
+	if (!allow_md1_release || !allow_dpmaif_probe)
+		return -EPERM;
+
+	if (!ctx->dpmaif_active || !ctx->dpmaif.hw_initialized ||
+	    !ctx->dpmaif_pdev || !ctx->dpmaif_data_active ||
+	    !ctx->dpmaif_data.initialized)
+		return -ENODEV;
+
+	mtk_dpmaif_net_cfg_init_defaults(&net_cfg, &ctx->dpmaif.cfg);
+	net_cfg.allow_tx = true;
 	ctx->dpmaif_net_active = true;
 	ret = mtk_dpmaif_net_register(&ctx->dpmaif_net,
 				      &ctx->dpmaif_pdev->dev,
 				      &ctx->dpmaif,
 				      allow_md1_release,
 				      allow_dpmaif_probe,
-				      &net_cfg, NULL);
+				      &net_cfg, &ctx->dpmaif_net_ops);
 	if (ret) {
 		ctx->dpmaif_net_active = false;
 		return ret;
 	}
 
+	ret = mtk_dpmaif_data_start(&ctx->dpmaif_data, allow_md1_release,
+				    allow_dpmaif_probe);
+	if (ret) {
+		mtk_md1_teardown_dpmaif_net(ctx);
+		return ret;
+	}
+
 	dev_info(ctx->dev,
-		 "DPMAIF WWAN netdev & NAPI skeleton registered: links=%u max_links=%u txq=%u depth=%u budget=%u mtu=%u..%u\n",
+		 "DPMAIF WWAN netdev & data path registered: links=%u max_links=%u txq=%u depth=%u budget=%u mtu=%u..%u\n",
 		 ctx->dpmaif_net.active_links, net_cfg.max_links,
 		 net_cfg.txq_num, net_cfg.txq_depth, net_cfg.napi_budget,
 		 net_cfg.default_mtu, net_cfg.max_mtu);
@@ -4482,6 +4873,11 @@ static int mtk_md1_boot_probe(struct platform_device *pdev)
 
 	if (allow_dpmaif_probe) {
 		ret = mtk_md1_setup_dpmaif(ctx);
+		if (ret) {
+			md1_power_off_hw(ctx);
+			goto out_unmap;
+		}
+		ret = mtk_md1_setup_dpmaif_data(ctx);
 		if (ret) {
 			md1_power_off_hw(ctx);
 			goto out_unmap;

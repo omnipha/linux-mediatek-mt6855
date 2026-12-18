@@ -121,11 +121,20 @@ class TestMtkMd1Boot(unittest.TestCase):
         self.assertIn("if (!allow_md1_release || !allow_dpmaif_probe)", dpmaif_fn)
         self.assertIn("return -EPERM;", dpmaif_fn)
 
+        dpmaif_data_pos = probe_body.find("mtk_md1_setup_dpmaif_data")
+        self.assertGreater(dpmaif_data_pos, dpmaif_setup_pos)
+        dpmaif_data_fn = src.split("mtk_md1_setup_dpmaif_data(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("if (!allow_md1_release || !allow_dpmaif_probe)", dpmaif_data_fn)
+        self.assertIn("return -EPERM;", dpmaif_data_fn)
+        self.assertIn("!ctx->dpmaif_active || !ctx->dpmaif.hw_initialized", dpmaif_data_fn)
+
         dpmaif_net_pos = probe_body.find("mtk_md1_setup_dpmaif_net")
-        self.assertGreater(dpmaif_net_pos, dpmaif_setup_pos)
+        self.assertGreater(dpmaif_net_pos, dpmaif_data_pos)
         dpmaif_net_fn = src.split("mtk_md1_setup_dpmaif_net(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("if (!allow_md1_release || !allow_dpmaif_probe)", dpmaif_net_fn)
         self.assertIn("!ctx->dpmaif_active || !ctx->dpmaif.hw_initialized", dpmaif_net_fn)
+        self.assertIn("!ctx->dpmaif_data_active", dpmaif_net_fn)
+        self.assertIn("!ctx->dpmaif_data.initialized", dpmaif_net_fn)
 
     def test_c_boot_status_helpers(self):
         src = DRV.read_text()

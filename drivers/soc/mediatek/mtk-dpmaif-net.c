@@ -538,7 +538,10 @@ int mtk_dpmaif_net_register(struct mtk_dpmaif_net_state *net,
 
 	memset(net, 0, sizeof(*net));
 	net->cfg = *cfg;
-	net->ops = ops;
+	if (ops) {
+		net->ops_copy = *ops;
+		net->ops = &net->ops_copy;
+	}
 	net->parent_dev = parent_dev;
 	net->plat = plat;
 	spin_lock_init(&net->lock);
@@ -646,6 +649,85 @@ int mtk_dpmaif_net_schedule_rx(struct mtk_dpmaif_net_state *net, u32 rxq_idx)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(mtk_dpmaif_net_schedule_rx);
+
+int mtk_dpmaif_net_rx_deliver(struct mtk_dpmaif_net_state *net, u32 rxq_idx,
+			      u8 if_id, struct sk_buff *skb, u8 ip_ver,
+			      bool csum_unnecessary)
+{
+	struct mtk_dpmaif_net_rxq_state *rxq;
+	struct mtk_dpmaif_net_link *link;
+	struct net_device *dev = NULL;
+	unsigned long flags;
+	u32 skb_len;
+	int err = 0;
+
+	if (!skb)
+		return -EINVAL;
+
+	if (!net || !net->initialized || rxq_idx >= net->cfg.rxq_num) {
+		dev_kfree_skb_any(skb);
+		return -EINVAL;
+	}
+
+	rxq = &net->rxq[rxq_idx];
+
+	if (if_id >= net->cfg.max_links ||
+	    if_id == MTK_DPMAIF_CCMNI_REPLICA_IDX) {
+		err = -EINVAL;
+		goto drop_skb;
+	}
+
+	if (ip_ver != MTK_DPMAIF_PIT_IP4 && ip_ver != MTK_DPMAIF_PIT_IP6) {
+		err = -EPROTONOSUPPORT;
+		goto drop_skb;
+	}
+
+	spin_lock_irqsave(&net->lock, flags);
+	if (net->tearing_down || !net->wwan_registered || !rxq->que_started) {
+		spin_unlock_irqrestore(&net->lock, flags);
+		err = -ENODEV;
+		goto drop_skb;
+	}
+
+	link = net->links[if_id];
+	if (!link || !link->dev || atomic_read(&link->usage) <= 0 ||
+	    !netif_running(link->dev)) {
+		if (link && link->dev)
+			dev = link->dev;
+		spin_unlock_irqrestore(&net->lock, flags);
+		err = -ENODEV;
+		goto drop_skb;
+	}
+	dev = link->dev;
+	spin_unlock_irqrestore(&net->lock, flags);
+
+	skb_len = skb->len;
+	if (skb_len == 0U || skb_len > dev->mtu || !skb->data) {
+		err = -EMSGSIZE;
+		goto drop_skb;
+	}
+
+	skb->dev = dev;
+	skb->protocol = (ip_ver == MTK_DPMAIF_PIT_IP6) ? htons(ETH_P_IPV6) :
+							 htons(ETH_P_IP);
+	skb->ip_summed = csum_unnecessary ? CHECKSUM_UNNECESSARY :
+					    CHECKSUM_NONE;
+
+	dev->stats.rx_packets++;
+	dev->stats.rx_bytes += skb_len;
+	napi_gro_receive(&rxq->napi, skb);
+	return 0;
+
+drop_skb:
+	spin_lock_irqsave(&net->lock, flags);
+	rxq->rx_dropped++;
+	spin_unlock_irqrestore(&net->lock, flags);
+	if (dev)
+		dev->stats.rx_dropped++;
+	dev_kfree_skb_any(skb);
+	return err;
+}
+EXPORT_SYMBOL_GPL(mtk_dpmaif_net_rx_deliver);
 
 static void mtk_dpmaif_net_wake_all_links_txq(struct mtk_dpmaif_net_state *net,
 					      u8 txq_idx)

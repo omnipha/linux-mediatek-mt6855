@@ -21,3 +21,4 @@ obj-$(CONFIG_MTK_CCCI_HS) += mtk-ccci-hs.o
 obj-$(CONFIG_MTK_DPMAIF_DESC) += mtk-dpmaif-desc.o
 obj-$(CONFIG_MTK_DPMAIF_PLAT) += mtk-dpmaif-plat.o
 obj-$(CONFIG_MTK_DPMAIF_NET) += mtk-dpmaif-net.o
+obj-$(CONFIG_MTK_DPMAIF_DATA) += mtk-dpmaif-data.o

@@ -811,6 +811,27 @@ static void test_doorbells_status_and_irq(void)
 	assert(hw.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_PD_AP_UL_L2TISAR0 / 4U] ==
 	       (1U << 5)); /* masked bit untouched */
 
+	/* L2 mask/unmask & IP_BUSY clear helpers */
+	assert(mtk_dpmaif_plat_mask_dl_rx(&st) == 0);
+	assert((hw.regs[MTK_DPMAIF_WIN_AO_UL][MTK_DPMAIF_AO_UL_APDL_L2TIMR0 / 4U] &
+		MTK_DPMAIF_DL_INT_QDONE_MSK) != 0U);
+	assert(mtk_dpmaif_plat_unmask_dl_rx(&st) == 0);
+	assert((hw.regs[MTK_DPMAIF_WIN_AO_UL][MTK_DPMAIF_AO_UL_APDL_L2TIMR0 / 4U] &
+		MTK_DPMAIF_DL_INT_QDONE_MSK) == 0U);
+
+	assert(mtk_dpmaif_plat_mask_ul_tx(&st, 2U) == 0);
+	assert((hw.regs[MTK_DPMAIF_WIN_AO_UL][MTK_DPMAIF_AO_UL_AP_L2TIMR0 / 4U] &
+		(1U << 2)) != 0U);
+	assert(mtk_dpmaif_plat_unmask_ul_tx(&st, 2U) == 0);
+	assert((hw.regs[MTK_DPMAIF_WIN_AO_UL][MTK_DPMAIF_AO_UL_AP_L2TIMR0 / 4U] &
+		(1U << 2)) == 0U);
+	assert(mtk_dpmaif_plat_mask_ul_tx(&st, 4U) == -EINVAL);
+	assert(mtk_dpmaif_plat_unmask_ul_tx(&st, 4U) == -EINVAL);
+
+	hw.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_PD_AP_IP_BUSY / 4U] = 0x3U;
+	assert(mtk_dpmaif_plat_clr_ip_busy(&st) == 0);
+	assert(hw.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_PD_AP_IP_BUSY / 4U] == 0U);
+
 	mtk_dpmaif_plat_teardown(&st);
 	assert_zero_leaks(&hw);
 }

@@ -201,10 +201,16 @@ typedef u64 netdev_features_t;
         """#ifndef _SHIM_LINUX_SKBUFF_H
 #define _SHIM_LINUX_SKBUFF_H
 #include <linux/types.h>
+#define CHECKSUM_NONE 0
+#define CHECKSUM_UNNECESSARY 1
+struct net_device;
 struct sk_buff {
 	u32 len;
 	u8 *data;
 	unsigned int headroom;
+	struct net_device *dev;
+	u16 protocol;
+	u8 ip_summed;
 	bool freed;
 };
 static inline unsigned int skb_headroom(const struct sk_buff *skb)
@@ -264,6 +270,7 @@ struct net_device_stats {
 	u64 tx_errors;
 	u64 rx_packets;
 	u64 rx_bytes;
+	u64 rx_dropped;
 };
 
 struct net_device_ops {
@@ -331,6 +338,11 @@ void netif_tx_stop_queue(struct netdev_queue *dev_queue);
 void netif_tx_wake_queue(struct netdev_queue *dev_queue);
 bool netif_tx_queue_stopped(const struct netdev_queue *dev_queue);
 bool netif_running(const struct net_device *dev);
+void napi_gro_receive(struct napi_struct *napi, struct sk_buff *skb);
+static inline u16 htons(u16 v)
+{
+	return (u16)((v >> 8) | (v << 8));
+}
 #endif
 """
     )
@@ -419,6 +431,8 @@ struct sim_env {
 	bool rx_poll_more;
 	int rx_poll_calls;
 	int rx_unmask_calls;
+	int gro_rx_calls;
+	struct sk_buff *last_gro_skb;
 	int tx_submit_ret;
 	int tx_submit_calls;
 	u8 last_tx_if_id;
@@ -596,6 +610,12 @@ void netif_tx_stop_queue(struct netdev_queue *q) { q->stopped = true; }
 void netif_tx_wake_queue(struct netdev_queue *q) { q->stopped = false; }
 bool netif_tx_queue_stopped(const struct netdev_queue *q) { return q->stopped; }
 bool netif_running(const struct net_device *dev) { return dev->running; }
+void napi_gro_receive(struct napi_struct *napi, struct sk_buff *skb)
+{
+	assert(napi != NULL && skb != NULL);
+	g_sim.gro_rx_calls++;
+	g_sim.last_gro_skb = skb;
+}
 
 static struct net_device *sim_alloc_wwan_ndev(const struct wwan_ops *ops,
 					      u32 if_id)
@@ -1039,6 +1059,40 @@ static void test_napi_poll_and_queue_bounds(void)
 	assert(net.rxq[0].napi.poll(&net.rxq[0].napi, 16) == 0);
 	assert(g_sim.rx_poll_calls == 2);
 
+	/* RX delivery validation (open vs closed, MTU, proto, checksum) */
+	assert(wwan0->netdev_ops->ndo_open(wwan0) == 0);
+	memset(&skb, 0, sizeof(skb));
+	skb.len = 128U;
+	skb.data = ip4_pkt;
+	assert(mtk_dpmaif_net_rx_deliver(&net, 0U, 0U, &skb,
+					 MTK_DPMAIF_PIT_IP4, true) == 0);
+	assert(g_sim.gro_rx_calls == 1);
+	assert(skb.dev == wwan0 && skb.ip_summed == CHECKSUM_UNNECESSARY);
+	assert(skb.protocol == htons(ETH_P_IP));
+	assert(wwan0->stats.rx_packets == 1U && wwan0->stats.rx_bytes == 128U);
+
+	memset(&skb, 0, sizeof(skb));
+	skb.len = 1501U; /* > MTU */
+	skb.data = ip6_pkt;
+	assert(mtk_dpmaif_net_rx_deliver(&net, 0U, 0U, &skb,
+					 MTK_DPMAIF_PIT_IP6, false) == -EMSGSIZE);
+	assert(skb.freed && wwan0->stats.rx_dropped == 1U);
+
+	memset(&skb, 0, sizeof(skb));
+	skb.len = 64U;
+	skb.data = ip4_pkt;
+	assert(mtk_dpmaif_net_rx_deliver(&net, 0U, 8U, &skb,
+					 MTK_DPMAIF_PIT_IP4, true) == -EINVAL);
+	assert(skb.freed);
+
+	assert(wwan0->netdev_ops->ndo_stop(wwan0) == 0);
+	memset(&skb, 0, sizeof(skb));
+	skb.len = 64U;
+	skb.data = ip4_pkt;
+	assert(mtk_dpmaif_net_rx_deliver(&net, 0U, 0U, &skb,
+					 MTK_DPMAIF_PIT_IP4, true) == -ENODEV);
+	assert(skb.freed);
+
 	mtk_dpmaif_net_teardown(&net);
 	assert_zero_leaks();
 }
@@ -1180,8 +1234,10 @@ class TestMtkDpmaifNet(unittest.TestCase):
         self.assertIn("if (!allow_md1_release || !allow_dpmaif_probe)", setup_net_body)
         self.assertIn("return -EPERM;", setup_net_body)
         self.assertIn("!ctx->dpmaif_active || !ctx->dpmaif.hw_initialized", setup_net_body)
+        self.assertIn("!ctx->dpmaif_data_active", setup_net_body)
+        self.assertIn("!ctx->dpmaif_data.initialized", setup_net_body)
         self.assertIn("return -ENODEV;", setup_net_body)
-        self.assertIn("&net_cfg, NULL", setup_net_body)
+        self.assertIn("&net_cfg, &ctx->dpmaif_net_ops", setup_net_body)
 
         probe_body = boot_src.split("mtk_md1_boot_probe(", 1)[1].split("\n}\n", 1)[0]
         pos_dpmaif = probe_body.find("mtk_md1_setup_dpmaif(ctx)")

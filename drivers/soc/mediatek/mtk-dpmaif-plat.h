@@ -287,6 +287,7 @@ struct mtk_dpmaif_irq_snapshot {
 
 struct mtk_dpmaif_plat_state {
 	struct mtk_dpmaif_plat_cfg cfg;
+	struct mtk_dpmaif_plat_ops ops_copy;
 	const struct mtk_dpmaif_plat_ops *ops;
 
 	bool clks_acquired;
@@ -351,5 +352,11 @@ int mtk_dpmaif_plat_read_ul_drb_ridx(struct mtk_dpmaif_plat_state *st,
 
 int mtk_dpmaif_plat_handle_irq(struct mtk_dpmaif_plat_state *st,
 			       struct mtk_dpmaif_irq_snapshot *snap);
+
+int mtk_dpmaif_plat_mask_dl_rx(struct mtk_dpmaif_plat_state *st);
+int mtk_dpmaif_plat_unmask_dl_rx(struct mtk_dpmaif_plat_state *st);
+int mtk_dpmaif_plat_mask_ul_tx(struct mtk_dpmaif_plat_state *st, u8 q_num);
+int mtk_dpmaif_plat_unmask_ul_tx(struct mtk_dpmaif_plat_state *st, u8 q_num);
+int mtk_dpmaif_plat_clr_ip_busy(struct mtk_dpmaif_plat_state *st);
 
 #endif /* __MTK_DPMAIF_PLAT_H__ */

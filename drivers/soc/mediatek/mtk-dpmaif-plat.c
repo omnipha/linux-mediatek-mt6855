@@ -794,7 +794,8 @@ int mtk_dpmaif_plat_probe_setup(struct mtk_dpmaif_plat_state *st,
 
 	memset(st, 0, sizeof(*st));
 	st->cfg = validated;
-	st->ops = ops;
+	st->ops_copy = *ops;
+	st->ops = &st->ops_copy;
 	need_reset_pd = (validated.hw_reset_ver == MTK_DPMAIF_HW_RESET_V1);
 
 	ret = ops->get_clks(ops->priv);
@@ -1151,6 +1152,99 @@ int mtk_dpmaif_plat_handle_irq(struct mtk_dpmaif_plat_state *st,
 	return 0;
 }
 EXPORT_SYMBOL_GPL(mtk_dpmaif_plat_handle_irq);
+
+int mtk_dpmaif_plat_mask_dl_rx(struct mtk_dpmaif_plat_state *st)
+{
+	int ret;
+
+	if (!st || !st->mmio_mapped || !st->hw_initialized)
+		return -EINVAL;
+
+	dpmaif_wr32(st, MTK_DPMAIF_WIN_AO_UL, MTK_DPMAIF_AO_UL_APDL_L2TIMSR0,
+		    MTK_DPMAIF_DL_INT_QDONE_MSK);
+	ret = dpmaif_poll_mask_set(st, MTK_DPMAIF_WIN_AO_UL,
+				   MTK_DPMAIF_AO_UL_APDL_L2TIMR0,
+				   MTK_DPMAIF_DL_INT_QDONE_MSK);
+	st->dl_l2_mask = dpmaif_rd32(st, MTK_DPMAIF_WIN_AO_UL,
+				     MTK_DPMAIF_AO_UL_APDL_L2TIMR0);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mtk_dpmaif_plat_mask_dl_rx);
+
+int mtk_dpmaif_plat_unmask_dl_rx(struct mtk_dpmaif_plat_state *st)
+{
+	int ret;
+
+	if (!st || !st->mmio_mapped || !st->hw_initialized)
+		return -EINVAL;
+
+	dpmaif_wr32(st, MTK_DPMAIF_WIN_AO_UL, MTK_DPMAIF_AO_UL_APDL_L2TIMCR0,
+		    MTK_DPMAIF_DL_INT_QDONE_MSK);
+	ret = dpmaif_poll_mask_clear(st, MTK_DPMAIF_WIN_AO_UL,
+				     MTK_DPMAIF_AO_UL_APDL_L2TIMR0,
+				     MTK_DPMAIF_DL_INT_QDONE_MSK);
+	st->dl_l2_mask = dpmaif_rd32(st, MTK_DPMAIF_WIN_AO_UL,
+				     MTK_DPMAIF_AO_UL_APDL_L2TIMR0);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mtk_dpmaif_plat_unmask_dl_rx);
+
+int mtk_dpmaif_plat_mask_ul_tx(struct mtk_dpmaif_plat_state *st, u8 q_num)
+{
+	u32 bit;
+	int ret;
+
+	if (!st || !st->mmio_mapped || !st->hw_initialized ||
+	    q_num >= st->cfg.txq_num)
+		return -EINVAL;
+
+	bit = (1U << q_num) & MTK_DPMAIF_UL_INT_QDONE_MSK;
+	dpmaif_wr32(st, MTK_DPMAIF_WIN_AO_UL, MTK_DPMAIF_AO_UL_AP_L2TIMSR0,
+		    bit);
+	ret = dpmaif_poll_mask_set(st, MTK_DPMAIF_WIN_AO_UL,
+				   MTK_DPMAIF_AO_UL_AP_L2TIMR0, bit);
+	st->ul_l2_mask = dpmaif_rd32(st, MTK_DPMAIF_WIN_AO_UL,
+				     MTK_DPMAIF_AO_UL_AP_L2TIMR0);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mtk_dpmaif_plat_mask_ul_tx);
+
+int mtk_dpmaif_plat_unmask_ul_tx(struct mtk_dpmaif_plat_state *st, u8 q_num)
+{
+	u32 bit;
+	int ret;
+
+	if (!st || !st->mmio_mapped || !st->hw_initialized ||
+	    q_num >= st->cfg.txq_num)
+		return -EINVAL;
+
+	bit = (1U << q_num) & MTK_DPMAIF_UL_INT_QDONE_MSK;
+	dpmaif_wr32(st, MTK_DPMAIF_WIN_AO_UL, MTK_DPMAIF_AO_UL_AP_L2TIMCR0,
+		    bit);
+	ret = dpmaif_poll_mask_clear(st, MTK_DPMAIF_WIN_AO_UL,
+				     MTK_DPMAIF_AO_UL_AP_L2TIMR0, bit);
+	st->ul_l2_mask = dpmaif_rd32(st, MTK_DPMAIF_WIN_AO_UL,
+				     MTK_DPMAIF_AO_UL_AP_L2TIMR0);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mtk_dpmaif_plat_unmask_ul_tx);
+
+int mtk_dpmaif_plat_clr_ip_busy(struct mtk_dpmaif_plat_state *st)
+{
+	u32 ip_busy;
+
+	if (!st || !st->mmio_mapped || !st->hw_initialized)
+		return -EINVAL;
+
+	ip_busy = dpmaif_rd32(st, MTK_DPMAIF_WIN_PD_UL,
+			      MTK_DPMAIF_PD_AP_IP_BUSY);
+	if (ip_busy)
+		dpmaif_wr32(st, MTK_DPMAIF_WIN_PD_UL,
+			    MTK_DPMAIF_PD_AP_IP_BUSY, ip_busy);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_dpmaif_plat_clr_ip_busy);
 
 MODULE_AUTHOR("Omnipha");
 MODULE_DESCRIPTION("MediaTek MT6855 Gen97 DPMAIF v3 platform resource helpers");

@@ -78,6 +78,7 @@ struct mtk_dpmaif_net_rxq_state {
 	bool que_started;
 	u64 poll_calls;
 	u64 rx_packets;
+	u64 rx_dropped;
 	u64 schedule_calls;
 };
 
@@ -90,6 +91,7 @@ struct mtk_dpmaif_net_link {
 
 struct mtk_dpmaif_net_state {
 	struct mtk_dpmaif_net_cfg cfg;
+	struct mtk_dpmaif_net_ops ops_copy;
 	const struct mtk_dpmaif_net_ops *ops;
 	struct device *parent_dev;
 	struct mtk_dpmaif_plat_state *plat;
@@ -123,6 +125,9 @@ int mtk_dpmaif_net_register(struct mtk_dpmaif_net_state *net,
 void mtk_dpmaif_net_teardown(struct mtk_dpmaif_net_state *net);
 
 int mtk_dpmaif_net_schedule_rx(struct mtk_dpmaif_net_state *net, u32 rxq_idx);
+int mtk_dpmaif_net_rx_deliver(struct mtk_dpmaif_net_state *net, u32 rxq_idx,
+			      u8 if_id, struct sk_buff *skb, u8 ip_ver,
+			      bool csum_unnecessary);
 int mtk_dpmaif_net_tx_done_notify(struct mtk_dpmaif_net_state *net,
 				  u8 txq_idx, u32 released_pkts);
 int mtk_dpmaif_net_tx_full_notify(struct mtk_dpmaif_net_state *net, u8 txq_idx);

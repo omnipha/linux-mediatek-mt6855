@@ -150,6 +150,7 @@ config MTK_MD1_BOOT
 	select MTK_DPMAIF_DESC
 	select MTK_DPMAIF_PLAT
 	select MTK_DPMAIF_NET
+	select MTK_DPMAIF_DATA
 	default n
 	help
 	  Performs the missing MD1 modem power, clock/srclken_o1, CCIF
@@ -197,5 +198,15 @@ config MTK_DPMAIF_NET
 	  Gen97 DPMAIF v3 (#97). Registers only when explicitly requested
 	  after guarded DPMAIF platform probe succeeds; performs no live
 	  packet transmission, PDP context attach, or carrier configuration.
+
+config MTK_DPMAIF_DATA
+	tristate "MediaTek MT6855 DPMAIF v3 bounded RX/TX data path"
+	depends on MTK_DPMAIF_NET
+	default n
+	help
+	  Bounded RX/TX data-path handling for MT6855 Gen97 DPMAIF v3 (#97),
+	  covering DL BAT/FRG pools, PIT parsing and SKB reassembly, UL 8-byte
+	  DRB framing, doorbell submission, TX completion release, and clean
+	  teardown. Remains inert unless guarded DPMAIF probe succeeds.
 
 endmenu
