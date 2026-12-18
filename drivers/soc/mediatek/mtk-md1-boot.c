@@ -186,6 +186,17 @@ MODULE_PARM_DESC(fs_real_roots,
 #define MD1_LK_TAG_NAME_MAX		64U
 #define MD1_LK_SMEM_USER_CCISM_RAW	0x0dU
 #define MD1_CCB_CACHE_MIN_SIZE		0x200000U
+/*
+ * Sequential 4 KiB-aligned CCB slice sizes matching GPL port_smem.c:29-123,
+ * collect_ccb_info() (:135-209), and stock ccci_md_all.ko ccb_configs
+ * (.data+0x1165c, len=20) / port_smem_init (0x20a74..0x20f44).
+ */
+#define MD1_CCB_DHL_SIZE		0x72000U
+#define MD1_CCB_MD_MONITOR_SIZE		0x8000U
+#define MD1_CCB_META_SIZE		0x104000U
+#define MD1_CCB_SPLIT_TOTAL_SIZE	(MD1_CCB_DHL_SIZE + \
+					 MD1_CCB_MD_MONITOR_SIZE + \
+					 MD1_CCB_META_SIZE)
 #define MD1_ATAG_BOOT_MAGIC		0x41000802U
 #define MD1_BOOTING_NORMAL_BOOT_ID	0U
 #define MD1_BOOTING_META_BOOT_ID	1U
@@ -203,6 +214,30 @@ struct mtk_md1_smem_entry_info {
 	u32 md_view_phy;
 	u32 size;
 	bool valid;
+};
+
+enum mtk_md1_smem_clear_action {
+	MTK_MD1_SMEM_SKIP_INVALID = 0,
+	MTK_MD1_SMEM_SKIP_NCLR_FIRST,
+	MTK_MD1_SMEM_SKIP_MD3_RELATED,
+	MTK_MD1_SMEM_SKIP_UNKNOWN_USER,
+	MTK_MD1_SMEM_CLEAR,
+};
+
+struct mtk_md1_smem_clear_item {
+	u64 ap_phy;
+	u32 size;
+	u32 uid;
+	bool is_cacheable;
+};
+
+struct mtk_md1_smem_clear_plan {
+	struct mtk_md1_smem_clear_item items[MTK_SMEM_USER_MAX * 2U];
+	u32 count;
+	u32 nc_clear_cnt;
+	u32 c_clear_cnt;
+	u32 nclr_first_skip_cnt;
+	u64 total_clear_bytes;
 };
 
 struct mtk_md1_lk_layout {
@@ -620,24 +655,43 @@ static u32 mtk_md1_capability_for_image_type(u32 image_type)
 static void mtk_md1_populate_ccb_split(struct mtk_md1_lk_layout *out,
 					 u64 ccb_ap, u32 ccb_sz)
 {
-	u64 ccb_delta;
-	u32 ccb_md;
-	u32 uid;
+	static const u32 ccb_sizes[3] = {
+		MD1_CCB_DHL_SIZE,
+		MD1_CCB_MD_MONITOR_SIZE,
+		MD1_CCB_META_SIZE,
+	};
+	u64 ccb_delta, cur_ap;
+	u32 ccb_md, cur_md;
+	u32 i, uid;
 
-	if (!out->has_bank4_c || ccb_sz <= MD1_CCB_CACHE_MIN_SIZE ||
-	    ccb_ap < out->bank4_c_ap_phy)
+	if (!out || !out->has_bank4_c || ccb_sz <= MD1_CCB_CACHE_MIN_SIZE ||
+	    ccb_ap < out->bank4_c_ap_phy || (ccb_ap & 0xfffULL) != 0ULL)
+		return;
+
+	if (MD1_CCB_SPLIT_TOTAL_SIZE > MD1_CCB_CACHE_MIN_SIZE)
+		return;
+
+	if (ccb_ap > ~(u64)0 - (u64)ccb_sz ||
+	    out->bank4_c_ap_phy > ~(u64)0 - (u64)out->bank4_c_size ||
+	    ccb_ap + (u64)ccb_sz > out->bank4_c_ap_phy + (u64)out->bank4_c_size)
 		return;
 
 	ccb_delta = ccb_ap - out->bank4_c_ap_phy;
-	if (ccb_delta > 0xffffffffULL - out->bank4_c_md_phy)
+	if (ccb_delta > 0xffffffffULL - out->bank4_c_md_phy ||
+	    ccb_delta + (u64)ccb_sz > 0xffffffffULL - out->bank4_c_md_phy)
 		return;
 	ccb_md = out->bank4_c_md_phy + (u32)ccb_delta;
 
-	for (uid = MTK_SMEM_USER_CCB_DHL; uid <= MTK_SMEM_USER_CCB_META; uid++) {
-		out->c_smem[uid].ap_phy = ccb_ap;
-		out->c_smem[uid].md_view_phy = ccb_md;
-		out->c_smem[uid].size = MD1_CCB_CACHE_MIN_SIZE;
+	cur_ap = ccb_ap;
+	cur_md = ccb_md;
+	for (i = 0; i < (u32)ARRAY_SIZE(ccb_sizes); i++) {
+		uid = MTK_SMEM_USER_CCB_DHL + i;
+		out->c_smem[uid].ap_phy = cur_ap;
+		out->c_smem[uid].md_view_phy = cur_md;
+		out->c_smem[uid].size = ccb_sizes[i];
 		out->c_smem[uid].valid = true;
+		cur_ap += ccb_sizes[i];
+		cur_md += ccb_sizes[i];
 	}
 
 	for (uid = MTK_SMEM_USER_RAW_DHL; uid <= MTK_SMEM_USER_RAW_MDM; uid++) {
@@ -646,6 +700,242 @@ static void mtk_md1_populate_ccb_split(struct mtk_md1_lk_layout *out,
 		out->c_smem[uid].size = ccb_sz - MD1_CCB_CACHE_MIN_SIZE;
 		out->c_smem[uid].valid = true;
 	}
+}
+
+/*
+ * Gen97 per-region first-boot clearing rules matching GPL
+ * ccci_modem.c:51-101,289-319,1113-1126 and stock ccci_md_all.ko
+ * md1_6297_noncacheable_fat (.data+0x4b8) / md1_6297_cacheable (.data+0x828).
+ * Any SMF_NCLR_FIRST, SMF_MD3_RELATED, or unknown user ID is left untouched.
+ */
+static enum mtk_md1_smem_clear_action
+mtk_md1_smem_clear_policy(bool is_cacheable, u32 uid)
+{
+	if (!is_cacheable) {
+		switch (uid) {
+		case MTK_SMEM_USER_RAW_DBM:
+		case MTK_SMEM_USER_RAW_NETD:
+		case MTK_SMEM_USER_RAW_USB:
+		case MTK_SMEM_USER_RAW_DFD:
+		case MTK_SMEM_USER_RAW_LWA:
+		case MTK_SMEM_USER_RAW_MDCCCI_DBG:
+		case MTK_SMEM_USER_RAW_MDSS_DBG:
+		case MTK_SMEM_USER_RAW_RUNTIME_DATA:
+		case MTK_SMEM_USER_RAW_FORCE_ASSERT:
+		case MTK_SMEM_USER_CCISM_SCP:
+		case MTK_SMEM_USER_RAW_RESERVED:
+		case MTK_SMEM_USER_SMART_LOGGING:
+		case MTK_SMEM_USER_RAW_UDC_DATA:
+		case MTK_SMEM_USER_MD_WIFI_PROXY:
+		case MTK_SMEM_USER_LOW_POWER:
+		case MTK_SMEM_USER_RESERVED:
+			return MTK_MD1_SMEM_CLEAR;
+		case MTK_SMEM_USER_RAW_CCB_CTRL:
+		case MTK_SMEM_USER_RAW_AUDIO:
+		case MTK_SMEM_USER_CCISM_MCU:
+		case MTK_SMEM_USER_CCISM_MCU_EXP:
+		case MTK_SMEM_USER_RAW_PHY_CAP:
+		case MTK_SMEM_USER_RAW_AMMS_POS:
+		case MTK_SMEM_USER_RAW_ALIGN_PADDING:
+		case MTK_SMEM_USER_SECURITY_SMEM:
+		case MTK_SMEM_USER_MD_DRDI:
+		case MTK_SMEM_USER_MD_DATA:
+			return MTK_MD1_SMEM_SKIP_NCLR_FIRST;
+		case MTK_SMEM_USER_RAW_MD2MD:
+			return MTK_MD1_SMEM_SKIP_MD3_RELATED;
+		default:
+			return MTK_MD1_SMEM_SKIP_UNKNOWN_USER;
+		}
+	}
+
+	switch (uid) {
+	case MTK_SMEM_USER_CCB_DHL:
+	case MTK_SMEM_USER_CCB_MD_MONITOR:
+	case MTK_SMEM_USER_CCB_META:
+	case MTK_SMEM_USER_RAW_DHL:
+	case MTK_SMEM_USER_RAW_MDM:
+	case MTK_SMEM_USER_RAW_UDC_DESCTAB:
+	case MTK_SMEM_USER_MD_NVRAM_CACHE:
+		return MTK_MD1_SMEM_CLEAR;
+	case MTK_SMEM_USER_RAW_MD_CONSYS:
+	case MTK_SMEM_USER_RAW_USIP:
+		return MTK_MD1_SMEM_SKIP_NCLR_FIRST;
+	default:
+		return MTK_MD1_SMEM_SKIP_UNKNOWN_USER;
+	}
+}
+
+static bool mtk_md1_smem_ranges_overlap(u64 a_start, u64 a_size,
+					u64 b_start, u64 b_size)
+{
+	u64 a_end, b_end;
+
+	if (!a_size || !b_size)
+		return false;
+	if (a_start > ~(u64)0 - a_size || b_start > ~(u64)0 - b_size)
+		return true;
+	a_end = a_start + a_size;
+	b_end = b_start + b_size;
+	return a_start < b_end && b_start < a_end;
+}
+
+static void mtk_md1_smem_slot(const struct mtk_md1_lk_layout *layout, u32 idx,
+			      const struct mtk_md1_smem_entry_info **ent_out,
+			      u32 *uid_out, bool *is_cacheable_out)
+{
+	if (idx < MTK_SMEM_USER_MAX) {
+		*ent_out = &layout->nc_smem[idx];
+		*uid_out = idx;
+		*is_cacheable_out = false;
+	} else {
+		*ent_out = &layout->c_smem[idx - MTK_SMEM_USER_MAX];
+		*uid_out = idx - MTK_SMEM_USER_MAX;
+		*is_cacheable_out = true;
+	}
+}
+
+static bool mtk_md1_smem_is_allowed_raw_alias(bool a_c, u32 a_uid, u64 a_phy,
+					      u32 a_sz, bool b_c, u32 b_uid,
+					      u64 b_phy, u32 b_sz)
+{
+	if (!a_c || !b_c || a_phy != b_phy || a_sz != b_sz)
+		return false;
+	return (a_uid == MTK_SMEM_USER_RAW_DHL &&
+		b_uid == MTK_SMEM_USER_RAW_MDM) ||
+	       (a_uid == MTK_SMEM_USER_RAW_MDM &&
+		b_uid == MTK_SMEM_USER_RAW_DHL);
+}
+
+static int mtk_md1_build_smem_clear_plan(const struct mtk_md1_lk_layout *layout,
+					 u64 nc_resv_base, u64 nc_resv_size,
+					 bool nc_resv_nomap,
+					 u64 c_resv_base, u64 c_resv_size,
+					 bool c_resv_nomap,
+					 struct mtk_md1_smem_clear_plan *plan)
+{
+	u64 nc_resv_end, c_resv_end = 0;
+	bool need_c_resv;
+	u32 uid, i, j;
+
+	if (!layout || !plan)
+		return -EINVAL;
+
+	memset(plan, 0, sizeof(*plan));
+
+	if (!nc_resv_nomap || !nc_resv_base || !nc_resv_size ||
+	    nc_resv_base > ~(u64)0 - nc_resv_size)
+		return -ENODEV;
+	nc_resv_end = nc_resv_base + nc_resv_size;
+
+	need_c_resv = layout->has_bank4_c;
+	for (uid = 0; uid < MTK_SMEM_USER_MAX; uid++) {
+		if (layout->c_smem[uid].valid && layout->c_smem[uid].size)
+			need_c_resv = true;
+	}
+
+	if (need_c_resv) {
+		if (!c_resv_nomap || !c_resv_base || !c_resv_size ||
+		    c_resv_base > ~(u64)0 - c_resv_size)
+			return -ENODEV;
+		c_resv_end = c_resv_base + c_resv_size;
+		if (mtk_md1_smem_ranges_overlap(nc_resv_base, nc_resv_size,
+						c_resv_base, c_resv_size))
+			return -EFAULT;
+	}
+
+	for (i = 0; i < MTK_SMEM_USER_MAX * 2U; i++) {
+		const struct mtk_md1_smem_entry_info *ent;
+		bool is_c;
+		u64 resv_base, resv_end, end;
+
+		mtk_md1_smem_slot(layout, i, &ent, &uid, &is_c);
+		if (!ent->valid || !ent->size)
+			continue;
+		if (is_c && !need_c_resv)
+			return -ENODEV;
+		if (!ent->ap_phy || ent->ap_phy > ~(u64)0 - (u64)ent->size)
+			return -EFAULT;
+		resv_base = is_c ? c_resv_base : nc_resv_base;
+		resv_end = is_c ? c_resv_end : nc_resv_end;
+		end = ent->ap_phy + (u64)ent->size;
+		if (ent->ap_phy < resv_base || end > resv_end)
+			return -ERANGE;
+	}
+
+	for (i = 0; i < MTK_SMEM_USER_MAX * 2U; i++) {
+		const struct mtk_md1_smem_entry_info *a_ent;
+		bool a_c;
+		u32 a_uid;
+
+		mtk_md1_smem_slot(layout, i, &a_ent, &a_uid, &a_c);
+		if (!a_ent->valid || !a_ent->size)
+			continue;
+		for (j = i + 1U; j < MTK_SMEM_USER_MAX * 2U; j++) {
+			const struct mtk_md1_smem_entry_info *b_ent;
+			bool b_c;
+			u32 b_uid;
+
+			mtk_md1_smem_slot(layout, j, &b_ent, &b_uid, &b_c);
+			if (!b_ent->valid || !b_ent->size)
+				continue;
+			if (!mtk_md1_smem_ranges_overlap(a_ent->ap_phy,
+							 a_ent->size,
+							 b_ent->ap_phy,
+							 b_ent->size))
+				continue;
+			if (!mtk_md1_smem_is_allowed_raw_alias(a_c, a_uid,
+							       a_ent->ap_phy,
+							       a_ent->size,
+							       b_c, b_uid,
+							       b_ent->ap_phy,
+							       b_ent->size))
+				return -EFAULT;
+		}
+	}
+
+	for (i = 0; i < MTK_SMEM_USER_MAX * 2U; i++) {
+		const struct mtk_md1_smem_entry_info *ent;
+		enum mtk_md1_smem_clear_action act;
+		bool is_c, dup = false;
+
+		mtk_md1_smem_slot(layout, i, &ent, &uid, &is_c);
+		if (!ent->valid || !ent->size)
+			continue;
+
+		act = mtk_md1_smem_clear_policy(is_c, uid);
+		if (act == MTK_MD1_SMEM_SKIP_NCLR_FIRST) {
+			plan->nclr_first_skip_cnt++;
+			continue;
+		}
+		if (act != MTK_MD1_SMEM_CLEAR)
+			continue;
+
+		for (j = 0; j < plan->count; j++) {
+			if (plan->items[j].ap_phy == ent->ap_phy &&
+			    plan->items[j].size == ent->size) {
+				dup = true;
+				break;
+			}
+		}
+		if (dup)
+			continue;
+
+		if (plan->count >= (u32)ARRAY_SIZE(plan->items))
+			return -ENOSPC;
+
+		plan->items[plan->count].ap_phy = ent->ap_phy;
+		plan->items[plan->count].size = ent->size;
+		plan->items[plan->count].uid = uid;
+		plan->items[plan->count].is_cacheable = is_c;
+		plan->count++;
+		if (is_c)
+			plan->c_clear_cnt++;
+		else
+			plan->nc_clear_cnt++;
+		plan->total_clear_bytes += ent->size;
+	}
+
+	return 0;
 }
 
 static int mtk_md1_parse_lk_layout_buf(const void *buf, size_t mem_size,
@@ -3839,20 +4129,52 @@ static u32 mtk_md1_read_irq_snapshot(struct mtk_md1_boot *ctx, u32 *irq0_out,
 	return rchnum;
 }
 
-static int mtk_md1_clear_smem_region(struct mtk_md1_boot *ctx,
-				       enum mtk_ccci_smem_user_id uid)
+static int mtk_md1_find_smem_reserved_mem(const char *compat, u64 *base_out,
+					    u64 *size_out, bool *nomap_out)
 {
-	const struct mtk_md1_smem_entry_info *ent = &ctx->lk_layout.nc_smem[uid];
+	struct device_node *resv_root, *child;
+	int ret = -ENODEV;
+
+	*base_out = 0;
+	*size_out = 0;
+	*nomap_out = false;
+
+	resv_root = of_find_node_by_path("/reserved-memory");
+	if (!resv_root)
+		return -ENODEV;
+
+	for_each_child_of_node(resv_root, child) {
+		u64 base = 0, size = 0;
+
+		if (!of_device_is_compatible(child, compat))
+			continue;
+		if (of_property_read_reg(child, 0, &base, &size) == 0 &&
+		    base && size) {
+			*base_out = base;
+			*size_out = size;
+			*nomap_out = of_property_read_bool(child, "no-map");
+			ret = 0;
+			of_node_put(child);
+			break;
+		}
+	}
+
+	of_node_put(resv_root);
+	return ret;
+}
+
+static int mtk_md1_clear_smem_item(const struct mtk_md1_smem_clear_item *item)
+{
 	void *va;
 
-	if (!ent->valid || !ent->ap_phy || !ent->size)
+	if (!item || !item->ap_phy || !item->size)
 		return 0;
 
-	va = memremap((resource_size_t)ent->ap_phy, ent->size, MEMREMAP_WC);
+	va = memremap((resource_size_t)item->ap_phy, item->size, MEMREMAP_WC);
 	if (!va)
 		return -ENOMEM;
 
-	memset(va, 0, ent->size);
+	memset(va, 0, item->size);
 	wmb(); /* Ensure zeroed SMEM region is visible before MD1 access */
 	memunmap(va);
 	return 0;
@@ -3860,23 +4182,65 @@ static int mtk_md1_clear_smem_region(struct mtk_md1_boot *ctx,
 
 /*
  * Initialize Gen97 CCISM ring buffers in SMEM_USER_CCISM_MCU (0x13, Q0..Q15)
- * and SMEM_USER_CCISM_MCU_EXP (0x14, Q0..Q15) and clear debug/runtime SMEM
+ * and SMEM_USER_CCISM_MCU_EXP (0x14, Q0..Q15) and clear all valid NC+C SMEM
  * regions without SMF_NCLR_FIRST before cold MD1 power-on and LET_MD_GO.
+ * Every region is proven inside boot-time no-map /reserved-memory and
+ * non-overlapping before any mapping or write.
  * Mirrors ccif_start() -> md_ccif_ring_buf_init() / md_ccif_exp_ring_buf_init()
  * (ccci_hif_ccif.c:1653-1820,2105-2122) and clear_smem_region()
- * (ccci_modem.c:62-77,289-319; modem_sys1.c:376).
+ * (ccci_modem.c:51-101,289-319,1113-1126; modem_sys1.c:376).
  */
 static int mtk_md1_init_ccism_and_dbg_smem(struct mtk_md1_boot *ctx)
 {
 	const struct mtk_md1_smem_entry_info *ccism;
 	const struct mtk_md1_smem_entry_info *ccism_exp;
+	struct mtk_md1_smem_clear_plan *plan;
 	struct mtk_ccci_ringbuf_info q0_info;
+	u64 nc_resv_base = 0, nc_resv_size = 0;
+	u64 c_resv_base = 0, c_resv_size = 0;
+	bool nc_resv_nomap = false, c_resv_nomap = false;
 	void *va;
 	u32 norm_bytes = 0, exp_bytes = 0;
+	u32 i;
 	int ret;
 
 	if (!allow_md1_release)
 		return -EPERM;
+
+	ret = mtk_md1_find_smem_reserved_mem("mediatek,ap_md_nc_smem",
+					     &nc_resv_base, &nc_resv_size,
+					     &nc_resv_nomap);
+	if (ret || !nc_resv_nomap) {
+		dev_err(ctx->dev, "missing no-map reserved-memory for ap_md_nc_smem (ret=%d nomap=%d)\n",
+			ret, nc_resv_nomap);
+		return ret ? ret : -ENODEV;
+	}
+
+	if (ctx->lk_layout.has_bank4_c) {
+		ret = mtk_md1_find_smem_reserved_mem("mediatek,ap_md_c_smem",
+						     &c_resv_base, &c_resv_size,
+						     &c_resv_nomap);
+		if (ret || !c_resv_nomap) {
+			dev_err(ctx->dev, "missing no-map reserved-memory for ap_md_c_smem (ret=%d nomap=%d)\n",
+				ret, c_resv_nomap);
+			return ret ? ret : -ENODEV;
+		}
+	}
+
+	plan = kzalloc(sizeof(*plan), GFP_KERNEL);
+	if (!plan)
+		return -ENOMEM;
+
+	ret = mtk_md1_build_smem_clear_plan(&ctx->lk_layout,
+					    nc_resv_base, nc_resv_size,
+					    nc_resv_nomap,
+					    c_resv_base, c_resv_size,
+					    c_resv_nomap, plan);
+	if (ret) {
+		dev_err(ctx->dev, "SMEM reservation/bounds/non-overlap proof failed (%d)\n",
+			ret);
+		goto out_free;
+	}
 
 	ccism = &ctx->lk_layout.nc_smem[MTK_SMEM_USER_CCISM_MCU];
 	if (!ccism->valid || !ccism->ap_phy ||
@@ -3884,18 +4248,21 @@ static int mtk_md1_init_ccism_and_dbg_smem(struct mtk_md1_boot *ctx)
 		dev_err(ctx->dev, "invalid SMEM_USER_CCISM_MCU (0x13): valid=%d phy=0x%llx sz=0x%x\n",
 			ccism->valid, (unsigned long long)ccism->ap_phy,
 			ccism->size);
-		return -ENODATA;
+		ret = -ENODATA;
+		goto out_free;
 	}
 
 	va = memremap((resource_size_t)ccism->ap_phy, ccism->size, MEMREMAP_WC);
-	if (!va)
-		return -ENOMEM;
+	if (!va) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
 
 	ret = mtk_ccci_ccism_ringbuf_init_gen97(va, ccism->size, false,
 						&norm_bytes);
 	if (ret) {
 		memunmap(va);
-		return ret;
+		goto out_free;
 	}
 	wmb(); /* Publish Q0..Q15 ring headers/footers before MD1 release */
 	ret = mtk_ccci_q0_ringbuf_inspect(va, MTK_CCIF_GEN97_Q0_TOTAL_SIZE,
@@ -3903,7 +4270,7 @@ static int mtk_md1_init_ccism_and_dbg_smem(struct mtk_md1_boot *ctx)
 	memunmap(va);
 	if (ret) {
 		dev_err(ctx->dev, "Q0 ring verify after init failed (%d)\n", ret);
-		return ret;
+		goto out_free;
 	}
 
 	ccism_exp = &ctx->lk_layout.nc_smem[MTK_SMEM_USER_CCISM_MCU_EXP];
@@ -3912,13 +4279,16 @@ static int mtk_md1_init_ccism_and_dbg_smem(struct mtk_md1_boot *ctx)
 		dev_err(ctx->dev, "invalid SMEM_USER_CCISM_MCU_EXP (0x14): valid=%d phy=0x%llx sz=0x%x\n",
 			ccism_exp->valid, (unsigned long long)ccism_exp->ap_phy,
 			ccism_exp->size);
-		return -ENODATA;
+		ret = -ENODATA;
+		goto out_free;
 	}
 
 	va = memremap((resource_size_t)ccism_exp->ap_phy, ccism_exp->size,
 		      MEMREMAP_WC);
-	if (!va)
-		return -ENOMEM;
+	if (!va) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
 
 	ret = mtk_ccci_ccism_ringbuf_init_gen97(va, ccism_exp->size, true,
 						&exp_bytes);
@@ -3926,23 +4296,30 @@ static int mtk_md1_init_ccism_and_dbg_smem(struct mtk_md1_boot *ctx)
 		wmb(); /* Publish exp Q0..Q15 ring headers/footers */
 	memunmap(va);
 	if (ret)
-		return ret;
+		goto out_free;
 
-	ret = mtk_md1_clear_smem_region(ctx, MTK_SMEM_USER_RAW_MDCCCI_DBG);
-	if (ret)
-		return ret;
-	ret = mtk_md1_clear_smem_region(ctx, MTK_SMEM_USER_RAW_MDSS_DBG);
-	if (ret)
-		return ret;
-	ret = mtk_md1_clear_smem_region(ctx, MTK_SMEM_USER_RAW_RUNTIME_DATA);
-	if (ret)
-		return ret;
+	for (i = 0; i < plan->count; i++) {
+		ret = mtk_md1_clear_smem_item(&plan->items[i]);
+		if (ret) {
+			dev_err(ctx->dev, "SMEM clear failed for %s uid=0x%02x sz=0x%x (%d)\n",
+				plan->items[i].is_cacheable ? "C" : "NC",
+				plan->items[i].uid, plan->items[i].size, ret);
+			goto out_free;
+		}
+	}
 
 	dev_info(ctx->dev,
-		 "CCISM+DBG SMEM init: 0x13=%u/%u B (Q0 rx=0x%x tx=0x%x) 0x14=%u/%u B; cleared 0x0c/0x0d/0x0e\n",
+		 "CCISM+SMEM init: 0x13=%u/%u B (Q0 rx=0x%x tx=0x%x) 0x14=%u/%u B; cleared nc=%u c=%u (%llu B), skipped nclr_first=%u\n",
 		 norm_bytes, ccism->size, q0_info.rx_len, q0_info.tx_len,
-		 exp_bytes, ccism_exp->size);
-	return 0;
+		 exp_bytes, ccism_exp->size,
+		 plan->nc_clear_cnt, plan->c_clear_cnt,
+		 (unsigned long long)plan->total_clear_bytes,
+		 plan->nclr_first_skip_cnt);
+	ret = 0;
+
+out_free:
+	kfree(plan);
+	return ret;
 }
 
 static void mtk_md1_log_nonzero_words(struct device *dev, const char *label,

@@ -285,6 +285,9 @@ typedef uint64_t __le64;
 #ifndef __packed
 #define __packed __attribute__((__packed__))
 #endif
+#ifndef ARRAY_SIZE
+#define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
+#endif
 #define cpu_to_le32(x) ((__le32)(uint32_t)(x))
 #define le32_to_cpu(x) ((uint32_t)(x))
 #define le64_to_cpu(x) ((uint64_t)(x))
@@ -301,8 +304,10 @@ SHIM_ERRNO_H = """#ifndef _SHIM_LINUX_ERRNO_H
 #define EACCES 13
 #define EFAULT 14
 #define EBUSY 16
+#define ENODEV 19
 #define EINVAL 22
 #define ENOSPC 28
+#define ERANGE 34
 #define EPROTO 71
 #define EBADMSG 74
 #define EOPNOTSUPP 95
@@ -1113,7 +1118,11 @@ static void test_kingkong11_lk_dt_and_q0_ring(void)
 	assert(layout.has_bank4_c && layout.bank4_c_ap_phy == 0x8a000000ULL &&
 	       layout.bank4_c_md_phy == 0x48000000U && layout.bank4_c_size == 0x02960000U);
 	assert(layout.c_smem[MTK_SMEM_USER_CCB_DHL].md_view_phy == 0x48900000U &&
-	       layout.c_smem[MTK_SMEM_USER_CCB_DHL].size == 0x200000U);
+	       layout.c_smem[MTK_SMEM_USER_CCB_DHL].size == 0x72000U);
+	assert(layout.c_smem[MTK_SMEM_USER_CCB_MD_MONITOR].md_view_phy == 0x48972000U &&
+	       layout.c_smem[MTK_SMEM_USER_CCB_MD_MONITOR].size == 0x8000U);
+	assert(layout.c_smem[MTK_SMEM_USER_CCB_META].md_view_phy == 0x4897a000U &&
+	       layout.c_smem[MTK_SMEM_USER_CCB_META].size == 0x104000U);
 	assert(layout.c_smem[MTK_SMEM_USER_RAW_DHL].md_view_phy == 0x48b00000U &&
 	       layout.c_smem[MTK_SMEM_USER_RAW_DHL].size == 0x1e00000U);
 	assert(layout.c_smem[MTK_SMEM_USER_RAW_USIP].md_view_phy == 0x4a900000U);
@@ -4489,6 +4498,232 @@ static void test_q4_fs_getfiledetail(void)
 	free(tx_frag_buf);
 }
 
+static void test_ccb_split_geometry(void)
+{
+	struct mtk_md1_lk_layout layout;
+	u32 uid, i;
+	u64 prev_end;
+
+	memset(&layout, 0, sizeof(layout));
+	layout.has_bank4_c = true;
+	layout.bank4_c_ap_phy = 0x8a000000ULL;
+	layout.bank4_c_md_phy = 0x48000000U;
+	layout.bank4_c_size = 0x02960000U;
+
+	/* Negative bounds/alignment checks leave CCB entries invalid */
+	mtk_md1_populate_ccb_split(&layout, 0x8a900800ULL, 0x02000000U);
+	assert(!layout.c_smem[MTK_SMEM_USER_CCB_DHL].valid);
+	mtk_md1_populate_ccb_split(&layout, 0x8a900000ULL, 0x00200000U);
+	assert(!layout.c_smem[MTK_SMEM_USER_CCB_DHL].valid);
+	mtk_md1_populate_ccb_split(&layout, 0x89f00000ULL, 0x02000000U);
+	assert(!layout.c_smem[MTK_SMEM_USER_CCB_DHL].valid);
+	mtk_md1_populate_ccb_split(&layout, 0x8b000000ULL, 0x02000000U);
+	assert(!layout.c_smem[MTK_SMEM_USER_CCB_DHL].valid);
+
+	/* Valid KingKong 11 ccb_info: 0x8a900000 + 0x2000000 */
+	mtk_md1_populate_ccb_split(&layout, 0x8a900000ULL, 0x02000000U);
+	assert(layout.c_smem[MTK_SMEM_USER_CCB_DHL].valid);
+	assert(layout.c_smem[MTK_SMEM_USER_CCB_DHL].ap_phy == 0x8a900000ULL);
+	assert(layout.c_smem[MTK_SMEM_USER_CCB_DHL].md_view_phy == 0x48900000U);
+	assert(layout.c_smem[MTK_SMEM_USER_CCB_DHL].size == 0x72000U);
+
+	assert(layout.c_smem[MTK_SMEM_USER_CCB_MD_MONITOR].valid);
+	assert(layout.c_smem[MTK_SMEM_USER_CCB_MD_MONITOR].ap_phy == 0x8a972000ULL);
+	assert(layout.c_smem[MTK_SMEM_USER_CCB_MD_MONITOR].md_view_phy == 0x48972000U);
+	assert(layout.c_smem[MTK_SMEM_USER_CCB_MD_MONITOR].size == 0x8000U);
+
+	assert(layout.c_smem[MTK_SMEM_USER_CCB_META].valid);
+	assert(layout.c_smem[MTK_SMEM_USER_CCB_META].ap_phy == 0x8a97a000ULL);
+	assert(layout.c_smem[MTK_SMEM_USER_CCB_META].md_view_phy == 0x4897a000U);
+	assert(layout.c_smem[MTK_SMEM_USER_CCB_META].size == 0x104000U);
+
+	prev_end = 0x8a900000ULL;
+	for (uid = MTK_SMEM_USER_CCB_DHL; uid <= MTK_SMEM_USER_CCB_META; uid++) {
+		assert((layout.c_smem[uid].ap_phy & 0xfffULL) == 0ULL);
+		assert((layout.c_smem[uid].size & 0xfffU) == 0U);
+		assert(layout.c_smem[uid].ap_phy == prev_end);
+		prev_end += layout.c_smem[uid].size;
+	}
+	assert(prev_end == 0x8a900000ULL + 0x17e000ULL);
+	assert(prev_end <= layout.c_smem[MTK_SMEM_USER_RAW_DHL].ap_phy);
+
+	for (i = 0; i < 2U; i++) {
+		uid = MTK_SMEM_USER_RAW_DHL + i;
+		assert(layout.c_smem[uid].valid);
+		assert(layout.c_smem[uid].ap_phy == 0x8ab00000ULL);
+		assert(layout.c_smem[uid].md_view_phy == 0x48b00000U);
+		assert(layout.c_smem[uid].size == 0x1e00000U);
+	}
+}
+
+static void test_smem_clear_rules_and_bounds(void)
+{
+	struct mtk_md1_lk_layout layout;
+	struct mtk_md1_smem_clear_plan plan;
+	u64 expected_nc_bytes = 0, expected_c_bytes = 0;
+	u32 i;
+	static const u32 nc_clear_ids[] = {
+		MTK_SMEM_USER_RAW_DBM, MTK_SMEM_USER_RAW_NETD,
+		MTK_SMEM_USER_RAW_USB, MTK_SMEM_USER_RAW_DFD,
+		MTK_SMEM_USER_RAW_LWA, MTK_SMEM_USER_RAW_MDCCCI_DBG,
+		MTK_SMEM_USER_RAW_MDSS_DBG, MTK_SMEM_USER_RAW_RUNTIME_DATA,
+		MTK_SMEM_USER_RAW_FORCE_ASSERT, MTK_SMEM_USER_CCISM_SCP,
+		MTK_SMEM_USER_RAW_RESERVED, MTK_SMEM_USER_SMART_LOGGING,
+		MTK_SMEM_USER_RAW_UDC_DATA, MTK_SMEM_USER_MD_WIFI_PROXY,
+		MTK_SMEM_USER_LOW_POWER, MTK_SMEM_USER_RESERVED,
+	};
+	static const u32 nc_skip_nclr_ids[] = {
+		MTK_SMEM_USER_RAW_CCB_CTRL, MTK_SMEM_USER_RAW_AUDIO,
+		MTK_SMEM_USER_CCISM_MCU, MTK_SMEM_USER_CCISM_MCU_EXP,
+		MTK_SMEM_USER_RAW_PHY_CAP, MTK_SMEM_USER_RAW_AMMS_POS,
+		MTK_SMEM_USER_RAW_ALIGN_PADDING, MTK_SMEM_USER_SECURITY_SMEM,
+		MTK_SMEM_USER_MD_DRDI, MTK_SMEM_USER_MD_DATA,
+	};
+	static const u32 c_clear_ids[] = {
+		MTK_SMEM_USER_CCB_DHL, MTK_SMEM_USER_CCB_MD_MONITOR,
+		MTK_SMEM_USER_CCB_META, MTK_SMEM_USER_RAW_DHL,
+		MTK_SMEM_USER_RAW_MDM, MTK_SMEM_USER_RAW_UDC_DESCTAB,
+		MTK_SMEM_USER_MD_NVRAM_CACHE,
+	};
+
+	for (i = 0; i < sizeof(nc_clear_ids) / sizeof(nc_clear_ids[0]); i++)
+		assert(mtk_md1_smem_clear_policy(false, nc_clear_ids[i]) ==
+		       MTK_MD1_SMEM_CLEAR);
+	for (i = 0; i < sizeof(nc_skip_nclr_ids) / sizeof(nc_skip_nclr_ids[0]); i++)
+		assert(mtk_md1_smem_clear_policy(false, nc_skip_nclr_ids[i]) ==
+		       MTK_MD1_SMEM_SKIP_NCLR_FIRST);
+	assert(mtk_md1_smem_clear_policy(false, MTK_SMEM_USER_RAW_MD2MD) ==
+	       MTK_MD1_SMEM_SKIP_MD3_RELATED);
+	assert(mtk_md1_smem_clear_policy(false, 99U) ==
+	       MTK_MD1_SMEM_SKIP_UNKNOWN_USER);
+
+	for (i = 0; i < sizeof(c_clear_ids) / sizeof(c_clear_ids[0]); i++)
+		assert(mtk_md1_smem_clear_policy(true, c_clear_ids[i]) ==
+		       MTK_MD1_SMEM_CLEAR);
+	assert(mtk_md1_smem_clear_policy(true, MTK_SMEM_USER_RAW_MD_CONSYS) ==
+	       MTK_MD1_SMEM_SKIP_NCLR_FIRST);
+	assert(mtk_md1_smem_clear_policy(true, MTK_SMEM_USER_RAW_USIP) ==
+	       MTK_MD1_SMEM_SKIP_NCLR_FIRST);
+	assert(mtk_md1_smem_clear_policy(true, MTK_SMEM_USER_RAW_MDCCCI_DBG) ==
+	       MTK_MD1_SMEM_SKIP_UNKNOWN_USER);
+
+	/* Full measured KK11-shaped NC (17) + C layout */
+	memset(&layout, 0, sizeof(layout));
+	layout.has_nc_layout = true;
+	layout.nc_ap_base = 0x8e000000ULL;
+	layout.nc_md_base = 0x40000000U;
+	layout.nc_total_size = 0x120000U;
+
+	layout.nc_smem[MTK_SMEM_USER_MD_WIFI_PROXY] =
+		(struct mtk_md1_smem_entry_info){ 0x8e000000ULL, 0x40000000U, 0x10000U, true };
+	layout.nc_smem[MTK_SMEM_USER_RAW_MDCCCI_DBG] =
+		(struct mtk_md1_smem_entry_info){ 0x8e010000ULL, 0x40010000U, 0x800U, true };
+	layout.nc_smem[MTK_SMEM_USER_RAW_MDSS_DBG] =
+		(struct mtk_md1_smem_entry_info){ 0x8e010800ULL, 0x40010800U, 0x3800U, true };
+	layout.nc_smem[MTK_SMEM_USER_RAW_RESERVED] =
+		(struct mtk_md1_smem_entry_info){ 0x8e014000ULL, 0x40014000U, 0xa800U, true };
+	layout.nc_smem[MTK_SMEM_USER_RAW_RUNTIME_DATA] =
+		(struct mtk_md1_smem_entry_info){ 0x8e01e800ULL, 0x4001e800U, 0x1000U, true };
+	layout.nc_smem[MTK_SMEM_USER_RAW_FORCE_ASSERT] =
+		(struct mtk_md1_smem_entry_info){ 0x8e01f800ULL, 0x4001f800U, 0x400U, true };
+	layout.nc_smem[MTK_SMEM_USER_LOW_POWER] =
+		(struct mtk_md1_smem_entry_info){ 0x8e01fc00ULL, 0x4001fc00U, 0x200U, true };
+	layout.nc_smem[MTK_SMEM_USER_RAW_DBM] =
+		(struct mtk_md1_smem_entry_info){ 0x8e01fe00ULL, 0x4001fe00U, 0x200U, true };
+	layout.nc_smem[MTK_SMEM_USER_CCISM_SCP] =
+		(struct mtk_md1_smem_entry_info){ 0x8e020000ULL, 0x40020000U, 0x8000U, true };
+	layout.nc_smem[MTK_SMEM_USER_RAW_CCB_CTRL] =
+		(struct mtk_md1_smem_entry_info){ 0x8e028000ULL, 0x40028000U, 0x1000U, true };
+	layout.nc_smem[MTK_SMEM_USER_RAW_NETD] =
+		(struct mtk_md1_smem_entry_info){ 0x8e029000ULL, 0x40029000U, 0x2000U, true };
+	layout.nc_smem[MTK_SMEM_USER_RAW_USB] =
+		(struct mtk_md1_smem_entry_info){ 0x8e02b000ULL, 0x4002b000U, 0x1000U, true };
+	layout.nc_smem[MTK_SMEM_USER_RAW_AUDIO] =
+		(struct mtk_md1_smem_entry_info){ 0x8e02c000ULL, 0x4002c000U, 0xd000U, true };
+	layout.nc_smem[MTK_SMEM_USER_CCISM_MCU] =
+		(struct mtk_md1_smem_entry_info){ 0x8e039000ULL, 0x40039000U, 0xb4400U, true };
+	layout.nc_smem[MTK_SMEM_USER_CCISM_MCU_EXP] =
+		(struct mtk_md1_smem_entry_info){ 0x8e0ed400ULL, 0x400ed400U, 0x1e400U, true };
+	layout.nc_smem[MTK_SMEM_USER_RESERVED] =
+		(struct mtk_md1_smem_entry_info){ 0x8e10b800ULL, 0x4010b800U, 0x4800U, true };
+	layout.nc_smem[MTK_SMEM_USER_MD_DRDI] =
+		(struct mtk_md1_smem_entry_info){ 0x8e110000ULL, 0x40110000U, 0x10000U, true };
+
+	layout.has_bank4_c = true;
+	layout.bank4_c_ap_phy = 0x8a000000ULL;
+	layout.bank4_c_md_phy = 0x48000000U;
+	layout.bank4_c_size = 0x02960000U;
+	layout.c_smem[MTK_SMEM_USER_RAW_MD_CONSYS] =
+		(struct mtk_md1_smem_entry_info){ 0x8a000000ULL, 0x48000000U, 0x180000U, true };
+	layout.c_smem[MTK_SMEM_USER_MD_NVRAM_CACHE] =
+		(struct mtk_md1_smem_entry_info){ 0x8a180000ULL, 0x48180000U, 0x700000U, true };
+	layout.c_smem[MTK_SMEM_USER_RAW_USIP] =
+		(struct mtk_md1_smem_entry_info){ 0x8c900000ULL, 0x4a900000U, 0x60000U, true };
+	mtk_md1_populate_ccb_split(&layout, 0x8a900000ULL, 0x02000000U);
+
+	assert(mtk_md1_build_smem_clear_plan(&layout,
+					     0x8e000000ULL, 0x120000ULL, true,
+					     0x8a000000ULL, 0x02960000ULL, true,
+					     &plan) == 0);
+	assert(plan.nc_clear_cnt == 12U);
+	assert(plan.c_clear_cnt == 5U);
+	assert(plan.count == 17U);
+	assert(plan.nclr_first_skip_cnt == 7U);
+
+	expected_nc_bytes = 0x10000ULL + 0x800ULL + 0x3800ULL + 0xa800ULL +
+			    0x1000ULL + 0x400ULL + 0x200ULL + 0x200ULL +
+			    0x8000ULL + 0x2000ULL + 0x1000ULL + 0x4800ULL;
+	expected_c_bytes = 0x700000ULL + 0x72000ULL + 0x8000ULL +
+			   0x104000ULL + 0x1e00000ULL;
+	assert(plan.total_clear_bytes == expected_nc_bytes + expected_c_bytes);
+
+	for (i = 0; i < plan.count; i++) {
+		if (!plan.items[i].is_cacheable) {
+			assert(plan.items[i].uid != MTK_SMEM_USER_RAW_CCB_CTRL &&
+			       plan.items[i].uid != MTK_SMEM_USER_RAW_AUDIO &&
+			       plan.items[i].uid != MTK_SMEM_USER_CCISM_MCU &&
+			       plan.items[i].uid != MTK_SMEM_USER_CCISM_MCU_EXP &&
+			       plan.items[i].uid != MTK_SMEM_USER_MD_DRDI);
+		} else {
+			assert(plan.items[i].uid != MTK_SMEM_USER_RAW_MD_CONSYS &&
+			       plan.items[i].uid != MTK_SMEM_USER_RAW_USIP);
+		}
+	}
+
+	/* Reservation/no-map proofs */
+	assert(mtk_md1_build_smem_clear_plan(&layout,
+					     0x8e000000ULL, 0x120000ULL, false,
+					     0x8a000000ULL, 0x02960000ULL, true,
+					     &plan) == -ENODEV);
+	assert(mtk_md1_build_smem_clear_plan(&layout,
+					     0x8e000000ULL, 0x120000ULL, true,
+					     0x8a000000ULL, 0x02960000ULL, false,
+					     &plan) == -ENODEV);
+	assert(mtk_md1_build_smem_clear_plan(&layout,
+					     0x8e000000ULL, 0x120000ULL, true,
+					     0x8e000000ULL, 0x02960000ULL, true,
+					     &plan) == -EFAULT);
+
+	/* Out-of-bounds NC region proof */
+	assert(mtk_md1_build_smem_clear_plan(&layout,
+					     0x8e000000ULL, 0x110000ULL, true,
+					     0x8a000000ULL, 0x02960000ULL, true,
+					     &plan) == -ERANGE);
+
+	/* Out-of-bounds C region proof */
+	assert(mtk_md1_build_smem_clear_plan(&layout,
+					     0x8e000000ULL, 0x120000ULL, true,
+					     0x8a000000ULL, 0x02900000ULL, true,
+					     &plan) == -ERANGE);
+
+	/* Non-alias overlap proof (e.g., overlapping CCB_MD_MONITOR onto CCB_DHL) */
+	layout.c_smem[MTK_SMEM_USER_CCB_MD_MONITOR].ap_phy = 0x8a900000ULL;
+	assert(mtk_md1_build_smem_clear_plan(&layout,
+					     0x8e000000ULL, 0x120000ULL, true,
+					     0x8a000000ULL, 0x02960000ULL, true,
+					     &plan) == -EFAULT);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -4525,6 +4760,10 @@ int main(int argc, char **argv)
 		test_q4_fs_tx_frag_seq_and_wrap();
 	} else if (strcmp(argv[1], "q4_fs_getfiledetail") == 0) {
 		test_q4_fs_getfiledetail();
+	} else if (strcmp(argv[1], "ccb_split_geometry") == 0) {
+		test_ccb_split_geometry();
+	} else if (strcmp(argv[1], "smem_clear_rules_and_bounds") == 0) {
+		test_smem_clear_rules_and_bounds();
 	} else {
 		return 2;
 	}
@@ -4651,6 +4890,12 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
 
     def test_hs_integration_q4_fs_getfiledetail(self):
         subprocess.run([str(self.bin_path), "q4_fs_getfiledetail"], check=True)
+
+    def test_hs_integration_ccb_split_geometry(self):
+        subprocess.run([str(self.bin_path), "ccb_split_geometry"], check=True)
+
+    def test_hs_integration_smem_clear_rules_and_bounds(self):
+        subprocess.run([str(self.bin_path), "smem_clear_rules_and_bounds"], check=True)
 
 
 if __name__ == "__main__":
