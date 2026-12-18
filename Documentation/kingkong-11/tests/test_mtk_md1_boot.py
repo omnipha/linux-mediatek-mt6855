@@ -115,21 +115,26 @@ class TestMtkMd1Boot(unittest.TestCase):
 
         self.assertIn("static bool allow_dpmaif_probe;", src)
         self.assertIn("module_param(allow_dpmaif_probe, bool, 0444);", src)
+        roots_pos = probe_body.find("mtk_md1_real_roots_init")
+        pwr_pos = probe_body.find("ensure_md1_power_and_clocks")
+        rel_pos = probe_body.find("release_md1_and_verify_hs1")
         dpmaif_setup_pos = probe_body.find("mtk_md1_setup_dpmaif")
-        self.assertGreater(dpmaif_setup_pos, prev)
+        self.assertGreater(dpmaif_setup_pos, roots_pos)
+        self.assertLess(dpmaif_setup_pos, pwr_pos)
         dpmaif_fn = src.split("mtk_md1_setup_dpmaif(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("if (!allow_md1_release || !allow_dpmaif_probe)", dpmaif_fn)
         self.assertIn("return -EPERM;", dpmaif_fn)
 
         dpmaif_data_pos = probe_body.find("mtk_md1_setup_dpmaif_data")
         self.assertGreater(dpmaif_data_pos, dpmaif_setup_pos)
+        self.assertLess(dpmaif_data_pos, pwr_pos)
         dpmaif_data_fn = src.split("mtk_md1_setup_dpmaif_data(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("if (!allow_md1_release || !allow_dpmaif_probe)", dpmaif_data_fn)
         self.assertIn("return -EPERM;", dpmaif_data_fn)
         self.assertIn("!ctx->dpmaif_active || !ctx->dpmaif.hw_initialized", dpmaif_data_fn)
 
         dpmaif_net_pos = probe_body.find("mtk_md1_setup_dpmaif_net")
-        self.assertGreater(dpmaif_net_pos, dpmaif_data_pos)
+        self.assertGreater(dpmaif_net_pos, rel_pos)
         dpmaif_net_fn = src.split("mtk_md1_setup_dpmaif_net(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("if (!allow_md1_release || !allow_dpmaif_probe)", dpmaif_net_fn)
         self.assertIn("!ctx->dpmaif_active || !ctx->dpmaif.hw_initialized", dpmaif_net_fn)
@@ -163,8 +168,12 @@ class TestMtkMd1Boot(unittest.TestCase):
         td_fn = src.split("mtk_md1_teardown_dpmaif(", 1)[1].split("\n}\n", 1)[0]
         p_dis = td_fn.find("mtk_dpmaif_plat_disable_irq")
         p_net = td_fn.find("mtk_md1_teardown_dpmaif_net")
+        p_data = td_fn.find("mtk_md1_teardown_dpmaif_data")
+        p_plat = td_fn.find("mtk_dpmaif_plat_teardown")
         self.assertGreater(p_dis, -1)
         self.assertGreater(p_net, p_dis)
+        self.assertGreater(p_data, p_net)
+        self.assertGreater(p_plat, p_data)
 
     def test_c_boot_status_helpers(self):
         src = DRV.read_text()
@@ -258,6 +267,308 @@ int main(void) {{
         after_rel = probe_body.split("ret = release_md1_and_verify_hs1(ctx);", 1)[1]
         self.assertIn("if (ret) {", after_rel.split("goto out_put_nodes;", 1)[0])
         self.assertIn("goto out_unmap;", after_rel.split("goto out_put_nodes;", 1)[0])
+
+    def test_dpmaif_pre_hs1_order_and_teardown(self):
+        src = DRV.read_text()
+        probe_body = src.split("static int mtk_md1_boot_probe(", 1)[1].split("\n}\n", 1)[0]
+        m_flow = re.search(
+            r"(/\*\n\s*\* Start DPMAIF HW.*?goto out_put_nodes;)",
+            probe_body,
+            re.S,
+        )
+        self.assertIsNotNone(m_flow, "Failed to extract DPMAIF/release sequence")
+        flow_c = m_flow.group(1)
+
+        td_fn = src.split("static void mtk_md1_teardown_dpmaif(", 1)[1].split("\n}\n", 1)[0]
+        td_body = td_fn.split("{\n", 1)[1]
+
+        cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
+        self.assertIsNotNone(cc, "Need a host C compiler to execute DPMAIF order tests")
+
+        harness = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+
+enum step_id {{
+    STEP_SETUP_DPMAIF = 1,
+    STEP_SETUP_DATA,
+    STEP_ENSURE_POWER,
+    STEP_RELEASE_HS1,
+    STEP_SETUP_NET,
+    STEP_POWER_OFF_HW,
+    STEP_DISABLE_IRQ,
+    STEP_TD_NET,
+    STEP_TD_DATA,
+    STEP_TD_PLAT,
+    STEP_UNMAP_REST,
+}};
+
+struct mtk_dpmaif_plat_state {{
+    bool hw_initialized;
+}};
+
+struct fake_pdev {{ int dev; }};
+static struct fake_pdev fake_dpmaif_pdev;
+
+struct mtk_md1_boot {{
+    int dev_dummy;
+    int *dev;
+    bool dpmaif_active;
+    bool dpmaif_data_active;
+    bool dpmaif_net_active;
+    struct mtk_dpmaif_plat_state dpmaif;
+    struct fake_pdev *dpmaif_pdev;
+    void *dpmaif_np;
+    int fail_at;
+    int seq[32];
+    int nseq;
+}};
+
+static bool allow_dpmaif_probe = false;
+
+static void record(struct mtk_md1_boot *ctx, int s) {{
+    assert(ctx->nseq < 32);
+    ctx->seq[ctx->nseq++] = s;
+}}
+
+#define dev_info(dev, fmt, ...) ((void)(dev))
+
+static int mtk_md1_setup_dpmaif(struct mtk_md1_boot *ctx) {{
+    record(ctx, STEP_SETUP_DPMAIF);
+    if (ctx->fail_at == STEP_SETUP_DPMAIF)
+        return -2;
+    ctx->dpmaif_active = true;
+    ctx->dpmaif.hw_initialized = true;
+    ctx->dpmaif_pdev = &fake_dpmaif_pdev;
+    ctx->dpmaif_np = (void *)0x2;
+    return 0;
+}}
+
+static int mtk_md1_setup_dpmaif_data(struct mtk_md1_boot *ctx) {{
+    assert(ctx->dpmaif_active && ctx->dpmaif.hw_initialized);
+    record(ctx, STEP_SETUP_DATA);
+    if (ctx->fail_at == STEP_SETUP_DATA)
+        return -12;
+    ctx->dpmaif_data_active = true;
+    return 0;
+}}
+
+static int ensure_md1_power_and_clocks(struct mtk_md1_boot *ctx) {{
+    record(ctx, STEP_ENSURE_POWER);
+    if (ctx->fail_at == STEP_ENSURE_POWER)
+        return -110;
+    return 0;
+}}
+
+static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx) {{
+    record(ctx, STEP_RELEASE_HS1);
+    if (ctx->fail_at == STEP_RELEASE_HS1)
+        return -71;
+    return 0;
+}}
+
+static int mtk_md1_setup_dpmaif_net(struct mtk_md1_boot *ctx) {{
+    assert(ctx->dpmaif_active && ctx->dpmaif_data_active);
+    record(ctx, STEP_SETUP_NET);
+    if (ctx->fail_at == STEP_SETUP_NET)
+        return -19;
+    ctx->dpmaif_net_active = true;
+    return 0;
+}}
+
+static int md1_power_off_hw(struct mtk_md1_boot *ctx) {{
+    record(ctx, STEP_POWER_OFF_HW);
+    return 0;
+}}
+
+static void mtk_dpmaif_plat_disable_irq(struct mtk_dpmaif_plat_state *st) {{
+    struct mtk_md1_boot *ctx = (struct mtk_md1_boot *)((char *)st - __builtin_offsetof(struct mtk_md1_boot, dpmaif));
+    record(ctx, STEP_DISABLE_IRQ);
+}}
+
+static void mtk_md1_teardown_dpmaif_net(struct mtk_md1_boot *ctx) {{
+    if (ctx->dpmaif_net_active) {{
+        record(ctx, STEP_TD_NET);
+        ctx->dpmaif_net_active = false;
+    }}
+}}
+
+static void mtk_md1_teardown_dpmaif_data(struct mtk_md1_boot *ctx) {{
+    if (ctx->dpmaif_data_active) {{
+        record(ctx, STEP_TD_DATA);
+        ctx->dpmaif_data_active = false;
+    }}
+}}
+
+static void mtk_dpmaif_plat_teardown(struct mtk_dpmaif_plat_state *st) {{
+    struct mtk_md1_boot *ctx = (struct mtk_md1_boot *)((char *)st - __builtin_offsetof(struct mtk_md1_boot, dpmaif));
+    record(ctx, STEP_TD_PLAT);
+    st->hw_initialized = false;
+}}
+
+static void put_device(void *p) {{ (void)p; }}
+static void of_node_put(void *p) {{ (void)p; }}
+
+static void mtk_md1_teardown_dpmaif(struct mtk_md1_boot *ctx) {{
+{td_body}
+}}
+
+static void unmap_all_resources(struct mtk_md1_boot *ctx) {{
+    mtk_md1_teardown_dpmaif(ctx);
+    record(ctx, STEP_UNMAP_REST);
+}}
+
+static int run_flow(struct mtk_md1_boot *ctx) {{
+    int ret = 0;
+{flow_c}
+out_unmap:
+    unmap_all_resources(ctx);
+out_put_nodes:
+    return ret;
+}}
+
+static void check_seq(const struct mtk_md1_boot *ctx, const int *exp, int n) {{
+    assert(ctx->nseq == n);
+    for (int i = 0; i < n; i++)
+        assert(ctx->seq[i] == exp[i]);
+}}
+
+int main(void) {{
+    struct mtk_md1_boot ctx;
+
+    /* 1. Default allow_dpmaif_probe=0: zero DPMAIF setup on success */
+    allow_dpmaif_probe = false;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.dev = &ctx.dev_dummy;
+    assert(run_flow(&ctx) == 0);
+    {{
+        const int exp[] = {{ STEP_ENSURE_POWER, STEP_RELEASE_HS1 }};
+        check_seq(&ctx, exp, 2);
+    }}
+    assert(!ctx.dpmaif_active && !ctx.dpmaif_data_active && !ctx.dpmaif_net_active);
+
+    /* 2. Default allow_dpmaif_probe=0: release failure cleans up without DPMAIF */
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.dev = &ctx.dev_dummy;
+    ctx.fail_at = STEP_RELEASE_HS1;
+    assert(run_flow(&ctx) == -71);
+    {{
+        const int exp[] = {{
+            STEP_ENSURE_POWER, STEP_RELEASE_HS1, STEP_POWER_OFF_HW, STEP_UNMAP_REST
+        }};
+        check_seq(&ctx, exp, 4);
+    }}
+
+    /* 3. allow_dpmaif_probe=1: HW/rings/BAT/IRQ before release, netdev after HS3 */
+    allow_dpmaif_probe = true;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.dev = &ctx.dev_dummy;
+    assert(run_flow(&ctx) == 0);
+    {{
+        const int exp[] = {{
+            STEP_SETUP_DPMAIF, STEP_SETUP_DATA, STEP_ENSURE_POWER,
+            STEP_RELEASE_HS1, STEP_SETUP_NET
+        }};
+        check_seq(&ctx, exp, 5);
+    }}
+    assert(ctx.dpmaif_active && ctx.dpmaif_data_active && ctx.dpmaif_net_active);
+    /* Remove path: power_off_hw then reverse DPMAIF teardown */
+    ctx.nseq = 0;
+    md1_power_off_hw(&ctx);
+    unmap_all_resources(&ctx);
+    {{
+        const int exp[] = {{
+            STEP_POWER_OFF_HW, STEP_DISABLE_IRQ, STEP_TD_NET, STEP_TD_DATA,
+            STEP_TD_PLAT, STEP_UNMAP_REST
+        }};
+        check_seq(&ctx, exp, 6);
+    }}
+    assert(!ctx.dpmaif_active && !ctx.dpmaif_data_active && !ctx.dpmaif_net_active);
+
+    /* 4. Failure at STEP_SETUP_DPMAIF: no power/release/data/net */
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.dev = &ctx.dev_dummy;
+    ctx.fail_at = STEP_SETUP_DPMAIF;
+    assert(run_flow(&ctx) == -2);
+    {{
+        const int exp[] = {{ STEP_SETUP_DPMAIF, STEP_UNMAP_REST }};
+        check_seq(&ctx, exp, 2);
+    }}
+    assert(!ctx.dpmaif_active && !ctx.dpmaif_data_active && !ctx.dpmaif_net_active);
+
+    /* 5. Failure at STEP_SETUP_DATA: tears down DPMAIF plat before release */
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.dev = &ctx.dev_dummy;
+    ctx.fail_at = STEP_SETUP_DATA;
+    assert(run_flow(&ctx) == -12);
+    {{
+        const int exp[] = {{
+            STEP_SETUP_DPMAIF, STEP_SETUP_DATA, STEP_DISABLE_IRQ,
+            STEP_TD_PLAT, STEP_UNMAP_REST
+        }};
+        check_seq(&ctx, exp, 5);
+    }}
+    assert(!ctx.dpmaif_active && !ctx.dpmaif_data_active && !ctx.dpmaif_net_active);
+
+    /* 6. Failure at STEP_ENSURE_POWER: power_off + reverse DPMAIF teardown */
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.dev = &ctx.dev_dummy;
+    ctx.fail_at = STEP_ENSURE_POWER;
+    assert(run_flow(&ctx) == -110);
+    {{
+        const int exp[] = {{
+            STEP_SETUP_DPMAIF, STEP_SETUP_DATA, STEP_ENSURE_POWER,
+            STEP_POWER_OFF_HW, STEP_DISABLE_IRQ, STEP_TD_DATA,
+            STEP_TD_PLAT, STEP_UNMAP_REST
+        }};
+        check_seq(&ctx, exp, 8);
+    }}
+    assert(!ctx.dpmaif_active && !ctx.dpmaif_data_active && !ctx.dpmaif_net_active);
+
+    /* 7. Failure at STEP_RELEASE_HS1: no netdev, power_off + reverse teardown */
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.dev = &ctx.dev_dummy;
+    ctx.fail_at = STEP_RELEASE_HS1;
+    assert(run_flow(&ctx) == -71);
+    {{
+        const int exp[] = {{
+            STEP_SETUP_DPMAIF, STEP_SETUP_DATA, STEP_ENSURE_POWER,
+            STEP_RELEASE_HS1, STEP_POWER_OFF_HW, STEP_DISABLE_IRQ,
+            STEP_TD_DATA, STEP_TD_PLAT, STEP_UNMAP_REST
+        }};
+        check_seq(&ctx, exp, 9);
+    }}
+    assert(!ctx.dpmaif_active && !ctx.dpmaif_data_active && !ctx.dpmaif_net_active);
+
+    /* 8. Failure at STEP_SETUP_NET: power_off + full reverse teardown */
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.dev = &ctx.dev_dummy;
+    ctx.fail_at = STEP_SETUP_NET;
+    assert(run_flow(&ctx) == -19);
+    {{
+        const int exp[] = {{
+            STEP_SETUP_DPMAIF, STEP_SETUP_DATA, STEP_ENSURE_POWER,
+            STEP_RELEASE_HS1, STEP_SETUP_NET, STEP_POWER_OFF_HW,
+            STEP_DISABLE_IRQ, STEP_TD_DATA, STEP_TD_PLAT, STEP_UNMAP_REST
+        }};
+        check_seq(&ctx, exp, 10);
+    }}
+    assert(!ctx.dpmaif_active && !ctx.dpmaif_data_active && !ctx.dpmaif_net_active);
+
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            c_path = pathlib.Path(td) / "test_dpmaif_order.c"
+            bin_path = pathlib.Path(td) / "test_dpmaif_order"
+            c_path.write_text(harness)
+            subprocess.run(
+                [cc, "-Wall", "-Wextra", "-Werror", str(c_path), "-o", str(bin_path)],
+                check=True,
+            )
+            subprocess.run([str(bin_path)], check=True)
 
 
 RE_INTEGRATION_TYPES = (

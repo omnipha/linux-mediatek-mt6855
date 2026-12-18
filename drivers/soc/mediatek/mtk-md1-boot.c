@@ -67,7 +67,7 @@ MODULE_PARM_DESC(allow_md1_release,
 static bool allow_dpmaif_probe;
 module_param(allow_dpmaif_probe, bool, 0444);
 MODULE_PARM_DESC(allow_dpmaif_probe,
-		 "Allow bounded DPMAIF v3 resource setup after HS3 (default 0: disabled)");
+		 "Allow bounded DPMAIF v3 pre-release HW/ring/IRQ setup and post-HS3 WWAN netdev/data start (default 0: disabled)");
 
 /*
  * Option (a) inert RAM-only scratch tree for sensitive modem FS roots
@@ -7768,9 +7768,35 @@ static int mtk_md1_boot_probe(struct platform_device *pdev)
 	if (ret)
 		goto out_unmap;
 
+	/*
+	 * Start DPMAIF HW, rings, BAT/FRG pool population, and IRQ before MD1
+	 * power-on/release while keeping netdev/data traffic post-HS3:
+	 * - GPL ccci_fsm.c:374 -> ccci_hif.c:436-438 (BOOT_WAITING_FOR_HS1)
+	 *   calls ccci_hif_start(CCIF_HIF_ID) then ccci_hif_start(DPMAIF_HIF_ID)
+	 *   -> dpmaif_start() -> dpmaif_late_init() + ccci_dpmaif_bat_start_v3()
+	 *   (ccci_hif_dpmaif_v3.c:3225-3441, dpmaif_bat_v3.c:945-1015) before
+	 *   modem_sys1.c:410-428 (power_on + let_md_go).
+	 * - Stock ccci_md_all.ko:0xeef0..0xf078 -> ccci_dpmaif.ko:0x12ca8..0x13178
+	 *   (dpmaif_start.339 -> dpmaif_late_init.415 0x15324) matches this
+	 *   pre-HS1 HW/ring/BAT/IRQ start.
+	 * - Netdev registration and live data traffic stay after HS3 because GPL
+	 *   ccci_fsm.c:419, port_proxy.c:491-498, and port_net.c:595-598 gate
+	 *   all non-FS/RPC ports and ccmni state transitions on READY (HS3).
+	 */
+	if (allow_dpmaif_probe) {
+		ret = mtk_md1_setup_dpmaif(ctx);
+		if (ret)
+			goto out_unmap;
+		ret = mtk_md1_setup_dpmaif_data(ctx);
+		if (ret)
+			goto out_unmap;
+	}
+
 	ret = ensure_md1_power_and_clocks(ctx);
-	if (ret)
+	if (ret) {
+		md1_power_off_hw(ctx);
 		goto out_unmap;
+	}
 
 	ret = release_md1_and_verify_hs1(ctx);
 	if (ret) {
@@ -7779,16 +7805,6 @@ static int mtk_md1_boot_probe(struct platform_device *pdev)
 	}
 
 	if (allow_dpmaif_probe) {
-		ret = mtk_md1_setup_dpmaif(ctx);
-		if (ret) {
-			md1_power_off_hw(ctx);
-			goto out_unmap;
-		}
-		ret = mtk_md1_setup_dpmaif_data(ctx);
-		if (ret) {
-			md1_power_off_hw(ctx);
-			goto out_unmap;
-		}
 		ret = mtk_md1_setup_dpmaif_net(ctx);
 		if (ret) {
 			md1_power_off_hw(ctx);
