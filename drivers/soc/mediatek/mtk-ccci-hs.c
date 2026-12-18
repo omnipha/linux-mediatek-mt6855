@@ -1843,52 +1843,77 @@ static bool fs_has_dot_traversal(const char *path, size_t len)
 	return false;
 }
 
+static const char *fs_sensitive_drive_label(char drv)
+{
+	/* Drive roots defined in ccci_fsd.h:33-60,333-335 and ccci_fsd.c:48-53 */
+	switch (drv) {
+	case 'Z':
+		return "sensitive:nvdata";
+	case 'X':
+		return "sensitive:protect-f";
+	case 'Y':
+		return "sensitive:protect-s";
+	case 'V':
+		return "sensitive:nvdata-cmn";
+	case 'U':
+		return "sensitive:mdlpm";
+	case 'S':
+		return "sensitive:nvcfg";
+	default:
+		return NULL;
+	}
+}
+
 static enum mtk_ccci_fs_path_class
 fs_classify_drive_prefix(const char *conv, size_t len, bool disk_only,
-			 char *drv_out, const char **root_out, int *fs_err_out)
+			 char *drv_out, const char **root_out,
+			 const char **class_label_out, int *fs_err_out)
 {
-	static const char *const sensitive_drives = "ZXYVUS";
-	size_t i;
-	char drv;
+	const char *sens_lbl;
+	char drv = '\0';
 
 	if (fs_has_dot_traversal(conv, len)) {
+		if (class_label_out)
+			*class_label_out = "invalid:traversal";
 		if (fs_err_out)
 			*fs_err_out = MTK_CCCI_FS_ACCESS_DENIED;
 		return MTK_CCCI_FS_PATH_INVALID;
 	}
 
-	if (fs_path_has_sensitive_token(conv)) {
-		if (fs_err_out)
-			*fs_err_out = MTK_CCCI_FS_ACCESS_DENIED;
-		return MTK_CCCI_FS_PATH_SENSITIVE;
-	}
-
-	if (len < 2U || conv[1] != ':') {
-		if (fs_err_out)
-			*fs_err_out = disk_only ? MTK_CCCI_FS_DRIVE_NOT_FOUND :
-						  MTK_CCCI_FS_PATH_NOT_FOUND;
-		return MTK_CCCI_FS_PATH_INVALID;
-	}
-
-	drv = conv[0];
-	if (drv >= 'a' && drv <= 'z')
-		drv = (char)(drv - ('a' - 'A'));
-	if (drv < 'A' || drv > 'Z') {
-		if (fs_err_out)
-			*fs_err_out = disk_only ? MTK_CCCI_FS_DRIVE_NOT_FOUND :
-						  MTK_CCCI_FS_PATH_NOT_FOUND;
-		return MTK_CCCI_FS_PATH_INVALID;
-	}
-
-	for (i = 0; sensitive_drives[i] != '\0'; i++) {
-		if (drv == sensitive_drives[i]) {
+	if (len >= 2U && conv[1] == ':') {
+		drv = conv[0];
+		if (drv >= 'a' && drv <= 'z')
+			drv = (char)(drv - ('a' - 'A'));
+		sens_lbl = fs_sensitive_drive_label(drv);
+		if (sens_lbl) {
+			if (class_label_out)
+				*class_label_out = sens_lbl;
 			if (fs_err_out)
 				*fs_err_out = MTK_CCCI_FS_ACCESS_DENIED;
 			return MTK_CCCI_FS_PATH_SENSITIVE;
 		}
 	}
 
+	if (fs_path_has_sensitive_token(conv)) {
+		if (class_label_out)
+			*class_label_out = "sensitive:token";
+		if (fs_err_out)
+			*fs_err_out = MTK_CCCI_FS_ACCESS_DENIED;
+		return MTK_CCCI_FS_PATH_SENSITIVE;
+	}
+
+	if (len < 2U || conv[1] != ':' || drv < 'A' || drv > 'Z') {
+		if (class_label_out)
+			*class_label_out = "invalid:syntax";
+		if (fs_err_out)
+			*fs_err_out = disk_only ? MTK_CCCI_FS_DRIVE_NOT_FOUND :
+						  MTK_CCCI_FS_PATH_NOT_FOUND;
+		return MTK_CCCI_FS_PATH_INVALID;
+	}
+
 	if (disk_only && len != 2U && !(len == 3U && conv[2] == '/')) {
+		if (class_label_out)
+			*class_label_out = "invalid:syntax";
 		if (fs_err_out)
 			*fs_err_out = MTK_CCCI_FS_DRIVE_NOT_FOUND;
 		return MTK_CCCI_FS_PATH_INVALID;
@@ -1900,9 +1925,15 @@ fs_classify_drive_prefix(const char *conv, size_t len, bool disk_only,
 	 */
 	if (drv == 'T') {
 		*root_out = "/vendor/etc/mdota";
+		if (class_label_out)
+			*class_label_out = "allowed-ro:mdota";
 	} else if (drv == 'W') {
 		*root_out = "/vendor/firmware";
+		if (class_label_out)
+			*class_label_out = "allowed-ro:firmware";
 	} else {
+		if (class_label_out)
+			*class_label_out = "unknown-drive";
 		if (fs_err_out)
 			*fs_err_out = disk_only ? MTK_CCCI_FS_DRIVE_NOT_FOUND :
 						  MTK_CCCI_FS_PATH_NOT_FOUND;
@@ -1915,9 +1946,10 @@ fs_classify_drive_prefix(const char *conv, size_t len, bool disk_only,
 }
 
 enum mtk_ccci_fs_path_class
-mtk_ccci_fs_classify_wpath(const u8 *utf16le, size_t byte_len,
-			   char *host_path_out, size_t host_cap,
-			   int *fs_err_out)
+mtk_ccci_fs_classify_wpath_ex(const u8 *utf16le, size_t byte_len,
+			      char *host_path_out, size_t host_cap,
+			      const char **class_label_out,
+			      int *fs_err_out)
 {
 	char conv[MTK_CCCI_FS_PATH_MAX];
 	const char *root = NULL;
@@ -1927,6 +1959,8 @@ mtk_ccci_fs_classify_wpath(const u8 *utf16le, size_t byte_len,
 
 	if (host_path_out && host_cap > 0)
 		host_path_out[0] = '\0';
+	if (class_label_out)
+		*class_label_out = "invalid:syntax";
 	if (fs_err_out)
 		*fs_err_out = MTK_CCCI_FS_INVALID_FILENAME;
 
@@ -1935,7 +1969,7 @@ mtk_ccci_fs_classify_wpath(const u8 *utf16le, size_t byte_len,
 		return MTK_CCCI_FS_PATH_INVALID;
 
 	cls = fs_classify_drive_prefix(conv, out_len, false, NULL, &root,
-				       fs_err_out);
+				       class_label_out, fs_err_out);
 	if (cls != MTK_CCCI_FS_PATH_ALLOWED_RO)
 		return cls;
 
@@ -1943,6 +1977,8 @@ mtk_ccci_fs_classify_wpath(const u8 *utf16le, size_t byte_len,
 	if (sub[0] == '/')
 		sub++;
 	if (sub[0] == '\0' || sub[0] == '/') {
+		if (class_label_out)
+			*class_label_out = "invalid:syntax";
 		if (fs_err_out)
 			*fs_err_out = MTK_CCCI_FS_INVALID_FILENAME;
 		return MTK_CCCI_FS_PATH_INVALID;
@@ -1952,6 +1988,8 @@ mtk_ccci_fs_classify_wpath(const u8 *utf16le, size_t byte_len,
 	sub_len = strlen(sub);
 	if (host_path_out && host_cap > 0) {
 		if (root_len + 1U + sub_len + 1U > host_cap) {
+			if (class_label_out)
+				*class_label_out = "invalid:overlen";
 			if (fs_err_out)
 				*fs_err_out = MTK_CCCI_FS_PATH_OVER_LEN;
 			return MTK_CCCI_FS_PATH_INVALID;
@@ -1965,13 +2003,25 @@ mtk_ccci_fs_classify_wpath(const u8 *utf16le, size_t byte_len,
 		*fs_err_out = MTK_CCCI_FS_NO_ERROR;
 	return MTK_CCCI_FS_PATH_ALLOWED_RO;
 }
+EXPORT_SYMBOL_GPL(mtk_ccci_fs_classify_wpath_ex);
+
+enum mtk_ccci_fs_path_class
+mtk_ccci_fs_classify_wpath(const u8 *utf16le, size_t byte_len,
+			   char *host_path_out, size_t host_cap,
+			   int *fs_err_out)
+{
+	return mtk_ccci_fs_classify_wpath_ex(utf16le, byte_len,
+					     host_path_out, host_cap,
+					     NULL, fs_err_out);
+}
 EXPORT_SYMBOL_GPL(mtk_ccci_fs_classify_wpath);
 
 enum mtk_ccci_fs_path_class
-mtk_ccci_fs_classify_disk_name(const u8 *raw, size_t byte_len,
-			       char *drive_letter_out,
-			       const char **host_root_out,
-			       int *fs_err_out)
+mtk_ccci_fs_classify_disk_name_ex(const u8 *raw, size_t byte_len,
+				  char *drive_letter_out,
+				  const char **host_root_out,
+				  const char **class_label_out,
+				  int *fs_err_out)
 {
 	char conv[MTK_CCCI_FS_PATH_MAX];
 	const char *root = NULL;
@@ -1984,6 +2034,8 @@ mtk_ccci_fs_classify_disk_name(const u8 *raw, size_t byte_len,
 		*drive_letter_out = '\0';
 	if (host_root_out)
 		*host_root_out = NULL;
+	if (class_label_out)
+		*class_label_out = "invalid:syntax";
 	if (fs_err_out)
 		*fs_err_out = MTK_CCCI_FS_DRIVE_NOT_FOUND;
 
@@ -2005,7 +2057,7 @@ mtk_ccci_fs_classify_disk_name(const u8 *raw, size_t byte_len,
 		return MTK_CCCI_FS_PATH_INVALID;
 
 	cls = fs_classify_drive_prefix(conv, out_len, true, &drv, &root,
-				       fs_err_out);
+				       class_label_out, fs_err_out);
 	if (cls != MTK_CCCI_FS_PATH_ALLOWED_RO)
 		return cls;
 
@@ -2017,7 +2069,37 @@ mtk_ccci_fs_classify_disk_name(const u8 *raw, size_t byte_len,
 		*fs_err_out = MTK_CCCI_FS_NO_ERROR;
 	return MTK_CCCI_FS_PATH_ALLOWED_RO;
 }
+EXPORT_SYMBOL_GPL(mtk_ccci_fs_classify_disk_name_ex);
+
+enum mtk_ccci_fs_path_class
+mtk_ccci_fs_classify_disk_name(const u8 *raw, size_t byte_len,
+			       char *drive_letter_out,
+			       const char **host_root_out,
+			       int *fs_err_out)
+{
+	return mtk_ccci_fs_classify_disk_name_ex(raw, byte_len,
+						 drive_letter_out,
+						 host_root_out,
+						 NULL, fs_err_out);
+}
 EXPORT_SYMBOL_GPL(mtk_ccci_fs_classify_disk_name);
+
+int mtk_ccci_fs_attr_from_mode(u32 mode)
+{
+	int attr = 0;
+
+	/*
+	 * Mirrors FS_AttrReconv() / FS_IsReadOnly() / FS_IsDIR() in
+	 * external/ccci_fsd/ccci_fsd.c:123-177.
+	 */
+	if ((mode & 0444U) && !(mode & 0222U) && !(mode & 0111U))
+		attr |= MTK_CCCI_FS_ATTR_READ_ONLY;
+	if ((mode & 0170000U) == 0040000U)
+		attr |= MTK_CCCI_FS_ATTR_DIR;
+
+	return attr;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_fs_attr_from_mode);
 
 static u32 fs_quantize_size_class_clusters(u64 blocks, u64 cap)
 {

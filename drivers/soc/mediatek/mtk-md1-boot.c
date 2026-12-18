@@ -75,7 +75,6 @@ MODULE_PARM_DESC(allow_md1_release,
 #define MD_BOOT_STATUS_EXP_GEN99	0x54430012U
 #define MD_BOOT_STATUS_S1_MIN		0x53310000U
 #define MD_BOOT_STATUS_S1_MAX		0x533100ffU
-#define MD1_HS1_WAIT_MS			5000U
 
 /* TOPCKGEN (0x10000000) */
 #define TOPCKGEN_CLK_MODE		0x000
@@ -153,10 +152,10 @@ MODULE_PARM_DESC(allow_md1_release,
 #define MD1_BOOTING_META_BOOT_ID	1U
 #define MD1_BOOTING_FACTORY_BOOT_ID	4U
 #define MD1_BOOT_ATTR_PHONE		(1U << 1)
-#define MD1_HS_MAX_CTRL_MSGS		64U
+#define MD1_HS_MAX_CTRL_MSGS		256U
 #define MD1_RPC_MAX_POLL_PKTS		32U
 #define MD1_FS_MAX_POLL_PKTS		16U
-#define MD1_FS_MAX_DENIED_PKTS		8U
+#define MD1_FS_MAX_DENIED_PKTS		64U
 #define MD1_FS_MAX_HANDLES		16U
 #define MD1_RPC_TRNG_SMC_ID		0xc200026aU
 
@@ -272,6 +271,7 @@ struct mtk_md1_fs_env {
 		    u32 *read_bytes_out);
 	int (*close)(void *priv, u32 handle);
 	int (*close_all)(void *priv);
+	int (*get_attributes)(void *priv, const char *host_path);
 	int (*get_disk_info)(void *priv, const char *host_root,
 			     char drive_letter, u32 flags,
 			     struct mtk_ccci_fs_disk_facts *facts_out);
@@ -1353,6 +1353,19 @@ static int mtk_md1_run_hs_sequence(struct mtk_md1_hs_ctx *hs,
 				hs->fs_policy_stopped = true;
 				return -EACCES;
 			}
+			if (fs_cnt > 0) {
+				now_ms = ops->now_ms(ops->priv);
+				tick_ret = mtk_ccci_hs_fsm_step(
+					&hs->fsm, MTK_CCCI_FSM_EV_FS_IN,
+					now_ms);
+				if (tick_ret)
+					return tick_ret;
+				tick_ret = mtk_ccci_hs_fsm_step(
+					&hs->fsm, MTK_CCCI_FSM_EV_FS_OUT,
+					now_ms);
+				if (tick_ret)
+					return tick_ret;
+			}
 		}
 
 		now_ms = ops->now_ms(ops->priv);
@@ -1635,12 +1648,12 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 				   size_t *reply_len_out,
 				   int *fs_status_out,
 				   bool *policy_denied_out,
-				   char *allowed_path_out,
-				   size_t allowed_path_cap)
+				   const char **path_class_out)
 {
 	struct mtk_ccci_rpc_arg out_args[MTK_CCCI_FS_MAX_ARG_NUM];
 	u8 words[4][4];
 	u8 zero_cmpt_ret[8];
+	const char *pclass_label = "none";
 	u32 out_n = 0;
 	int fs_ret = MTK_CCCI_FS_PARAM_ERROR;
 	bool denied = false;
@@ -1650,8 +1663,8 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 		*fs_status_out = fs_ret;
 	if (policy_denied_out)
 		*policy_denied_out = false;
-	if (allowed_path_out && allowed_path_cap > 0)
-		allowed_path_out[0] = '\0';
+	if (path_class_out)
+		*path_class_out = "none";
 
 	if (!req || !tx_seq_io || !reply_buf || !reply_len_out)
 		return -EINVAL;
@@ -1677,12 +1690,14 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 
 		if (req->argc < 2U || req->args[1].len < 4U) {
 			fs_ret = MTK_CCCI_FS_PARAM_ERROR;
+			pclass_label = "invalid:param";
 		} else {
 			u32 flags = get_unaligned_le32(req->args[1].data);
 
-			pcls = mtk_ccci_fs_classify_wpath(
+			pcls = mtk_ccci_fs_classify_wpath_ex(
 				req->args[0].data, req->args[0].len,
-				host_path, sizeof(host_path), &path_err);
+				host_path, sizeof(host_path),
+				&pclass_label, &path_err);
 			if (pcls != MTK_CCCI_FS_PATH_ALLOWED_RO) {
 				fs_ret = path_err;
 				denied = true;
@@ -1692,10 +1707,8 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 					     MTK_CCCI_FS_OPEN_DIR))) {
 				fs_ret = MTK_CCCI_FS_ACCESS_DENIED;
 				denied = true;
+				pclass_label = "allowed-ro:write-flag";
 			} else {
-				if (allowed_path_out && allowed_path_cap > 0)
-					strscpy(allowed_path_out, host_path,
-						allowed_path_cap);
 				if (req->op_id == MTK_CCCI_FS_OP_OPENHINT) {
 					fs_ret = MTK_CCCI_FS_UNSUPPORTED_FUNC;
 				} else if (env && env->open_ro) {
@@ -1726,9 +1739,46 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 		}
 		break;
 	}
+	case MTK_CCCI_FS_OP_GETATTRIBUTES: {
+		char host_path[MTK_CCCI_FS_PATH_MAX];
+		enum mtk_ccci_fs_path_class pcls;
+		int path_err = MTK_CCCI_FS_PARAM_ERROR;
+
+		/*
+		 * ccci_fsd.c:2021-2064,3964-3972: request passes [FileName],
+		 * reply carries [RetVal (4 B)] containing FS_AttrReconv() bits
+		 * or a negative FS error code. Path policy matches OPEN.
+		 */
+		if (req->argc < 1U || req->args[0].len < 2U) {
+			fs_ret = MTK_CCCI_FS_PARAM_ERROR;
+			denied = true;
+			pclass_label = "invalid:param";
+		} else {
+			pcls = mtk_ccci_fs_classify_wpath_ex(
+				req->args[0].data, req->args[0].len,
+				host_path, sizeof(host_path),
+				&pclass_label, &path_err);
+			if (pcls != MTK_CCCI_FS_PATH_ALLOWED_RO) {
+				fs_ret = path_err;
+				denied = true;
+			} else if (env && env->get_attributes) {
+				fs_ret = env->get_attributes(env->priv,
+							     host_path);
+			} else {
+				fs_ret = MTK_CCCI_FS_FILE_NOT_FOUND;
+			}
+		}
+
+		put_unaligned_le32((u32)fs_ret, words[0]);
+		out_args[0].len = 4U;
+		out_args[0].data = words[0];
+		out_n = 1U;
+		break;
+	}
 	case MTK_CCCI_FS_OP_GETFILESIZE: {
 		u32 file_sz = 0U;
 
+		pclass_label = "handle";
 		if (req->argc < 1U || req->args[0].len < 4U) {
 			fs_ret = MTK_CCCI_FS_PARAM_ERROR;
 		} else if (env && env->get_size) {
@@ -1750,6 +1800,7 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 	case MTK_CCCI_FS_OP_SEEK: {
 		s32 pos_ret = MTK_CCCI_FS_INVALID_FILE_HANDLE;
 
+		pclass_label = "handle";
 		if (req->argc < 3U || req->args[0].len < 4U ||
 		    req->args[1].len < 4U || req->args[2].len < 4U) {
 			fs_ret = MTK_CCCI_FS_PARAM_ERROR;
@@ -1772,6 +1823,7 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 	case MTK_CCCI_FS_OP_READ: {
 		u32 read_bytes = 0U;
 
+		pclass_label = "handle";
 		if (req->argc < 2U || req->args[0].len < 4U ||
 		    req->args[1].len < 4U) {
 			fs_ret = MTK_CCCI_FS_PARAM_ERROR;
@@ -1805,6 +1857,7 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 		break;
 	}
 	case MTK_CCCI_FS_OP_CLOSE: {
+		pclass_label = "handle";
 		if (req->argc < 1U || req->args[0].len < 4U)
 			fs_ret = MTK_CCCI_FS_PARAM_ERROR;
 		else if (env && env->close)
@@ -1819,6 +1872,7 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 		break;
 	}
 	case MTK_CCCI_FS_OP_CLOSEALL:
+		pclass_label = "handle";
 		fs_ret = (env && env->close_all) ?
 			env->close_all(env->priv) : MTK_CCCI_FS_NO_ERROR;
 		put_unaligned_le32((u32)fs_ret, words[0]);
@@ -1847,19 +1901,18 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 		if (req->argc < 2U || req->args[1].len < 4U) {
 			fs_ret = MTK_CCCI_FS_PARAM_ERROR;
 			denied = true;
+			pclass_label = "invalid:param";
 		} else {
 			u32 di_flags = get_unaligned_le32(req->args[1].data);
 
-			pcls = mtk_ccci_fs_classify_disk_name(
+			pcls = mtk_ccci_fs_classify_disk_name_ex(
 				req->args[0].data, req->args[0].len,
-				&drv_letter, &host_root, &path_err);
+				&drv_letter, &host_root, &pclass_label,
+				&path_err);
 			if (pcls != MTK_CCCI_FS_PATH_ALLOWED_RO) {
 				fs_ret = path_err;
 				denied = true;
 			} else {
-				if (allowed_path_out && allowed_path_cap > 0)
-					strscpy(allowed_path_out, host_root,
-						allowed_path_cap);
 				if (env && env->get_disk_info) {
 					fs_ret = env->get_disk_info(
 						env->priv, host_root,
@@ -1888,6 +1941,7 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 	}
 	case MTK_CCCI_FS_OP_WRITE:
 		denied = true;
+		pclass_label = "write-op";
 		fs_ret = MTK_CCCI_FS_READ_ONLY_ERROR;
 		put_unaligned_le32((u32)fs_ret, words[0]);
 		put_unaligned_le32(0U, words[1]);
@@ -1908,6 +1962,7 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 	case MTK_CCCI_FS_OP_OTP_WRITE:
 	case MTK_CCCI_FS_OP_OTP_LOCK:
 		denied = true;
+		pclass_label = "write-op";
 		fs_ret = MTK_CCCI_FS_READ_ONLY_ERROR;
 		put_unaligned_le32((u32)fs_ret, words[0]);
 		out_args[0].len = 4U;
@@ -1917,6 +1972,7 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 	case MTK_CCCI_FS_OP_RESTORE:
 	case MTK_CCCI_FS_OP_BIN_REGION_ACCESS:
 		denied = true;
+		pclass_label = "restore-op";
 		fs_ret = MTK_CCCI_FS_ACCESS_DENIED;
 		put_unaligned_le32((u32)fs_ret, words[0]);
 		out_args[0].len = 4U;
@@ -1926,6 +1982,7 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 	case MTK_CCCI_FS_OP_OTP_READ:
 	case MTK_CCCI_FS_OP_OTP_QUERYLEN:
 		denied = true;
+		pclass_label = "otp-op";
 		fs_ret = MTK_CCCI_FS_ACCESS_DENIED;
 		put_unaligned_le32((u32)fs_ret, words[0]);
 		put_unaligned_le32(0U, words[1]);
@@ -1937,6 +1994,12 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 		break;
 	case MTK_CCCI_FS_OP_CMPT_READ:
 		denied = true;
+		pclass_label = "cmpt-op";
+		if (req->argc >= 1U && req->args[0].len >= 2U)
+			mtk_ccci_fs_classify_wpath_ex(req->args[0].data,
+						      req->args[0].len,
+						      NULL, 0U, &pclass_label,
+						      NULL);
 		fs_ret = MTK_CCCI_FS_ACCESS_DENIED;
 		put_unaligned_le32(0U, zero_cmpt_ret);
 		put_unaligned_le32((u32)fs_ret, zero_cmpt_ret + 4U);
@@ -1954,6 +2017,7 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 		break;
 	case MTK_CCCI_FS_OP_CMPT_WRITE:
 		denied = true;
+		pclass_label = "write-op";
 		fs_ret = MTK_CCCI_FS_READ_ONLY_ERROR;
 		put_unaligned_le32(0U, zero_cmpt_ret);
 		put_unaligned_le32((u32)fs_ret, zero_cmpt_ret + 4U);
@@ -1969,12 +2033,12 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 		break;
 	case MTK_CCCI_FS_OP_GETFOLDERSIZE:
 	case MTK_CCCI_FS_OP_COUNT:
-	case MTK_CCCI_FS_OP_GETATTRIBUTES:
 	case MTK_CCCI_FS_OP_FINDCLOSE:
 	case MTK_CCCI_FS_OP_LOCKFAT:
 	case MTK_CCCI_FS_OP_UNLOCKALL:
 	case MTK_CCCI_FS_OP_GETDRIVE:
 	case MTK_CCCI_FS_OP_GETCLUSTERSIZE:
+		pclass_label = "unsupported";
 		fs_ret = MTK_CCCI_FS_UNSUPPORTED_FUNC;
 		put_unaligned_le32((u32)fs_ret, words[0]);
 		out_args[0].len = 4U;
@@ -1989,6 +2053,8 @@ static int mtk_md1_dispatch_fs_req(const struct mtk_ccci_fs_req *req,
 		*fs_status_out = fs_ret;
 	if (policy_denied_out)
 		*policy_denied_out = denied;
+	if (path_class_out)
+		*path_class_out = pclass_label;
 
 	ret = mtk_ccci_fs_build_reply(req, *tx_seq_io, assert_bit,
 				      out_args, out_n,
@@ -3217,6 +3283,42 @@ static int mtk_md1_fs_get_disk_info(void *priv, const char *host_root,
 	return MTK_CCCI_FS_NO_ERROR;
 }
 
+static int mtk_md1_fs_get_attributes(void *priv, const char *host_path)
+{
+	struct mtk_md1_boot *ctx = priv;
+	struct path path;
+	struct inode *inode;
+	umode_t mode;
+	int err;
+
+	if (!ctx || !host_path)
+		return MTK_CCCI_FS_PARAM_ERROR;
+
+	err = kern_path(host_path, 0, &path);
+	if (err) {
+		if (err == -ENOENT || err == -ENOTDIR || err == -ELOOP)
+			return MTK_CCCI_FS_FILE_NOT_FOUND;
+		if (err == -EACCES || err == -EPERM)
+			return MTK_CCCI_FS_ACCESS_DENIED;
+		return MTK_CCCI_FS_GENERAL_FAILURE;
+	}
+
+	inode = d_backing_inode(path.dentry);
+	if (!inode) {
+		path_put(&path);
+		return MTK_CCCI_FS_FILE_NOT_FOUND;
+	}
+	mode = inode->i_mode;
+	path_put(&path);
+
+	if (S_ISLNK(mode))
+		return MTK_CCCI_FS_FILE_NOT_FOUND;
+	if (!S_ISREG(mode) && !S_ISDIR(mode))
+		return MTK_CCCI_FS_ACCESS_DENIED;
+
+	return mtk_ccci_fs_attr_from_mode((u32)mode);
+}
+
 static int mtk_md1_ccif_poll_fs(void *priv, u32 *handled_out,
 				bool *policy_stop_out)
 {
@@ -3230,6 +3332,7 @@ static int mtk_md1_ccif_poll_fs(void *priv, u32 *handled_out,
 		.read = mtk_md1_fs_read,
 		.close = mtk_md1_fs_close,
 		.close_all = mtk_md1_fs_close_all_handles,
+		.get_attributes = mtk_md1_fs_get_attributes,
 		.get_disk_info = mtk_md1_fs_get_disk_info,
 	};
 	void *smem_va;
@@ -3265,7 +3368,7 @@ static int mtk_md1_ccif_poll_fs(void *priv, u32 *handled_out,
 	rmb(); /* Observe latest MD1 writes in Q4 before reading */
 	for (i = 0; i < MD1_FS_MAX_POLL_PKTS; i++) {
 		struct mtk_ccci_fs_req req;
-		char allowed_path[MTK_CCCI_FS_PATH_MAX];
+		const char *path_class = NULL;
 		size_t req_len = 0, reply_len = 0;
 		int fs_status = 0;
 		bool denied = false;
@@ -3301,8 +3404,7 @@ static int mtk_md1_ccif_poll_fs(void *priv, u32 *handled_out,
 					     ctx->fs_reply_buf,
 					     sizeof(ctx->fs_reply_buf),
 					     &reply_len, &fs_status, &denied,
-					     allowed_path,
-					     sizeof(allowed_path));
+					     &path_class);
 		if (rc) {
 			dev_warn(ctx->dev,
 				 "Q4 FS op=0x%04x unsupported/err (%d); stopping without guessing\n",
@@ -3332,20 +3434,17 @@ static int mtk_md1_ccif_poll_fs(void *priv, u32 *handled_out,
 		if (denied) {
 			ctx->fs_denied_cnt++;
 			ctx->hs_ctx.fs_denied_cnt = ctx->fs_denied_cnt;
-			dev_info(ctx->dev,
-				 "Q4 FS RX/TX: op=0x%04x status=%d (policy-denied)\n",
-				 req.op_id, fs_status);
-			if (ctx->fs_denied_cnt >= MD1_FS_MAX_DENIED_PKTS) {
-				if (policy_stop_out)
-					*policy_stop_out = true;
-				break;
-			}
-		} else {
-			dev_info(ctx->dev,
-				 "Q4 FS RX/TX: len=%zu seq=%u op=0x%04x status=%d reply_len=%zu path=%s\n",
-				 req_len, req.seq_num, req.op_id, fs_status,
-				 reply_len,
-				 allowed_path[0] ? allowed_path : "-");
+		}
+		dev_info(ctx->dev,
+			 "Q4 FS[%u] RX/TX: len=%zu seq=%u op=0x%04x status=%d reply_len=%zu class=%s%s\n",
+			 ctx->fs_handled_cnt, req_len, req.seq_num, req.op_id,
+			 fs_status, reply_len,
+			 path_class ? path_class : "none",
+			 denied ? " (policy-denied)" : "");
+		if (denied && ctx->fs_denied_cnt >= MD1_FS_MAX_DENIED_PKTS) {
+			if (policy_stop_out)
+				*policy_stop_out = true;
+			break;
 		}
 	}
 
@@ -3622,7 +3721,7 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 	enum mtk_md1_boot_status_class status_cls;
 	const struct mtk_md1_ccif_ops ops = {
 		.priv = ctx,
-		.boot_timeout_ms = MD1_HS1_WAIT_MS,
+		.boot_timeout_ms = MTK_CCCI_BOOT_TIMEOUT_MS,
 		.now_ms = mtk_md1_ccif_now_ms,
 		.wait_hs1 = mtk_md1_ccif_wait_hs1,
 		.send_hs2 = mtk_md1_ccif_send_hs2,
@@ -3723,7 +3822,8 @@ static int release_md1_and_verify_hs1(struct mtk_md1_boot *ctx)
 
 	if (!got_hs1)
 		dev_warn(ctx->dev, "CCIF HS1 pattern not observed within %u ms (%s)\n",
-			 MD1_HS1_WAIT_MS, mtk_md1_boot_status_desc(status_cls));
+			 ctx->hs_ctx.fsm.boot_timeout_ms,
+			 mtk_md1_boot_status_desc(status_cls));
 	else if (hs_rc == -ENODATA)
 		dev_warn(ctx->dev,
 			 "HS2 TX disabled due to unknown/missing runtime fields (feat_mask=0x%llx smem_mask=0x%llx boot_id_unk=%d sbp_unk=%d sib_unk=%d c_smem_unk=%d bank0_unk=%d)\n",

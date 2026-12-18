@@ -627,6 +627,14 @@ int mtk_ccci_rpc_eint_attr_val(const struct mtk_ccci_rpc_sim_eint_attr *attr,
 #define MTK_CCCI_FS_SEEK_CUR		1U
 #define MTK_CCCI_FS_SEEK_END		2U
 
+/* FS_AttrReconv attribute bits (ccci_fsd.h:156-162, ccci_fsd.c:160-177) */
+#define MTK_CCCI_FS_ATTR_READ_ONLY	0x01
+#define MTK_CCCI_FS_ATTR_HIDDEN		0x02
+#define MTK_CCCI_FS_ATTR_SYSTEM		0x04
+#define MTK_CCCI_FS_ATTR_VOLUME		0x08
+#define MTK_CCCI_FS_ATTR_DIR		0x10
+#define MTK_CCCI_FS_ATTR_ARCHIVE	0x20
+
 /* FS_GetDiskInfo flags & wire layout (ccci_fsd.h:179-182,387-407) */
 #define MTK_CCCI_FS_DI_BASIC_INFO	0x00000001U
 #define MTK_CCCI_FS_DI_FREE_SPACE	0x00000002U
@@ -693,10 +701,22 @@ mtk_ccci_fs_classify_wpath(const u8 *utf16le, size_t byte_len,
 			   char *host_path_out, size_t host_cap,
 			   int *fs_err_out);
 enum mtk_ccci_fs_path_class
+mtk_ccci_fs_classify_wpath_ex(const u8 *utf16le, size_t byte_len,
+			      char *host_path_out, size_t host_cap,
+			      const char **class_label_out,
+			      int *fs_err_out);
+enum mtk_ccci_fs_path_class
 mtk_ccci_fs_classify_disk_name(const u8 *raw, size_t byte_len,
 			       char *drive_letter_out,
 			       const char **host_root_out,
 			       int *fs_err_out);
+enum mtk_ccci_fs_path_class
+mtk_ccci_fs_classify_disk_name_ex(const u8 *raw, size_t byte_len,
+				  char *drive_letter_out,
+				  const char **host_root_out,
+				  const char **class_label_out,
+				  int *fs_err_out);
+int mtk_ccci_fs_attr_from_mode(u32 mode);
 int mtk_ccci_fs_encode_disk_info(const struct mtk_ccci_fs_disk_facts *facts,
 				 void *out_buf, size_t out_cap);
 

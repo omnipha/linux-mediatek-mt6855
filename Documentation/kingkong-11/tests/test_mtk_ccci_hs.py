@@ -46,6 +46,10 @@ FS_OP_WRITE = 0x1004
 FS_OP_CLOSE = 0x1005
 FS_OP_GETFILESIZE = 0x1009
 FS_OP_GETDISKINFO = 0x100E
+FS_OP_GETATTRIBUTES = 0x1010
+
+FS_ATTR_READ_ONLY = 0x01
+FS_ATTR_DIR = 0x10
 
 FS_PATH_INVALID = 0
 FS_PATH_ALLOWED_RO = 1
@@ -56,6 +60,7 @@ FS_NO_ERROR = 0
 FS_PARAM_ERROR = -2
 FS_INVALID_FILENAME = -3
 FS_DRIVE_NOT_FOUND = -4
+FS_FILE_NOT_FOUND = -9
 FS_ACCESS_DENIED = -16
 FS_PATH_NOT_FOUND = -19
 FS_READ_ONLY_ERROR = -45
@@ -676,6 +681,16 @@ def _compile_hs_library(tmpdir: Path) -> ctypes.CDLL:
     ]
     lib.mtk_ccci_fs_classify_wpath.restype = ctypes.c_int
 
+    lib.mtk_ccci_fs_classify_wpath_ex.argtypes = [
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.mtk_ccci_fs_classify_wpath_ex.restype = ctypes.c_int
+
     lib.mtk_ccci_fs_classify_disk_name.argtypes = [
         ctypes.POINTER(ctypes.c_uint8),
         ctypes.c_size_t,
@@ -684,6 +699,19 @@ def _compile_hs_library(tmpdir: Path) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_int),
     ]
     lib.mtk_ccci_fs_classify_disk_name.restype = ctypes.c_int
+
+    lib.mtk_ccci_fs_classify_disk_name_ex.argtypes = [
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_char),
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.mtk_ccci_fs_classify_disk_name_ex.restype = ctypes.c_int
+
+    lib.mtk_ccci_fs_attr_from_mode.argtypes = [ctypes.c_uint32]
+    lib.mtk_ccci_fs_attr_from_mode.restype = ctypes.c_int
 
     lib.mtk_ccci_fs_encode_disk_info.argtypes = [
         ctypes.POINTER(FsDiskFacts),
@@ -1916,6 +1944,80 @@ class TestMtkCcciHs(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<IIII", rep_buf, 16), (FS_API_RESP_ID | FS_OP_GETDISKINFO, 2, 4, 0))
         self.assertEqual(struct.unpack_from("<I", rep_buf, 32)[0], 84)
         self.assertEqual(bytes(rep_buf[36:120]), bytes(wire))
+
+    def test_fs_getattributes_policy_and_attr_from_mode(self) -> None:
+        # Mode -> DOS attribute conversion (ccci_fsd.c:123-177)
+        self.assertEqual(self.lib.mtk_ccci_fs_attr_from_mode(0o100444), FS_ATTR_READ_ONLY)
+        self.assertEqual(self.lib.mtk_ccci_fs_attr_from_mode(0o100440), FS_ATTR_READ_ONLY)
+        self.assertEqual(self.lib.mtk_ccci_fs_attr_from_mode(0o100644), 0)
+        self.assertEqual(self.lib.mtk_ccci_fs_attr_from_mode(0o100555), 0)
+        self.assertEqual(self.lib.mtk_ccci_fs_attr_from_mode(0o040755), FS_ATTR_DIR)
+        self.assertEqual(self.lib.mtk_ccci_fs_attr_from_mode(0o040444), FS_ATTR_DIR | FS_ATTR_READ_ONLY)
+
+        # Path classification labels match OPEN exactly without leaking path text
+        host_buf = ctypes.create_string_buffer(256)
+        cls_lbl = ctypes.c_char_p(None)
+        fs_err = ctypes.c_int(0)
+        cases = [
+            ("T:\\config\\mcfg.xml\x00", FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"allowed-ro:mdota", b"/vendor/etc/mdota/config/mcfg.xml"),
+            ("W:\\WMT_SOC.cfg\x00", FS_PATH_ALLOWED_RO, FS_NO_ERROR, b"allowed-ro:firmware", b"/vendor/firmware/WMT_SOC.cfg"),
+            ("Z:\\NVRAM\\NVD_IMEI\\MP0B_001\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b"sensitive:nvdata", b""),
+            ("X:\\protect_f\\md\\item\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b"sensitive:protect-f", b""),
+            ("Y:\\protect_s\\md\\item\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b"sensitive:protect-s", b""),
+            ("V:\\md_cmn\\item\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b"sensitive:nvdata-cmn", b""),
+            ("U:\\mdlpm.cfg\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b"sensitive:mdlpm", b""),
+            ("S:\\nvcfg\\item\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b"sensitive:nvcfg", b""),
+            ("W:\\WIFI_NVRAM.bin\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b"sensitive:token", b""),
+            ("T:\\..\\nvdata\\x\x00", FS_PATH_INVALID, FS_ACCESS_DENIED, b"invalid:traversal", b""),
+            ("R:\\unknown\\cfg.bin\x00", FS_PATH_UNKNOWN_DRIVE, FS_PATH_NOT_FOUND, b"unknown-drive", b""),
+            ("T:\\cfg", FS_PATH_INVALID, FS_INVALID_FILENAME, b"invalid:syntax", b""),
+        ]
+        for wpath, exp_cls, exp_err, exp_lbl, exp_host in cases:
+            raw = wpath.encode("utf-16-le")
+            c_w = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+            host_buf.value = b""
+            cls_lbl.value = None
+            cls = self.lib.mtk_ccci_fs_classify_wpath_ex(
+                c_w, len(raw), host_buf, 256, ctypes.byref(cls_lbl), ctypes.byref(fs_err)
+            )
+            self.assertEqual((wpath, cls, fs_err.value, cls_lbl.value, host_buf.value), (wpath, exp_cls, exp_err, exp_lbl, exp_host))
+
+        # Round-trip 68B GETATTRIBUTES (0x1010) parse + 32B reply build
+        wpath_20 = "Z:\\NVD_DATA\\MD_CFG_\x00".encode("utf-16-le")  # 40B
+        self.assertEqual(len(wpath_20), 40)
+        req_pkt = (
+            make_ccci_hdr(0, 68, CH_FS_RX, 2, True, 0)
+            + struct.pack("<II", FS_OP_GETATTRIBUTES, 1)
+            + struct.pack("<I", len(wpath_20))
+            + wpath_20
+        )
+        self.assertEqual(len(req_pkt), 68)
+        req = FsReq()
+        self.assertEqual(
+            self.lib.mtk_ccci_fs_parse_req(
+                (ctypes.c_uint8 * len(req_pkt)).from_buffer_copy(req_pkt),
+                len(req_pkt),
+                ctypes.byref(req),
+            ),
+            0,
+        )
+        self.assertEqual((req.op_id, req.argc, req.args[0].len), (FS_OP_GETATTRIBUTES, 1, 40))
+
+        w_ret = (ctypes.c_uint8 * 4)(*struct.pack("<i", FS_ACCESS_DENIED))
+        out_args = (RpcArg * 1)(RpcArg(4, w_ret))
+        rep_buf = (ctypes.c_uint8 * 128)()
+        rep_len = ctypes.c_size_t(0)
+        self.assertEqual(
+            self.lib.mtk_ccci_fs_build_reply(
+                ctypes.byref(req), 2, True, out_args, 1, rep_buf, len(rep_buf), ctypes.byref(rep_len)
+            ),
+            0,
+        )
+        self.assertEqual(rep_len.value, 32)
+        self.assertEqual(
+            struct.unpack_from("<IIII", rep_buf, 16),
+            (FS_API_RESP_ID | FS_OP_GETATTRIBUTES, 1, 4, FS_ACCESS_DENIED & 0xFFFFFFFF),
+        )
 
 
 if __name__ == "__main__":

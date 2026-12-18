@@ -624,6 +624,22 @@ Design points and **Unknowns**:
   - MD1 accepted `0x100e` without error or exception (`ex=0`, `0x0d nz=907 v5=0`), then remained quiet for `4.71 s` until `MD1_HS1_WAIT_MS` (`5000 ms`) expired (`hs_rc=-110 fsm=5 fail=2`, `irq=(31,0)`, `boot0=0x5443000c`, `boot1=0x53320000`, `hs3=0`). Clean MTCMOS OFF and reverse `rmmod`.
 - **Exact next measurement (`#96` remains OPEN):** Add path-classified `0x1010` (`GETATTRIBUTES`) handling for `T:`/`W:` vs sensitive drives and align the HS3 wait timeout with `MTK_CCCI_BOOT_TIMEOUT_MS` (`30000 ms`) + `FS_IN`/`FS_OUT` events before the next single `allow_md1_release=1` cycle.
 
+### 13. Path-Classified `GETATTRIBUTES` (`0x1010`), `30000 ms` Boot Timeout Alignment & Live `nvram_drval_fat.c:1104` Verdict (`2026-12-18`)
+
+- **GPL/AOSP `0x1010` & boot-timeout derivation:**
+  - `StyxProject/vendor_mediatek_opensource` `external/ccci_fsd/ccci_fsd.h:156-162,258` and `ccci_fsd.c:123-177,2021-2064,3964-3972`: `FS_CCCI_OP_GETATTRIBUTES` (`0x1010`) receives `[FileName]` (UTF-16LE) and replies `[RetVal (4 B)]` (`FS_AttrReconv()` bitmask: `MTK_CCCI_FS_ATTR_READ_ONLY = 0x01`, `MTK_CCCI_FS_ATTR_DIR = 0x10`, or negative `FS_*` error). Implemented `mtk_ccci_fs_attr_from_mode()`, `mtk_ccci_fs_classify_wpath_ex()`, `mtk_ccci_fs_classify_disk_name_ex()` in `drivers/soc/mediatek/mtk-ccci-hs.[ch]`, and `mtk_md1_fs_get_attributes()` (`kern_path(..., 0, ...)` without symlink following) + `MTK_CCCI_FS_OP_GETATTRIBUTES` dispatch in `drivers/soc/mediatek/mtk-md1-boot.c` (same path classification as `OPEN`, never `FS_UNSUPPORTED_FUNC`).
+  - `MiCode/Xiaomi_Kernel_OpenSource` (`beryl-u-oss`, `68abb843`) `drivers/misc/mediatek/eccci/fsm/ccci_fsm_internal.h:156` and `ccci_fsm.c:380,432-437,789-795`: aligned `.boot_timeout_ms` in `release_md1_and_verify_hs1()` with `MTK_CCCI_BOOT_TIMEOUT_MS` (`30000 ms`), wired `MTK_CCCI_FSM_EV_FS_IN`/`EV_FS_OUT` in `mtk_md1_run_hs_sequence()`, raised `MD1_HS_MAX_CTRL_MSGS` (`256`) / `MD1_FS_MAX_DENIED_PKTS` (`64`), and logged every Q4 FS op in order (`op`, `status`, `reply_len`, and static `class=` label only — never path text or file contents).
+- **Host validation (`7.3.8-gbaaaa3604772`):** `checkpatch.pl` `0 errors, 0 warnings`; full suite `106/106` passed (`18.286 s`); `mtk-ccci-hs.ko` (`f635ee70...a5686d`) and `mtk-md1-boot.ko` (`b82f3c1a...eb60c53`) built with `LLVM=1 W=1 -j2` (`0` compiler warnings, matching `vermagic=7.3.8-gbaaaa3604772 SMP preempt mod_unload aarch64`).
+- **Measured live outcome (ONE cycle, `2026-12-18 00:44:57..00:45:03 UTC`, `boot_id=09d16dfd-b654-479d-89b9-769a9bc49c02`):**
+  - `HS1` + `HS2` (`sram=172 smem=848`) + all `26` `Q1` `CCCI_RPC_RX` (`rpc_unhandled=0`) succeeded.
+  - **Ordered `Q4` `CCCI_FS` sequence (`fs=4`, `fs_denied=4`, `fs_unhandled=0`, `fs_pol_stop=0`):**
+    1. `[14792.000068]` `seq=0` `op=0x1001` (`OPEN`) `status=-16` (`FS_ACCESS_DENIED`) `reply_len=32` `class=sensitive:protect-f` (`X:`)
+    2. `[14792.000737]` `seq=1` `op=0x100e` (`GETDISKINFO`) `status=-16` (`FS_ACCESS_DENIED`) `reply_len=120` `class=sensitive:nvdata` (`Z:`)
+    3. `[14792.001367]` `seq=2` `op=0x1010` (`GETATTRIBUTES`) `status=-16` (`FS_ACCESS_DENIED`) `reply_len=32` `class=sensitive:nvdata` (`Z:`)
+    4. `[14792.001991]` `seq=3` `op=0x1001` (`OPEN`) `status=-16` (`FS_ACCESS_DENIED`) `reply_len=32` `class=sensitive:nvdata` (`Z:`)
+  - **Final state (`~5.00 s` after Q4 #4, `probe` `-71` `-EPROTO` in `5,282,207 usecs`, `hs3=0`):** Within the aligned `30000 ms` wait (`[14797.000256]`), MD1 raised `CCIF_EX` (`rchnum=0x00018012`, `irq=(31,1)`, `boot0=0x5443000c`, `boot1=0x53320000`, `fsm=3`) and logged `MDSS EX_OVERVIEW v5`: `core=MCU ex_type=0x50 code=(0xfffffff0,0x00000a83,0x00000000) lr=0x9125de28 line=1104 file=mcu/service/nvram/src/nvram_drval_fat.c` (`0xfffffff0 == -16 == FS_ACCESS_DENIED`). Clean MTCMOS OFF and reverse `rmmod` (`exit 0`).
+- **Required next request class & owner decision (`#96` remains OPEN):** `MOLY.NR15.R3.MP.V207` **requires** **`sensitive:nvdata` (`Z:`)** (and probes **`sensitive:protect-f` (`X:`)** first via `0x1001` `OPEN`) to reach `HS3`, asserting in `nvram_drval_fat.c:1104` when `Z:` (`0x100e`/`0x1010`/`0x1001`) returns `-16`. No workaround or fabrication is added; owner decision is required on how authorized on-device `nvdata`/`protect_f` access (e.g. userspace `ccci_fsd` / scoped device policy) should be provided before the next cycle.
+
 ---
 
 ## DPMAIF v3 and CCMNI data path (MT6855 / Gen97, issue #97) · `2026-12-17`
