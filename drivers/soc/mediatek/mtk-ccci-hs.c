@@ -15,6 +15,9 @@
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/unaligned.h>
+#ifdef __KERNEL__
+#include <asm/barrier.h>
+#endif
 
 #include "mtk-ccci-hs.h"
 
@@ -1422,9 +1425,17 @@ int mtk_ccci_ringbuf_enqueue_tx(void *buf, size_t buf_len, const void *pkt,
 	rb_write_wrap(tx_buf, info.tx_len, w, ftr_raw, sizeof(ftr_raw));
 	w = (w + MTK_CCCI_RB_PKT_FTR_LEN) % info.tx_len;
 
+#ifdef __KERNEL__
+	wmb(); /* Drain WC payload/header writes before advancing tx_write */
+#else
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
 	put_le32_at(buf, 0x18, w);
+#ifdef __KERNEL__
+	wmb(); /* Ensure tx_write update is visible before CCIF kick */
+#else
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
 	return 0;
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_ringbuf_enqueue_tx);

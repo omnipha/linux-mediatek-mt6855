@@ -567,6 +567,17 @@ struct mtk_md1_q5_port {
 	u64 rx_drop_cnt;
 };
 
+#define MD1_FS_MAX_STAT_BUCKETS	96U
+
+struct mtk_md1_fs_stat_bucket {
+	u16 op_id;
+	bool post_hs3;
+	bool denied;
+	s32 status;
+	const char *path_class;
+	u32 count;
+};
+
 struct mtk_md1_boot {
 	struct device *dev;
 	void __iomem *scpsys;
@@ -604,6 +615,9 @@ struct mtk_md1_boot {
 	u32 fs_ok_cnt;
 	u32 fs_err_cnt;
 	u32 fs_unknown_drv_cnt;
+	u32 fs_stat_cnt;
+	u32 fs_stat_overflow;
+	struct mtk_md1_fs_stat_bucket fs_stat_buckets[MD1_FS_MAX_STAT_BUCKETS];
 	bool fs_observed;
 	bool fs_logged;
 	bool fs_summary_logged;
@@ -5058,6 +5072,9 @@ static void mtk_md1_inspect_ccism_queues_ro(struct mtk_md1_boot *ctx,
 
 static void mtk_md1_log_fs_summary(struct mtk_md1_boot *ctx, const char *stage)
 {
+	unsigned long flags;
+	u32 i, cnt, overflow;
+
 	if (!ctx || (!ctx->fs_observed && ctx->fs_handled_cnt == 0U))
 		return;
 
@@ -5066,7 +5083,36 @@ static void mtk_md1_log_fs_summary(struct mtk_md1_boot *ctx, const char *stage)
 		 stage, ctx->fs_handled_cnt, ctx->fs_ok_cnt, ctx->fs_err_cnt,
 		 ctx->fs_denied_cnt, ctx->fs_unknown_drv_cnt,
 		 ctx->hs_ctx.last_fs_op, ctx->hs_ctx.last_fs_status);
-	ctx->fs_summary_logged = true;
+	if (!ctx->fs_summary_logged && (!stage || strcmp(stage, "post-hs3") != 0)) {
+		spin_lock_irqsave(&ctx->lock, flags);
+		cnt = min_t(u32, ctx->fs_stat_cnt, MD1_FS_MAX_STAT_BUCKETS);
+		overflow = ctx->fs_stat_overflow;
+		spin_unlock_irqrestore(&ctx->lock, flags);
+		for (i = 0U; i < cnt; i++) {
+			const struct mtk_md1_fs_stat_bucket *b =
+				&ctx->fs_stat_buckets[i];
+
+			if (b->status >= 0 &&
+			    b->op_id != MTK_CCCI_FS_OP_GETDRIVE &&
+			    b->op_id != MTK_CCCI_FS_OP_FINDFIRST &&
+			    b->op_id != MTK_CCCI_FS_OP_FINDNEXT &&
+			    b->op_id != MTK_CCCI_FS_OP_OPEN &&
+			    b->op_id != MTK_CCCI_FS_OP_OPENHINT &&
+			    b->op_id != MTK_CCCI_FS_OP_CMPT_READ)
+				continue;
+
+			dev_info(ctx->dev,
+				 "Q4 FS stat[%u]: op=0x%04x class=%s st=%d post_hs3=%u denied=%u cnt=%u\n",
+				 i, b->op_id,
+				 b->path_class ? b->path_class : "none",
+				 b->status, b->post_hs3 ? 1U : 0U,
+				 b->denied ? 1U : 0U, b->count);
+		}
+		if (overflow)
+			dev_info(ctx->dev, "Q4 FS stat overflow=%u\n",
+				 overflow);
+		ctx->fs_summary_logged = true;
+	}
 }
 
 static void mtk_md1_dump_ee_and_queues(struct mtk_md1_boot *ctx, const char *tag)
@@ -7150,6 +7196,51 @@ static int mtk_md1_q4_send(void *priv)
 	return mtk_md1_ccif_send_q(ctx, MTK_CCIF_H2D_RINGQ4);
 }
 
+static void mtk_md1_q4_record_fs_stat(struct mtk_md1_boot *ctx, u16 op_id,
+					const char *cls, int fs_status,
+					bool denied)
+{
+	unsigned long flags;
+	bool post_hs3 = ctx->hs_ctx.hs3_verified;
+	s32 norm_st;
+	u32 i;
+
+	if (fs_status < 0 ||
+	    op_id == MTK_CCCI_FS_OP_GETDRIVE ||
+	    op_id == MTK_CCCI_FS_OP_FINDFIRST ||
+	    op_id == MTK_CCCI_FS_OP_FINDNEXT)
+		norm_st = fs_status;
+	else
+		norm_st = 0;
+
+	spin_lock_irqsave(&ctx->lock, flags);
+	for (i = 0U; i < ctx->fs_stat_cnt; i++) {
+		struct mtk_md1_fs_stat_bucket *b = &ctx->fs_stat_buckets[i];
+
+		if (b->op_id == op_id && b->post_hs3 == post_hs3 &&
+		    b->denied == denied && b->status == norm_st &&
+		    strcmp(b->path_class, cls) == 0) {
+			b->count++;
+			spin_unlock_irqrestore(&ctx->lock, flags);
+			return;
+		}
+	}
+	if (ctx->fs_stat_cnt < MD1_FS_MAX_STAT_BUCKETS) {
+		struct mtk_md1_fs_stat_bucket *b =
+			&ctx->fs_stat_buckets[ctx->fs_stat_cnt++];
+
+		b->op_id = op_id;
+		b->post_hs3 = post_hs3;
+		b->denied = denied;
+		b->status = norm_st;
+		b->path_class = cls;
+		b->count = 1U;
+	} else {
+		ctx->fs_stat_overflow++;
+	}
+	spin_unlock_irqrestore(&ctx->lock, flags);
+}
+
 static void mtk_md1_q4_on_fs_done(void *priv, u32 handled_idx, size_t full_len,
 				  const struct mtk_ccci_fs_req *req,
 				  int fs_status, size_t reply_len,
@@ -7158,6 +7249,7 @@ static void mtk_md1_q4_on_fs_done(void *priv, u32 handled_idx, size_t full_len,
 				  u16 last_tx_seq)
 {
 	struct mtk_md1_boot *ctx = priv;
+	const char *cls = path_class ? path_class : "none";
 
 	if (fs_status >= 0)
 		ctx->fs_ok_cnt++;
@@ -7165,11 +7257,11 @@ static void mtk_md1_q4_on_fs_done(void *priv, u32 handled_idx, size_t full_len,
 		ctx->fs_err_cnt++;
 	if (path_class && strcmp(path_class, "unknown-drive") == 0)
 		ctx->fs_unknown_drv_cnt++;
+	mtk_md1_q4_record_fs_stat(ctx, req->op_id, cls, fs_status, denied);
 	if (denied && ctx->fs_denied_cnt <= 40U)
 		dev_info(ctx->dev,
 			 "Q4 FS[%u] DENIED: op=0x%04x class=%s status=%d\n",
-			 handled_idx, req->op_id,
-			 path_class ? path_class : "none", fs_status);
+			 handled_idx, req->op_id, cls, fs_status);
 
 	dev_dbg(ctx->dev,
 		"Q4 FS[%u] RX/TX: len=%zu seq=%u op=0x%04x status=%d reply_len=%zu class=%s%s\n",

@@ -48,6 +48,7 @@ sys.dont_write_bytecode = True
 
 SCHEMA_VERSION = 1
 MAX_OBSERVE_SECONDS = 120.0
+MAX_COPS_SCAN_SECONDS = 180.0
 DEFAULT_OBSERVE_SECONDS = 15.0
 DEFAULT_CMD_TIMEOUT_SECONDS = 10.0
 INSMOD_MD1_BOOT_TIMEOUT_SECONDS = 45.0
@@ -241,6 +242,10 @@ RE_Q4_FS_SUMMARY = re.compile(
 )
 RE_Q4_FS_DENIED = re.compile(
     r"Q4\s+FS\[(\d+)\]\s+DENIED:\s*op=(0x[0-9a-fA-F]+)\s+class=([^\s]+)\s+status=(-?\d+)"
+)
+RE_Q4_FS_STAT = re.compile(
+    r"Q4\s+FS\s+stat\[(\d+)\]:\s*op=(0x[0-9a-fA-F]+)\s+class=([^\s]+)\s+"
+    r"st=(-?\d+)\s+post_hs3=(\d+)\s+denied=(\d+)\s+cnt=(\d+)"
 )
 RE_Q4_FS_ERR = re.compile(
     r"Q4\s+FS\s+op=(0x[0-9a-fA-F]+)\s+unsupported/err\s*\((-?\d+)\)"
@@ -500,10 +505,19 @@ def check_real_backups(backup_dir: Path) -> list[str]:
 
 
 def validate_observe_seconds(value: float) -> float:
-    """Enforce bounded observation in (0, 60] seconds."""
+    """Enforce bounded observation in (0, MAX_OBSERVE_SECONDS] seconds."""
     if not math.isfinite(value) or value <= 0.0 or value > MAX_OBSERVE_SECONDS:
         raise ValueError(
             f"--observe-seconds must be in (0, {int(MAX_OBSERVE_SECONDS)}], got {value}"
+        )
+    return float(value)
+
+
+def validate_cops_scan_seconds(value: float) -> float:
+    """Validate bounded manual AT+COPS=? scan duration."""
+    if not math.isfinite(value) or value < 0.0 or value > MAX_COPS_SCAN_SECONDS:
+        raise ValueError(
+            f"--cops-scan-seconds must be in [0, {int(MAX_COPS_SCAN_SECONDS)}], got {value}"
         )
     return float(value)
 
@@ -998,6 +1012,7 @@ def parse_kernel_log(log_text: str) -> dict[str, object]:
         "fs_denied": None,
         "fs_unknown_drv": None,
         "fs_denied_ops": [],
+        "fs_stats": [],
         "last_fs": None,
         "fs_st": None,
         "fs_unhandled": None,
@@ -1134,6 +1149,24 @@ def parse_kernel_log(log_text: str) -> dict[str, object]:
                         "count": 1,
                     }
                 )
+            continue
+
+        m = RE_Q4_FS_STAT.search(line)
+        if m:
+            op_val = int(m.group(2), 16)
+            fs_stats = hs_state["fs_stats"]
+            assert isinstance(fs_stats, list)
+            fs_stats.append(
+                {
+                    "op_hex": f"0x{op_val:04x}",
+                    "op_name": FS_OP_NAMES.get(op_val, "UNKNOWN_OP"),
+                    "class_label": _safe_class_label(m.group(3)),
+                    "status": int(m.group(4)),
+                    "post_hs3": bool(int(m.group(5))),
+                    "denied": bool(int(m.group(6))),
+                    "count": int(m.group(7)),
+                }
+            )
             continue
 
         m = RE_HS3_VERIFIED.search(line)
@@ -1561,6 +1594,29 @@ def _extract_pdp_net_params(
     }
 
 
+_COPS_STAT_CLASSES = {
+    0: "unknown",
+    1: "available",
+    2: "current",
+    3: "forbidden",
+}
+
+_ACT_CLASSES = {
+    0: "GSM",
+    1: "GSM_compact",
+    2: "UTRAN",
+    3: "GSM_EGPRS",
+    4: "UTRAN_HSDPA",
+    5: "UTRAN_HSUPA",
+    6: "UTRAN_HSPA",
+    7: "E-UTRAN",
+    10: "E-UTRAN_5GCN",
+    11: "NR_5GCN",
+    12: "NG-RAN",
+    13: "EN-DC",
+}
+
+
 def parse_at_response_sanitized(cmd_name: str, raw_text: str) -> dict[str, object]:
     """Parse an AT reply into booleans and integer codes only, discarding all text."""
     lines = [ln.strip() for ln in raw_text.replace("\r", "\n").splitlines() if ln.strip()]
@@ -1632,8 +1688,9 @@ def parse_at_response_sanitized(cmd_name: str, raw_text: str) -> dict[str, objec
     elif cmd_name == "AT+ESIMPOWER?":
         m = re.search(r"\+ESIMPOWER:\s*(\d+)", raw_text)
         res["esimpower"] = int(m.group(1)) if m else None
-    elif cmd_name in ("AT+CREG?", "AT+CEREG?", "AT+C5GREG?"):
-        m = re.search(r"^\+C(?:|E|5G)REG:\s*(.+)$", raw_text.replace("\r", "\n"), re.MULTILINE)
+    elif cmd_name in ("AT+CREG?", "AT+CGREG?", "AT+CEREG?", "AT+C5GREG?"):
+        reg_prefix = cmd_name[3:-1]
+        m = re.search(rf"^\+{reg_prefix}:\s*(.+)$", raw_text.replace("\r", "\n"), re.MULTILINE)
         reg_stat = None
         reg_act = None
         reject_cause = None
@@ -1668,13 +1725,120 @@ def parse_at_response_sanitized(cmd_name: str, raw_text: str) -> dict[str, objec
             if m
             else []
         )
+    elif cmd_name == "AT+COPS=?":
+        m = re.search(r"^\+COPS:\s*(.+)$", raw_text.replace("\r", "\n"), re.MULTILINE)
+        entries: list[dict[str, object]] = []
+        if m:
+            for tm in re.finditer(
+                r'\(\s*(\d+)\s*,\s*(?:"[^"]*")?\s*,\s*(?:"[^"]*")?\s*,'
+                r'\s*"[^"]*"(?:\s*,\s*(\d+))?\s*\)',
+                m.group(1),
+            ):
+                stat_val = int(tm.group(1))
+                act_val = int(tm.group(2)) if tm.group(2) is not None else None
+                entries.append(
+                    {
+                        "stat": stat_val,
+                        "stat_class": _COPS_STAT_CLASSES.get(stat_val, f"stat_{stat_val}"),
+                        "act": act_val,
+                        "act_class": (
+                            _ACT_CLASSES.get(act_val, f"act_{act_val}")
+                            if act_val is not None
+                            else "unspecified"
+                        ),
+                    }
+                )
+        res["cops_scan_oper_count"] = len(entries)
+        res["cops_scan_entries"] = entries
+    elif cmd_name == "AT+ECELL":
+        ecell_lines = re.findall(r"^\+ECELL:\s*(.+)$", raw_text.replace("\r", "\n"), re.MULTILINE)
+        ecell_count = 0
+        ecell_rats: list[int] = []
+        if ecell_lines:
+            first_fields = _split_csv_fields(ecell_lines[0])
+            if first_fields and first_fields[0].isdigit():
+                ecell_count = int(first_fields[0])
+            if ecell_count > 0:
+                if len(first_fields) > 1 and first_fields[1].isdigit():
+                    ecell_rats.append(int(first_fields[1]))
+                for extra_ln in ecell_lines[1:]:
+                    flds = _split_csv_fields(extra_ln)
+                    if flds and flds[0].isdigit():
+                        ecell_rats.append(int(flds[0]))
+        res["ecell_count"] = ecell_count
+        res["ecell_rats"] = ecell_rats
+    elif cmd_name == "AT+ENBR":
+        enbr_lines = re.findall(r"^\+ENBR:\s*(.+)$", raw_text.replace("\r", "\n"), re.MULTILINE)
+        enbr_rats: list[int] = []
+        for ln in enbr_lines:
+            flds = _split_csv_fields(ln)
+            if flds and flds[0].isdigit():
+                enbr_rats.append(int(flds[0]))
+        res["enbr_count"] = len(enbr_lines)
+        res["enbr_rats"] = enbr_rats
+    elif cmd_name == "AT+ECSQ":
+        m = re.search(r"\+ECSQ:\s*([-0-9,\s]+)", raw_text)
+        res["ecsq_values"] = (
+            [int(x.strip()) for x in m.group(1).split(",") if re.fullmatch(r"-?\d+", x.strip())]
+            if m
+            else []
+        )
+    elif cmd_name == "AT+ERFTX=11":
+        m = re.search(r"\+ERFTX:\s*([-0-9,\s]+)", raw_text)
+        res["erftx11_values"] = (
+            [int(x.strip()) for x in m.group(1).split(",") if re.fullmatch(r"-?\d+", x.strip())]
+            if m
+            else []
+        )
+    elif cmd_name in ("AT+ETXANT?", "AT+ETXANT"):
+        m = re.search(r"\+ETXANT:\s*([-0-9,\s]+)", raw_text)
+        res["etxant_values"] = (
+            [int(x.strip()) for x in m.group(1).split(",") if re.fullmatch(r"-?\d+", x.strip())]
+            if m
+            else []
+        )
+    elif cmd_name == "AT+ESBPID?":
+        m = re.search(r"\+ESBPID:\s*([-0-9,\s]+)", raw_text)
+        res["esbpid_values"] = (
+            [int(x.strip()) for x in m.group(1).split(",") if re.fullmatch(r"-?\d+", x.strip())]
+            if m
+            else []
+        )
+    elif cmd_name.startswith("AT+ESBP="):
+        m = re.search(r"\+ESBP:\s*(-?\d+)", raw_text)
+        res["esbp_val"] = int(m.group(1)) if m else None
+    elif cmd_name == "AT+EGTYPE?":
+        m = re.search(r"\+EGTYPE:\s*(\d+)", raw_text)
+        res["egtype_mode"] = int(m.group(1)) if m else None
+    elif cmd_name == "AT+CEMODE?":
+        m = re.search(r"\+CEMODE:\s*(\d+)", raw_text)
+        res["cemode"] = int(m.group(1)) if m else None
+    elif cmd_name == "AT+CGCLASS?":
+        m = re.search(r'\+CGCLASS:\s*"?([A-Za-z]+)"?', raw_text)
+        res["cgclass"] = m.group(1) if m else None
+    elif cmd_name == "AT+ECNCFG?":
+        m = re.search(r"\+ECNCFG:\s*([-0-9,\s]+)", raw_text)
+        res["ecncfg_values"] = (
+            [int(x.strip()) for x in m.group(1).split(",") if re.fullmatch(r"-?\d+", x.strip())]
+            if m
+            else []
+        )
+        m = re.search(r"\+EMODCFG:\s*([-0-9,\s]+)", raw_text)
+        res["emodcfg_values"] = (
+            [int(x.strip()) for x in m.group(1).split(",") if re.fullmatch(r"-?\d+", x.strip())]
+            if m
+            else []
+        )
+    elif cmd_name == "AT+ESIMMAP?":
+        m = re.search(r"\+ESIMMAP:\s*(-?\d+)", raw_text)
+        res["esimmap_val"] = int(m.group(1)) if m else None
     elif cmd_name == "AT+EPBSEH?":
         m = re.search(r"\+EPBSEH:\s*(.+)$", raw_text.replace("\r", "\n"), re.MULTILINE)
         masks: list[str] = []
         if m:
             for fld in _split_csv_fields(m.group(1)):
                 tok = _strip_quotes(fld)
-                if re.fullmatch(r"[0-9a-fA-F]{1,16}", tok):
+                if re.fullmatch(r"[0-9a-fA-F]{1,128}", tok):
                     masks.append(tok.lower())
         res["epbseh_masks"] = masks
     elif cmd_name == "AT+EMBAND?":
@@ -2173,6 +2337,104 @@ def _lookup_stock_default_apn(
     return chosen
 
 
+def _query_rf_and_cell_snapshot(
+    afd: int,
+    deadline: float,
+    monotonic_fn: Callable[[], float],
+    counters: dict[str, int],
+    *,
+    enable_reporting: bool = False,
+    include_sbp: bool = False,
+) -> dict[str, object]:
+    """Capture sanitized cell visibility, RF/TX/antenna, and SBP state."""
+    snap: dict[str, object] = {}
+    if monotonic_fn() + 0.5 >= deadline:
+        return snap
+    if enable_reporting:
+        _send_at_sanitized(
+            afd, "AT+ECELL=1", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+        )
+        ecell4 = _send_at_sanitized(
+            afd, "AT+ECELL=4", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+        )
+        snap["ecell4_supported"] = bool(ecell4.get("ok"))
+        _send_at_sanitized(
+            afd, "AT+ECSQ=1", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+        )
+
+    ecell_q = _send_at_sanitized(
+        afd, "AT+ECELL", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+    )
+    snap["ecell_ok"] = bool(ecell_q.get("ok"))
+    snap["ecell_count"] = int(ecell_q.get("ecell_count") or 0)
+    snap["ecell_rats"] = ecell_q.get("ecell_rats") or []
+
+    enbr_q = _send_at_sanitized(
+        afd, "AT+ENBR", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+    )
+    snap["enbr_ok"] = bool(enbr_q.get("ok"))
+    snap["enbr_count"] = int(enbr_q.get("enbr_count") or 0)
+    snap["enbr_rats"] = enbr_q.get("enbr_rats") or []
+
+    ecsq_q = _send_at_sanitized(
+        afd, "AT+ECSQ", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+    )
+    snap["ecsq_ok"] = bool(ecsq_q.get("ok"))
+    snap["ecsq_values"] = ecsq_q.get("ecsq_values") or []
+
+    erftx_q = _send_at_sanitized(
+        afd, "AT+ERFTX=11", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+    )
+    snap["erftx11_ok"] = bool(erftx_q.get("ok"))
+    snap["erftx11_values"] = erftx_q.get("erftx11_values") or []
+
+    etxant_q = _send_at_sanitized(
+        afd, "AT+ETXANT?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+    )
+    snap["etxant_ok"] = bool(etxant_q.get("ok"))
+    snap["etxant_values"] = etxant_q.get("etxant_values") or []
+
+    if include_sbp and monotonic_fn() + 1.0 < deadline:
+        esbpid_q = _send_at_sanitized(
+            afd, "AT+ESBPID?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+        )
+        snap["esbpid_values"] = esbpid_q.get("esbpid_values") or []
+        sbp_flags: dict[str, int | None] = {}
+        for feat in (
+            "SBP_T_PLUS_W",
+            "SBP_GEMINI_LG_WG_MODE",
+            "SBP_DISABLE_AUTO_RETURN_PRE_RPLMN",
+        ):
+            r_sbp = _send_at_sanitized(
+                afd,
+                f'AT+ESBP=7,"{feat}"',
+                min(1.5, max(0.1, deadline - monotonic_fn())),
+                monotonic_fn,
+                counters,
+            )
+            sbp_flags[feat] = r_sbp.get("esbp_val") if r_sbp.get("ok") else None
+        snap["esbp_flags"] = sbp_flags
+        emodcfg_q = _send_at_sanitized(
+            afd, "AT+EMODCFG?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+        )
+        snap["emodcfg_values"] = emodcfg_q.get("emodcfg_values") or []
+        esimmap_q = _send_at_sanitized(
+            afd, "AT+ESIMMAP?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+        )
+        snap["esimmap_val"] = esimmap_q.get("esimmap_val")
+        snap["cemode"] = _send_at_sanitized(
+            afd, "AT+CEMODE?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+        ).get("cemode")
+        snap["cgclass"] = _send_at_sanitized(
+            afd, "AT+CGCLASS?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+        ).get("cgclass")
+        snap["ecncfg_values"] = _send_at_sanitized(
+            afd, "AT+ECNCFG?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+        ).get("ecncfg_values") or []
+
+    return snap
+
+
 def probe_q5_wwan_channels(
     *,
     paths: SystemPaths,
@@ -2183,6 +2445,12 @@ def probe_q5_wwan_channels(
     sleep_fn: Callable[[float], None],
     configured_apn: str | None = None,
     apns_conf_path: Path | None = None,
+    cops_scan_seconds: float = 0.0,
+    reg_variations: bool = False,
+    skip_cops2: bool = False,
+    force_cgatt: bool = False,
+    lte_attach_test: bool = False,
+    ia_pdp_probe: bool = False,
 ) -> dict[str, object]:
     """Perform bounded, strictly sanitized Q5 AT/MIPC and SIM1/PDP checks."""
     out: dict[str, object] = {
@@ -2262,6 +2530,16 @@ def probe_q5_wwan_channels(
         "epbse_masks": [],
         "epbseh_masks": [],
         "emband_masks": [],
+        "rf_cell_before": {},
+        "rf_cell_after": {},
+        "cops_scan_tried": False,
+        "cops_scan_ok": None,
+        "cops_scan_cme_err": None,
+        "cops_scan_duration_s": None,
+        "cops_scan_oper_count": None,
+        "cops_scan_entries": [],
+        "reg_variations_tried": False,
+        "variation_steps": {},
         "cops_after_mode": None,
         "cops_after_oper_present": False,
         "csq_after_rssi": None,
@@ -2417,10 +2695,13 @@ def probe_q5_wwan_channels(
                     }
                 out["ril_boot_seq"] = ril_boot_seq
 
-                # Enable extended registration reporting (+CEREG=3 / +CREG=2 / +C5GREG=3)
+                # Enable extended registration reporting (+CEREG=3 / +CGREG=2 / +CREG=2 / +C5GREG=3)
                 # so reject causes and AcT are available in ? responses.
                 _send_at_sanitized(
                     afd, "AT+CREG=2", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                )
+                _send_at_sanitized(
+                    afd, "AT+CGREG=2", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                 )
                 cereg_m = _send_at_sanitized(
                     afd, "AT+CEREG=3", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
@@ -2491,7 +2772,7 @@ def probe_q5_wwan_channels(
                         break
                     sleep_fn(min(1.0, max(0.0, sim_wait_until - monotonic_fn())))
 
-                # Stock RIL data allowance (AT+EDATASIM=1 / AT+EDALLOW=1 / AT+EGTYPE=4) + PS attach (AT+CGATT=1).
+                # Stock RIL data allowance (AT+EDATASIM=1 / AT+EDALLOW=1 / AT+EGTYPE=4).
                 if monotonic_fn() + 2.0 < deadline:
                     edatasim_res = _send_at_sanitized(
                         afd, "AT+EDATASIM=1", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
@@ -2508,150 +2789,418 @@ def probe_q5_wwan_channels(
                     )
                     out["egtype_set_ok"] = bool(egtype_res.get("ok"))
 
-                if monotonic_fn() + 2.0 < deadline:
-                    cgatt0 = _send_at_sanitized(
-                        afd, "AT+CGATT?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                # Capture RF / cell / SBP / band / RAT baseline right after CFUN=1.
+                if monotonic_fn() + 1.5 < deadline:
+                    out["erat_values"] = _send_at_sanitized(
+                        afd, "AT+ERAT?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    ).get("erat_values") or []
+                    out["epbse_masks"] = _send_at_sanitized(
+                        afd, "AT+EPBSE?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    ).get("epbse_masks") or []
+                    out["epbseh_masks"] = _send_at_sanitized(
+                        afd, "AT+EPBSEH?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    ).get("epbseh_masks") or []
+                    out["emband_masks"] = _send_at_sanitized(
+                        afd, "AT+EMBAND?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    ).get("emband_masks") or []
+                    out["rf_cell_before"] = _query_rf_and_cell_snapshot(
+                        afd, deadline, monotonic_fn, counters,
+                        enable_reporting=True, include_sbp=True,
                     )
-                    out["sim1_cgatt"] = cgatt0.get("cgatt")
-                    if cgatt0.get("cgatt") != 1 and monotonic_fn() + 5.0 < deadline:
-                        cgatt_set = _send_at_sanitized(
-                            afd, "AT+CGATT=1", min(6.0, max(0.5, deadline - monotonic_fn())), monotonic_fn, counters
-                        )
-                        out["cgatt_set_ok"] = bool(cgatt_set.get("ok"))
-                        out["cgatt_set_error"] = bool(cgatt_set.get("error"))
-                        out["cgatt_set_cme_err"] = cgatt_set.get("cme_err")
 
-                # Step 3: SIM1 + 60-90 s registration + signal poll (5 s interval, reserve >= 12 s for PDP/traffic).
-                reserve_s = 2.0 if hs3_only else 12.0
-                reg_start = monotonic_fn()
-                poll_until = min(deadline - reserve_s, reg_start + 90.0)
-                tried_esimpower = False
-                cgatt_post_reg_tried = False
-                variation_tried = False
-                reg = False
-                reg_poll_history: list[dict[str, object]] = []
-                while True:
-                    if monotonic_fn() + 0.5 >= deadline:
-                        break
-                    if not out["sim1_pin_ready"] or not reg_poll_history:
-                        cpin = _send_at_sanitized(
-                            afd, "AT+CPIN?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
-                        )
-                        out["sim1_pin_ready"] = bool(cpin.get("pin_ready"))
-                        out["sim1_pin_state"] = cpin.get("pin_state")
-                        out["sim1_pin_cme_err"] = cpin.get("cme_err")
-                        esims = _send_at_sanitized(
-                            afd, "AT+ESIMS", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
-                        )
-                        out["esims_after_inserted"] = esims.get("esims_inserted")
-                        out["esims_after_cause"] = esims.get("esims_cause")
-                        esimp = _send_at_sanitized(
-                            afd, "AT+ESIMPOWER?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
-                        )
-                        out["esimpower_after"] = esimp.get("esimpower")
-                        if (
-                            not tried_esimpower
-                            and out["esimpower_after"] == 0
-                            and not out["sim1_pin_ready"]
-                            and monotonic_fn() + 2.0 < deadline
-                        ):
-                            tried_esimpower = True
-                            epwr = _send_at_sanitized(
-                                afd, "AT+ESIMPOWER=1", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
-                            )
-                            out["esimpower_set_ok"] = bool(epwr.get("ok"))
+                if cops_scan_seconds > 0.0 and monotonic_fn() + 5.0 < deadline:
+                    out["cops_scan_tried"] = True
+                    scan_timeout = min(max(150.0, cops_scan_seconds), max(5.0, deadline - monotonic_fn() - 5.0))
+                    scan_t0 = monotonic_fn()
+                    cops_scan = _send_at_sanitized(
+                        afd, "AT+COPS=?", scan_timeout, monotonic_fn, counters
+                    )
+                    out["cops_scan_duration_s"] = round(max(0.0, monotonic_fn() - scan_t0), 1)
+                    out["cops_scan_ok"] = bool(cops_scan.get("ok"))
+                    out["cops_scan_cme_err"] = cops_scan.get("cme_err")
+                    out["cops_scan_oper_count"] = cops_scan.get("cops_scan_oper_count")
+                    out["cops_scan_entries"] = cops_scan.get("cops_scan_entries") or []
 
-                    creg = _send_at_sanitized(
+                    creg_s = _send_at_sanitized(
                         afd, "AT+CREG?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                     )
-                    cereg = _send_at_sanitized(
+                    cereg_s = _send_at_sanitized(
                         afd, "AT+CEREG?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                     )
-                    c5greg = _send_at_sanitized(
+                    c5greg_s = _send_at_sanitized(
                         afd, "AT+C5GREG?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                     )
-                    cgatt = _send_at_sanitized(
+                    cgatt_s = _send_at_sanitized(
                         afd, "AT+CGATT?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                     )
-                    csq_p = _send_at_sanitized(
-                        afd, "AT+CSQ", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    out["sim1_creg_stat"] = creg_s.get("reg_stat")
+                    out["sim1_creg_act"] = creg_s.get("reg_act")
+                    out["sim1_cereg_stat"] = cereg_s.get("reg_stat")
+                    out["sim1_cereg_act"] = cereg_s.get("reg_act")
+                    out["sim1_cereg_reject_cause"] = cereg_s.get("reg_reject_cause")
+                    out["sim1_cereg_reject_cause_class"] = cereg_s.get("reg_reject_cause_class")
+                    out["sim1_c5greg_stat"] = c5greg_s.get("reg_stat")
+                    out["sim1_c5greg_reject_cause"] = c5greg_s.get("reg_reject_cause")
+                    out["sim1_cgatt"] = cgatt_s.get("cgatt")
+                    out["sim1_registered"] = bool(
+                        creg_s.get("registered") or cereg_s.get("registered") or c5greg_s.get("registered")
                     )
-                    cops_p = _send_at_sanitized(
-                        afd, "AT+COPS?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    out["rf_cell_after"] = _query_rf_and_cell_snapshot(
+                        afd, deadline, monotonic_fn, counters,
                     )
-                    out["sim1_creg_stat"] = creg.get("reg_stat")
-                    out["sim1_creg_act"] = creg.get("reg_act")
-                    out["sim1_cereg_stat"] = cereg.get("reg_stat")
-                    out["sim1_cereg_act"] = cereg.get("reg_act")
-                    out["sim1_cereg_reject_cause"] = cereg.get("reg_reject_cause")
-                    out["sim1_cereg_reject_cause_class"] = cereg.get("reg_reject_cause_class")
-                    out["sim1_c5greg_stat"] = c5greg.get("reg_stat")
-                    out["sim1_c5greg_reject_cause"] = c5greg.get("reg_reject_cause")
-                    out["sim1_cgatt"] = cgatt.get("cgatt")
-                    reg = bool(
-                        creg.get("registered")
-                        or cereg.get("registered")
-                        or c5greg.get("registered")
-                    )
-                    out["sim1_registered"] = reg
-                    reg_poll_history.append(
-                        {
-                            "t_s": round(max(0.0, monotonic_fn() - reg_start), 1),
-                            "creg_stat": creg.get("reg_stat"),
-                            "creg_act": creg.get("reg_act"),
-                            "cereg_stat": cereg.get("reg_stat"),
-                            "cereg_act": cereg.get("reg_act"),
-                            "cereg_reject_cause": cereg.get("reg_reject_cause"),
-                            "cereg_reject_cause_class": cereg.get("reg_reject_cause_class"),
-                            "c5greg_stat": c5greg.get("reg_stat"),
-                            "cgatt": cgatt.get("cgatt"),
-                            "csq_rssi": csq_p.get("csq_rssi"),
-                            "cops_oper_present": bool(cops_p.get("cops_oper_present")),
-                        }
-                    )
-                    if reg and out["sim1_cgatt"] == 1:
-                        break
-                    if reg and out["sim1_cgatt"] != 1 and not cgatt_post_reg_tried and monotonic_fn() + 5.0 < poll_until:
-                        cgatt_post_reg_tried = True
-                        cg_post = _send_at_sanitized(
-                            afd, "AT+CGATT=1", min(6.0, max(0.5, deadline - monotonic_fn())), monotonic_fn, counters
+                    reg = bool(out["sim1_registered"])
+                else:
+                    if reg_variations and monotonic_fn() + 15.0 < deadline:
+                        out["reg_variations_tried"] = True
+                        vsteps: dict[str, object] = {}
+                        vsteps["emodcfg_1_ok"] = bool(
+                            _send_at_sanitized(
+                                afd, "AT+EMODCFG=1", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                            ).get("ok")
                         )
-                        out["cgatt_set_ok"] = bool(cg_post.get("ok")) or bool(out["cgatt_set_ok"])
-                        out["cgatt_set_cme_err"] = cg_post.get("cme_err")
-                    if (
-                        not reg
-                        and not variation_tried
-                        and (monotonic_fn() - reg_start) >= 35.0
-                        and (poll_until - monotonic_fn()) >= 35.0
-                    ):
-                        variation_tried = True
-                        out["cops0_variation_tried"] = True
-                        erat_q = _send_at_sanitized(
+                        vsteps["efun_3_ok"] = bool(
+                            _send_at_sanitized(
+                                afd, "AT+EFUN=3", min(3.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                            ).get("ok")
+                        )
+                        vsteps["cfun_4_ok"] = bool(
+                            _send_at_sanitized(
+                                afd, "AT+CFUN=4", min(4.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                            ).get("ok")
+                        )
+                        sleep_fn(min(1.0, max(0.0, deadline - monotonic_fn())))
+                        vsteps["cfun_1_after_4_ok"] = bool(
+                            _send_at_sanitized(
+                                afd, "AT+CFUN=1", min(4.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                            ).get("ok")
+                        )
+                        sleep_fn(min(1.0, max(0.0, deadline - monotonic_fn())))
+                        v_sim_until = min(deadline - 5.0, monotonic_fn() + 6.0)
+                        while monotonic_fn() < v_sim_until:
+                            vcp = _send_at_sanitized(
+                                afd, "AT+CPIN?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                            )
+                            out["sim1_pin_ready"] = bool(vcp.get("pin_ready"))
+                            out["sim1_pin_state"] = vcp.get("pin_state")
+                            if out["sim1_pin_ready"]:
+                                break
+                            sleep_fn(min(0.5, max(0.0, v_sim_until - monotonic_fn())))
+                        vsteps["edatasim_after_toggle_ok"] = bool(
+                            _send_at_sanitized(
+                                afd, "AT+EDATASIM=1", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                            ).get("ok")
+                        )
+                        vsteps["egtype_4_after_toggle_ok"] = bool(
+                            _send_at_sanitized(
+                                afd, "AT+EGTYPE=4", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                            ).get("ok")
+                        )
+                        vsteps["egtype_after_toggle"] = _send_at_sanitized(
+                            afd, "AT+EGTYPE?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        ).get("egtype_mode")
+                        vsteps["efun_3_after_toggle_ok"] = bool(
+                            _send_at_sanitized(
+                                afd, "AT+EFUN=3", min(3.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                            ).get("ok")
+                        )
+                        if lte_attach_test or ia_pdp_probe:
+                            vsteps["ecncfg_set_ok"] = bool(
+                                _send_at_sanitized(
+                                    afd, "AT+ECNCFG=1,1,,1", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                                ).get("ok")
+                            )
+                            vsteps["cemode_set_ok"] = bool(
+                                _send_at_sanitized(
+                                    afd, "AT+CEMODE=2", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                                ).get("ok")
+                            )
+                            vsteps["cgclass_set_ok"] = bool(
+                                _send_at_sanitized(
+                                    afd, 'AT+CGCLASS="B"', min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                                ).get("ok")
+                            )
+                        if ia_pdp_probe:
+                            vsteps["eiareg_1_ok"] = bool(
+                                _send_at_sanitized(
+                                    afd, "AT+EIAREG=1", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                                ).get("ok")
+                            )
+                            vsteps["eiamdprefer_1_ok"] = bool(
+                                _send_at_sanitized(
+                                    afd, "AT+EIAMDPREFER=1", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                                ).get("ok")
+                            )
+                        if lte_attach_test:
+                            erat_lte = _send_at_sanitized(
+                                afd, "AT+ERAT=3", min(3.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                            )
+                            vsteps["erat_lte3_set_ok"] = bool(erat_lte.get("ok"))
+                        erat_cur = _send_at_sanitized(
                             afd, "AT+ERAT?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        ).get("erat_values") or []
+                        vsteps["erat_before_set"] = erat_cur
+                        if lte_attach_test:
+                            vsteps["erat_auto_set_ok"] = vsteps.get("erat_lte3_set_ok")
+                        elif len(erat_cur) >= 3 and erat_cur[2] == 22:
+                            vsteps["erat_auto_set_ok"] = True
+                        else:
+                            erat_set = _send_at_sanitized(
+                                afd, "AT+ERAT=22,128", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                            )
+                            if not erat_set.get("ok") and monotonic_fn() + 2.0 < deadline:
+                                erat_set = _send_at_sanitized(
+                                    afd, "AT+ERAT=6", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                                )
+                            vsteps["erat_auto_set_ok"] = bool(erat_set.get("ok"))
+                        epbseh_cur = out.get("epbseh_masks")
+                        if not isinstance(epbseh_cur, list) or len(epbseh_cur) < 4:
+                            epbseh_set = _send_at_sanitized(
+                                afd,
+                                'AT+EPBSEH=,,"FFFFFFFF","FFFFFFFFFFFFFFFF"',
+                                min(2.0, max(0.1, deadline - monotonic_fn())),
+                                monotonic_fn,
+                                counters,
+                            )
+                            vsteps["epbseh_full_set_ok"] = bool(epbseh_set.get("ok"))
+                        else:
+                            vsteps["epbseh_full_set_ok"] = None
+                        if not skip_cops2:
+                            cops2_set = _send_at_sanitized(
+                                afd, "AT+COPS=2", min(15.0, max(0.5, deadline - monotonic_fn())), monotonic_fn, counters
+                            )
+                            vsteps["cops2_answered"] = bool(cops2_set.get("answered"))
+                            vsteps["cops2_set_ok"] = bool(cops2_set.get("ok"))
+                            vsteps["cops2_cme_err"] = cops2_set.get("cme_err")
+                            sleep_fn(min(2.0, max(0.0, deadline - monotonic_fn())))
+                            cops0_var = _send_at_sanitized(
+                                afd, "AT+COPS=0", min(25.0, max(0.5, deadline - monotonic_fn())), monotonic_fn, counters
+                            )
+                            if not cops0_var.get("ok") and monotonic_fn() + 10.0 < deadline:
+                                sleep_fn(min(5.0, max(0.0, deadline - monotonic_fn())))
+                                cops0_var = _send_at_sanitized(
+                                    afd, "AT+COPS=0", min(20.0, max(0.5, deadline - monotonic_fn())), monotonic_fn, counters
+                                )
+                            vsteps["cops0_after_2_answered"] = bool(cops0_var.get("answered"))
+                            vsteps["cops0_after_2_ok"] = bool(cops0_var.get("ok"))
+                            vsteps["cops0_after_2_cme_err"] = cops0_var.get("cme_err")
+                        else:
+                            vsteps["cops2_skipped"] = True
+                        out["variation_steps"] = vsteps
+                        out["cfun_after"] = _send_at_sanitized(
+                            afd, "AT+CFUN?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        ).get("cfun_mode")
+                        out["efun_after"] = _send_at_sanitized(
+                            afd, "AT+EFUN?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        ).get("efun_mode")
+                    elif monotonic_fn() + 2.0 < deadline:
+                        cgatt0 = _send_at_sanitized(
+                            afd, "AT+CGATT?", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                         )
-                        out["erat_values"] = erat_q.get("erat_values") or []
-                        epbse_q = _send_at_sanitized(
-                            afd, "AT+EPBSE?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        out["sim1_cgatt"] = cgatt0.get("cgatt")
+                        if force_cgatt and cgatt0.get("cgatt") != 1 and monotonic_fn() + 5.0 < deadline:
+                            cgatt_set = _send_at_sanitized(
+                                afd, "AT+CGATT=1", min(6.0, max(0.5, deadline - monotonic_fn())), monotonic_fn, counters
+                            )
+                            out["cgatt_set_ok"] = bool(cgatt_set.get("ok"))
+                            out["cgatt_set_error"] = bool(cgatt_set.get("error"))
+                            out["cgatt_set_cme_err"] = cgatt_set.get("cme_err")
+
+                    # Step 3: SIM1 + 90 s registration + signal poll (5 s interval, reserve >= 12 s for PDP/traffic).
+                    reserve_s = 2.0 if hs3_only else 12.0
+                    reg_start = monotonic_fn()
+                    poll_until = min(deadline - reserve_s, reg_start + 90.0)
+                    tried_esimpower = False
+                    cgatt_post_reg_tried = False
+                    ia_apn_set_tried = False
+                    ia_pdp_act_tried = False
+                    variation_tried = reg_variations
+                    reg = False
+                    reg_poll_history: list[dict[str, object]] = []
+                    while True:
+                        if monotonic_fn() + 0.5 >= deadline:
+                            break
+                        if not out["sim1_pin_ready"] or not reg_poll_history:
+                            cpin = _send_at_sanitized(
+                                afd, "AT+CPIN?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                            )
+                            out["sim1_pin_ready"] = bool(cpin.get("pin_ready"))
+                            out["sim1_pin_state"] = cpin.get("pin_state")
+                            out["sim1_pin_cme_err"] = cpin.get("cme_err")
+                            esims = _send_at_sanitized(
+                                afd, "AT+ESIMS", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                            )
+                            out["esims_after_inserted"] = esims.get("esims_inserted")
+                            out["esims_after_cause"] = esims.get("esims_cause")
+                            esimp = _send_at_sanitized(
+                                afd, "AT+ESIMPOWER?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                            )
+                            out["esimpower_after"] = esimp.get("esimpower")
+                            if (
+                                not tried_esimpower
+                                and out["esimpower_after"] == 0
+                                and not out["sim1_pin_ready"]
+                                and monotonic_fn() + 2.0 < deadline
+                            ):
+                                tried_esimpower = True
+                                epwr = _send_at_sanitized(
+                                    afd, "AT+ESIMPOWER=1", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                                )
+                                out["esimpower_set_ok"] = bool(epwr.get("ok"))
+
+                        creg = _send_at_sanitized(
+                            afd, "AT+CREG?", min(3.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                         )
-                        out["epbse_masks"] = epbse_q.get("epbse_masks") or []
-                        epbseh_q = _send_at_sanitized(
-                            afd, "AT+EPBSEH?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        cgreg = _send_at_sanitized(
+                            afd, "AT+CGREG?", min(3.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                         )
-                        out["epbseh_masks"] = epbseh_q.get("epbseh_masks") or []
-                        emband_q = _send_at_sanitized(
-                            afd, "AT+EMBAND?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        cereg = _send_at_sanitized(
+                            afd, "AT+CEREG?", min(3.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                         )
-                        out["emband_masks"] = emband_q.get("emband_masks") or []
-                        cops0_timeout = min(35.0, max(5.0, poll_until - monotonic_fn() - 5.0))
-                        cops0_set = _send_at_sanitized(
-                            afd, "AT+COPS=0", cops0_timeout, monotonic_fn, counters
+                        c5greg = _send_at_sanitized(
+                            afd, "AT+C5GREG?", min(3.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                         )
-                        out["cops0_set_ok"] = bool(cops0_set.get("ok"))
-                        out["cops0_cme_err"] = cops0_set.get("cme_err")
-                    if monotonic_fn() >= poll_until:
-                        break
-                    sleep_fn(min(5.0, max(0.0, poll_until - monotonic_fn())))
-                out["reg_poll_history"] = reg_poll_history
+                        cgatt = _send_at_sanitized(
+                            afd, "AT+CGATT?", min(3.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        )
+                        csq_p = _send_at_sanitized(
+                            afd, "AT+CSQ", min(3.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        )
+                        cops_p = _send_at_sanitized(
+                            afd, "AT+COPS?", min(3.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        )
+                        out["sim1_creg_stat"] = creg.get("reg_stat")
+                        out["sim1_creg_act"] = creg.get("reg_act")
+                        out["sim1_cgreg_stat"] = cgreg.get("reg_stat")
+                        out["sim1_cgreg_act"] = cgreg.get("reg_act")
+                        out["sim1_cereg_stat"] = cereg.get("reg_stat")
+                        out["sim1_cereg_act"] = cereg.get("reg_act")
+                        out["sim1_cereg_reject_cause"] = cereg.get("reg_reject_cause")
+                        out["sim1_cereg_reject_cause_class"] = cereg.get("reg_reject_cause_class")
+                        out["sim1_c5greg_stat"] = c5greg.get("reg_stat")
+                        out["sim1_c5greg_reject_cause"] = c5greg.get("reg_reject_cause")
+                        out["sim1_cgatt"] = cgatt.get("cgatt")
+                        reg = bool(
+                            creg.get("registered")
+                            or cgreg.get("registered")
+                            or cereg.get("registered")
+                            or c5greg.get("registered")
+                        )
+                        out["sim1_registered"] = reg
+                        reg_poll_history.append(
+                            {
+                                "t_s": round(max(0.0, monotonic_fn() - reg_start), 1),
+                                "creg_stat": creg.get("reg_stat"),
+                                "creg_act": creg.get("reg_act"),
+                                "cgreg_stat": cgreg.get("reg_stat"),
+                                "cgreg_act": cgreg.get("reg_act"),
+                                "cereg_stat": cereg.get("reg_stat"),
+                                "cereg_act": cereg.get("reg_act"),
+                                "cereg_reject_cause": cereg.get("reg_reject_cause"),
+                                "cereg_reject_cause_class": cereg.get("reg_reject_cause_class"),
+                                "c5greg_stat": c5greg.get("reg_stat"),
+                                "cgatt": cgatt.get("cgatt"),
+                                "csq_rssi": csq_p.get("csq_rssi"),
+                                "cops_oper_present": bool(cops_p.get("cops_oper_present")),
+                            }
+                        )
+                        if reg and out["sim1_cgatt"] == 1:
+                            break
+                        if (
+                            ia_pdp_probe
+                            and reg
+                            and not ia_apn_set_tried
+                            and monotonic_fn() + 10.0 < poll_until
+                        ):
+                            ia_apn_set_tried = True
+                            ia_tuple = (
+                                (configured_apn.strip(), "IPV4V6")
+                                if (configured_apn and configured_apn.strip())
+                                else _lookup_stock_default_apn(
+                                    afd=afd,
+                                    apns_conf_path=apns_conf_path,
+                                    deadline=deadline,
+                                    monotonic_fn=monotonic_fn,
+                                    counters=counters,
+                                    run_cmd=run_cmd,
+                                )
+                            )
+                            if ia_tuple is not None:
+                                ia_val, ia_proto = ia_tuple
+                                ia_pid = 2 if ia_proto == "IPV4V6" else (1 if ia_proto == "IPV6" else 0)
+                                cgd_ia = _send_at_sanitized(
+                                    afd,
+                                    f'AT+CGDCONT=1,"{ia_proto}","{ia_val}"',
+                                    min(2.0, max(0.1, deadline - monotonic_fn())),
+                                    monotonic_fn,
+                                    counters,
+                                )
+                                eia_res = _send_at_sanitized(
+                                    afd,
+                                    f'AT+EIAAPN="{ia_val}",{ia_pid}',
+                                    min(2.0, max(0.1, deadline - monotonic_fn())),
+                                    monotonic_fn,
+                                    counters,
+                                )
+                                out["apn_configured_by_probe"] = bool(cgd_ia.get("ok"))
+                                if out["apn_configured_by_probe"]:
+                                    out["apn_source"] = "configured" if (configured_apn and configured_apn.strip()) else "stock_apns_conf"
+                                out["variation_steps"]["ia_eiaapn_ok"] = bool(eia_res.get("ok"))
+                                out["variation_steps"]["ia_egtype4_ok"] = bool(
+                                    _send_at_sanitized(
+                                        afd, "AT+EGTYPE=4", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                                    ).get("ok")
+                                )
+                                del ia_val, ia_tuple
+                        elif (
+                            ia_pdp_probe
+                            and reg
+                            and ia_apn_set_tried
+                            and not ia_pdp_act_tried
+                            and out["sim1_cgatt"] != 1
+                            and monotonic_fn() + 10.0 < poll_until
+                        ):
+                            ia_pdp_act_tried = True
+                            act_try = _send_at_sanitized(
+                                afd, "AT+CGACT=1,1", min(6.0, max(0.5, deadline - monotonic_fn())), monotonic_fn, counters
+                            )
+                            out["variation_steps"]["ia_cgact_try_ok"] = bool(act_try.get("ok"))
+                            out["variation_steps"]["ia_cgact_try_cme"] = act_try.get("cme_err")
+                        if (
+                            force_cgatt
+                            and reg
+                            and out["sim1_cgatt"] != 1
+                            and not cgatt_post_reg_tried
+                            and len(reg_poll_history) >= 2
+                            and monotonic_fn() + 10.0 < poll_until
+                        ):
+                            cgatt_post_reg_tried = True
+                            cg_post = _send_at_sanitized(
+                                afd, "AT+CGATT=1", min(10.0, max(0.5, deadline - monotonic_fn())), monotonic_fn, counters
+                            )
+                            out["cgatt_set_ok"] = bool(cg_post.get("ok")) or bool(out["cgatt_set_ok"])
+                            out["cgatt_set_cme_err"] = cg_post.get("cme_err")
+                        if (
+                            not reg
+                            and not variation_tried
+                            and (monotonic_fn() - reg_start) >= 35.0
+                            and (poll_until - monotonic_fn()) >= 35.0
+                        ):
+                            variation_tried = True
+                            out["cops0_variation_tried"] = True
+                            cops0_timeout = min(35.0, max(5.0, poll_until - monotonic_fn() - 5.0))
+                            cops0_set = _send_at_sanitized(
+                                afd, "AT+COPS=0", cops0_timeout, monotonic_fn, counters
+                            )
+                            out["cops0_set_ok"] = bool(cops0_set.get("ok"))
+                            out["cops0_cme_err"] = cops0_set.get("cme_err")
+                        if monotonic_fn() >= poll_until:
+                            break
+                        sleep_fn(min(5.0, max(0.0, poll_until - monotonic_fn())))
+                    out["reg_poll_history"] = reg_poll_history
+                    if monotonic_fn() + 1.5 < deadline:
+                        out["rf_cell_after"] = _query_rf_and_cell_snapshot(
+                            afd, deadline, monotonic_fn, counters,
+                        )
 
                 if (
                     not reg
@@ -2662,19 +3211,6 @@ def probe_q5_wwan_channels(
                         afd, "AT+CEER", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                     )
                     out["ceer_cause_class"] = ceer_q.get("ceer_cause_class")
-                    if not out["erat_values"] and monotonic_fn() + 1.5 < deadline:
-                        out["erat_values"] = _send_at_sanitized(
-                            afd, "AT+ERAT?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
-                        ).get("erat_values") or []
-                        out["epbse_masks"] = _send_at_sanitized(
-                            afd, "AT+EPBSE?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
-                        ).get("epbse_masks") or []
-                        out["epbseh_masks"] = _send_at_sanitized(
-                            afd, "AT+EPBSEH?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
-                        ).get("epbseh_masks") or []
-                        out["emband_masks"] = _send_at_sanitized(
-                            afd, "AT+EMBAND?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
-                        ).get("emband_masks") or []
 
                 cops1 = _send_at_sanitized(
                     afd, "AT+COPS?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
@@ -2702,9 +3238,16 @@ def probe_q5_wwan_channels(
                     out["cgdcont_cid1_apn_configured"] = bool(cgd.get("cid1_apn_configured"))
                     out["cgdcont_cids"] = cgd.get("cids_summary") or []
 
+                    ps_attached = bool(
+                        out["sim1_cgatt"] == 1
+                        or out.get("sim1_cgreg_stat") in (1, 5)
+                        or out["sim1_cereg_stat"] in (1, 5)
+                        or out["sim1_c5greg_stat"] in (1, 5)
+                    )
+                    apn_tuple_saved: tuple[str, str] | None = None
                     if (
                         reg
-                        and out["sim1_cgatt"] == 1
+                        and ps_attached
                         and not out["cgdcont_cid1_apn_configured"]
                         and monotonic_fn() + 3.0 < deadline
                     ):
@@ -2726,6 +3269,7 @@ def probe_q5_wwan_channels(
                                 apn_src = "stock_apns_conf"
 
                         if apn_tuple is not None:
+                            apn_tuple_saved = apn_tuple
                             apn_val, apn_proto = apn_tuple
                             set_cgd = _send_at_sanitized(
                                 afd,
@@ -2767,7 +3311,7 @@ def probe_q5_wwan_channels(
                     if (
                         not act_before.get("cid1_active")
                         and reg
-                        and out["sim1_cgatt"] == 1
+                        and ps_attached
                         and monotonic_fn() + 1.5 < deadline
                     ):
                         act = _send_at_sanitized(
@@ -2781,8 +3325,31 @@ def probe_q5_wwan_channels(
                         out["cgact_activate_error"] = bool(act.get("error"))
                         out["cgact_activate_cme_err"] = act.get("cme_err")
                         activated_cid1 = bool(act.get("ok"))
+                        if not activated_cid1 and monotonic_fn() + 3.0 < deadline:
+                            cgdata = _send_at_sanitized(
+                                afd,
+                                'AT+CGDATA="M-CCMNI",1',
+                                min(6.0, max(0.5, deadline - monotonic_fn())),
+                                monotonic_fn,
+                                counters,
+                            )
+                            out["cgdata_activate_ok"] = bool(cgdata.get("ok"))
+                            activated_cid1 = bool(cgdata.get("ok"))
+                        if not activated_cid1 and apn_tuple_saved is not None and monotonic_fn() + 3.0 < deadline:
+                            eapn_val, eapn_proto = apn_tuple_saved
+                            eapn = _send_at_sanitized(
+                                afd,
+                                f'AT+EAPNACT=1,"{eapn_val}","{eapn_proto}",1',
+                                min(6.0, max(0.5, deadline - monotonic_fn())),
+                                monotonic_fn,
+                                counters,
+                            )
+                            del eapn_val, eapn_proto
+                            out["eapnact_activate_ok"] = bool(eapn.get("ok"))
+                            activated_cid1 = bool(eapn.get("ok"))
                     elif act_before.get("cid1_active"):
                         out["cgact_activate_ok"] = True
+                    apn_tuple_saved = None
 
                     if monotonic_fn() + 0.8 < deadline:
                         act_q = _send_at_sanitized(
@@ -2928,6 +3495,14 @@ def format_summary_text(summary: dict[str, object]) -> str:
                 if isinstance(ent, dict)
             ]
             lines.append("FS denied ops: " + ", ".join(d_items))
+        fs_stats = hs.get("fs_stats") or []
+        if isinstance(fs_stats, list) and fs_stats:
+            s_items = [
+                f"{ent['op_name']}({ent['class_label']}):st={ent['status']},p3={int(bool(ent['post_hs3']))},x{ent['count']}"
+                for ent in fs_stats
+                if isinstance(ent, dict)
+            ]
+            lines.append("FS stats: " + "; ".join(s_items))
 
     lines.append(
         f"Exception: ccif_ex={exc['ccif_ex']} wdt_irq={exc['wdt_irq_count']} "
@@ -2969,6 +3544,28 @@ def format_summary_text(summary: dict[str, object]) -> str:
             f"dns={q5_probe.get('dns_ok')} http={q5_probe.get('http_ok')} "
             f"wwan0_rx={q5_probe.get('wwan0_rx_bytes')}B"
         )
+        rf_after = q5_probe.get("rf_cell_after") or q5_probe.get("rf_cell_before")
+        if isinstance(rf_after, dict) and rf_after:
+            lines.append(
+                f"RF/cell: ecell_n={rf_after.get('ecell_count')} rats={rf_after.get('ecell_rats')} "
+                f"enbr_n={rf_after.get('enbr_count')} enbr_rats={rf_after.get('enbr_rats')} "
+                f"ecsq={rf_after.get('ecsq_values')} erftx11={rf_after.get('erftx11_values')} "
+                f"etxant={rf_after.get('etxant_values')}"
+            )
+        if q5_probe.get("cops_scan_tried"):
+            scan_ents = q5_probe.get("cops_scan_entries") or []
+            scan_desc = [
+                f"{e.get('stat_class')}:{e.get('act_class')}"
+                for e in scan_ents
+                if isinstance(e, dict)
+            ]
+            lines.append(
+                f"COPS scan: ok={q5_probe.get('cops_scan_ok')} cme={q5_probe.get('cops_scan_cme_err')} "
+                f"dur_s={q5_probe.get('cops_scan_duration_s')} oper_n={q5_probe.get('cops_scan_oper_count')} "
+                f"entries={scan_desc}"
+            )
+        if q5_probe.get("reg_variations_tried"):
+            lines.append(f"Reg variations: {q5_probe.get('variation_steps')}")
     lines.append(
         f"Teardown: mtcmos={td['mtcmos_off']} flight_mode_1={td['flight_mode_on']} "
         f"rmmod_ok={td.get('rmmod_ok')} remaining={td.get('modules_remaining')} "
@@ -3071,6 +3668,12 @@ def execute_live_cycle(
     fs_mode_param: str,
     hs3_only: bool = False,
     observe_seconds: float,
+    cops_scan_seconds: float = 0.0,
+    reg_variations: bool = False,
+    skip_cops2: bool = False,
+    force_cgatt: bool = False,
+    lte_attach_test: bool = False,
+    ia_pdp_probe: bool = False,
     module_dir: Path,
     evidence_dir: Path,
     allow_builtin_wwan: bool,
@@ -3177,18 +3780,32 @@ def execute_live_cycle(
                 loaded_by_us.append(mod_name)
 
         if not mount_errors and not load_errors:
-            deadline = monotonic_fn() + observe_seconds
+            total_budget = observe_seconds + (cops_scan_seconds if cops_scan_seconds > 0.0 else 0.0)
+            deadline = monotonic_fn() + total_budget
             probe_fn = port_probe_fn or probe_q5_wwan_channels
-            q5_probe_result = probe_fn(
-                paths=paths,
-                hs3_only=hs3_only,
-                deadline=deadline,
-                run_cmd=run_cmd,
-                monotonic_fn=monotonic_fn,
-                sleep_fn=sleep_fn,
-                configured_apn=configured_apn,
-                apns_conf_path=apns_conf_path,
-            )
+            probe_kwargs: dict[str, object] = {
+                "paths": paths,
+                "hs3_only": hs3_only,
+                "deadline": deadline,
+                "run_cmd": run_cmd,
+                "monotonic_fn": monotonic_fn,
+                "sleep_fn": sleep_fn,
+                "configured_apn": configured_apn,
+                "apns_conf_path": apns_conf_path,
+            }
+            if cops_scan_seconds > 0.0:
+                probe_kwargs["cops_scan_seconds"] = cops_scan_seconds
+            if reg_variations:
+                probe_kwargs["reg_variations"] = True
+            if skip_cops2:
+                probe_kwargs["skip_cops2"] = True
+            if force_cgatt:
+                probe_kwargs["force_cgatt"] = True
+            if lte_attach_test:
+                probe_kwargs["lte_attach_test"] = True
+            if ia_pdp_probe:
+                probe_kwargs["ia_pdp_probe"] = True
+            q5_probe_result = probe_fn(**probe_kwargs)
             while True:
                 if not hs3_only:
                     ip_res = run_cmd(
@@ -3394,6 +4011,37 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional read-only apns-conf.xml path (default: stock super system_a XML).",
     )
+    parser.add_argument(
+        "--cops-scan-seconds",
+        type=float,
+        default=0.0,
+        help=f"Run dedicated bounded AT+COPS=? manual scan with timeout <= {int(MAX_COPS_SCAN_SECONDS)} s.",
+    )
+    parser.add_argument(
+        "--reg-variations",
+        action="store_true",
+        help="Run CFUN=4->1, COPS=2->0, ERAT/EPBSEH, and stock RIL init variations before 90 s dwell.",
+    )
+    parser.add_argument(
+        "--skip-cops2",
+        action="store_true",
+        help="When used with --reg-variations, skip AT+COPS=2->0 deregister/re-register.",
+    )
+    parser.add_argument(
+        "--force-cgatt",
+        action="store_true",
+        help="Send blocking AT+CGATT=1 during attach (disabled by default to match libmtk-ril.so).",
+    )
+    parser.add_argument(
+        "--lte-attach-test",
+        action="store_true",
+        help="With --reg-variations, set ECNCFG=1,1,,1, CEMODE=2, CGCLASS=B, and ERAT=3 (LTE-only).",
+    )
+    parser.add_argument(
+        "--ia-pdp-probe",
+        action="store_true",
+        help="With --reg-variations, set EIAREG=1/EIAMDPREFER=1 and configure EIAAPN/CGDCONT on registration.",
+    )
     return parser
 
 
@@ -3413,6 +4061,11 @@ def main(
         fs_param = validate_param_name(args.fs_mode_param)
         resolve_fs_mode_param_arg(fs_param, mode)
         observe_s = validate_observe_seconds(args.observe_seconds)
+        cops_scan_s = validate_cops_scan_seconds(args.cops_scan_seconds)
+        if cops_scan_s > 0.0 and args.reg_variations:
+            raise ValueError(
+                "--cops-scan-seconds and --reg-variations are mutually exclusive"
+            )
         if args.allow_dpmaif_probe and args.hs3_only:
             raise ValueError(
                 "--allow-dpmaif-probe and --hs3-only are mutually exclusive"
@@ -3487,6 +4140,12 @@ def main(
         fs_mode_param=fs_param,
         hs3_only=bool(args.hs3_only),
         observe_seconds=observe_s,
+        cops_scan_seconds=cops_scan_s,
+        reg_variations=bool(args.reg_variations),
+        skip_cops2=bool(args.skip_cops2),
+        force_cgatt=bool(args.force_cgatt),
+        lte_attach_test=bool(args.lte_attach_test),
+        ia_pdp_probe=bool(args.ia_pdp_probe),
         module_dir=args.module_dir,
         evidence_dir=args.evidence_dir,
         allow_builtin_wwan=bool(args.allow_builtin_wwan),

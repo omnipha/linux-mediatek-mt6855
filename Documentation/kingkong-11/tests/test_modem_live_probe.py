@@ -1945,6 +1945,68 @@ class TestStaticAndSubprocessBoundaries(unittest.TestCase):
         epbseh = probe.parse_at_response_sanitized("AT+EPBSEH?", '\r\n+EPBSEH: "00000001","000000a0","00","ff"\r\nOK\r\n')
         self.assertEqual(epbseh["epbseh_masks"], ["00000001", "000000a0", "00", "ff"])
 
+        epbseh_long = probe.parse_at_response_sanitized(
+            "AT+EPBSEH?",
+            '\r\n+EPBSEH: "0000009a","000400bb","00000000000000000b0f18df","00000000000001e200000042"\r\nOK\r\n',
+        )
+        self.assertEqual(len(epbseh_long["epbseh_masks"]), 4)
+
+        cops_scan = probe.parse_at_response_sanitized(
+            "AT+COPS=?",
+            '\r\n+COPS: (2,"SecretOperA","OpA","99901",7),(1,"SecretOperB","OpB","99902",0),,(0,1,2,3,4),(0,1,2)\r\nOK\r\n',
+        )
+        self.assertTrue(cops_scan["ok"])
+        self.assertEqual(cops_scan["cops_scan_oper_count"], 2)
+        self.assertEqual(
+            cops_scan["cops_scan_entries"],
+            [
+                {"stat": 2, "stat_class": "current", "act": 7, "act_class": "E-UTRAN"},
+                {"stat": 1, "stat_class": "available", "act": 0, "act_class": "GSM"},
+            ],
+        )
+        self.assertNotIn("SecretOper", json.dumps(cops_scan))
+        self.assertNotIn("99901", json.dumps(cops_scan))
+
+        ecell = probe.parse_at_response_sanitized(
+            "AT+ECELL",
+            '\r\n+ECELL: 1,7,"1A2B","01234567",999,01,100,1300,50,1,20,45,10,0\r\nOK\r\n',
+        )
+        self.assertEqual(ecell["ecell_count"], 1)
+        self.assertEqual(ecell["ecell_rats"], [7])
+        self.assertNotIn("01234567", json.dumps(ecell))
+
+        enbr = probe.parse_at_response_sanitized(
+            "AT+ENBR",
+            "\r\n+ENBR: 2,1300,50\r\n+ENBR: 1,100,20,12\r\nOK\r\n",
+        )
+        self.assertEqual(enbr["enbr_count"], 2)
+        self.assertEqual(enbr["enbr_rats"], [2, 1])
+
+        erftx = probe.parse_at_response_sanitized("AT+ERFTX=11", "\r\n+ERFTX: 11,1,0,2,3\r\nOK\r\n")
+        self.assertEqual(erftx["erftx11_values"], [11, 1, 0, 2, 3])
+
+        fs_stat_log = "Q4 FS stat[0]: op=0x101a class=real:z st=90 post_hs3=1 denied=0 cnt=1\n"
+        parsed_stat = probe.parse_kernel_log(fs_stat_log)
+        self.assertEqual(
+            parsed_stat["handshake"]["fs_stats"],
+            [
+                {
+                    "op_hex": "0x101a",
+                    "op_name": "GETDRIVE",
+                    "class_label": "real:z",
+                    "status": 90,
+                    "post_hs3": True,
+                    "denied": False,
+                    "count": 1,
+                }
+            ],
+        )
+        stat_txt = probe.format_summary_text(parsed_stat)
+        self.assertIn("FS stats: GETDRIVE(real:z):st=90,p3=1,x1", stat_txt)
+        self.assertEqual(probe.validate_cops_scan_seconds(160.0), 160.0)
+        with self.assertRaises(ValueError):
+            probe.validate_cops_scan_seconds(190.0)
+
         plmn = probe._extract_plmn_from_cops_numeric('\r\n+COPS: 0,2,"99901",7\r\nOK\r\n')
         self.assertEqual(plmn, ("999", "01"))
         xml_sample = (
@@ -1954,6 +2016,36 @@ class TestStaticAndSubprocessBoundaries(unittest.TestCase):
             "</apns>"
         )
         self.assertEqual(probe._select_default_apn_from_xml(xml_sample, "999", "01"), ("main.internet", "IPV4V6"))
+
+        egtype = probe.parse_at_response_sanitized("AT+EGTYPE?", "\r\n+EGTYPE: 1\r\nOK\r\n")
+        self.assertEqual(egtype["egtype_mode"], 1)
+        cemode = probe.parse_at_response_sanitized("AT+CEMODE?", "\r\n+CEMODE: 2\r\nOK\r\n")
+        self.assertEqual(cemode["cemode"], 2)
+        cgclass = probe.parse_at_response_sanitized("AT+CGCLASS?", '\r\n+CGCLASS: "B"\r\nOK\r\n')
+        self.assertEqual(cgclass["cgclass"], "B")
+        ecncfg = probe.parse_at_response_sanitized("AT+ECNCFG?", "\r\n+ECNCFG: 1,1,,1\r\nOK\r\n")
+        self.assertEqual(ecncfg["ecncfg_values"], [1, 1, 1])
+        cgact_err = probe.parse_at_response_sanitized("AT+CGACT=1,1", "\r\n+CME ERROR: 3663\r\n")
+        self.assertFalse(cgact_err["ok"])
+        self.assertEqual(cgact_err["cme_err"], 3663)
+
+        cli_args = probe.build_parser().parse_args(
+            [
+                "--dry-run",
+                "--sensitive-root-mode",
+                "option-a-tmpfs",
+                "--reg-variations",
+                "--skip-cops2",
+                "--lte-attach-test",
+                "--ia-pdp-probe",
+                "--force-cgatt",
+            ]
+        )
+        self.assertTrue(cli_args.reg_variations)
+        self.assertTrue(cli_args.skip_cops2)
+        self.assertTrue(cli_args.lte_attach_test)
+        self.assertTrue(cli_args.ia_pdp_probe)
+        self.assertTrue(cli_args.force_cgatt)
 
 
 if __name__ == "__main__":

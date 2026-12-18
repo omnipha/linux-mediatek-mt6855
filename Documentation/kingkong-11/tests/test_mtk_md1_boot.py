@@ -6814,6 +6814,8 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
             rm_fn.index("mtk_md1_teardown_q5_ports(ctx)"),
             rm_fn.index("mtk_md1_log_fs_summary(ctx, \"teardown\")"),
         )
+        self.assertIn("mtk_md1_q4_record_fs_stat(", done_fn)
+        self.assertIn("Q4 FS stat[%u]: op=0x%04x class=%s st=%d post_hs3=%u denied=%u cnt=%u", sum_fn)
 
 
 if __name__ == "__main__":
