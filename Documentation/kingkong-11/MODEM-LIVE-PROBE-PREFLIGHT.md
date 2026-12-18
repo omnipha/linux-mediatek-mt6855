@@ -18,7 +18,7 @@ None of the live modem/DPMAIF steps may run until these owner decisions are expl
 
 | # | Decision | Current State | Exact Reference |
 |---|---|---|---|
-| 1 | **`#96` Sensitive-root serving policy (`Z:` / `X:`)** | **BLOCKED (awaiting owner `YES/NO`)** — live MD1 (`MOLY.NR15.R3.MP.V207`) asserts at `nvram_drval_fat.c:1104` (`code=-16`, `hs_rc=-71`) when `Z:` (`sensitive:nvdata`) returns `FS_ACCESS_DENIED (-16)`. Choose **Option (a)** (empty volatile `tmpfs` scratch tree, `OP_RESTORE`/`OTP_*` denied, zero real partition access, offline/no RF TX — recommended first), **Option (b)** (confined on-device access to real `nvdata`/`protect_f`/`protect_s` with verified backups and zero logging/export — needed later for SIM1 RF calibration & mobile data), or **Option (c)** (permanently halt modem bring-up). | [`MODEM-GPS-NFC.md:633-715`](MODEM-GPS-NFC.md#L633-L715), issue `#96` |
+| 1 | **`#96` Sensitive-root serving policy (`Z:` / `X:`)** | **BLOCKED (awaiting owner `YES/NO`)** — live MD1 (`MOLY.NR15.R3.MP.V207`) asserts at `nvram_drval_fat.c:1104` (`code=-16`, `hs_rc=-71`) when `Z:` (`sensitive:nvdata`) returns `FS_ACCESS_DENIED (-16)`. Choose **Option (a)** (implemented & inert behind `fs_scratch_roots=0`: fresh, empty volatile kernfs-style RAM scratch tree in `mtk-ccci-hs.[ch]`, `OP_RESTORE`/`OTP_*` denied, zero real partition access, offline/no RF TX — recommended first; unrun pending YES), **Option (b)** (confined on-device access to real `nvdata`/`protect_f`/`protect_s` with verified backups and zero logging/export — needed later for SIM1 RF calibration & mobile data), or **Option (c)** (permanently halt modem bring-up). | [`MODEM-GPS-NFC.md:633-725`](MODEM-GPS-NFC.md#L633-L725), issue `#96` |
 | 2 | **Kernel build & reboot with `infracfg_ao` gates (`4f25cc23d`)** | **PENDING OWNER GO** — running kernel `7.3.8-gbaaaa3604772` was built before `4f25cc23d` and lacks the `infracfg_ao` DPMAIF/CCIF clock gates. Flashing/booting an updated kernel requires explicit owner reboot authorization and verified A/B Preloader fallback (`AGENTS.md`). | [`MODEM-GPS-NFC.md:904-908,976-979`](MODEM-GPS-NFC.md#L904-L908), `AGENTS.md` |
 | 3 | **Single-cycle `#97` live-probe authorization** | **PENDING OWNER GO** — explicit approval for one reversible `allow_md1_release=1 allow_dpmaif_probe=1` cycle with `--observe-seconds <= 60` (still **no** PDP attach, **no** carrier config, **no** packet TX) passing the selected `#96` sensitive-root mode token through to the driver. | [`drivers/soc/mediatek/mtk-md1-boot.c:60-68`](../../drivers/soc/mediatek/mtk-md1-boot.c#L60-L68), issue `#97` |
 
@@ -46,7 +46,7 @@ None of the live modem/DPMAIF steps may run until these owner decisions are expl
 
 ### 3.1 Build & `vermagic` Alignment
 - [ ] Kernel image built with `4f25cc23d` (`clk-mt6855-peri.c`) is booted and running (`uname -r` recorded).
-- [ ] `#96` owner-selected sensitive-root support (`--fs-mode-param`, default `sensitive_root_mode`) is implemented and compiled into `mtk-md1-boot.ko` (zero NVRAM/NVDATA/calibration data or paths ever logged or exported).
+- [ ] `#96` owner-selected sensitive-root support (`--fs-mode-param`, default `fs_scratch_roots`, `0` by default) is authorized (Option (a) `fs_scratch_roots=1` / `scratch` is implemented & inert in `mtk-md1-boot.ko`, unrun awaiting owner decision; zero NVRAM/NVDATA/calibration data or paths ever logged or exported).
 - [ ] All required modules are built against the **exact** running kernel config and `LOCALVERSION` (`vermagic` from `modinfo -F vermagic <ko>` matches `uname -r`):
   1. `wwan.ko` (`CONFIG_WWAN`, `drivers/net/wwan/Makefile:6`) — or `CONFIG_WWAN=y` (`--allow-builtin-wwan` with `/sys/module/wwan` present)
   2. `mtk-ccci-hs.ko` (`CONFIG_MTK_CCCI_HS`, `drivers/soc/mediatek/Makefile:20`)
@@ -55,7 +55,7 @@ None of the live modem/DPMAIF steps may run until these owner decisions are expl
   5. `mtk-dpmaif-net.ko` (`CONFIG_MTK_DPMAIF_NET`, `depends on MTK_DPMAIF_PLAT && NETDEVICES && WWAN`, `drivers/soc/mediatek/Kconfig:192-200`)
   6. `mtk-dpmaif-data.ko` (`CONFIG_MTK_DPMAIF_DATA`, `depends on MTK_DPMAIF_NET`, `drivers/soc/mediatek/Kconfig:202-210`)
   7. `mtk-md1-boot.ko` (`CONFIG_MTK_MD1_BOOT`, `drivers/soc/mediatek/Kconfig:143-162`)
-- [ ] `modinfo -p mtk-md1-boot.ko` confirms `allow_md1_release`, `allow_dpmaif_probe`, and the selected sensitive-root mode parameter.
+- [ ] `modinfo -p mtk-md1-boot.ko` confirms `allow_md1_release`, `allow_dpmaif_probe`, and `fs_scratch_roots` (or selected sensitive-root mode parameter).
 
 ### 3.2 Clean Device State & Safety Guards
 - [ ] `/proc/modules` contains **none** of `mtk_md1_boot`, `mtk_ccci_hs`, `mtk_ccci_probe`, `mtk_dpmaif_desc`, `mtk_dpmaif_plat`, `mtk_dpmaif_net`, `mtk_dpmaif_data`, or `wwan` (as module).
@@ -67,7 +67,7 @@ None of the live modem/DPMAIF steps may run until these owner decisions are expl
   ```sh
   ./Documentation/kingkong-11/kingkong-11-modem-probe \
     --dry-run \
-    --sensitive-root-mode <authorized-mode-token> \
+    --sensitive-root-mode scratch \
     --module-dir <path-to-vermagic-matched-ko-dir> \
     --observe-seconds 15
   ```

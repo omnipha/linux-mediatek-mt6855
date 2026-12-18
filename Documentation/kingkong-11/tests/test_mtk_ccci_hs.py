@@ -55,6 +55,17 @@ FS_PATH_INVALID = 0
 FS_PATH_ALLOWED_RO = 1
 FS_PATH_SENSITIVE = 2
 FS_PATH_UNKNOWN_DRIVE = 3
+FS_PATH_SCRATCH = 4
+
+FS_OPEN_DIR = 0x00000800
+FS_CREATE = 0x00010000
+FS_CREATE_ALWAYS = 0x00020000
+FS_READ_ONLY = 0x00000100
+FS_NO_MORE_FILES = -6
+FS_FILE_NOT_FOUND = -9
+FS_DISK_FULL = -22
+FS_DOS_DIR_ENTRY_SIZE = 52
+FS_HANDLE_SCRATCH_BASE = 256
 
 FS_NO_ERROR = 0
 FS_PARAM_ERROR = -2
@@ -398,6 +409,8 @@ typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
+typedef int32_t s32;
+typedef int64_t s64;
 typedef uint32_t __le32;
 #ifndef __packed
 #define __packed __attribute__((__packed__))
@@ -690,6 +703,19 @@ def _compile_hs_library(tmpdir: Path) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_int),
     ]
     lib.mtk_ccci_fs_classify_wpath_ex.restype = ctypes.c_int
+
+    lib.mtk_ccci_fs_classify_wpath_mode.argtypes = [
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_size_t,
+        ctypes.c_bool,
+        ctypes.c_bool,
+        ctypes.POINTER(ctypes.c_char),
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.mtk_ccci_fs_classify_wpath_mode.restype = ctypes.c_int
 
     lib.mtk_ccci_fs_classify_disk_name.argtypes = [
         ctypes.POINTER(ctypes.c_uint8),
@@ -2018,6 +2044,185 @@ class TestMtkCcciHs(unittest.TestCase):
             struct.unpack_from("<IIII", rep_buf, 16),
             (FS_API_RESP_ID | FS_OP_GETATTRIBUTES, 1, 4, FS_ACCESS_DENIED & 0xFFFFFFFF),
         )
+
+    def test_fs_scratch_classification_and_in_memory_roundtrip(self) -> None:
+        # 1. Mode classifier: default off matches old policy; opt-in classifies Z/X/Y/V/U/S
+        host_buf = ctypes.create_string_buffer(256)
+        cls_lbl = ctypes.c_char_p(None)
+        fs_err = ctypes.c_int(0)
+        drv = ctypes.c_char(b"\x00")
+
+        for wpath, exp_drv, exp_lbl, exp_rel in (
+            ("Z:\\NVRAM\\NVD_IMEI\\MP0B_001\x00", b"Z", b"scratch:z", b"NVRAM/NVD_IMEI/MP0B_001"),
+            ("X:\\protect_f\\md\\item\x00", b"X", b"scratch:x", b"protect_f/md/item"),
+            ("Y:\\protect_s\\md\\item\x00", b"Y", b"scratch:y", b"protect_s/md/item"),
+            ("V:\\md_cmn\\item\x00", b"V", b"scratch:v", b"md_cmn/item"),
+            ("U:\\mdlpm.cfg\x00", b"U", b"scratch:u", b"mdlpm.cfg"),
+            ("S:\\nvcfg\\item\x00", b"S", b"scratch:s", b"nvcfg/item"),
+        ):
+            raw = wpath.encode("utf-16-le")
+            c_w = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+
+            # Default-off -> SENSITIVE / ACCESS_DENIED
+            host_buf.value = b""
+            cls_off = self.lib.mtk_ccci_fs_classify_wpath_mode(
+                c_w, len(raw), False, False, ctypes.byref(drv),
+                host_buf, 256, ctypes.byref(cls_lbl), ctypes.byref(fs_err)
+            )
+            self.assertEqual((cls_off, fs_err.value), (FS_PATH_SENSITIVE, FS_ACCESS_DENIED))
+
+            # Scratch enabled -> SCRATCH with clean static label and relative path
+            host_buf.value = b""
+            cls_on = self.lib.mtk_ccci_fs_classify_wpath_mode(
+                c_w, len(raw), True, False, ctypes.byref(drv),
+                host_buf, 256, ctypes.byref(cls_lbl), ctypes.byref(fs_err)
+            )
+            self.assertEqual(
+                (cls_on, fs_err.value, drv.value, cls_lbl.value, host_buf.value),
+                (FS_PATH_SCRATCH, FS_NO_ERROR, exp_drv, exp_lbl, exp_rel),
+            )
+
+        # T:/W: keep RO policy and traversal/drive-relative escapes stay denied even in scratch mode
+        for bad_path, exp_cls, exp_err in (
+            ("T:\\config\\mcfg.xml\x00", FS_PATH_ALLOWED_RO, FS_NO_ERROR),
+            ("W:\\WIFI_NVRAM.bin\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED),
+            ("Z:\\..\\etc\\passwd\x00", FS_PATH_INVALID, FS_ACCESS_DENIED),
+            ("Z:\\NVRAM\\.\\x\x00", FS_PATH_INVALID, FS_ACCESS_DENIED),
+            ("Z:relative.bin\x00", FS_PATH_INVALID, FS_INVALID_FILENAME),
+            ("Z:\\NVRAM\\\\bad\x00", FS_PATH_INVALID, FS_INVALID_FILENAME),
+            ("R:\\unknown\\cfg.bin\x00", FS_PATH_UNKNOWN_DRIVE, FS_PATH_NOT_FOUND),
+        ):
+            raw = bad_path.encode("utf-16-le")
+            c_w = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+            host_buf.value = b""
+            cls = self.lib.mtk_ccci_fs_classify_wpath_mode(
+                c_w, len(raw), True, True, ctypes.byref(drv),
+                host_buf, 256, ctypes.byref(cls_lbl), ctypes.byref(fs_err)
+            )
+            self.assertEqual((bad_path, cls, fs_err.value), (bad_path, exp_cls, exp_err))
+
+        # 2. Compile & execute direct C tests for mtk_ccci_scratch_* with leak tracking
+        cc = _find_compiler()
+        assert cc is not None
+        scratch_c = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "mtk-ccci-hs.h"
+
+struct track_alloc {
+    int64_t live;
+};
+
+static void *t_zalloc(void *priv, size_t size)
+{
+    struct track_alloc *t = priv;
+    void *p = calloc(1, size);
+    if (p)
+        t->live++;
+    return p;
+}
+
+static void t_free(void *priv, void *ptr)
+{
+    struct track_alloc *t = priv;
+    if (!ptr)
+        return;
+    t->live--;
+    free(ptr);
+}
+
+int main(void)
+{
+    struct track_alloc tr = { 0 };
+    struct mtk_ccci_scratch_mem_ops ops = { t_zalloc, t_free, &tr };
+    struct mtk_ccci_scratch_fs *sfs = mtk_ccci_scratch_fs_create(&ops);
+    struct mtk_ccci_scratch_teardown_stats stats;
+    struct mtk_ccci_fs_disk_facts df;
+    u32 files = 99, dirs = 99, handles = 99, sz = 0, rd = 0, wr = 0;
+    size_t bytes = 99, wnb = 0;
+    s32 h = -1, fh = -1, pos = -1;
+    u8 buf[64], dos[MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE], wn[128];
+
+    assert(sfs != NULL);
+    assert(mtk_ccci_scratch_fs_stats(sfs, &files, &dirs, &bytes, &handles) == 0);
+    assert(files == 0 && dirs == 0 && bytes == 0 && handles == 0);
+
+    assert(mtk_ccci_scratch_get_attr(sfs, 'Z', "") == MTK_CCCI_FS_ATTR_DIR);
+    assert(mtk_ccci_scratch_get_attr(sfs, 'Z', "NVRAM") == MTK_CCCI_FS_FILE_NOT_FOUND);
+    assert(mtk_ccci_scratch_mkdir(sfs, 'Z', "NVRAM") == 0);
+    assert(mtk_ccci_scratch_mkdir(sfs, 'Z', "NVRAM/NVD") == 0);
+    assert(mtk_ccci_scratch_get_attr(sfs, 'Z', "NVRAM/NVD") == MTK_CCCI_FS_ATTR_DIR);
+
+    /* Create + write + seek + read + attr */
+    assert(mtk_ccci_scratch_open(sfs, 'Z', "NVRAM/NVD/ITEM_A", MTK_CCCI_FS_CREATE, &h) == 0);
+    assert(h > (s32)MTK_CCCI_FS_HANDLE_SCRATCH_BASE);
+    assert(mtk_ccci_scratch_write(sfs, (u32)h, (const u8 *)"HELLO_SCRATCH", 13, &wr) == 0 && wr == 13);
+    assert(mtk_ccci_scratch_get_size(sfs, (u32)h, &sz) == 0 && sz == 13);
+    assert(mtk_ccci_scratch_seek(sfs, (u32)h, 6, MTK_CCCI_FS_SEEK_SET, &pos) == 0 && pos == 6);
+    assert(mtk_ccci_scratch_read(sfs, (u32)h, buf, sizeof(buf), &rd) == 0 && rd == 7);
+    assert(memcmp(buf, "SCRATCH", 7) == 0);
+    assert(mtk_ccci_scratch_get_attr(sfs, 'Z', "NVRAM/NVD/ITEM_A") == 0);
+    /* Deleting open file denied */
+    assert(mtk_ccci_scratch_unlink(sfs, 'Z', "NVRAM/NVD/ITEM_A") == MTK_CCCI_FS_ACCESS_DENIED);
+    assert(mtk_ccci_scratch_close(sfs, (u32)h) == 0);
+
+    /* FindFirst / FindNext / FindClose */
+    assert(mtk_ccci_scratch_open(sfs, 'Z', "NVRAM/NVD/ITEM_B", MTK_CCCI_FS_CREATE, &h) == 0);
+    assert(mtk_ccci_scratch_close(sfs, (u32)h) == 0);
+    assert(mtk_ccci_scratch_find_first(sfs, 'Z', "NVRAM/NVD/ITEM_*", 0, 0, 32, dos, sizeof(dos), wn, sizeof(wn), &wnb, &fh) == 0);
+    assert(fh > (s32)MTK_CCCI_FS_HANDLE_SCRATCH_BASE && wnb == 14);
+    assert(mtk_ccci_scratch_find_next(sfs, (u32)fh, 32, dos, sizeof(dos), wn, sizeof(wn), &wnb) == 0 && wnb == 14);
+    assert(mtk_ccci_scratch_find_next(sfs, (u32)fh, 32, dos, sizeof(dos), wn, sizeof(wn), &wnb) == MTK_CCCI_FS_NO_MORE_FILES);
+    assert(mtk_ccci_scratch_find_close(sfs, (u32)fh) == 0);
+
+    /* DiskInfo reports writable RAM capacity */
+    assert(mtk_ccci_scratch_get_disk_info(sfs, 'Z', &df) == 0);
+    assert(df.drive_letter == 'Z' && !df.write_protect && df.total_blocks == 1024);
+
+    /* Traversal & root mutation rejection */
+    assert(mtk_ccci_scratch_mkdir(sfs, 'Z', "../escape") == MTK_CCCI_FS_INVALID_FILENAME);
+    assert(mtk_ccci_scratch_rmdir(sfs, 'Z', "") == MTK_CCCI_FS_ACCESS_DENIED);
+    assert(mtk_ccci_scratch_rmdir(sfs, 'Z', "NVRAM/NVD") == MTK_CCCI_FS_GENERAL_FAILURE);
+
+    /* Rename + Move + XDelete */
+    assert(mtk_ccci_scratch_rename(sfs, 'Z', "NVRAM/NVD/ITEM_A", 'Z', "NVRAM/NVD/ITEM_C") == 0);
+    assert(mtk_ccci_scratch_move(sfs, 'Z', "NVRAM/NVD/ITEM_C", 'X', "COPY_C", MTK_CCCI_FS_MOVE_COPY | MTK_CCCI_FS_MOVE_KILL) == 0);
+    assert(mtk_ccci_scratch_get_attr(sfs, 'X', "COPY_C") == 0);
+    assert(mtk_ccci_scratch_xdelete(sfs, 'Z', "NVRAM", MTK_CCCI_FS_FILE_TYPE | MTK_CCCI_FS_DIR_TYPE | MTK_CCCI_FS_RECURSIVE_TYPE) == 3);
+    assert(mtk_ccci_scratch_get_attr(sfs, 'Z', "NVRAM") == MTK_CCCI_FS_FILE_NOT_FOUND);
+
+    /* Teardown frees everything including still-open handle */
+    assert(mtk_ccci_scratch_open(sfs, 'X', "OPEN_AT_EXIT", MTK_CCCI_FS_CREATE, &h) == 0);
+    assert(mtk_ccci_scratch_fs_destroy(sfs, &stats) == 0);
+    assert(stats.clean && stats.closed_handles == 1 && stats.remaining_nodes == 0 && stats.remaining_bytes == 0 && stats.alloc_balance == 0);
+    assert(tr.live == 0);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            inc_dir = td / "include"
+            src_dir = td / "src"
+            src_dir.mkdir(parents=True)
+            _write_shims(inc_dir)
+            shutil.copy2(HS_C, src_dir / "mtk-ccci-hs.c")
+            shutil.copy2(HS_H, src_dir / "mtk-ccci-hs.h")
+            test_c = src_dir / "test_scratch.c"
+            test_bin = td / "test_scratch"
+            test_c.write_text(scratch_c)
+            subprocess.run(
+                [
+                    cc, "-O2", "-Wall", "-Wextra", "-Werror",
+                    f"-I{inc_dir}", f"-I{src_dir}",
+                    str(test_c), str(src_dir / "mtk-ccci-hs.c"),
+                    "-o", str(test_bin),
+                ],
+                check=True,
+            )
+            subprocess.run([str(test_bin)], check=True)
 
 
 if __name__ == "__main__":

@@ -130,7 +130,7 @@ class FakeRunner:
         modinfo_params: str = (
             "parm:           allow_md1_release:bool\n"
             "parm:           allow_dpmaif_probe:bool\n"
-            "parm:           sensitive_root_mode:charp\n"
+            "parm:           fs_scratch_roots:bool\n"
         ),
         fail_insmod_target: str | None = None,
         dmesg_before: str = "[    0.000000] Booting Linux\n",
@@ -659,7 +659,7 @@ class TestPreconditionsAndDryRun(unittest.TestCase):
                 )
             self.assertEqual(rc, 1)
             self.assertIn("[FAIL] driver_guard_params", out.getvalue())
-            self.assertIn("sensitive_root_mode", out.getvalue())
+            self.assertIn("fs_scratch_roots", out.getvalue())
 
     def test_allows_builtin_wwan_when_flag_and_sysfs_present(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -853,6 +853,48 @@ class TestPreconditionsAndDryRun(unittest.TestCase):
                 )
             self.assertEqual(rc_ok, 0, out_ok.getvalue())
             self.assertIn("custom_fs_mode=option-a-tmpfs", out_ok.getvalue())
+
+    def test_selects_scratch_mode_by_name_and_rejects_unsupported_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir, paths = _make_fake_env(Path(tmp))
+            runner = FakeRunner()
+            for mode_name, exp_arg in (
+                ("scratch", "fs_scratch_roots=1"),
+                ("option-a-scratch", "fs_scratch_roots=1"),
+                ("option-a-tmpfs", "fs_scratch_roots=1"),
+                ("deny", "fs_scratch_roots=0"),
+            ):
+                out = io.StringIO()
+                with redirect_stdout(out), mock.patch.object(
+                    probe.os, "uname", return_value=type("U", (), {"release": "7.3.8-gtest1234"})()
+                ):
+                    rc = probe.main(
+                        [
+                            "--dry-run",
+                            "--sensitive-root-mode",
+                            mode_name,
+                            "--module-dir",
+                            str(mod_dir),
+                        ],
+                        run_cmd=runner,
+                        paths=paths,
+                    )
+                self.assertEqual(rc, 0, out.getvalue())
+                self.assertIn(exp_arg, out.getvalue())
+
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc_bad = probe.main(
+                    [
+                        "--dry-run",
+                        "--sensitive-root-mode",
+                        "option-b-real",
+                    ],
+                    run_cmd=runner,
+                    paths=paths,
+                )
+            self.assertEqual(rc_bad, 2)
+            self.assertIn("unsupported --sensitive-root-mode", err.getvalue())
 
 
 class TestLogParsingAndSanitization(unittest.TestCase):
@@ -1139,8 +1181,8 @@ class TestReversibleCycleOrchestration(unittest.TestCase):
                 clock[0] += dt
 
             rc, summary, summary_text = probe.execute_live_cycle(
-                sensitive_root_mode="option-a-tmpfs",
-                fs_mode_param="sensitive_root_mode",
+                sensitive_root_mode="scratch",
+                fs_mode_param="fs_scratch_roots",
                 observe_seconds=2.0,
                 module_dir=mod_dir,
                 evidence_dir=ev_dir,
@@ -1153,13 +1195,14 @@ class TestReversibleCycleOrchestration(unittest.TestCase):
             self.assertEqual(rc, 0, summary_text)
             self.assertEqual(summary["dpmaif"]["status"], "net_registered")
             self.assertEqual(summary["cycle"]["observed_wwan0_states"], ["DOWN"])
+            self.assertEqual(summary["cycle"]["fs_mode_param_arg"], "fs_scratch_roots=1")
 
             insmods = [Path(c[1]).name for c in runner.calls if Path(c[0]).name == "insmod"]
             self.assertEqual(insmods, [ko for _, ko in probe.MODULE_LOAD_ORDER])
             boot_insmod = [c for c in runner.calls if Path(c[0]).name == "insmod" and Path(c[1]).name == "mtk-md1-boot.ko"][0]
             self.assertIn("allow_md1_release=1", boot_insmod)
             self.assertIn("allow_dpmaif_probe=1", boot_insmod)
-            self.assertIn("sensitive_root_mode=option-a-tmpfs", boot_insmod)
+            self.assertIn("fs_scratch_roots=1", boot_insmod)
 
             rmmods = [c[1] for c in runner.calls if Path(c[0]).name == "rmmod"]
             self.assertEqual(rmmods, [name for name, _ in reversed(probe.MODULE_LOAD_ORDER)])

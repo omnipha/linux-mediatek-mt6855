@@ -1864,15 +1864,38 @@ static const char *fs_sensitive_drive_label(char drv)
 	}
 }
 
+const char *mtk_ccci_scratch_drive_label(char drv)
+{
+	switch (drv) {
+	case 'Z':
+		return "scratch:z";
+	case 'X':
+		return "scratch:x";
+	case 'Y':
+		return "scratch:y";
+	case 'V':
+		return "scratch:v";
+	case 'U':
+		return "scratch:u";
+	case 'S':
+		return "scratch:s";
+	default:
+		return NULL;
+	}
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_drive_label);
+
 static enum mtk_ccci_fs_path_class
 fs_classify_drive_prefix(const char *conv, size_t len, bool disk_only,
-			 char *drv_out, const char **root_out,
-			 const char **class_label_out, int *fs_err_out)
+			 bool allow_scratch, char *drv_out,
+			 const char **root_out, const char **class_label_out,
+			 int *fs_err_out)
 {
 	const char *sens_lbl;
 	char drv = '\0';
 
-	if (fs_has_dot_traversal(conv, len)) {
+	if (fs_has_dot_traversal(conv, len) ||
+	    (len == 3U && conv[1] == ':' && conv[2] == '.')) {
 		if (class_label_out)
 			*class_label_out = "invalid:traversal";
 		if (fs_err_out)
@@ -1886,11 +1909,37 @@ fs_classify_drive_prefix(const char *conv, size_t len, bool disk_only,
 			drv = (char)(drv - ('a' - 'A'));
 		sens_lbl = fs_sensitive_drive_label(drv);
 		if (sens_lbl) {
+			if (!allow_scratch) {
+				if (class_label_out)
+					*class_label_out = sens_lbl;
+				if (fs_err_out)
+					*fs_err_out = MTK_CCCI_FS_ACCESS_DENIED;
+				return MTK_CCCI_FS_PATH_SENSITIVE;
+			}
+			if (!disk_only && len > 2U && conv[2] != '/') {
+				if (class_label_out)
+					*class_label_out = "invalid:syntax";
+				if (fs_err_out)
+					*fs_err_out = MTK_CCCI_FS_INVALID_FILENAME;
+				return MTK_CCCI_FS_PATH_INVALID;
+			}
+			if (disk_only && len != 2U &&
+			    !(len == 3U && conv[2] == '/')) {
+				if (class_label_out)
+					*class_label_out = "invalid:syntax";
+				if (fs_err_out)
+					*fs_err_out = MTK_CCCI_FS_DRIVE_NOT_FOUND;
+				return MTK_CCCI_FS_PATH_INVALID;
+			}
+			if (drv_out)
+				*drv_out = drv;
+			if (root_out)
+				*root_out = NULL;
 			if (class_label_out)
-				*class_label_out = sens_lbl;
+				*class_label_out = mtk_ccci_scratch_drive_label(drv);
 			if (fs_err_out)
-				*fs_err_out = MTK_CCCI_FS_ACCESS_DENIED;
-			return MTK_CCCI_FS_PATH_SENSITIVE;
+				*fs_err_out = MTK_CCCI_FS_NO_ERROR;
+			return MTK_CCCI_FS_PATH_SCRATCH;
 		}
 	}
 
@@ -1924,11 +1973,13 @@ fs_classify_drive_prefix(const char *conv, size_t len, bool disk_only,
 	 * ccci_fsd.h:36,59,333,335 and ccci_fsd.c:48,52.
 	 */
 	if (drv == 'T') {
-		*root_out = "/vendor/etc/mdota";
+		if (root_out)
+			*root_out = "/vendor/etc/mdota";
 		if (class_label_out)
 			*class_label_out = "allowed-ro:mdota";
 	} else if (drv == 'W') {
-		*root_out = "/vendor/firmware";
+		if (root_out)
+			*root_out = "/vendor/firmware";
 		if (class_label_out)
 			*class_label_out = "allowed-ro:firmware";
 	} else {
@@ -1945,18 +1996,34 @@ fs_classify_drive_prefix(const char *conv, size_t len, bool disk_only,
 	return MTK_CCCI_FS_PATH_ALLOWED_RO;
 }
 
+static bool fs_subpath_has_empty_component(const char *sub, size_t len)
+{
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		if (sub[i] == '/' && i + 1U < len && sub[i + 1U] == '/')
+			return true;
+	}
+	return false;
+}
+
 enum mtk_ccci_fs_path_class
-mtk_ccci_fs_classify_wpath_ex(const u8 *utf16le, size_t byte_len,
-			      char *host_path_out, size_t host_cap,
-			      const char **class_label_out,
-			      int *fs_err_out)
+mtk_ccci_fs_classify_wpath_mode(const u8 *utf16le, size_t byte_len,
+				bool allow_scratch, bool allow_root_only,
+				char *drive_letter_out,
+				char *host_path_out, size_t host_cap,
+				const char **class_label_out,
+				int *fs_err_out)
 {
 	char conv[MTK_CCCI_FS_PATH_MAX];
 	const char *root = NULL;
 	const char *sub;
 	enum mtk_ccci_fs_path_class cls;
 	size_t out_len = 0, root_len, sub_len;
+	char drv = '\0';
 
+	if (drive_letter_out)
+		*drive_letter_out = '\0';
 	if (host_path_out && host_cap > 0)
 		host_path_out[0] = '\0';
 	if (class_label_out)
@@ -1968,14 +2035,54 @@ mtk_ccci_fs_classify_wpath_ex(const u8 *utf16le, size_t byte_len,
 				     sizeof(conv), &out_len))
 		return MTK_CCCI_FS_PATH_INVALID;
 
-	cls = fs_classify_drive_prefix(conv, out_len, false, NULL, &root,
-				       class_label_out, fs_err_out);
-	if (cls != MTK_CCCI_FS_PATH_ALLOWED_RO)
+	cls = fs_classify_drive_prefix(conv, out_len, false, allow_scratch,
+				       &drv, &root, class_label_out,
+				       fs_err_out);
+	if (cls != MTK_CCCI_FS_PATH_ALLOWED_RO &&
+	    cls != MTK_CCCI_FS_PATH_SCRATCH)
 		return cls;
 
 	sub = conv + 2U;
 	if (sub[0] == '/')
 		sub++;
+	sub_len = strlen(sub);
+
+	if (cls == MTK_CCCI_FS_PATH_SCRATCH) {
+		if (sub_len > 0U && fs_subpath_has_empty_component(sub, sub_len)) {
+			if (class_label_out)
+				*class_label_out = "invalid:syntax";
+			if (fs_err_out)
+				*fs_err_out = MTK_CCCI_FS_INVALID_FILENAME;
+			return MTK_CCCI_FS_PATH_INVALID;
+		}
+		if (sub_len > 0U && sub[sub_len - 1U] == '/')
+			sub_len--;
+		if (sub_len == 0U && !allow_root_only) {
+			if (class_label_out)
+				*class_label_out = "invalid:syntax";
+			if (fs_err_out)
+				*fs_err_out = MTK_CCCI_FS_INVALID_FILENAME;
+			return MTK_CCCI_FS_PATH_INVALID;
+		}
+		if (host_path_out && host_cap > 0) {
+			if (sub_len + 1U > host_cap) {
+				if (class_label_out)
+					*class_label_out = "invalid:overlen";
+				if (fs_err_out)
+					*fs_err_out = MTK_CCCI_FS_PATH_OVER_LEN;
+				return MTK_CCCI_FS_PATH_INVALID;
+			}
+			if (sub_len > 0U)
+				memcpy(host_path_out, sub, sub_len);
+			host_path_out[sub_len] = '\0';
+		}
+		if (drive_letter_out)
+			*drive_letter_out = drv;
+		if (fs_err_out)
+			*fs_err_out = MTK_CCCI_FS_NO_ERROR;
+		return MTK_CCCI_FS_PATH_SCRATCH;
+	}
+
 	if (sub[0] == '\0' || sub[0] == '/') {
 		if (class_label_out)
 			*class_label_out = "invalid:syntax";
@@ -1985,7 +2092,6 @@ mtk_ccci_fs_classify_wpath_ex(const u8 *utf16le, size_t byte_len,
 	}
 
 	root_len = strlen(root);
-	sub_len = strlen(sub);
 	if (host_path_out && host_cap > 0) {
 		if (root_len + 1U + sub_len + 1U > host_cap) {
 			if (class_label_out)
@@ -1999,9 +2105,24 @@ mtk_ccci_fs_classify_wpath_ex(const u8 *utf16le, size_t byte_len,
 		memcpy(host_path_out + root_len + 1U, sub, sub_len + 1U);
 	}
 
+	if (drive_letter_out)
+		*drive_letter_out = drv;
 	if (fs_err_out)
 		*fs_err_out = MTK_CCCI_FS_NO_ERROR;
 	return MTK_CCCI_FS_PATH_ALLOWED_RO;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_fs_classify_wpath_mode);
+
+enum mtk_ccci_fs_path_class
+mtk_ccci_fs_classify_wpath_ex(const u8 *utf16le, size_t byte_len,
+			      char *host_path_out, size_t host_cap,
+			      const char **class_label_out,
+			      int *fs_err_out)
+{
+	return mtk_ccci_fs_classify_wpath_mode(utf16le, byte_len,
+					       false, false, NULL,
+					       host_path_out, host_cap,
+					       class_label_out, fs_err_out);
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_fs_classify_wpath_ex);
 
@@ -2017,11 +2138,12 @@ mtk_ccci_fs_classify_wpath(const u8 *utf16le, size_t byte_len,
 EXPORT_SYMBOL_GPL(mtk_ccci_fs_classify_wpath);
 
 enum mtk_ccci_fs_path_class
-mtk_ccci_fs_classify_disk_name_ex(const u8 *raw, size_t byte_len,
-				  char *drive_letter_out,
-				  const char **host_root_out,
-				  const char **class_label_out,
-				  int *fs_err_out)
+mtk_ccci_fs_classify_disk_name_mode(const u8 *raw, size_t byte_len,
+				    bool allow_scratch,
+				    char *drive_letter_out,
+				    const char **host_root_out,
+				    const char **class_label_out,
+				    int *fs_err_out)
 {
 	char conv[MTK_CCCI_FS_PATH_MAX];
 	const char *root = NULL;
@@ -2056,9 +2178,11 @@ mtk_ccci_fs_classify_disk_name_ex(const u8 *raw, size_t byte_len,
 	if (!decoded)
 		return MTK_CCCI_FS_PATH_INVALID;
 
-	cls = fs_classify_drive_prefix(conv, out_len, true, &drv, &root,
-				       class_label_out, fs_err_out);
-	if (cls != MTK_CCCI_FS_PATH_ALLOWED_RO)
+	cls = fs_classify_drive_prefix(conv, out_len, true, allow_scratch,
+				       &drv, &root, class_label_out,
+				       fs_err_out);
+	if (cls != MTK_CCCI_FS_PATH_ALLOWED_RO &&
+	    cls != MTK_CCCI_FS_PATH_SCRATCH)
 		return cls;
 
 	if (drive_letter_out)
@@ -2067,7 +2191,22 @@ mtk_ccci_fs_classify_disk_name_ex(const u8 *raw, size_t byte_len,
 		*host_root_out = root;
 	if (fs_err_out)
 		*fs_err_out = MTK_CCCI_FS_NO_ERROR;
-	return MTK_CCCI_FS_PATH_ALLOWED_RO;
+	return cls;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_fs_classify_disk_name_mode);
+
+enum mtk_ccci_fs_path_class
+mtk_ccci_fs_classify_disk_name_ex(const u8 *raw, size_t byte_len,
+				  char *drive_letter_out,
+				  const char **host_root_out,
+				  const char **class_label_out,
+				  int *fs_err_out)
+{
+	return mtk_ccci_fs_classify_disk_name_mode(raw, byte_len, false,
+						   drive_letter_out,
+						   host_root_out,
+						   class_label_out,
+						   fs_err_out);
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_fs_classify_disk_name_ex);
 
@@ -2151,6 +2290,1361 @@ int mtk_ccci_fs_encode_disk_info(const struct mtk_ccci_fs_disk_facts *facts,
 	return 0;
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_fs_encode_disk_info);
+
+#define MTK_CCCI_SCRATCH_DRIVE_COUNT	6U
+
+struct mtk_ccci_scratch_node {
+	char name[MTK_CCCI_SCRATCH_NAME_MAX];
+	char drv_letter;
+	bool is_dir;
+	bool is_drive_root;
+	u32 mode;
+	u8 *data;
+	size_t size;
+	size_t cap;
+	struct mtk_ccci_scratch_node *parent;
+	struct mtk_ccci_scratch_node *first_child;
+	struct mtk_ccci_scratch_node *next_sibling;
+};
+
+struct mtk_ccci_scratch_handle {
+	bool in_use;
+	bool is_search;
+	bool writable;
+	char drv_letter;
+	struct mtk_ccci_scratch_node *node;
+	u64 pos;
+	struct mtk_ccci_scratch_node *search_dir;
+	u32 search_idx;
+	char search_pattern[MTK_CCCI_SCRATCH_NAME_MAX];
+	u8 attr_req;
+	u8 attr_mask;
+};
+
+struct mtk_ccci_scratch_fs {
+	struct mtk_ccci_scratch_mem_ops mem;
+	struct mtk_ccci_scratch_node *root;
+	struct mtk_ccci_scratch_node *drives[MTK_CCCI_SCRATCH_DRIVE_COUNT];
+	struct mtk_ccci_scratch_handle handles[MTK_CCCI_SCRATCH_MAX_HANDLES];
+	u32 open_handles;
+	u32 node_count;
+	u32 file_count;
+	u32 user_dir_count;
+	size_t total_bytes;
+	s64 alloc_balance;
+};
+
+static const char scratch_drive_letters[MTK_CCCI_SCRATCH_DRIVE_COUNT] = {
+	'Z', 'X', 'Y', 'V', 'U', 'S',
+};
+
+static int scratch_drive_index(char drv)
+{
+	u32 i;
+
+	if (drv >= 'a' && drv <= 'z')
+		drv = (char)(drv - ('a' - 'A'));
+	for (i = 0; i < MTK_CCCI_SCRATCH_DRIVE_COUNT; i++) {
+		if (scratch_drive_letters[i] == drv)
+			return (int)i;
+	}
+	return -1;
+}
+
+static void *scratch_zalloc(struct mtk_ccci_scratch_fs *sfs, size_t size)
+{
+	void *p;
+
+	if (!sfs || !sfs->mem.zalloc || size == 0U)
+		return NULL;
+	p = sfs->mem.zalloc(sfs->mem.priv, size);
+	if (p)
+		sfs->alloc_balance++;
+	return p;
+}
+
+static void scratch_free(struct mtk_ccci_scratch_fs *sfs, void *ptr)
+{
+	if (!sfs || !sfs->mem.free_mem || !ptr)
+		return;
+	sfs->mem.free_mem(sfs->mem.priv, ptr);
+	sfs->alloc_balance--;
+}
+
+static void scratch_link_child(struct mtk_ccci_scratch_node *parent,
+			       struct mtk_ccci_scratch_node *child)
+{
+	struct mtk_ccci_scratch_node **tail = &parent->first_child;
+
+	while (*tail)
+		tail = &(*tail)->next_sibling;
+	child->parent = parent;
+	child->next_sibling = NULL;
+	*tail = child;
+}
+
+static void scratch_unlink_child(struct mtk_ccci_scratch_node *node)
+{
+	struct mtk_ccci_scratch_node **cur;
+
+	if (!node || !node->parent)
+		return;
+	cur = &node->parent->first_child;
+	while (*cur) {
+		if (*cur == node) {
+			*cur = node->next_sibling;
+			node->next_sibling = NULL;
+			node->parent = NULL;
+			return;
+		}
+		cur = &(*cur)->next_sibling;
+	}
+}
+
+static struct mtk_ccci_scratch_node *
+scratch_find_child(struct mtk_ccci_scratch_node *dir, const char *name,
+		   size_t name_len)
+{
+	struct mtk_ccci_scratch_node *cur;
+
+	if (!dir || !dir->is_dir)
+		return NULL;
+	for (cur = dir->first_child; cur; cur = cur->next_sibling) {
+		if (strlen(cur->name) == name_len &&
+		    memcmp(cur->name, name, name_len) == 0)
+			return cur;
+	}
+	return NULL;
+}
+
+static struct mtk_ccci_scratch_node *
+scratch_alloc_node(struct mtk_ccci_scratch_fs *sfs,
+		   struct mtk_ccci_scratch_node *parent,
+		   const char *name, size_t name_len,
+		   char drv_letter, bool is_dir, bool is_drive_root)
+{
+	struct mtk_ccci_scratch_node *node;
+
+	if (name_len == 0U || name_len >= MTK_CCCI_SCRATCH_NAME_MAX)
+		return NULL;
+	if (sfs->node_count >= MTK_CCCI_SCRATCH_MAX_NODES)
+		return NULL;
+
+	node = scratch_zalloc(sfs, sizeof(*node));
+	if (!node)
+		return NULL;
+
+	memcpy(node->name, name, name_len);
+	node->name[name_len] = '\0';
+	node->drv_letter = drv_letter;
+	node->is_dir = is_dir;
+	node->is_drive_root = is_drive_root;
+	node->mode = is_dir ? 0040755U : 0100644U;
+	if (parent)
+		scratch_link_child(parent, node);
+
+	sfs->node_count++;
+	if (is_dir && !is_drive_root && parent)
+		sfs->user_dir_count++;
+	else if (!is_dir)
+		sfs->file_count++;
+	return node;
+}
+
+static void scratch_free_single_node(struct mtk_ccci_scratch_fs *sfs,
+				     struct mtk_ccci_scratch_node *node,
+				     u32 *freed_files, u32 *freed_dirs,
+				     u32 *freed_nodes, size_t *freed_bytes)
+{
+	if (!node)
+		return;
+
+	if (node->data) {
+		if (freed_bytes)
+			*freed_bytes += node->cap;
+		if (sfs->total_bytes >= node->cap)
+			sfs->total_bytes -= node->cap;
+		else
+			sfs->total_bytes = 0U;
+		scratch_free(sfs, node->data);
+		node->data = NULL;
+		node->cap = 0U;
+		node->size = 0U;
+	}
+	if (node->is_dir) {
+		if (freed_dirs)
+			(*freed_dirs)++;
+		if (!node->is_drive_root && node->parent &&
+		    sfs->user_dir_count > 0U)
+			sfs->user_dir_count--;
+	} else {
+		if (freed_files)
+			(*freed_files)++;
+		if (sfs->file_count > 0U)
+			sfs->file_count--;
+	}
+	if (freed_nodes)
+		(*freed_nodes)++;
+	if (sfs->node_count > 0U)
+		sfs->node_count--;
+	scratch_free(sfs, node);
+}
+
+static void scratch_free_subtree(struct mtk_ccci_scratch_fs *sfs,
+				 struct mtk_ccci_scratch_node *sub_root,
+				 u32 *freed_files, u32 *freed_dirs,
+				 u32 *freed_nodes, size_t *freed_bytes)
+{
+	struct mtk_ccci_scratch_node *cur = sub_root;
+
+	if (!sub_root)
+		return;
+	scratch_unlink_child(sub_root);
+	while (cur) {
+		struct mtk_ccci_scratch_node *parent;
+		struct mtk_ccci_scratch_node *next;
+
+		if (cur->first_child) {
+			cur = cur->first_child;
+			continue;
+		}
+		parent = cur->parent;
+		next = cur->next_sibling;
+		if (parent) {
+			parent->first_child = next;
+			cur->next_sibling = NULL;
+		}
+		scratch_free_single_node(sfs, cur, freed_files, freed_dirs,
+					 freed_nodes, freed_bytes);
+		cur = next ? next : parent;
+	}
+}
+
+static bool scratch_validate_rel_path(const char *rel)
+{
+	const char *p = rel;
+
+	if (!rel)
+		return false;
+	if (rel[0] == '\0')
+		return true;
+	if (rel[0] == '/')
+		return false;
+
+	while (*p != '\0') {
+		const char *slash = strchr(p, '/');
+		size_t seg_len = slash ? (size_t)(slash - p) : strlen(p);
+
+		if (seg_len == 0U || seg_len >= MTK_CCCI_SCRATCH_NAME_MAX)
+			return false;
+		if ((seg_len == 1U && p[0] == '.') ||
+		    (seg_len == 2U && p[0] == '.' && p[1] == '.'))
+			return false;
+		if (!slash)
+			break;
+		p = slash + 1U;
+	}
+	return true;
+}
+
+static int scratch_resolve_path(struct mtk_ccci_scratch_fs *sfs, char drv,
+				const char *rel, bool need_parent,
+				struct mtk_ccci_scratch_node **node_out,
+				struct mtk_ccci_scratch_node **parent_out,
+				const char **leaf_out, size_t *leaf_len_out)
+{
+	struct mtk_ccci_scratch_node *cur;
+	const char *p;
+	int idx;
+
+	if (node_out)
+		*node_out = NULL;
+	if (parent_out)
+		*parent_out = NULL;
+	if (leaf_out)
+		*leaf_out = NULL;
+	if (leaf_len_out)
+		*leaf_len_out = 0U;
+
+	if (!sfs || !scratch_validate_rel_path(rel))
+		return MTK_CCCI_FS_INVALID_FILENAME;
+
+	idx = scratch_drive_index(drv);
+	if (idx < 0 || !sfs->drives[idx])
+		return MTK_CCCI_FS_DRIVE_NOT_FOUND;
+
+	cur = sfs->drives[idx];
+	if (rel[0] == '\0') {
+		if (need_parent)
+			return MTK_CCCI_FS_ACCESS_DENIED;
+		if (node_out)
+			*node_out = cur;
+		return MTK_CCCI_FS_NO_ERROR;
+	}
+
+	p = rel;
+	while (*p != '\0') {
+		const char *slash = strchr(p, '/');
+		size_t seg_len = slash ? (size_t)(slash - p) : strlen(p);
+		struct mtk_ccci_scratch_node *child;
+
+		if (!cur->is_dir)
+			return MTK_CCCI_FS_FILE_NOT_FOUND;
+		child = scratch_find_child(cur, p, seg_len);
+		if (!slash) {
+			if (parent_out)
+				*parent_out = cur;
+			if (leaf_out)
+				*leaf_out = p;
+			if (leaf_len_out)
+				*leaf_len_out = seg_len;
+			if (node_out)
+				*node_out = child;
+			return child ? MTK_CCCI_FS_NO_ERROR :
+				       MTK_CCCI_FS_FILE_NOT_FOUND;
+		}
+		if (!child)
+			return MTK_CCCI_FS_FILE_NOT_FOUND;
+		cur = child;
+		p = slash + 1U;
+	}
+
+	return MTK_CCCI_FS_INVALID_FILENAME;
+}
+
+static bool scratch_node_is_ancestor(const struct mtk_ccci_scratch_node *anc,
+				     const struct mtk_ccci_scratch_node *node)
+{
+	while (node) {
+		if (node == anc)
+			return true;
+		node = node->parent;
+	}
+	return false;
+}
+
+static bool scratch_subtree_in_use(const struct mtk_ccci_scratch_fs *sfs,
+				   const struct mtk_ccci_scratch_node *sub)
+{
+	u32 i;
+
+	for (i = 1U; i < MTK_CCCI_SCRATCH_MAX_HANDLES; i++) {
+		const struct mtk_ccci_scratch_handle *h = &sfs->handles[i];
+
+		if (!h->in_use)
+			continue;
+		if (h->node && scratch_node_is_ancestor(sub, h->node))
+			return true;
+		if (h->search_dir &&
+		    scratch_node_is_ancestor(sub, h->search_dir))
+			return true;
+	}
+	return false;
+}
+
+static struct mtk_ccci_scratch_handle *
+scratch_get_handle(struct mtk_ccci_scratch_fs *sfs, u32 ext_handle,
+		   bool expect_search)
+{
+	u32 idx;
+	struct mtk_ccci_scratch_handle *h;
+
+	if (!sfs || ext_handle <= MTK_CCCI_FS_HANDLE_SCRATCH_BASE)
+		return NULL;
+	idx = ext_handle - MTK_CCCI_FS_HANDLE_SCRATCH_BASE;
+	if (idx == 0U || idx >= MTK_CCCI_SCRATCH_MAX_HANDLES)
+		return NULL;
+	h = &sfs->handles[idx];
+	if (!h->in_use || h->is_search != expect_search)
+		return NULL;
+	return h;
+}
+
+static int scratch_alloc_handle(struct mtk_ccci_scratch_fs *sfs, u32 *idx_out)
+{
+	u32 i;
+
+	for (i = 1U; i < MTK_CCCI_SCRATCH_MAX_HANDLES; i++) {
+		if (!sfs->handles[i].in_use) {
+			*idx_out = i;
+			return 0;
+		}
+	}
+	return MTK_CCCI_FS_TOO_MANY_FILES;
+}
+
+static bool scratch_pat_match(const char *pat, const char *str)
+{
+	const char *p = pat;
+	const char *s = str;
+	const char *star_p = NULL;
+	const char *star_s = NULL;
+
+	/* Iterative wildcard matcher mirroring ccci_fsd.c:368-385 */
+	while (*s != '\0') {
+		if (*p == '*') {
+			star_p = p++;
+			star_s = s;
+		} else if (*p == '?' || *p == *s) {
+			p++;
+			s++;
+		} else if (star_p) {
+			p = star_p + 1U;
+			s = ++star_s;
+		} else {
+			return false;
+		}
+	}
+	while (*p == '*')
+		p++;
+	return *p == '\0';
+}
+
+static void scratch_encode_dos_entry(const struct mtk_ccci_scratch_node *node,
+				     u8 lfn_match, u8 *out_buf, size_t out_cap)
+{
+	u32 fsz;
+
+	if (!out_buf || out_cap < MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE)
+		return;
+	memset(out_buf, 0, MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE);
+	if (!node)
+		return;
+
+	out_buf[0x0b] = (u8)mtk_ccci_fs_attr_from_mode(node->mode);
+	out_buf[0x0c] = lfn_match;
+	fsz = node->is_dir ? 0U :
+		(u32)(node->size > 0xffffffffU ? 0xffffffffU : node->size);
+	put_le32_at(out_buf, 0x1c, fsz);
+}
+
+static void scratch_encode_wname(const char *name, u32 max_chars,
+				 u8 *wname_out, size_t wname_cap,
+				 size_t *wname_bytes_out, u8 *lfn_match_out)
+{
+	size_t nlen = strlen(name);
+	size_t copy_chars, i;
+
+	*wname_bytes_out = 0U;
+	*lfn_match_out = MTK_CCCI_FS_FIND_NOT_MATCH;
+	if (!wname_out || max_chars == 0U || wname_cap < 2U)
+		return;
+
+	if (nlen < max_chars) {
+		copy_chars = nlen;
+		*lfn_match_out = MTK_CCCI_FS_FIND_LFN_MATCH;
+	} else {
+		copy_chars = (size_t)max_chars - 1U;
+		*lfn_match_out = MTK_CCCI_FS_FIND_NOT_MATCH;
+	}
+	if ((copy_chars + 1U) * 2U > wname_cap)
+		copy_chars = (wname_cap / 2U) - 1U;
+
+	for (i = 0U; i < copy_chars; i++) {
+		char ch = (name[i] == '/') ? '\\' : name[i];
+
+		wname_out[i * 2U] = (u8)ch;
+		wname_out[i * 2U + 1U] = 0U;
+	}
+	wname_out[copy_chars * 2U] = 0U;
+	wname_out[copy_chars * 2U + 1U] = 0U;
+	*wname_bytes_out = (copy_chars + 1U) * 2U;
+}
+
+struct mtk_ccci_scratch_fs *
+mtk_ccci_scratch_fs_create(const struct mtk_ccci_scratch_mem_ops *mem_ops)
+{
+	struct mtk_ccci_scratch_fs *sfs;
+	struct mtk_ccci_scratch_teardown_stats dummy;
+	u32 i;
+
+	if (!mem_ops || !mem_ops->zalloc || !mem_ops->free_mem)
+		return NULL;
+
+	sfs = mem_ops->zalloc(mem_ops->priv, sizeof(*sfs));
+	if (!sfs)
+		return NULL;
+
+	sfs->mem = *mem_ops;
+	sfs->alloc_balance = 1;
+	sfs->root = scratch_alloc_node(sfs, NULL, "/", 1U, '\0', true, true);
+	if (!sfs->root) {
+		mtk_ccci_scratch_fs_destroy(sfs, &dummy);
+		return NULL;
+	}
+
+	for (i = 0; i < MTK_CCCI_SCRATCH_DRIVE_COUNT; i++) {
+		char name[2] = { scratch_drive_letters[i], '\0' };
+
+		sfs->drives[i] = scratch_alloc_node(sfs, sfs->root, name, 1U,
+						    scratch_drive_letters[i],
+						    true, true);
+		if (!sfs->drives[i]) {
+			mtk_ccci_scratch_fs_destroy(sfs, &dummy);
+			return NULL;
+		}
+	}
+
+	return sfs;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_fs_create);
+
+int mtk_ccci_scratch_fs_destroy(struct mtk_ccci_scratch_fs *sfs,
+				struct mtk_ccci_scratch_teardown_stats *stats_out)
+{
+	struct mtk_ccci_scratch_teardown_stats stats;
+	struct mtk_ccci_scratch_mem_ops mem;
+	u32 i;
+
+	memset(&stats, 0, sizeof(stats));
+	if (!sfs) {
+		stats.clean = true;
+		if (stats_out)
+			*stats_out = stats;
+		return 0;
+	}
+
+	for (i = 1U; i < MTK_CCCI_SCRATCH_MAX_HANDLES; i++) {
+		if (sfs->handles[i].in_use) {
+			memset(&sfs->handles[i], 0, sizeof(sfs->handles[i]));
+			if (sfs->open_handles > 0U)
+				sfs->open_handles--;
+			stats.closed_handles++;
+		}
+	}
+
+	if (sfs->root) {
+		scratch_free_subtree(sfs, sfs->root, &stats.freed_files,
+				     &stats.freed_dirs, &stats.freed_nodes,
+				     &stats.freed_bytes);
+		sfs->root = NULL;
+	}
+	memset(sfs->drives, 0, sizeof(sfs->drives));
+
+	stats.remaining_handles = sfs->open_handles;
+	stats.remaining_nodes = sfs->node_count;
+	stats.remaining_bytes = sfs->total_bytes;
+
+	mem = sfs->mem;
+	sfs->alloc_balance--;
+	stats.alloc_balance = sfs->alloc_balance;
+	mem.free_mem(mem.priv, sfs);
+
+	stats.clean = (stats.remaining_handles == 0U &&
+		       stats.remaining_nodes == 0U &&
+		       stats.remaining_bytes == 0U &&
+		       stats.alloc_balance == 0);
+	if (stats_out)
+		*stats_out = stats;
+	return stats.clean ? 0 : -EFAULT;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_fs_destroy);
+
+int mtk_ccci_scratch_fs_stats(const struct mtk_ccci_scratch_fs *sfs,
+			      u32 *files_out, u32 *dirs_out,
+			      size_t *bytes_out, u32 *handles_out)
+{
+	if (!sfs)
+		return -EINVAL;
+	if (files_out)
+		*files_out = sfs->file_count;
+	if (dirs_out)
+		*dirs_out = sfs->user_dir_count;
+	if (bytes_out)
+		*bytes_out = sfs->total_bytes;
+	if (handles_out)
+		*handles_out = sfs->open_handles;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_fs_stats);
+
+const char *mtk_ccci_scratch_handle_class(const struct mtk_ccci_scratch_fs *sfs,
+					  u32 handle)
+{
+	u32 idx;
+	const char *lbl;
+
+	if (!sfs || handle <= MTK_CCCI_FS_HANDLE_SCRATCH_BASE)
+		return "handle";
+	idx = handle - MTK_CCCI_FS_HANDLE_SCRATCH_BASE;
+	if (idx == 0U || idx >= MTK_CCCI_SCRATCH_MAX_HANDLES ||
+	    !sfs->handles[idx].in_use)
+		return "handle";
+	lbl = mtk_ccci_scratch_drive_label(sfs->handles[idx].drv_letter);
+	return lbl ? lbl : "handle";
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_handle_class);
+
+int mtk_ccci_scratch_open(struct mtk_ccci_scratch_fs *sfs, char drv,
+			  const char *rel_path, u32 flags, s32 *handle_out)
+{
+	struct mtk_ccci_scratch_node *node = NULL, *parent = NULL;
+	const char *leaf = NULL;
+	size_t leaf_len = 0U;
+	u32 hidx = 0U;
+	int rc;
+
+	if (!handle_out)
+		return -EINVAL;
+	*handle_out = MTK_CCCI_FS_PARAM_ERROR;
+	if (!sfs || !rel_path)
+		return -EINVAL;
+
+	rc = scratch_resolve_path(sfs, drv, rel_path, false, &node, &parent,
+				  &leaf, &leaf_len);
+	if (rc == MTK_CCCI_FS_INVALID_FILENAME ||
+	    rc == MTK_CCCI_FS_DRIVE_NOT_FOUND ||
+	    rc == MTK_CCCI_FS_ACCESS_DENIED) {
+		*handle_out = rc;
+		return 0;
+	}
+
+	if (node) {
+		if (node->is_dir) {
+			if (!(flags & MTK_CCCI_FS_OPEN_DIR) ||
+			    (flags & (MTK_CCCI_FS_CREATE |
+				      MTK_CCCI_FS_CREATE_ALWAYS |
+				      MTK_CCCI_FS_OPEN_NO_DIR))) {
+				*handle_out = MTK_CCCI_FS_ACCESS_DENIED;
+				return 0;
+			}
+		} else {
+			if (flags & MTK_CCCI_FS_OPEN_DIR) {
+				*handle_out = MTK_CCCI_FS_ACCESS_DENIED;
+				return 0;
+			}
+			if ((flags & MTK_CCCI_FS_CREATE_ALWAYS) &&
+			    !(flags & MTK_CCCI_FS_READ_ONLY)) {
+				if (node->data) {
+					sfs->total_bytes -= node->cap;
+					scratch_free(sfs, node->data);
+					node->data = NULL;
+					node->cap = 0U;
+				}
+				node->size = 0U;
+			}
+		}
+	} else {
+		if (!parent || !leaf ||
+		    (flags & MTK_CCCI_FS_READ_ONLY) ||
+		    (flags & MTK_CCCI_FS_OPEN_DIR) ||
+		    !(flags & (MTK_CCCI_FS_CREATE | MTK_CCCI_FS_CREATE_ALWAYS))) {
+			*handle_out = MTK_CCCI_FS_FILE_NOT_FOUND;
+			return 0;
+		}
+		node = scratch_alloc_node(sfs, parent, leaf, leaf_len,
+					  parent->drv_letter, false, false);
+		if (!node) {
+			*handle_out = (sfs->node_count >=
+				       MTK_CCCI_SCRATCH_MAX_NODES) ?
+				      MTK_CCCI_FS_DISK_FULL :
+				      MTK_CCCI_FS_GENERAL_FAILURE;
+			return 0;
+		}
+	}
+
+	rc = scratch_alloc_handle(sfs, &hidx);
+	if (rc != 0) {
+		*handle_out = rc;
+		return 0;
+	}
+
+	sfs->handles[hidx].in_use = true;
+	sfs->handles[hidx].is_search = false;
+	sfs->handles[hidx].writable = !node->is_dir &&
+				      !(flags & MTK_CCCI_FS_READ_ONLY);
+	sfs->handles[hidx].drv_letter = node->drv_letter;
+	sfs->handles[hidx].node = node;
+	sfs->handles[hidx].pos = 0ULL;
+	sfs->open_handles++;
+	*handle_out = (s32)(MTK_CCCI_FS_HANDLE_SCRATCH_BASE + hidx);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_open);
+
+int mtk_ccci_scratch_get_size(struct mtk_ccci_scratch_fs *sfs, u32 handle,
+			      u32 *size_out)
+{
+	struct mtk_ccci_scratch_handle *h;
+
+	if (!size_out)
+		return MTK_CCCI_FS_PARAM_ERROR;
+	*size_out = 0U;
+
+	h = scratch_get_handle(sfs, handle, false);
+	if (!h || !h->node || h->node->is_dir)
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+	if (h->node->size > 0xffffffffU)
+		return MTK_CCCI_FS_GENERAL_FAILURE;
+
+	*size_out = (u32)h->node->size;
+	return MTK_CCCI_FS_NO_ERROR;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_get_size);
+
+int mtk_ccci_scratch_seek(struct mtk_ccci_scratch_fs *sfs, u32 handle,
+			  s32 offset, u32 whence, s32 *pos_out)
+{
+	struct mtk_ccci_scratch_handle *h;
+	s64 base;
+	s64 next_pos;
+
+	if (!pos_out)
+		return -EINVAL;
+	h = scratch_get_handle(sfs, handle, false);
+	if (!h || !h->node || h->node->is_dir) {
+		*pos_out = MTK_CCCI_FS_INVALID_FILE_HANDLE;
+		return 0;
+	}
+
+	switch (whence) {
+	case MTK_CCCI_FS_SEEK_SET:
+		base = 0;
+		break;
+	case MTK_CCCI_FS_SEEK_CUR:
+		base = (s64)h->pos;
+		break;
+	case MTK_CCCI_FS_SEEK_END:
+		base = (s64)h->node->size;
+		break;
+	default:
+		*pos_out = MTK_CCCI_FS_PARAM_ERROR;
+		return 0;
+	}
+
+	next_pos = base + (s64)offset;
+	if (next_pos < 0 || next_pos > (s64)0x7fffffff) {
+		*pos_out = MTK_CCCI_FS_INVALID_FILE_POS;
+		return 0;
+	}
+
+	h->pos = (u64)next_pos;
+	*pos_out = (s32)next_pos;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_seek);
+
+int mtk_ccci_scratch_read(struct mtk_ccci_scratch_fs *sfs, u32 handle,
+			  u8 *buf, u32 num_bytes, u32 *read_bytes_out)
+{
+	struct mtk_ccci_scratch_handle *h;
+	size_t avail, to_copy;
+
+	if (!buf || !read_bytes_out)
+		return MTK_CCCI_FS_PARAM_ERROR;
+	*read_bytes_out = 0U;
+
+	h = scratch_get_handle(sfs, handle, false);
+	if (!h || !h->node || h->node->is_dir)
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+
+	if (num_bytes == 0U || h->pos >= h->node->size)
+		return MTK_CCCI_FS_NO_ERROR;
+
+	avail = h->node->size - (size_t)h->pos;
+	to_copy = avail < num_bytes ? avail : num_bytes;
+	if (to_copy > 0U && h->node->data)
+		memcpy(buf, h->node->data + h->pos, to_copy);
+	h->pos += to_copy;
+	*read_bytes_out = (u32)to_copy;
+	return MTK_CCCI_FS_NO_ERROR;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_read);
+
+int mtk_ccci_scratch_write(struct mtk_ccci_scratch_fs *sfs, u32 handle,
+			   const u8 *buf, u32 num_bytes, u32 *written_out)
+{
+	struct mtk_ccci_scratch_handle *h;
+	u64 end_pos;
+	size_t new_cap, delta;
+	u8 *new_buf;
+
+	if (!written_out)
+		return MTK_CCCI_FS_PARAM_ERROR;
+	*written_out = 0U;
+
+	h = scratch_get_handle(sfs, handle, false);
+	if (!h || !h->node)
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+	if (!h->writable || h->node->is_dir)
+		return MTK_CCCI_FS_ACCESS_DENIED;
+	if (num_bytes == 0U)
+		return MTK_CCCI_FS_NO_ERROR;
+	if (!buf)
+		return MTK_CCCI_FS_PARAM_ERROR;
+
+	end_pos = h->pos + (u64)num_bytes;
+	if (end_pos > MTK_CCCI_SCRATCH_MAX_FILE_BYTES)
+		return MTK_CCCI_FS_DISK_FULL;
+
+	if (end_pos > h->node->cap) {
+		new_cap = h->node->cap ? h->node->cap * 2U : 256U;
+		if (new_cap < (size_t)end_pos)
+			new_cap = (size_t)end_pos;
+		if (new_cap > MTK_CCCI_SCRATCH_MAX_FILE_BYTES)
+			new_cap = MTK_CCCI_SCRATCH_MAX_FILE_BYTES;
+		delta = new_cap - h->node->cap;
+		if (sfs->total_bytes + delta >
+		    MTK_CCCI_SCRATCH_MAX_TOTAL_BYTES) {
+			new_cap = (size_t)end_pos;
+			delta = new_cap - h->node->cap;
+			if (sfs->total_bytes + delta >
+			    MTK_CCCI_SCRATCH_MAX_TOTAL_BYTES)
+				return MTK_CCCI_FS_DISK_FULL;
+		}
+		new_buf = scratch_zalloc(sfs, new_cap);
+		if (!new_buf)
+			return MTK_CCCI_FS_GENERAL_FAILURE;
+		if (h->node->data && h->node->size > 0U)
+			memcpy(new_buf, h->node->data, h->node->size);
+		if (h->node->data)
+			scratch_free(sfs, h->node->data);
+		h->node->data = new_buf;
+		h->node->cap = new_cap;
+		sfs->total_bytes += delta;
+	}
+
+	memcpy(h->node->data + h->pos, buf, num_bytes);
+	h->pos = end_pos;
+	if (end_pos > h->node->size)
+		h->node->size = (size_t)end_pos;
+	*written_out = num_bytes;
+	return MTK_CCCI_FS_NO_ERROR;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_write);
+
+int mtk_ccci_scratch_close(struct mtk_ccci_scratch_fs *sfs, u32 handle)
+{
+	struct mtk_ccci_scratch_handle *h;
+
+	h = scratch_get_handle(sfs, handle, false);
+	if (!h)
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+
+	memset(h, 0, sizeof(*h));
+	if (sfs->open_handles > 0U)
+		sfs->open_handles--;
+	return MTK_CCCI_FS_NO_ERROR;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_close);
+
+int mtk_ccci_scratch_close_all(struct mtk_ccci_scratch_fs *sfs)
+{
+	u32 i;
+
+	if (!sfs)
+		return MTK_CCCI_FS_NO_ERROR;
+
+	for (i = 1U; i < MTK_CCCI_SCRATCH_MAX_HANDLES; i++) {
+		if (sfs->handles[i].in_use) {
+			memset(&sfs->handles[i], 0, sizeof(sfs->handles[i]));
+			if (sfs->open_handles > 0U)
+				sfs->open_handles--;
+		}
+	}
+	return MTK_CCCI_FS_NO_ERROR;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_close_all);
+
+int mtk_ccci_scratch_mkdir(struct mtk_ccci_scratch_fs *sfs, char drv,
+			   const char *rel_path)
+{
+	struct mtk_ccci_scratch_node *node = NULL, *parent = NULL;
+	const char *leaf = NULL;
+	size_t leaf_len = 0U;
+	int rc;
+
+	if (!sfs || !rel_path)
+		return MTK_CCCI_FS_PARAM_ERROR;
+	if (rel_path[0] == '\0')
+		return MTK_CCCI_FS_GENERAL_FAILURE;
+
+	rc = scratch_resolve_path(sfs, drv, rel_path, true, &node, &parent,
+				  &leaf, &leaf_len);
+	if (rc == MTK_CCCI_FS_NO_ERROR)
+		return MTK_CCCI_FS_GENERAL_FAILURE;
+	if (rc != MTK_CCCI_FS_FILE_NOT_FOUND || !parent || !leaf)
+		return rc;
+
+	if (!scratch_alloc_node(sfs, parent, leaf, leaf_len,
+				parent->drv_letter, true, false))
+		return (sfs->node_count >= MTK_CCCI_SCRATCH_MAX_NODES) ?
+		       MTK_CCCI_FS_DISK_FULL : MTK_CCCI_FS_GENERAL_FAILURE;
+
+	return MTK_CCCI_FS_NO_ERROR;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_mkdir);
+
+int mtk_ccci_scratch_rmdir(struct mtk_ccci_scratch_fs *sfs, char drv,
+			   const char *rel_path)
+{
+	struct mtk_ccci_scratch_node *node = NULL;
+	int rc;
+
+	if (!sfs || !rel_path)
+		return MTK_CCCI_FS_PARAM_ERROR;
+	if (rel_path[0] == '\0')
+		return MTK_CCCI_FS_ACCESS_DENIED;
+
+	rc = scratch_resolve_path(sfs, drv, rel_path, true, &node, NULL,
+				  NULL, NULL);
+	if (rc != MTK_CCCI_FS_NO_ERROR || !node)
+		return rc;
+	if (node->is_drive_root)
+		return MTK_CCCI_FS_ACCESS_DENIED;
+	if (!node->is_dir || node->first_child != NULL)
+		return MTK_CCCI_FS_GENERAL_FAILURE;
+	if (scratch_subtree_in_use(sfs, node))
+		return MTK_CCCI_FS_ACCESS_DENIED;
+
+	scratch_unlink_child(node);
+	scratch_free_single_node(sfs, node, NULL, NULL, NULL, NULL);
+	return MTK_CCCI_FS_NO_ERROR;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_rmdir);
+
+int mtk_ccci_scratch_unlink(struct mtk_ccci_scratch_fs *sfs, char drv,
+			    const char *rel_path)
+{
+	struct mtk_ccci_scratch_node *node = NULL;
+	int rc;
+
+	if (!sfs || !rel_path)
+		return MTK_CCCI_FS_PARAM_ERROR;
+	if (rel_path[0] == '\0')
+		return MTK_CCCI_FS_ACCESS_DENIED;
+
+	rc = scratch_resolve_path(sfs, drv, rel_path, true, &node, NULL,
+				  NULL, NULL);
+	if (rc != MTK_CCCI_FS_NO_ERROR || !node)
+		return rc;
+	if (node->is_dir)
+		return MTK_CCCI_FS_ACCESS_DENIED;
+	if (scratch_subtree_in_use(sfs, node))
+		return MTK_CCCI_FS_ACCESS_DENIED;
+
+	scratch_unlink_child(node);
+	scratch_free_single_node(sfs, node, NULL, NULL, NULL, NULL);
+	return MTK_CCCI_FS_NO_ERROR;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_unlink);
+
+int mtk_ccci_scratch_xdelete(struct mtk_ccci_scratch_fs *sfs, char drv,
+			     const char *rel_path, u32 flags)
+{
+	struct mtk_ccci_scratch_node *target = NULL, *cur;
+	u32 allowed = MTK_CCCI_FS_FILE_TYPE | MTK_CCCI_FS_DIR_TYPE |
+		      MTK_CCCI_FS_RECURSIVE_TYPE;
+	int deleted = 0, rc;
+
+	if (!sfs || !rel_path)
+		return MTK_CCCI_FS_PARAM_ERROR;
+	if ((flags & allowed) == 0U || (flags & ~allowed) != 0U)
+		return MTK_CCCI_FS_PARAM_ERROR;
+
+	rc = scratch_resolve_path(sfs, drv, rel_path, false, &target, NULL,
+				  NULL, NULL);
+	if (rc != MTK_CCCI_FS_NO_ERROR || !target)
+		return rc;
+	if (!target->is_dir)
+		return MTK_CCCI_FS_PARAM_ERROR;
+	if (scratch_subtree_in_use(sfs, target))
+		return MTK_CCCI_FS_ACCESS_DENIED;
+
+	/* Iterative post-order traversal bounded inside target subtree */
+	cur = target->first_child;
+	while (cur) {
+		struct mtk_ccci_scratch_node *next = cur->next_sibling;
+		struct mtk_ccci_scratch_node *parent = cur->parent;
+
+		if (cur->is_dir && cur->first_child &&
+		    (flags & MTK_CCCI_FS_RECURSIVE_TYPE)) {
+			cur = cur->first_child;
+			continue;
+		}
+		if (!cur->is_dir && (flags & MTK_CCCI_FS_FILE_TYPE)) {
+			scratch_unlink_child(cur);
+			scratch_free_single_node(sfs, cur, NULL, NULL,
+						 NULL, NULL);
+			deleted++;
+		} else if (cur->is_dir && !cur->first_child &&
+			   (flags & MTK_CCCI_FS_DIR_TYPE)) {
+			scratch_unlink_child(cur);
+			scratch_free_single_node(sfs, cur, NULL, NULL,
+						 NULL, NULL);
+			deleted++;
+		}
+		if (next)
+			cur = next;
+		else if (parent && parent != target)
+			cur = parent;
+		else
+			cur = NULL;
+	}
+
+	if ((flags & MTK_CCCI_FS_DIR_TYPE) &&
+	    (flags & MTK_CCCI_FS_RECURSIVE_TYPE) &&
+	    !target->is_drive_root && !target->first_child) {
+		scratch_unlink_child(target);
+		scratch_free_single_node(sfs, target, NULL, NULL, NULL, NULL);
+		deleted++;
+	}
+	return deleted;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_xdelete);
+
+int mtk_ccci_scratch_rename(struct mtk_ccci_scratch_fs *sfs, char src_drv,
+			    const char *src_rel, char dst_drv,
+			    const char *dst_rel)
+{
+	struct mtk_ccci_scratch_node *src_node = NULL, *dst_node = NULL;
+	struct mtk_ccci_scratch_node *dst_parent = NULL;
+	const char *dst_leaf = NULL;
+	size_t dst_leaf_len = 0U;
+	int rc;
+
+	if (!sfs || !src_rel || !dst_rel)
+		return MTK_CCCI_FS_PARAM_ERROR;
+	if (src_rel[0] == '\0' || dst_rel[0] == '\0')
+		return MTK_CCCI_FS_ACCESS_DENIED;
+
+	rc = scratch_resolve_path(sfs, src_drv, src_rel, true, &src_node, NULL,
+				  NULL, NULL);
+	if (rc != MTK_CCCI_FS_NO_ERROR || !src_node)
+		return rc;
+	if (src_node->is_drive_root || scratch_subtree_in_use(sfs, src_node))
+		return MTK_CCCI_FS_ACCESS_DENIED;
+
+	rc = scratch_resolve_path(sfs, dst_drv, dst_rel, true, &dst_node,
+				  &dst_parent, &dst_leaf, &dst_leaf_len);
+	if (rc == MTK_CCCI_FS_NO_ERROR)
+		return MTK_CCCI_FS_GENERAL_FAILURE;
+	if (rc != MTK_CCCI_FS_FILE_NOT_FOUND || !dst_parent || !dst_leaf ||
+	    dst_leaf_len >= MTK_CCCI_SCRATCH_NAME_MAX)
+		return rc;
+	if (scratch_node_is_ancestor(src_node, dst_parent))
+		return MTK_CCCI_FS_PARAM_ERROR;
+
+	scratch_unlink_child(src_node);
+	memcpy(src_node->name, dst_leaf, dst_leaf_len);
+	src_node->name[dst_leaf_len] = '\0';
+	src_node->drv_letter = dst_parent->drv_letter;
+	scratch_link_child(dst_parent, src_node);
+	return MTK_CCCI_FS_NO_ERROR;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_rename);
+
+int mtk_ccci_scratch_move(struct mtk_ccci_scratch_fs *sfs, char src_drv,
+			  const char *src_rel, char dst_drv,
+			  const char *dst_rel, u32 flags)
+{
+	struct mtk_ccci_scratch_node *src_node = NULL, *dst_node = NULL;
+	struct mtk_ccci_scratch_node *dst_parent = NULL, *copy_node;
+	const char *dst_leaf = NULL;
+	size_t dst_leaf_len = 0U;
+	u32 allowed = MTK_CCCI_FS_MOVE_COPY | MTK_CCCI_FS_MOVE_KILL |
+		      MTK_CCCI_FS_MOVE_OVERWRITE;
+	int rc;
+
+	if (!sfs || !src_rel || !dst_rel)
+		return MTK_CCCI_FS_PARAM_ERROR;
+	if (src_rel[0] == '\0' || dst_rel[0] == '\0')
+		return MTK_CCCI_FS_ACCESS_DENIED;
+	if ((flags & (MTK_CCCI_FS_MOVE_COPY | MTK_CCCI_FS_MOVE_KILL)) == 0U ||
+	    (flags & ~allowed) != 0U)
+		return MTK_CCCI_FS_PARAM_ERROR;
+	if (src_drv == dst_drv && strcmp(src_rel, dst_rel) == 0)
+		return MTK_CCCI_FS_PARAM_ERROR;
+
+	rc = scratch_resolve_path(sfs, src_drv, src_rel, true, &src_node, NULL,
+				  NULL, NULL);
+	if (rc != MTK_CCCI_FS_NO_ERROR || !src_node)
+		return rc;
+	if (src_node->is_drive_root)
+		return MTK_CCCI_FS_ACCESS_DENIED;
+	if ((flags & MTK_CCCI_FS_MOVE_KILL) &&
+	    scratch_subtree_in_use(sfs, src_node))
+		return MTK_CCCI_FS_ACCESS_DENIED;
+
+	rc = scratch_resolve_path(sfs, dst_drv, dst_rel, true, &dst_node,
+				  &dst_parent, &dst_leaf, &dst_leaf_len);
+	if (rc != MTK_CCCI_FS_NO_ERROR && rc != MTK_CCCI_FS_FILE_NOT_FOUND)
+		return rc;
+	if (!dst_parent || !dst_leaf ||
+	    dst_leaf_len >= MTK_CCCI_SCRATCH_NAME_MAX)
+		return MTK_CCCI_FS_FILE_NOT_FOUND;
+	if (scratch_node_is_ancestor(src_node, dst_parent))
+		return MTK_CCCI_FS_PARAM_ERROR;
+
+	if (dst_node) {
+		if (!(flags & MTK_CCCI_FS_MOVE_OVERWRITE))
+			return MTK_CCCI_FS_GENERAL_FAILURE;
+		if (scratch_subtree_in_use(sfs, dst_node))
+			return MTK_CCCI_FS_ACCESS_DENIED;
+		scratch_free_subtree(sfs, dst_node, NULL, NULL, NULL, NULL);
+	}
+
+	if (flags & MTK_CCCI_FS_MOVE_COPY) {
+		if (src_node->is_dir)
+			return MTK_CCCI_FS_ACCESS_DENIED;
+		if (sfs->total_bytes + src_node->size >
+		    MTK_CCCI_SCRATCH_MAX_TOTAL_BYTES)
+			return MTK_CCCI_FS_DISK_FULL;
+		copy_node = scratch_alloc_node(sfs, dst_parent, dst_leaf,
+					       dst_leaf_len,
+					       dst_parent->drv_letter,
+					       false, false);
+		if (!copy_node)
+			return (sfs->node_count >= MTK_CCCI_SCRATCH_MAX_NODES) ?
+			       MTK_CCCI_FS_DISK_FULL :
+			       MTK_CCCI_FS_GENERAL_FAILURE;
+		if (src_node->size > 0U && src_node->data) {
+			copy_node->data = scratch_zalloc(sfs, src_node->size);
+			if (!copy_node->data) {
+				scratch_unlink_child(copy_node);
+				scratch_free_single_node(sfs, copy_node, NULL,
+							 NULL, NULL, NULL);
+				return MTK_CCCI_FS_GENERAL_FAILURE;
+			}
+			memcpy(copy_node->data, src_node->data, src_node->size);
+			copy_node->cap = src_node->size;
+			copy_node->size = src_node->size;
+			sfs->total_bytes += copy_node->cap;
+		}
+		if (flags & MTK_CCCI_FS_MOVE_KILL) {
+			scratch_unlink_child(src_node);
+			scratch_free_single_node(sfs, src_node, NULL, NULL,
+						 NULL, NULL);
+		}
+		return MTK_CCCI_FS_NO_ERROR;
+	}
+
+	/* MOVE_KILL without COPY: reparent/rename in RAM */
+	scratch_unlink_child(src_node);
+	memcpy(src_node->name, dst_leaf, dst_leaf_len);
+	src_node->name[dst_leaf_len] = '\0';
+	src_node->drv_letter = dst_parent->drv_letter;
+	scratch_link_child(dst_parent, src_node);
+	return MTK_CCCI_FS_NO_ERROR;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_move);
+
+int mtk_ccci_scratch_get_attr(struct mtk_ccci_scratch_fs *sfs, char drv,
+			      const char *rel_path)
+{
+	struct mtk_ccci_scratch_node *node = NULL;
+	int rc;
+
+	if (!sfs || !rel_path)
+		return MTK_CCCI_FS_PARAM_ERROR;
+
+	rc = scratch_resolve_path(sfs, drv, rel_path, false, &node, NULL,
+				  NULL, NULL);
+	if (rc != MTK_CCCI_FS_NO_ERROR || !node)
+		return rc;
+
+	return mtk_ccci_fs_attr_from_mode(node->mode);
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_get_attr);
+
+int mtk_ccci_scratch_get_disk_info(struct mtk_ccci_scratch_fs *sfs, char drv,
+				   struct mtk_ccci_fs_disk_facts *facts_out)
+{
+	size_t used, free_bytes;
+
+	if (!sfs || !facts_out)
+		return MTK_CCCI_FS_PARAM_ERROR;
+	if (scratch_drive_index(drv) < 0)
+		return MTK_CCCI_FS_DRIVE_NOT_FOUND;
+
+	used = sfs->total_bytes;
+	free_bytes = (used < MTK_CCCI_SCRATCH_MAX_TOTAL_BYTES) ?
+		     (MTK_CCCI_SCRATCH_MAX_TOTAL_BYTES - used) : 0U;
+
+	memset(facts_out, 0, sizeof(*facts_out));
+	facts_out->drive_letter = drv;
+	facts_out->write_protect = false;
+	facts_out->block_size = MTK_CCCI_SCRATCH_BLK_SIZE;
+	facts_out->total_blocks = MTK_CCCI_SCRATCH_MAX_TOTAL_BYTES /
+				  MTK_CCCI_SCRATCH_BLK_SIZE;
+	facts_out->free_blocks = free_bytes / MTK_CCCI_SCRATCH_BLK_SIZE;
+	return MTK_CCCI_FS_NO_ERROR;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_get_disk_info);
+
+static int scratch_scan_dir(struct mtk_ccci_scratch_node *dir,
+			    const char *pattern, u8 attr_req, u8 attr_mask,
+			    u32 *idx_io, u32 max_chars,
+			    u8 *dos_entry_out, size_t dos_entry_cap,
+			    u8 *wname_out, size_t wname_cap,
+			    size_t *wname_bytes_out)
+{
+	struct mtk_ccci_scratch_node *cur = dir->first_child;
+	u32 pos = 0U;
+
+	while (cur && pos < *idx_io) {
+		cur = cur->next_sibling;
+		pos++;
+	}
+
+	while (cur) {
+		pos++;
+		if (scratch_pat_match(pattern, cur->name)) {
+			u8 file_attr = (u8)mtk_ccci_fs_attr_from_mode(cur->mode);
+
+			if ((file_attr & attr_req) == attr_req &&
+			    (file_attr & attr_mask) == 0U) {
+				u8 lfn = MTK_CCCI_FS_FIND_NOT_MATCH;
+
+				*idx_io = pos;
+				scratch_encode_wname(cur->name, max_chars,
+						     wname_out, wname_cap,
+						     wname_bytes_out, &lfn);
+				scratch_encode_dos_entry(cur, lfn,
+							 dos_entry_out,
+							 dos_entry_cap);
+				return MTK_CCCI_FS_NO_ERROR;
+			}
+		}
+		cur = cur->next_sibling;
+	}
+
+	*idx_io = pos;
+	return MTK_CCCI_FS_NO_MORE_FILES;
+}
+
+int mtk_ccci_scratch_find_first(struct mtk_ccci_scratch_fs *sfs, char drv,
+				const char *rel_pattern, u8 attr, u8 attr_mask,
+				u32 max_chars, u8 *dos_entry_out,
+				size_t dos_entry_cap, u8 *wname_out,
+				size_t wname_cap, size_t *wname_bytes_out,
+				s32 *handle_out)
+{
+	char dir_rel[MTK_CCCI_FS_PATH_MAX];
+	struct mtk_ccci_scratch_node *dir = NULL;
+	const char *last_slash, *pat;
+	size_t dir_len, pat_len;
+	u32 scan_idx = 0U, hidx = 0U;
+	int rc;
+
+	if (!handle_out || !wname_bytes_out)
+		return -EINVAL;
+	*wname_bytes_out = 0U;
+	*handle_out = MTK_CCCI_FS_PARAM_ERROR;
+	if (dos_entry_out && dos_entry_cap >= MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE)
+		memset(dos_entry_out, 0, MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE);
+	if (!sfs || !rel_pattern)
+		return -EINVAL;
+
+	last_slash = strrchr(rel_pattern, '/');
+	if (last_slash) {
+		dir_len = (size_t)(last_slash - rel_pattern);
+		if (dir_len >= sizeof(dir_rel)) {
+			*handle_out = MTK_CCCI_FS_PATH_OVER_LEN;
+			return 0;
+		}
+		memcpy(dir_rel, rel_pattern, dir_len);
+		dir_rel[dir_len] = '\0';
+		pat = last_slash + 1U;
+	} else {
+		dir_rel[0] = '\0';
+		pat = rel_pattern;
+	}
+
+	pat_len = strlen(pat);
+	if (pat_len == 0U || pat_len >= MTK_CCCI_SCRATCH_NAME_MAX) {
+		*handle_out = MTK_CCCI_FS_INVALID_FILENAME;
+		return 0;
+	}
+
+	rc = scratch_resolve_path(sfs, drv, dir_rel, false, &dir, NULL,
+				  NULL, NULL);
+	if (rc != MTK_CCCI_FS_NO_ERROR || !dir || !dir->is_dir) {
+		*handle_out = (rc == MTK_CCCI_FS_NO_ERROR) ?
+			      MTK_CCCI_FS_PATH_NOT_FOUND : rc;
+		return 0;
+	}
+
+	rc = scratch_scan_dir(dir, pat, attr, attr_mask, &scan_idx, max_chars,
+			      dos_entry_out, dos_entry_cap, wname_out,
+			      wname_cap, wname_bytes_out);
+	if (rc != MTK_CCCI_FS_NO_ERROR) {
+		*handle_out = rc;
+		return 0;
+	}
+
+	rc = scratch_alloc_handle(sfs, &hidx);
+	if (rc != 0) {
+		*wname_bytes_out = 0U;
+		if (dos_entry_out &&
+		    dos_entry_cap >= MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE)
+			memset(dos_entry_out, 0,
+			       MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE);
+		*handle_out = rc;
+		return 0;
+	}
+
+	sfs->handles[hidx].in_use = true;
+	sfs->handles[hidx].is_search = true;
+	sfs->handles[hidx].drv_letter = dir->drv_letter;
+	sfs->handles[hidx].search_dir = dir;
+	sfs->handles[hidx].search_idx = scan_idx;
+	memcpy(sfs->handles[hidx].search_pattern, pat, pat_len + 1U);
+	sfs->handles[hidx].attr_req = attr;
+	sfs->handles[hidx].attr_mask = attr_mask;
+	sfs->open_handles++;
+	*handle_out = (s32)(MTK_CCCI_FS_HANDLE_SCRATCH_BASE + hidx);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_find_first);
+
+int mtk_ccci_scratch_find_next(struct mtk_ccci_scratch_fs *sfs, u32 handle,
+			       u32 max_chars, u8 *dos_entry_out,
+			       size_t dos_entry_cap, u8 *wname_out,
+			       size_t wname_cap, size_t *wname_bytes_out)
+{
+	struct mtk_ccci_scratch_handle *h;
+	int rc;
+
+	if (!wname_bytes_out)
+		return MTK_CCCI_FS_PARAM_ERROR;
+	*wname_bytes_out = 0U;
+	if (dos_entry_out && dos_entry_cap >= MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE)
+		memset(dos_entry_out, 0, MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE);
+
+	h = scratch_get_handle(sfs, handle, true);
+	if (!h || !h->search_dir)
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+
+	rc = scratch_scan_dir(h->search_dir, h->search_pattern,
+			      h->attr_req, h->attr_mask, &h->search_idx,
+			      max_chars, dos_entry_out, dos_entry_cap,
+			      wname_out, wname_cap, wname_bytes_out);
+	if (rc != MTK_CCCI_FS_NO_ERROR) {
+		*wname_bytes_out = 0U;
+		if (dos_entry_out &&
+		    dos_entry_cap >= MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE)
+			memset(dos_entry_out, 0,
+			       MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE);
+	}
+	return rc;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_find_next);
+
+int mtk_ccci_scratch_find_close(struct mtk_ccci_scratch_fs *sfs, u32 handle)
+{
+	struct mtk_ccci_scratch_handle *h;
+
+	h = scratch_get_handle(sfs, handle, true);
+	if (!h)
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+
+	memset(h, 0, sizeof(*h));
+	if (sfs->open_handles > 0U)
+		sfs->open_handles--;
+	return MTK_CCCI_FS_NO_ERROR;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_scratch_find_close);
 
 MODULE_AUTHOR("Omnipha");
 MODULE_DESCRIPTION("Pure MT6855 Gen97 CCCI HS1-HS3 handshake helpers");

@@ -43,7 +43,18 @@ MAX_OBSERVE_SECONDS = 60.0
 DEFAULT_OBSERVE_SECONDS = 15.0
 DEFAULT_CMD_TIMEOUT_SECONDS = 10.0
 CONFIRM_TOKEN = "CONFIRM"
-DEFAULT_FS_MODE_PARAM = "sensitive_root_mode"
+DEFAULT_FS_MODE_PARAM = "fs_scratch_roots"
+SCRATCH_MODE_PARAM_VALUES = {
+    "scratch": "1",
+    "scratch-roots": "1",
+    "option-a": "1",
+    "option-a-scratch": "1",
+    "option-a-tmpfs": "1",
+    "option-a-ram": "1",
+    "deny": "0",
+    "deny-all": "0",
+    "off": "0",
+}
 
 # Dependency order derived from drivers/soc/mediatek/{Kconfig,Makefile} and
 # drivers/net/wwan/Makefile.
@@ -354,6 +365,22 @@ def validate_param_name(value: str | None) -> str:
             "--fs-mode-param must be a valid C identifier (^[A-Za-z_][A-Za-z0-9_]{0,31}$)"
         )
     return value
+
+
+def resolve_fs_mode_param_arg(fs_mode_param: str, sensitive_root_mode: str) -> str:
+    """Map a named sensitive-root mode onto the driver's module parameter."""
+    param = validate_param_name(fs_mode_param)
+    mode = validate_mode_token(sensitive_root_mode)
+    if param == DEFAULT_FS_MODE_PARAM:
+        mapped = SCRATCH_MODE_PARAM_VALUES.get(mode.lower())
+        if mapped is None:
+            choices = ", ".join(sorted(SCRATCH_MODE_PARAM_VALUES))
+            raise ValueError(
+                f"unsupported --sensitive-root-mode {mode!r} for {param}; "
+                f"expected one of: {choices}"
+            )
+        return f"{param}={mapped}"
+    return f"{param}={mode}"
 
 
 def validate_observe_seconds(value: float) -> float:
@@ -1101,6 +1128,7 @@ def format_dry_run_plan(
 ) -> str:
     """Format the exact execution plan and precondition verdicts without side effects."""
     mod_dir_label = str(module_dir) if module_dir is not None else "<unset>"
+    fs_param_arg = resolve_fs_mode_param_arg(fs_mode_param, sensitive_root_mode)
     load_steps = []
     for idx, (mod_name, ko_file) in enumerate(MODULE_LOAD_ORDER, start=1):
         if mod_name == "wwan" and allow_builtin_wwan:
@@ -1108,7 +1136,7 @@ def format_dry_run_plan(
         elif mod_name == "mtk_md1_boot":
             load_steps.append(
                 f"  2.{idx}. insmod {ko_file} allow_md1_release=1 "
-                f"allow_dpmaif_probe=1 {fs_mode_param}={sensitive_root_mode}"
+                f"allow_dpmaif_probe=1 {fs_param_arg}"
             )
         else:
             load_steps.append(f"  2.{idx}. insmod {ko_file}")
@@ -1121,7 +1149,7 @@ def format_dry_run_plan(
     lines = [
         "DRY-RUN MODE: zero hardware calls, zero module loads, zero writes.",
         f"Module directory: {mod_dir_label}",
-        f"Selected sensitive-root mode (pass-through only): {sensitive_root_mode}",
+        f"Selected sensitive-root mode (pass-through only): {sensitive_root_mode} ({fs_param_arg})",
         f"Observation cap: {observe_seconds:.1f} s (hard max {MAX_OBSERVE_SECONDS:.0f} s)",
         "",
         "Planned Single Reversible Cycle:",
@@ -1191,6 +1219,7 @@ def execute_live_cycle(
     if missing_errs:
         raise RuntimeError("; ".join(missing_errs))
 
+    fs_param_arg = resolve_fs_mode_param_arg(fs_mode_param, sensitive_root_mode)
     loaded_by_us: list[str] = []
     load_errors: list[str] = []
     unload_errors: list[str] = []
@@ -1206,7 +1235,7 @@ def execute_live_cycle(
                     [
                         "allow_md1_release=1",
                         "allow_dpmaif_probe=1",
-                        f"{fs_mode_param}={sensitive_root_mode}",
+                        fs_param_arg,
                     ]
                 )
             res = run_cmd(argv, DEFAULT_CMD_TIMEOUT_SECONDS)
@@ -1257,6 +1286,7 @@ def execute_live_cycle(
         "utc": datetime.datetime.now(tz=datetime.timezone.utc).isoformat(timespec="seconds"),
         "kernel_release": os.uname().release,
         "sensitive_root_mode": sensitive_root_mode,
+        "fs_mode_param_arg": fs_param_arg,
         "observe_cap_s": observe_seconds,
         "observed_wwan0_states": observed_wwan0_states,
         "load_ok": len(load_errors) == 0,
@@ -1390,6 +1420,7 @@ def main(
     try:
         mode = validate_mode_token(args.sensitive_root_mode)
         fs_param = validate_param_name(args.fs_mode_param)
+        resolve_fs_mode_param_arg(fs_param, mode)
         observe_s = validate_observe_seconds(args.observe_seconds)
         if args.execute_live:
             if args.confirm_live_probe != CONFIRM_TOKEN:

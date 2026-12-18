@@ -137,6 +137,19 @@ class TestMtkMd1Boot(unittest.TestCase):
         self.assertIn("!ctx->dpmaif_data.initialized", dpmaif_net_fn)
         self.assertIn("net_cfg.schedule_napi_on_open = true;", dpmaif_net_fn)
 
+        self.assertIn("static bool fs_scratch_roots;", src)
+        self.assertIn("module_param(fs_scratch_roots, bool, 0444);", src)
+        scratch_init_fn = src.split("mtk_md1_scratch_init(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("if (!allow_md1_release)", scratch_init_fn)
+        self.assertIn("return -EPERM;", scratch_init_fn)
+        self.assertIn("if (!fs_scratch_roots)", scratch_init_fn)
+        unmap_fn = src.split("unmap_all_resources(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("mtk_md1_scratch_teardown", unmap_fn)
+        exit_fn = src.split("mtk_md1_boot_exit(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("mtk_md1_scratch_instances", exit_fn)
+        self.assertIn("mtk_md1_scratch_allocs", exit_fn)
+        self.assertIn("WARN(", exit_fn)
+
         td_fn = src.split("mtk_md1_teardown_dpmaif(", 1)[1].split("\n}\n", 1)[0]
         p_dis = td_fn.find("mtk_dpmaif_plat_disable_irq")
         p_net = td_fn.find("mtk_md1_teardown_dpmaif_net")
@@ -256,6 +269,7 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int32_t s32;
+typedef int64_t s64;
 typedef uint32_t __le32;
 typedef uint64_t __le64;
 #ifndef __packed
@@ -1557,6 +1571,7 @@ struct synth_fs_handle {
 
 struct synth_fs_hs_env {
 	struct synth_ccif_env base;
+	struct mtk_ccci_scratch_fs *scratch;
 	u8 *smem_0x13;
 	u32 q0_cursor;
 	u32 q4_off;
@@ -1808,6 +1823,7 @@ static int synth_poll_fs(void *priv, u32 *handled_out, bool *policy_stop_out)
 	struct synth_fs_hs_env *fenv = priv;
 	const struct mtk_md1_fs_env fs_env = {
 		.priv = fenv,
+		.scratch = fenv->scratch,
 		.open_ro = synth_fs_open_ro,
 		.get_size = synth_fs_get_size,
 		.seek = synth_fs_seek,
@@ -2312,6 +2328,368 @@ static void test_q4_fs_policy_deny(void)
 	free(smem_0x13);
 }
 
+struct synth_scratch_alloc_tracker {
+	s64 live;
+};
+
+static void *synth_scratch_zalloc(void *priv, size_t size)
+{
+	struct synth_scratch_alloc_tracker *tr = priv;
+	void *p = calloc(1U, size);
+
+	if (p)
+		tr->live++;
+	return p;
+}
+
+static void synth_scratch_free(void *priv, void *ptr)
+{
+	struct synth_scratch_alloc_tracker *tr = priv;
+
+	if (!ptr)
+		return;
+	tr->live--;
+	free(ptr);
+}
+
+static void q4_dispatch_one(struct mtk_md1_fs_env *fs_env, u16 *tx_seq,
+			    u32 op_id, const void *a0, u32 a0_len,
+			    const void *a1, u32 a1_len,
+			    const void *a2, u32 a2_len,
+			    const void *a3, u32 a3_len, u32 argc,
+			    u8 *rep_pkt, size_t rep_cap, size_t *rep_len,
+			    int *fs_status, bool *denied,
+			    const char **pclass)
+{
+	u8 req_buf[1024];
+	size_t off = MTK_CCCI_FS_HDR_SIZE;
+	const void *ptrs[4] = { a0, a1, a2, a3 };
+	u32 lens[4] = { a0_len, a1_len, a2_len, a3_len };
+	struct mtk_ccci_fs_req req;
+	u8 read_scratch[MTK_CCCI_FS_MAX_READ_CHUNK];
+	u32 i;
+
+	memset(req_buf, 0, sizeof(req_buf));
+	for (i = 0; i < argc && i < 4U; i++) {
+		u32 aligned = (lens[i] + 3U) & ~3U;
+
+		put_unaligned_le32(lens[i], req_buf + off);
+		off += 4U;
+		if (lens[i] > 0 && ptrs[i])
+			memcpy(req_buf + off, ptrs[i], lens[i]);
+		off += aligned;
+	}
+	write_ccci_hdr_le(req_buf, 0U, (u32)off, MTK_CCCI_CH_FS_RX, 0U, true, 0U);
+	put_unaligned_le32(op_id, req_buf + 0x10);
+	put_unaligned_le32(argc, req_buf + 0x14);
+	assert(mtk_ccci_fs_parse_req(req_buf, off, &req) == 0);
+	assert(mtk_md1_dispatch_fs_req(&req, fs_env, tx_seq, true,
+				       read_scratch, sizeof(read_scratch),
+				       rep_pkt, rep_cap, rep_len,
+				       fs_status, denied, pclass) == 0);
+	assert(*pclass != NULL);
+	assert(strchr(*pclass, '/') == NULL);
+	assert(strchr(*pclass, '\\') == NULL);
+}
+
+static void test_q4_fs_scratch_roundtrip(void)
+{
+	struct synth_scratch_alloc_tracker tr = { 0 };
+	struct mtk_ccci_scratch_mem_ops mops = {
+		synth_scratch_zalloc, synth_scratch_free, &tr
+	};
+	struct synth_fs_hs_env fenv_ro;
+	struct mtk_md1_fs_env fs_env;
+	struct mtk_ccci_scratch_fs *sfs;
+	struct mtk_ccci_scratch_teardown_stats td_stats;
+	static const u8 cfg_bytes[] = "MT6855_CFG_OK";
+	u8 wp[128], wp2[128], fl[4], hword[4], offw[4], whw[4], lenw[4], attr[4], mask[4], maxc[4];
+	u8 rep_pkt[1024], unk_pkt[64];
+	struct mtk_ccci_fs_req req;
+	const char *pclass = NULL;
+	size_t wp_len, wp2_len, rep_len = 0U;
+	u16 tx_seq = 0U;
+	int fs_status = 0;
+	bool denied = false;
+	s32 scratch_h, find_h, ro_h;
+	u32 files = 99, dirs = 99, handles = 99;
+	size_t bytes = 99;
+
+	memset(&fenv_ro, 0, sizeof(fenv_ro));
+	fenv_ro.files[0].path = "/vendor/etc/mdota/config/mcfg_ro.xml";
+	fenv_ro.files[0].data = cfg_bytes;
+	fenv_ro.files[0].size = 13U;
+	fenv_ro.files[0].mode = 0100444U;
+
+	/* 1. Default-off equivalence (scratch == NULL) */
+	memset(&fs_env, 0, sizeof(fs_env));
+	fs_env.priv = &fenv_ro;
+	fs_env.scratch = NULL;
+	fs_env.open_ro = synth_fs_open_ro;
+	fs_env.get_size = synth_fs_get_size;
+	fs_env.seek = synth_fs_seek;
+	fs_env.read = synth_fs_read;
+	fs_env.close = synth_fs_close;
+	fs_env.close_all = synth_fs_close_all;
+	fs_env.get_attributes = synth_fs_get_attributes;
+	fs_env.get_disk_info = synth_fs_get_disk_info;
+
+	wp_len = encode_ascii_utf16le("Z:\\NVRAM\\NVD\\MP0B_001", wp, sizeof(wp));
+	put_unaligned_le32(MTK_CCCI_FS_CREATE, fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN, wp, (u32)wp_len,
+			fl, 4U, NULL, 0U, NULL, 0U, 2U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_ACCESS_DENIED && denied &&
+	       strcmp(pclass, "sensitive:nvdata") == 0);
+
+	/* Default-off FINDFIRST remains -EOPNOTSUPP */
+	wp_len = encode_ascii_utf16le("Z:\\*", wp, sizeof(wp));
+	attr[0] = 0;
+	mask[0] = 0;
+	put_unaligned_le32(32U, maxc);
+	{
+		u8 ff_pkt[256];
+		size_t off = MTK_CCCI_FS_HDR_SIZE;
+
+		memset(ff_pkt, 0, sizeof(ff_pkt));
+		put_unaligned_le32((u32)wp_len, ff_pkt + off);
+		off += 4U;
+		memcpy(ff_pkt + off, wp, wp_len);
+		off += (wp_len + 3U) & ~3U;
+		put_unaligned_le32(1U, ff_pkt + off);
+		off += 4U;
+		off += 4U;
+		put_unaligned_le32(1U, ff_pkt + off);
+		off += 4U;
+		off += 4U;
+		put_unaligned_le32(4U, ff_pkt + off);
+		off += 4U;
+		put_unaligned_le32(32U, ff_pkt + off);
+		off += 4U;
+		write_ccci_hdr_le(ff_pkt, 0U, (u32)off, MTK_CCCI_CH_FS_RX, 0U, true, 0U);
+		put_unaligned_le32(MTK_CCCI_FS_OP_FINDFIRST, ff_pkt + 0x10);
+		put_unaligned_le32(4U, ff_pkt + 0x14);
+		assert(mtk_ccci_fs_parse_req(ff_pkt, off, &req) == 0);
+		assert(mtk_md1_dispatch_fs_req(&req, &fs_env, &tx_seq, false,
+					       NULL, 0U, rep_pkt, sizeof(rep_pkt),
+					       &rep_len, &fs_status, &denied,
+					       &pclass) == -EOPNOTSUPP);
+	}
+
+	/* 2. Enable fresh empty RAM scratch tree */
+	sfs = mtk_ccci_scratch_fs_create(&mops);
+	assert(sfs != NULL);
+	assert(mtk_ccci_scratch_fs_stats(sfs, &files, &dirs, &bytes, &handles) == 0);
+	assert(files == 0U && dirs == 0U && bytes == 0U && handles == 0U);
+	fs_env.scratch = sfs;
+
+	/* GETDISKINFO(Z:) -> writable RAM capacity, Label=0, Serial=0 */
+	wp_len = encode_ascii_utf16le("Z:\\", wp, sizeof(wp));
+	put_unaligned_le32(MTK_CCCI_FS_DI_BASIC_INFO | MTK_CCCI_FS_DI_FREE_SPACE, fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETDISKINFO, wp, (u32)wp_len,
+			fl, 4U, NULL, 0U, NULL, 0U, 2U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	assert(rep_len == 120U && fs_status == 0 && !denied && strcmp(pclass, "scratch:z") == 0);
+	assert(rep_pkt[0x24 + 0x18] == (u8)'Z' && rep_pkt[0x24 + 0x19] == 0U);
+	assert(get_unaligned_le32(rep_pkt + 0x24 + 0x1c) == 0U);
+	assert(get_unaligned_le32(rep_pkt + 0x24 + 0x30) == 512U);
+	assert(get_unaligned_le32(rep_pkt + 0x24 + 0x38) == 1024U);
+
+	/* GETATTRIBUTES on empty Z:\ vs missing subdir */
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETATTRIBUTES, wp, (u32)wp_len,
+			NULL, 0U, NULL, 0U, NULL, 0U, 1U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_ATTR_DIR && !denied && strcmp(pclass, "scratch:z") == 0);
+
+	wp_len = encode_ascii_utf16le("Z:\\NVRAM\\NVD", wp, sizeof(wp));
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETATTRIBUTES, wp, (u32)wp_len,
+			NULL, 0U, NULL, 0U, NULL, 0U, 1U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_FILE_NOT_FOUND && !denied);
+
+	/* CREATEDIR + OPEN(FS_CREATE) + WRITE + GETFILESIZE + SEEK + READ + GETATTRIBUTES + CLOSE */
+	wp_len = encode_ascii_utf16le("Z:\\NVRAM", wp, sizeof(wp));
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CREATEDIR, wp, (u32)wp_len,
+			NULL, 0U, NULL, 0U, NULL, 0U, 1U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	assert(fs_status == 0 && !denied && strcmp(pclass, "scratch:z") == 0);
+
+	wp_len = encode_ascii_utf16le("Z:\\NVRAM\\NVD", wp, sizeof(wp));
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CREATEDIR, wp, (u32)wp_len,
+			NULL, 0U, NULL, 0U, NULL, 0U, 1U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	assert(fs_status == 0 && !denied);
+
+	wp_len = encode_ascii_utf16le("Z:\\NVRAM\\NVD\\CFG_A", wp, sizeof(wp));
+	put_unaligned_le32(MTK_CCCI_FS_CREATE, fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN, wp, (u32)wp_len,
+			fl, 4U, NULL, 0U, NULL, 0U, 2U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	scratch_h = fs_status;
+	assert(scratch_h > (s32)MTK_CCCI_FS_HANDLE_SCRATCH_BASE && !denied);
+
+	put_unaligned_le32((u32)scratch_h, hword);
+	put_unaligned_le32(15U, lenw);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_WRITE, hword, 4U,
+			"SCRATCH_DATA_01", 15U, lenw, 4U, NULL, 0U, 3U,
+			rep_pkt, sizeof(rep_pkt), &rep_len, &fs_status, &denied, &pclass);
+	assert(fs_status == 0 && get_unaligned_le32(rep_pkt + 0x24) == 15U &&
+	       strcmp(pclass, "scratch:z") == 0);
+
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETFILESIZE, hword, 4U,
+			NULL, 0U, NULL, 0U, NULL, 0U, 1U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	assert(fs_status == 0 && get_unaligned_le32(rep_pkt + 0x24) == 15U);
+
+	put_unaligned_le32(8U, offw);
+	put_unaligned_le32(MTK_CCCI_FS_SEEK_SET, whw);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_SEEK, hword, 4U,
+			offw, 4U, whw, 4U, NULL, 0U, 3U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	assert(fs_status == 8);
+
+	put_unaligned_le32(16U, lenw);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_READ, hword, 4U,
+			lenw, 4U, NULL, 0U, NULL, 0U, 2U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	assert(fs_status == 0 && get_unaligned_le32(rep_pkt + 0x24) == 7U);
+	assert(memcmp(rep_pkt + 0x2c, "DATA_01", 7U) == 0);
+
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETATTRIBUTES, wp, (u32)wp_len,
+			NULL, 0U, NULL, 0U, NULL, 0U, 1U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	assert(fs_status == 0 && !denied);
+
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CLOSE, hword, 4U,
+			NULL, 0U, NULL, 0U, NULL, 0U, 1U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	assert(fs_status == 0);
+
+	/* FINDFIRST / FINDNEXT / FINDCLOSE listing round-trip */
+	wp_len = encode_ascii_utf16le("Z:\\NVRAM\\NVD\\*", wp, sizeof(wp));
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_FINDFIRST, wp, (u32)wp_len,
+			attr, 1U, mask, 1U, maxc, 4U, 4U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	find_h = fs_status;
+	assert(find_h > (s32)MTK_CCCI_FS_HANDLE_SCRATCH_BASE && !denied &&
+	       strcmp(pclass, "scratch:z") == 0);
+	assert(get_unaligned_le32(rep_pkt + 0x14) == 3U);
+	assert(get_unaligned_le32(rep_pkt + 0x20) == MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE);
+	assert(get_unaligned_le32(rep_pkt + 0x24 + 0x1c) == 15U);
+	assert(get_unaligned_le32(rep_pkt + 0x24 + MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE) == 12U);
+	assert(memcmp(rep_pkt + 0x28 + MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE,
+		      "C\0F\0G\0_\0A\0\0\0", 12U) == 0);
+
+	put_unaligned_le32((u32)find_h, hword);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_FINDNEXT, hword, 4U,
+			maxc, 4U, NULL, 0U, NULL, 0U, 2U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_NO_MORE_FILES);
+
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_FINDCLOSE, hword, 4U,
+			NULL, 0U, NULL, 0U, NULL, 0U, 1U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	assert(fs_status == 0);
+
+	/* T:/W: keep RO policy even when scratch is enabled */
+	wp_len = encode_ascii_utf16le("T:\\config\\mcfg_ro.xml", wp, sizeof(wp));
+	put_unaligned_le32(MTK_CCCI_FS_READ_ONLY, fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN, wp, (u32)wp_len,
+			fl, 4U, NULL, 0U, NULL, 0U, 2U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	ro_h = fs_status;
+	assert(ro_h == 1 && !denied && strcmp(pclass, "allowed-ro:mdota") == 0);
+
+	put_unaligned_le32((u32)ro_h, hword);
+	put_unaligned_le32(4U, lenw);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_WRITE, hword, 4U,
+			"NOPE", 4U, lenw, 4U, NULL, 0U, 3U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_READ_ONLY_ERROR && denied &&
+	       strcmp(pclass, "allowed-ro:write-op") == 0);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CLOSE, hword, 4U,
+			NULL, 0U, NULL, 0U, NULL, 0U, 1U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	assert(fs_status == 0);
+
+	wp2_len = encode_ascii_utf16le("T:\\config\\evil", wp2, sizeof(wp2));
+	wp_len = encode_ascii_utf16le("Z:\\NVRAM\\NVD\\CFG_A", wp, sizeof(wp));
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_RENAME, wp, (u32)wp_len,
+			wp2, (u32)wp2_len, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len, &fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_READ_ONLY_ERROR && denied);
+
+	/* Traversal & escape rejection */
+	{
+		static const char *const bad_paths[3] = {
+			"Z:\\..\\etc\\passwd",
+			"Z:\\NVRAM\\.\\escape",
+			"X:\\..\\..\\mnt\\vendor\\nvdata",
+		};
+		u32 k;
+
+		for (k = 0U; k < 3U; k++) {
+			wp_len = encode_ascii_utf16le(bad_paths[k], wp, sizeof(wp));
+			put_unaligned_le32(MTK_CCCI_FS_CREATE, fl);
+			q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN, wp, (u32)wp_len,
+					fl, 4U, NULL, 0U, NULL, 0U, 2U, rep_pkt, sizeof(rep_pkt),
+					&rep_len, &fs_status, &denied, &pclass);
+			assert(fs_status == MTK_CCCI_FS_ACCESS_DENIED && denied &&
+			       strcmp(pclass, "invalid:traversal") == 0);
+		}
+	}
+
+	/* Hard denials: RESTORE, BIN_REGION_ACCESS, OTP_*, unclassified ops */
+	wp_len = encode_ascii_utf16le("Z:\\NVRAM\\NVD\\CFG_A", wp, sizeof(wp));
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_RESTORE, wp, (u32)wp_len,
+			NULL, 0U, NULL, 0U, NULL, 0U, 1U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_ACCESS_DENIED && denied &&
+	       strcmp(pclass, "restore-op") == 0);
+
+	put_unaligned_le32(1U, hword);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_BIN_REGION_ACCESS, hword, 4U,
+			NULL, 0U, NULL, 0U, NULL, 0U, 1U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_ACCESS_DENIED && denied &&
+	       strcmp(pclass, "restore-op") == 0);
+
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OTP_READ, hword, 4U,
+			offw, 4U, lenw, 4U, NULL, 0U, 3U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_ACCESS_DENIED && denied &&
+	       strcmp(pclass, "otp-op") == 0);
+
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OTP_WRITE, hword, 4U,
+			offw, 4U, "OTP!", 4U, lenw, 4U, 4U, rep_pkt, sizeof(rep_pkt),
+			&rep_len, &fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_READ_ONLY_ERROR && denied &&
+	       strcmp(pclass, "write-op") == 0);
+
+	{
+		u32 bad_op;
+
+		for (bad_op = 0; bad_op < 2U; bad_op++) {
+			u32 op = bad_op == 0 ? MTK_CCCI_FS_OP_SHUTDOWN : MTK_CCCI_FS_OP_GETFILEDETAIL;
+
+			write_ccci_hdr_le(unk_pkt, 0U, MTK_CCCI_FS_HDR_SIZE, MTK_CCCI_CH_FS_RX, 9U, false, 0U);
+			put_unaligned_le32(op, unk_pkt + 0x10);
+			put_unaligned_le32(0U, unk_pkt + 0x14);
+			assert(mtk_ccci_fs_parse_req(unk_pkt, MTK_CCCI_FS_HDR_SIZE, &req) == 0);
+			assert(mtk_md1_dispatch_fs_req(&req, &fs_env, &tx_seq, false, NULL, 0U,
+						       rep_pkt, sizeof(rep_pkt), &rep_len,
+						       &fs_status, &denied, &pclass) == -EOPNOTSUPP);
+		}
+	}
+
+	/* Teardown leaves zero nodes, bytes, handles, or allocations behind */
+	assert(mtk_ccci_scratch_fs_destroy(sfs, &td_stats) == 0);
+	assert(td_stats.clean && td_stats.remaining_handles == 0U &&
+	       td_stats.remaining_nodes == 0U && td_stats.remaining_bytes == 0U &&
+	       td_stats.alloc_balance == 0);
+	assert(tr.live == 0);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -2336,6 +2714,8 @@ int main(int argc, char **argv)
 		test_q4_fs_ro_to_hs3();
 	} else if (strcmp(argv[1], "q4_fs_policy_deny") == 0) {
 		test_q4_fs_policy_deny();
+	} else if (strcmp(argv[1], "q4_fs_scratch_roundtrip") == 0) {
+		test_q4_fs_scratch_roundtrip();
 	} else {
 		return 2;
 	}
@@ -2432,6 +2812,9 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
 
     def test_hs_integration_q4_fs_policy_deny(self):
         subprocess.run([str(self.bin_path), "q4_fs_policy_deny"], check=True)
+
+    def test_hs_integration_q4_fs_scratch_roundtrip(self):
+        subprocess.run([str(self.bin_path), "q4_fs_scratch_roundtrip"], check=True)
 
 
 if __name__ == "__main__":

@@ -642,7 +642,9 @@ Design points and **Unknowns**:
 
 ### 14. Owner Decision Brief: NVRAM/NVDATA Requirement for HS3 (`2026-12-18`)
 
-> **Scope:** Research-only decision brief starting from commit `3af5c0bc99f1cd9d1fd4658b3d02f1c4a6e18c28` on `main`. Zero kernel/driver code changes, zero module loads, zero live modem runs, zero reboots, and zero reads of device `nvram`/`nvdata`/`nvcfg`/`protect*`, `md1img`, `/dev/mem`, or EMI-MPU state. Issue `#96` remains **OPEN**.
+> **Status (`2026-12-18`):** **Option (a) implemented, inert (`fs_scratch_roots=0` default, zero live load/run executed), awaiting the owner decision.** Code is prepared behind `fs_scratch_roots=0` so it can run immediately after an explicit owner `YES`; nothing in the Option (a) patch touched hardware, loaded modules, or opened any real partition.
+>
+> **Original brief scope:** Research-only decision brief starting from commit `3af5c0bc99f1cd9d1fd4658b3d02f1c4a6e18c28` on `main`. Zero live modem runs, zero reboots, and zero reads of device `nvram`/`nvdata`/`nvcfg`/`protect*`, `md1img`, `/dev/mem`, or EMI-MPU state. Issue `#96` remains **OPEN**.
 
 Evidence sources cited below:
 - **Live & repo [Measured]:** already-logged `#96` cycle (`2026-12-18 00:44:57..00:45:03 UTC`, `MODEM-GPS-NFC.md:633-641`), `drivers/soc/mediatek/mtk-ccci-hs.[ch]`, and `drivers/soc/mediatek/mtk-md1-boot.c`.
@@ -712,6 +714,16 @@ Evidence sources cited below:
      > `Do you authorize Option (b): confined on-device userspace ccci_fsd (or kernel-mediated) access to the phone's real /mnt/vendor/nvdata, /mnt/vendor/protect_f, and /mnt/vendor/protect_s partitions (with verified pre-run backup checksums and zero off-device export or path/data logging)?` — **[YES / NO]** *(specify: `immediately` / `only after Option (a) fails HS3` / `only for post-HS3 live mobile data`)*
   3. **Option (c) — Stop modem bring-up (`#96` / `#97` / `#90`):**
      > `Do you choose Option (c): stop live MD1/CCCI/DPMAIF modem bring-up and keep allow_md1_release=0 and allow_dpmaif_probe=0 permanently?` — **[YES / NO]**
+
+#### 14.5 Implemented Mechanism for Option (a) (Inert, Host-Verified Only)
+
+- **Default-off module parameter (`drivers/soc/mediatek/mtk-md1-boot.c:78-80`):** `fs_scratch_roots` (`bool`, default `0`, sysfs `0444`). With default `0`, `ctx->scratch_fs` stays `NULL` and `mtk_md1_dispatch_fs_req()` is byte-for-byte identical to the deny-all baseline (`Z:`/`X:`/`Y:`/`V:`/`U:`/`S:` return `MTK_CCCI_FS_ACCESS_DENIED = -16`).
+- **Chosen mechanism (kernfs-style in-memory RAM tree, `drivers/soc/mediatek/mtk-ccci-hs.[ch]`):** `struct mtk_ccci_scratch_fs` allocates an internal volatile kernel slab tree (`kzalloc`/`kfree` via `mtk_md1_scratch_mem_ops`, starting empty with `0` files and `0` seeded NVRAM defaults) rather than mounting a VFS `tmpfs`/`ramfs` superblock (whose `shmem_fs_type`/`ramfs_fs_type` symbols are unexported and which is unnecessary when dispatching CCCI `Q4` requests directly).
+  - **Why it cannot reach real storage:** There is no VFS mount, no block device, no loop device, and no VFS lookup (`kern_path`/`filp_open`/`vfs_statfs`); sensitive root prefixes (`Z:`, `X:`, `Y:`, `V:`, `U:`, `S:`) map into one private bounded RAM object graph (`256` max nodes, `256 KiB` max file, `4 MiB` total RAM budget, `32` max open/find handles, `4096 B` cluster/block reporting), and never touch `/mnt`, `/vendor`, `/data`, `/home`, or any real partition. Non-sensitive `T:`/`W:` roots keep their existing read-only `md_file_fs_root` policy.
+  - **Hard denials & path bounds:** `FS_CCCI_OP_RESTORE` (`0x1021`), `FS_CCCI_OP_BIN_REGION_ACCESS` (`0x1023`), all `OTP_*` (`0x101d..0x1020`), unclassified ops (`0x1017` `SHUTDOWN`, `0x1025` `GETFILEDETAIL`, unknown), and any path traversal (`..`), NUL/control byte, `/` separator, or escape outside the scratch tree are hard-denied.
+  - **Supported scratch operations (GPL citations from `StyxProject/vendor_mediatek_opensource/S/external/ccci_fsd/ccci_fsd.{h,c}`):** `OPEN`/`SEEK`/`READ`/`WRITE` (`1006-1074`), `CREATEDIR`/`REMOVEDIR` (`1215-1335`), `RENAME` (`1379-1460`), `DELETE`/`XDELETE` (`1462-1516`, `2111-2203`), `MOVE` (`2205-2422`), `FINDFIRST`/`FINDNEXT`/`FINDCLOSE` (`ccci_fsd.h:234-239,366-385`, `ccci_fsd.c:368-385,2424-2795`), `GETDRIVE`/`GETCLUSTERSIZE`/`GETDISKINFO`/`GETATTRIBUTES` (`1518-1550,2797-2828`), `GETFILESIZE`/`CLOSE`/`CLOSEALL` (dispatcher `3724-4187`, `FS_ErrorConv` `75-101`).
+  - **Logging & teardown guarantees:** Logs remain restricted to op, status, reply length, and static class labels (`scratch:z`..`scratch:s`), never logging paths, filenames, or contents. Teardown destroys the tree (`alloc_balance == 0` verified in `mtk_ccci_scratch_fs_destroy()`) and `mtk_md1_boot_exit()` issues a `WARN` + `pr_err` if any scratch instance or allocation remains (`mtk-md1-boot.c:5466-5470`).
+  - **Host tooling:** `Documentation/kingkong-11/kingkong-11-modem-probe` maps `--sensitive-root-mode scratch` to `fs_scratch_roots=1` (`deny` -> `fs_scratch_roots=0`) while still blocking live runs without explicit owner confirmations.
 
 ---
 

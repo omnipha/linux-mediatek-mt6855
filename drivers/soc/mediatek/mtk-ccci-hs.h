@@ -658,8 +658,32 @@ int mtk_ccci_rpc_eint_attr_val(const struct mtk_ccci_rpc_sim_eint_attr *attr,
 #define MTK_CCCI_FS_ACCESS_DENIED	(-16)
 #define MTK_CCCI_FS_GENERAL_FAILURE	(-18)
 #define MTK_CCCI_FS_PATH_NOT_FOUND	(-19)
+#define MTK_CCCI_FS_DISK_FULL		(-22)
+#define MTK_CCCI_FS_FILE_EXISTS		(-36)
 #define MTK_CCCI_FS_PATH_OVER_LEN	(-49)
 #define MTK_CCCI_FS_READ_ONLY_ERROR	(-45)
+
+/* FS_DOSDirEntry & scratch RAM-only tree constants (ccci_fsd.h:234-239,366-385) */
+#define MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE	52U
+#define MTK_CCCI_FS_FIND_NOT_MATCH	0
+#define MTK_CCCI_FS_FIND_LFN_MATCH	1
+#define MTK_CCCI_FS_DRIVE_I_SYSTEM	0x00000004U
+#define MTK_CCCI_FS_NO_ALT_DRIVE	0x00000001U
+#define MTK_CCCI_FS_ONLY_ALT_SERIAL	0x00000002U
+#define MTK_CCCI_FS_MOVE_COPY		0x00000001U
+#define MTK_CCCI_FS_MOVE_KILL		0x00000002U
+#define MTK_CCCI_FS_FILE_TYPE		0x00000004U
+#define MTK_CCCI_FS_DIR_TYPE		0x00000008U
+#define MTK_CCCI_FS_RECURSIVE_TYPE	0x00000010U
+#define MTK_CCCI_FS_MOVE_OVERWRITE	0x00010000U
+
+#define MTK_CCCI_FS_HANDLE_SCRATCH_BASE	256U
+#define MTK_CCCI_SCRATCH_NAME_MAX	128U
+#define MTK_CCCI_SCRATCH_MAX_NODES	256U
+#define MTK_CCCI_SCRATCH_MAX_FILE_BYTES	(256U * 1024U)
+#define MTK_CCCI_SCRATCH_MAX_TOTAL_BYTES (4U * 1024U * 1024U)
+#define MTK_CCCI_SCRATCH_BLK_SIZE	4096U
+#define MTK_CCCI_SCRATCH_MAX_HANDLES	32U
 
 struct mtk_ccci_fs_req {
 	u32 data0;
@@ -678,6 +702,7 @@ enum mtk_ccci_fs_path_class {
 	MTK_CCCI_FS_PATH_ALLOWED_RO,
 	MTK_CCCI_FS_PATH_SENSITIVE,
 	MTK_CCCI_FS_PATH_UNKNOWN_DRIVE,
+	MTK_CCCI_FS_PATH_SCRATCH,
 };
 
 struct mtk_ccci_fs_disk_facts {
@@ -687,6 +712,27 @@ struct mtk_ccci_fs_disk_facts {
 	u64 total_blocks;
 	u64 free_blocks;
 };
+
+struct mtk_ccci_scratch_mem_ops {
+	void *(*zalloc)(void *priv, size_t size);
+	void (*free_mem)(void *priv, void *ptr);
+	void *priv;
+};
+
+struct mtk_ccci_scratch_teardown_stats {
+	u32 closed_handles;
+	u32 freed_files;
+	u32 freed_dirs;
+	u32 freed_nodes;
+	size_t freed_bytes;
+	u32 remaining_handles;
+	u32 remaining_nodes;
+	size_t remaining_bytes;
+	s64 alloc_balance;
+	bool clean;
+};
+
+struct mtk_ccci_scratch_fs;
 
 int mtk_ccci_fs_parse_req(const void *buf, size_t len,
 			  struct mtk_ccci_fs_req *out);
@@ -706,6 +752,13 @@ mtk_ccci_fs_classify_wpath_ex(const u8 *utf16le, size_t byte_len,
 			      const char **class_label_out,
 			      int *fs_err_out);
 enum mtk_ccci_fs_path_class
+mtk_ccci_fs_classify_wpath_mode(const u8 *utf16le, size_t byte_len,
+				bool allow_scratch, bool allow_root_only,
+				char *drive_letter_out,
+				char *host_path_out, size_t host_cap,
+				const char **class_label_out,
+				int *fs_err_out);
+enum mtk_ccci_fs_path_class
 mtk_ccci_fs_classify_disk_name(const u8 *raw, size_t byte_len,
 			       char *drive_letter_out,
 			       const char **host_root_out,
@@ -716,9 +769,68 @@ mtk_ccci_fs_classify_disk_name_ex(const u8 *raw, size_t byte_len,
 				  const char **host_root_out,
 				  const char **class_label_out,
 				  int *fs_err_out);
+enum mtk_ccci_fs_path_class
+mtk_ccci_fs_classify_disk_name_mode(const u8 *raw, size_t byte_len,
+				    bool allow_scratch,
+				    char *drive_letter_out,
+				    const char **host_root_out,
+				    const char **class_label_out,
+				    int *fs_err_out);
 int mtk_ccci_fs_attr_from_mode(u32 mode);
 int mtk_ccci_fs_encode_disk_info(const struct mtk_ccci_fs_disk_facts *facts,
 				 void *out_buf, size_t out_cap);
+
+struct mtk_ccci_scratch_fs *
+mtk_ccci_scratch_fs_create(const struct mtk_ccci_scratch_mem_ops *mem_ops);
+int mtk_ccci_scratch_fs_destroy(struct mtk_ccci_scratch_fs *sfs,
+				struct mtk_ccci_scratch_teardown_stats *stats_out);
+int mtk_ccci_scratch_fs_stats(const struct mtk_ccci_scratch_fs *sfs,
+			      u32 *files_out, u32 *dirs_out,
+			      size_t *bytes_out, u32 *handles_out);
+const char *mtk_ccci_scratch_drive_label(char drv);
+const char *mtk_ccci_scratch_handle_class(const struct mtk_ccci_scratch_fs *sfs,
+					  u32 handle);
+int mtk_ccci_scratch_open(struct mtk_ccci_scratch_fs *sfs, char drv,
+			  const char *rel_path, u32 flags, s32 *handle_out);
+int mtk_ccci_scratch_get_size(struct mtk_ccci_scratch_fs *sfs, u32 handle,
+			      u32 *size_out);
+int mtk_ccci_scratch_seek(struct mtk_ccci_scratch_fs *sfs, u32 handle,
+			  s32 offset, u32 whence, s32 *pos_out);
+int mtk_ccci_scratch_read(struct mtk_ccci_scratch_fs *sfs, u32 handle,
+			  u8 *buf, u32 num_bytes, u32 *read_bytes_out);
+int mtk_ccci_scratch_write(struct mtk_ccci_scratch_fs *sfs, u32 handle,
+			   const u8 *buf, u32 num_bytes, u32 *written_out);
+int mtk_ccci_scratch_close(struct mtk_ccci_scratch_fs *sfs, u32 handle);
+int mtk_ccci_scratch_close_all(struct mtk_ccci_scratch_fs *sfs);
+int mtk_ccci_scratch_mkdir(struct mtk_ccci_scratch_fs *sfs, char drv,
+			   const char *rel_path);
+int mtk_ccci_scratch_rmdir(struct mtk_ccci_scratch_fs *sfs, char drv,
+			   const char *rel_path);
+int mtk_ccci_scratch_unlink(struct mtk_ccci_scratch_fs *sfs, char drv,
+			    const char *rel_path);
+int mtk_ccci_scratch_xdelete(struct mtk_ccci_scratch_fs *sfs, char drv,
+			     const char *rel_path, u32 flags);
+int mtk_ccci_scratch_rename(struct mtk_ccci_scratch_fs *sfs, char src_drv,
+			    const char *src_rel, char dst_drv,
+			    const char *dst_rel);
+int mtk_ccci_scratch_move(struct mtk_ccci_scratch_fs *sfs, char src_drv,
+			  const char *src_rel, char dst_drv,
+			  const char *dst_rel, u32 flags);
+int mtk_ccci_scratch_get_attr(struct mtk_ccci_scratch_fs *sfs, char drv,
+			      const char *rel_path);
+int mtk_ccci_scratch_get_disk_info(struct mtk_ccci_scratch_fs *sfs, char drv,
+				   struct mtk_ccci_fs_disk_facts *facts_out);
+int mtk_ccci_scratch_find_first(struct mtk_ccci_scratch_fs *sfs, char drv,
+				const char *rel_pattern, u8 attr, u8 attr_mask,
+				u32 max_chars, u8 *dos_entry_out,
+				size_t dos_entry_cap, u8 *wname_out,
+				size_t wname_cap, size_t *wname_bytes_out,
+				s32 *handle_out);
+int mtk_ccci_scratch_find_next(struct mtk_ccci_scratch_fs *sfs, u32 handle,
+			       u32 max_chars, u8 *dos_entry_out,
+			       size_t dos_entry_cap, u8 *wname_out,
+			       size_t wname_cap, size_t *wname_bytes_out);
+int mtk_ccci_scratch_find_close(struct mtk_ccci_scratch_fs *sfs, u32 handle);
 
 void mtk_ccci_hs_fsm_init(struct mtk_ccci_hs_fsm *fsm);
 int mtk_ccci_hs_fsm_step(struct mtk_ccci_hs_fsm *fsm,
