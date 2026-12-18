@@ -8215,9 +8215,42 @@ static void mtk_md1_q5_port_stop(struct wwan_port *wwan_port)
 static int mtk_md1_q5_send_ccif(void *priv)
 {
 	struct mtk_md1_boot *ctx = priv;
+	u32 busy_val;
+
+	if (!allow_md1_release)
+		return -EPERM;
 
 	wmb(); /* Publish Q5 TX ring write before ringing H2D_RINGQ5 */
-	return mtk_md1_ccif_send_q(ctx, MTK_CCIF_H2D_RINGQ5);
+	mutex_lock(&ctx->ccif_send_lock);
+	busy_val = readl(ctx->ap_ccif + CCIF_BUSY);
+	if (busy_val & BIT(MTK_CCIF_H2D_RINGQ5)) {
+		/*
+		 * Match beryl-u-oss eccci/hif/ccci_hif_ccif.c:1140-1154
+		 * (md_ccif_send): packet is already queued in Q5 TX SMEM and
+		 * H2D_RINGQ5 is still latched, so log state and return 0.
+		 */
+		dev_warn_ratelimited(ctx->dev,
+				     "Q5 CCIF ch%u busy: AP(CON=0x%x BUSY=0x%x RCH=0x%x) MD(CON=0x%x BUSY=0x%x RCH=0x%x M0=0x%x M1=0x%x) irq=(%u,%u) wdt=%u rch=0x%x\n",
+				     MTK_CCIF_H2D_RINGQ5,
+				     readl(ctx->ap_ccif + CCIF_CON), busy_val,
+				     readl(ctx->ap_ccif + CCIF_RCHNUM),
+				     readl(ctx->md_ccif + CCIF_CON),
+				     readl(ctx->md_ccif + CCIF_BUSY),
+				     readl(ctx->md_ccif + CCIF_RCHNUM),
+				     readl(ctx->md_ccif + CCIF_IRQ0_MASK),
+				     readl(ctx->md_ccif + CCIF_IRQ1_MASK),
+				     READ_ONCE(ctx->irq0_cnt),
+				     READ_ONCE(ctx->irq1_cnt),
+				     READ_ONCE(ctx->wdt_irq_cnt),
+				     READ_ONCE(ctx->last_rchnum));
+		mutex_unlock(&ctx->ccif_send_lock);
+		return 0;
+	}
+	writel(BIT(MTK_CCIF_H2D_RINGQ5), ctx->ap_ccif + CCIF_BUSY);
+	wmb(); /* Publish TX ring write before ringing CCIF channel */
+	writel(MTK_CCIF_H2D_RINGQ5, ctx->ap_ccif + CCIF_TCHNUM);
+	mutex_unlock(&ctx->ccif_send_lock);
+	return 0;
 }
 
 static bool mtk_md1_q5_is_port_open(void *priv, size_t port_idx)
@@ -8347,8 +8380,9 @@ static int mtk_md1_q5_port_tx_common(struct wwan_port *wwan_port,
 			return -ENODEV;
 		}
 		mtk_md1_q5_init_io(ctx, &io, states);
+		/* Match beryl-u-oss ccci_hif_internal.h:162 (assert_bit=1) */
 		rc = mtk_md1_q5_send_payload(&io, port_idx, skb->data, skb->len,
-					     false);
+					     true);
 		ctx->q5_ports[port_idx].tx_seq = states[port_idx].tx_seq;
 		ctx->q5_ports[port_idx].tx_pkts = states[port_idx].tx_pkts;
 		ctx->q5_ports[port_idx].tx_bytes = states[port_idx].tx_bytes;

@@ -5903,14 +5903,15 @@ static void q5_sim_md_push_rx(u8 *q5_rb, u32 q5_rx_size, u32 *rx_w,
 
 static void q5_sim_md_pop_tx(u8 *q5_rb, u32 q5_rx_size, u32 q5_tx_size,
 			     u32 *tx_r, u16 *ch_out, u16 *seq_out,
-			     u8 *payload_out, size_t *payload_len_out)
+			     bool *assert_out, u8 *payload_out,
+			     size_t *payload_len_out)
 {
 	u8 *tx_base = q5_rb + 0x20U + q5_rx_size;
 	u32 tx_w = get_unaligned_le32(q5_rb + 0x18U);
 	u32 pos = *tx_r;
 	u8 rb_hdr[8];
 	u8 hdr[MTK_CCCI_HDR_SIZE];
-	u32 i, data1, padded;
+	u32 i, data1, padded, word2;
 
 	assert(pos != tx_w);
 	for (i = 0U; i < 8U; i++) {
@@ -5927,8 +5928,11 @@ static void q5_sim_md_pop_tx(u8 *q5_rb, u32 q5_rx_size, u32 q5_tx_size,
 		pos = (pos + 1U) % q5_tx_size;
 	}
 	assert(get_unaligned_le32(hdr + 4U) == data1);
-	*ch_out = (u16)(hdr[8] | ((u16)hdr[9] << 8));
-	*seq_out = (u16)(hdr[10] | ((u16)hdr[11] << 8));
+	word2 = get_unaligned_le32(hdr + 8U);
+	*ch_out = (u16)(word2 & MTK_CCCI_HDR_CH_MASK);
+	*seq_out = (u16)((word2 & MTK_CCCI_HDR_SEQ_MASK) >>
+			 MTK_CCCI_HDR_SEQ_SHIFT);
+	*assert_out = !!(word2 & MTK_CCCI_HDR_ASSERT_BIT);
 	*payload_len_out = data1 - MTK_CCCI_HDR_SIZE;
 	for (i = 0U; i < *payload_len_out; i++) {
 		payload_out[i] = tx_base[pos];
@@ -5953,6 +5957,7 @@ static void test_q5_port_lifecycle(void)
 	u8 md_payload[43];
 	u8 tx_out[64];
 	u16 ch = 0U, seq = 0U;
+	bool tx_assert = false;
 
 	smem = calloc(1U, MTK_CCIF_GEN97_SMEM_TOTAL_SIZE);
 	assert(smem != NULL);
@@ -6010,23 +6015,23 @@ static void test_q5_port_lifecycle(void)
 	assert(states[0].preopen_rx_cnt == MTK_CCCI_CHAR_MAX_QUEUE_LEN);
 	assert(states[0].rx_drop_cnt == 1U);
 
-	/* 3. Open both ports: TX/RX AT & MIPC */
+	/* 3. Open both ports: TX/RX AT & MIPC (assert_bit=1 per ccci_hif_internal.h:162) */
 	states[0].open = true;
 	states[1].open = true;
 
-	assert(mtk_md1_q5_send_payload(&io, 0U, (const u8 *)"AT\r", 3U, false) == 0);
-	assert(mtk_md1_q5_send_payload(&io, 0U, (const u8 *)"AT+CGMM\r", 8U, false) == 0);
-	assert(mtk_md1_q5_send_payload(&io, 1U, (const u8 *)"MIPC_TX", 7U, false) == 0);
+	assert(mtk_md1_q5_send_payload(&io, 0U, (const u8 *)"AT\r", 3U, true) == 0);
+	assert(mtk_md1_q5_send_payload(&io, 0U, (const u8 *)"AT+CGMM\r", 8U, true) == 0);
+	assert(mtk_md1_q5_send_payload(&io, 1U, (const u8 *)"MIPC_TX", 7U, true) == 0);
 	assert(env.ccif_send_cnt == 3U);
 	assert(states[0].tx_seq == 2U && states[0].tx_pkts == 2U && states[0].tx_bytes == 11U);
 	assert(states[1].tx_seq == 1U && states[1].tx_pkts == 1U && states[1].tx_bytes == 7U);
 
-	q5_sim_md_pop_tx(smem + q5_off, q5_rx, q5_tx, &tx_r, &ch, &seq, tx_out, &plen);
-	assert(ch == 12U && seq == 0U && plen == 3U && memcmp(tx_out, "AT\r", 3U) == 0);
-	q5_sim_md_pop_tx(smem + q5_off, q5_rx, q5_tx, &tx_r, &ch, &seq, tx_out, &plen);
-	assert(ch == 12U && seq == 1U && plen == 8U && memcmp(tx_out, "AT+CGMM\r", 8U) == 0);
-	q5_sim_md_pop_tx(smem + q5_off, q5_rx, q5_tx, &tx_r, &ch, &seq, tx_out, &plen);
-	assert(ch == 215U && seq == 0U && plen == 7U && memcmp(tx_out, "MIPC_TX", 7U) == 0);
+	q5_sim_md_pop_tx(smem + q5_off, q5_rx, q5_tx, &tx_r, &ch, &seq, &tx_assert, tx_out, &plen);
+	assert(ch == 12U && seq == 0U && tx_assert && plen == 3U && memcmp(tx_out, "AT\r", 3U) == 0);
+	q5_sim_md_pop_tx(smem + q5_off, q5_rx, q5_tx, &tx_r, &ch, &seq, &tx_assert, tx_out, &plen);
+	assert(ch == 12U && seq == 1U && tx_assert && plen == 8U && memcmp(tx_out, "AT+CGMM\r", 8U) == 0);
+	q5_sim_md_pop_tx(smem + q5_off, q5_rx, q5_tx, &tx_r, &ch, &seq, &tx_assert, tx_out, &plen);
+	assert(ch == 215U && seq == 0U && tx_assert && plen == 7U && memcmp(tx_out, "MIPC_TX", 7U) == 0);
 
 	q5_sim_md_push_rx(smem + q5_off, q5_rx, &rx_w, 10U, 40U, "\r\nOK\r\n", 6U);
 	q5_sim_md_push_rx(smem + q5_off, q5_rx, &rx_w, 214U, 41U, "MIPC_RX", 7U);
@@ -6278,6 +6283,16 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
         for fn in ("mtk_md1_q5_rx_work_fn", "mtk_md1_post_hs3_work_fn"):
             fn_body = src.split(f"static void {fn}(", 1)[1].split("\n}\n", 1)[0]
             self.assertIn("!allow_md1_release", fn_body)
+
+    def test_q5_tx_assert_and_busy_matches_gpl_static(self):
+        src = DRV.read_text()
+        tx_fn = src.split("static int mtk_md1_q5_port_tx_common(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("mtk_md1_q5_send_payload(&io, port_idx, skb->data, skb->len,\n\t\t\t\t\t     true);", tx_fn)
+        ccif_fn = src.split("static int mtk_md1_q5_send_ccif(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("!allow_md1_release", ccif_fn)
+        self.assertIn("BIT(MTK_CCIF_H2D_RINGQ5)", ccif_fn)
+        self.assertNotIn("mtk_md1_ccif_send_q(", ccif_fn)
+        self.assertIn("ctx->md_ccif + CCIF_BUSY", ccif_fn)
 
 
 if __name__ == "__main__":
