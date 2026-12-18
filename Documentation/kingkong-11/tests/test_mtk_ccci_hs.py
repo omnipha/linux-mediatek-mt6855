@@ -643,6 +643,9 @@ def _compile_hs_library(tmpdir: Path) -> ctypes.CDLL:
     ]
     lib.mtk_ccci_ccism_queue_geom_gen97.restype = ctypes.c_int
 
+    lib.mtk_ccci_ccism_ringbuf_total_size_gen97.argtypes = [ctypes.c_bool]
+    lib.mtk_ccci_ccism_ringbuf_total_size_gen97.restype = ctypes.c_uint32
+
     lib.mtk_ccci_ccism_ringbuf_init_gen97.argtypes = [
         ctypes.c_void_p,
         ctypes.c_size_t,
@@ -1099,8 +1102,10 @@ class TestMtkCcciHs(unittest.TestCase):
         )
         self.assertEqual(
             struct.unpack_from("<II", tlvs[FT_CCIF_SMEM][2], 0),
-            (0x40020000, 0x000B4400),
+            (0x40020000, 0x000B4280),
         )
+        self.assertEqual(self.lib.mtk_ccci_ccism_ringbuf_total_size_gen97(False), 0x000B4280)
+        self.assertEqual(self.lib.mtk_ccci_ccism_ringbuf_total_size_gen97(True), 0x0001E280)
         self.assertEqual(
             struct.unpack_from("<II", tlvs[FT_CCISM_SMEM_EXP][2], 0),
             (0x400D4400, 0x0001E400),
@@ -1249,6 +1254,101 @@ class TestMtkCcciHs(unittest.TestCase):
             (0x48000000, 0x8000),
         ):
             rc, _ = build_with_feat14(FEAT_OPTIONAL_SUPPORT, 0, bad_phy, bad_sz)
+            self.assertEqual(rc, -errno.EINVAL)
+
+    def test_hs2_ccif_smem_feature2_ring_size_and_bounds(self) -> None:
+        sram = (ctypes.c_uint8 * HS2_V2_1_PKT_SIZE)()
+        smem = (ctypes.c_uint8 * SMEM_RUNTIME_AP_SIZE)()
+        res = Hs2Result()
+        ring_total = self.lib.mtk_ccci_ccism_ringbuf_total_size_gen97(False)
+        self.assertEqual(ring_total, 737920)
+        self.assertEqual(ring_total, 0x000B4280)
+
+        def build_with_feat2(
+            md_mask: int,
+            md_ver: int = 0,
+            mcu_phy: int = 0x40020000,
+            mcu_sz: int = 0x000B4400,
+            ap_mask: int | None = None,
+        ) -> tuple[int, dict[int, tuple[int, int, bytes]]]:
+            feats = make_gen97_md_features()
+            feats[FT_CCIF_SMEM] = (md_mask, md_ver)
+            hs1_buf = make_hs1_full(feats)
+            hs1 = Hs1Info()
+            self.assertEqual(
+                self.lib.mtk_ccci_parse_hs1(
+                    (ctypes.c_uint8 * 240).from_buffer(hs1_buf), 240, ctypes.byref(hs1)
+                ),
+                0,
+            )
+            cfg = populate_synthetic_kk11_cfg(self.lib)
+            if ap_mask is None:
+                self.assertEqual(cfg.ap_features[FT_CCIF_SMEM].support_mask, FEAT_MUST_SUPPORT)
+            else:
+                cfg.ap_features[FT_CCIF_SMEM].support_mask = ap_mask
+            cfg.smem[SMEM_USER_CCISM_MCU].md_view_phy = mcu_phy
+            cfg.smem[SMEM_USER_CCISM_MCU].size = mcu_sz
+            rc = self.lib.mtk_ccci_build_hs2(
+                ctypes.byref(hs1),
+                ctypes.byref(cfg),
+                sram,
+                len(sram),
+                smem,
+                len(smem),
+                ctypes.byref(res),
+            )
+            if rc != 0:
+                return rc, {}
+            return rc, decode_smem_tlvs(bytes(smem[: res.smem_len]), res.smem_len)
+
+        # Both LK reservation (0xb4400) and exact ring size (0xb4280) announce ring_total (0xb4280)
+        for md_mask in (FEAT_MUST_SUPPORT, FEAT_OPTIONAL_SUPPORT):
+            for lk_sz in (0x000B4400, ring_total):
+                rc, tlvs = build_with_feat2(md_mask, 0, 0x40020000, lk_sz)
+                self.assertEqual(rc, 0)
+                mask, ver, payload = tlvs[FT_CCIF_SMEM]
+                self.assertEqual((mask, ver, len(payload)), (FEAT_MUST_SUPPORT, 0, 8))
+                self.assertEqual(struct.unpack_from("<II", payload, 0), (0x40020000, ring_total))
+                self.assertTrue(res.announced_smem_mask & (1 << SMEM_USER_CCISM_MCU))
+                # Regression: other features stay intact
+                self.assertEqual(
+                    struct.unpack_from("<II", tlvs[FT_CCISM_SMEM_EXP][2], 0),
+                    (0x400D4400, 0x0001E400),
+                )
+                self.assertEqual(
+                    struct.unpack_from("<IIII", tlvs[FT_BOOT_INFO][2], 0),
+                    (CH_CONTROL_RX, 0x5A000001, 0x1, 0),
+                )
+
+        # Optional version mismatch yields NOT_SUPPORT with zero-length payload
+        rc, tlvs = build_with_feat2(FEAT_OPTIONAL_SUPPORT, 1, 0x40020000, 0x000B4400)
+        self.assertEqual(rc, 0)
+        self.assertEqual(tlvs[FT_CCIF_SMEM], (FEAT_NOT_SUPPORT, 0, b""))
+        self.assertFalse(res.announced_smem_mask & (1 << SMEM_USER_CCISM_MCU))
+
+        # Unsupported by modem (NOT_SUPPORT / NOT_EXIST) yields 0B payload even when region absent
+        for md_mask, exp_mask in ((FEAT_NOT_SUPPORT, FEAT_NOT_SUPPORT), (FEAT_NOT_EXIST, FEAT_NOT_EXIST)):
+            rc, tlvs = build_with_feat2(md_mask, 0, 0, 0)
+            self.assertEqual(rc, 0)
+            self.assertEqual(tlvs[FT_CCIF_SMEM], (exp_mask, 0, b""))
+            self.assertFalse(res.announced_smem_mask & (1 << SMEM_USER_CCISM_MCU))
+
+        # Negotiation failure when MD requires MUST_SUPPORT and AP disables it
+        rc, _ = build_with_feat2(FEAT_MUST_SUPPORT, 0, 0x40020000, 0x000B4400, ap_mask=FEAT_NOT_SUPPORT)
+        self.assertEqual(rc, -errno.EOPNOTSUPP)
+
+        # Missing, zero, undersized (< 0xb4280), overflowing, or out-of-bank4-NC region -> -EINVAL
+        for bad_phy, bad_sz in (
+            (0, 0x000B4400),
+            (0x40020000, 0),
+            (0, 0),
+            (0x40020000, ring_total - 1),
+            (0x40020000, 0x1000),
+            (0xFFFF0000, 0x000B4400),
+            (0x48000000, 0x000B4400),
+            (0x40FA0000, 0x000B4400),
+        ):
+            rc, _ = build_with_feat2(FEAT_MUST_SUPPORT, 0, bad_phy, bad_sz)
             self.assertEqual(rc, -errno.EINVAL)
 
     def test_hs3_check(self) -> None:

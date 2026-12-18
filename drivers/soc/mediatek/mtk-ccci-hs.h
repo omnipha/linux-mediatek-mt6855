@@ -436,6 +436,7 @@ int mtk_ccci_ringbuf_create(void *buf, size_t buf_cap, u32 rx_size, u32 tx_size,
 			    u32 *used_out);
 int mtk_ccci_ccism_queue_geom_gen97(u32 qno, bool is_exp, u32 *off_out,
 				    u32 *rx_sz_out, u32 *tx_sz_out);
+u32 mtk_ccci_ccism_ringbuf_total_size_gen97(bool is_exp);
 int mtk_ccci_ccism_ringbuf_init_gen97(void *smem_buf, size_t smem_cap,
 				      bool is_exp, u32 *total_bytes_out);
 int mtk_ccci_q0_ringbuf_inspect(const void *buf, size_t len,

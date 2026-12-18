@@ -1516,7 +1516,10 @@ static int mtk_md1_prepare_hs2_cfg(const struct mtk_ccci_hs1_info *hs1,
 							  MTK_SMEM_USER_RAW_MDCCCI_DBG);
 			break;
 		case MTK_CCCI_FT_CCIF_SMEM:
-			if (!cfg->smem[MTK_SMEM_USER_CCISM_MCU].size)
+			if (!mtk_md1_nc_smem_entry_valid(layout,
+							 MTK_SMEM_USER_CCISM_MCU) ||
+			    cfg->smem[MTK_SMEM_USER_CCISM_MCU].size <
+			    mtk_ccci_ccism_ringbuf_total_size_gen97(false))
 				mtk_md1_flag_missing_smem(unk, fid,
 							  MTK_SMEM_USER_CCISM_MCU);
 			break;

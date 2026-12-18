@@ -4903,6 +4903,147 @@ static void test_ccism_scp_feature14(void)
 	assert(mtk_md1_parse_lk_layout_buf(tag_buf, sizeof(tag_buf), 3U, &layout) == -EFAULT);
 }
 
+static void test_ccif_smem_feature2(void)
+{
+	u8 tag_buf[2048];
+	u8 feats[MTK_CCCI_FEATURE_COUNT];
+	struct mtk_md1_lk_layout layout;
+	struct mtk_md1_hs_ctx hs;
+	struct synth_ccif_env env;
+	struct mtk_md1_ccif_ops ops;
+	u8 mask = 0, ver = 0;
+	u32 dlen = 0, w0 = 0, w1 = 0, total_ring = 0;
+	u32 ring_expected = mtk_ccci_ccism_ringbuf_total_size_gen97(false);
+	u8 *smem_0x13;
+	u8 *ent;
+
+	assert(ring_expected == MTK_CCIF_GEN97_SMEM_TOTAL_SIZE);
+	assert(ring_expected == 737920U);
+
+	/* 1. Valid KK11 LK 0x13 (0x8e039000+0xb4400) announces ring total 0xb4280 */
+	build_synth_lk_tags(tag_buf, true, MTK_CCCI_SMEM_RUNTIME_TOTAL_SZ);
+	assert(mtk_md1_parse_lk_layout_buf(tag_buf, sizeof(tag_buf), 3U, &layout) == 0);
+	add_full_synth_runtime_fields(&layout);
+
+	smem_0x13 = calloc(1U, layout.nc_smem[MTK_SMEM_USER_CCISM_MCU].size);
+	assert(smem_0x13 != NULL);
+	assert(mtk_ccci_ccism_ringbuf_init_gen97(
+		       smem_0x13, layout.nc_smem[MTK_SMEM_USER_CCISM_MCU].size,
+		       false, &total_ring) == 0);
+	assert(total_ring == ring_expected);
+	free(smem_0x13);
+
+	memset(feats, 0, sizeof(feats));
+	feats[MTK_CCCI_FT_BOOT_INFO] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_EXCEPTION_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_CCIF_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	feats[MTK_CCCI_FT_CCISM_SMEM_EXP] = MTK_CCCI_FEAT_MUST_SUPPORT;
+
+	memset(&env, 0, sizeof(env));
+	env.now_ms = 1000ULL;
+	env.hs1_advance_ms = 50ULL;
+	env.hs1_len = MTK_CCCI_HS1_FULL_SIZE;
+	build_synth_hs1(env.hs1_pkt, feats, MTK_CCCI_MD_FEATURE_PATTERN,
+			MTK_CCCI_MD_FEATURE_PATTERN);
+	env.ctrl_count = 1U;
+	env.ctrl_advance_ms[0] = 50ULL;
+	env.ctrl_lens[0] = MTK_CCCI_HDR_SIZE;
+	write_ccci_hdr_le(env.ctrl_pkts[0], 0x11112222U,
+			  MTK_CCCI_MSG_MD_NORMAL_BOOT,
+			  MTK_CCCI_CH_CONTROL_RX, 0U, false, 0x00010001U);
+	init_default_ops(&env, &ops);
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == 0);
+	assert(hs.hs2_sent && hs.hs3_verified);
+	assert((hs.hs2_res.announced_smem_mask &
+		(1ULL << MTK_SMEM_USER_CCISM_MCU)) != 0ULL);
+	assert(find_smem_tlv(env.sent_smem, env.sent_smem_len,
+			     MTK_CCCI_FT_CCIF_SMEM, &mask, &ver,
+			     &dlen, &w0, &w1));
+	assert(mask == MTK_CCCI_FEAT_MUST_SUPPORT && ver == 0U && dlen == 8U);
+	assert(w0 == 0x40039000U && w1 == 0x000b4280U);
+	/* Regression: EXP region stays 0x1e400 */
+	assert(find_smem_tlv(env.sent_smem, env.sent_smem_len,
+			     MTK_CCCI_FT_CCISM_SMEM_EXP, &mask, &ver,
+			     &dlen, &w0, &w1));
+	assert(w0 == 0x400ed400U && w1 == 0x0001e400U);
+
+	/* 2. Unsupported by modem (NOT_SUPPORT) stays 0B even without 0x13 */
+	layout.nc_smem[MTK_SMEM_USER_CCISM_MCU].valid = false;
+	layout.nc_smem[MTK_SMEM_USER_CCISM_MCU].size = 0U;
+	feats[MTK_CCCI_FT_CCIF_SMEM] = MTK_CCCI_FEAT_NOT_SUPPORT;
+	memset(&env, 0, sizeof(env));
+	env.now_ms = 1000ULL;
+	env.hs1_advance_ms = 50ULL;
+	env.hs1_len = MTK_CCCI_HS1_FULL_SIZE;
+	build_synth_hs1(env.hs1_pkt, feats, MTK_CCCI_MD_FEATURE_PATTERN,
+			MTK_CCCI_MD_FEATURE_PATTERN);
+	env.ctrl_count = 1U;
+	env.ctrl_advance_ms[0] = 50ULL;
+	env.ctrl_lens[0] = MTK_CCCI_HDR_SIZE;
+	write_ccci_hdr_le(env.ctrl_pkts[0], 0x11112222U,
+			  MTK_CCCI_MSG_MD_NORMAL_BOOT,
+			  MTK_CCCI_CH_CONTROL_RX, 0U, false, 0x00010001U);
+	init_default_ops(&env, &ops);
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == 0);
+	assert((hs.hs2_res.announced_smem_mask &
+		(1ULL << MTK_SMEM_USER_CCISM_MCU)) == 0ULL);
+	assert(find_smem_tlv(env.sent_smem, env.sent_smem_len,
+			     MTK_CCCI_FT_CCIF_SMEM, &mask, &ver,
+			     &dlen, &w0, &w1));
+	assert(mask == MTK_CCCI_FEAT_NOT_SUPPORT && dlen == 0U);
+
+	/* 3. Missing, undersized (< 0xb4280), out-of-bounds, or c_smem-only 0x13 -> -ENODATA */
+	feats[MTK_CCCI_FT_CCIF_SMEM] = MTK_CCCI_FEAT_MUST_SUPPORT;
+	memset(&env, 0, sizeof(env));
+	env.now_ms = 1000ULL;
+	env.hs1_advance_ms = 50ULL;
+	env.hs1_len = MTK_CCCI_HS1_FULL_SIZE;
+	build_synth_hs1(env.hs1_pkt, feats, MTK_CCCI_MD_FEATURE_PATTERN,
+			MTK_CCCI_MD_FEATURE_PATTERN);
+	init_default_ops(&env, &ops);
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -ENODATA);
+	assert((hs.unknowns.missing_feature_mask &
+		(1ULL << MTK_CCCI_FT_CCIF_SMEM)) != 0ULL);
+	assert((hs.unknowns.missing_smem_user_mask &
+		(1ULL << MTK_SMEM_USER_CCISM_MCU)) != 0ULL);
+	assert(!hs.hs2_sent && env.send_hs2_calls == 0U);
+
+	layout.nc_smem[MTK_SMEM_USER_CCISM_MCU] = (struct mtk_md1_smem_entry_info){
+		.ap_phy = 0x8e039000ULL,
+		.md_view_phy = 0x40039000U,
+		.size = ring_expected - 1U,
+		.valid = true,
+	};
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -ENODATA);
+	assert(!hs.hs2_sent && env.send_hs2_calls == 0U);
+
+	layout.nc_smem[MTK_SMEM_USER_CCISM_MCU] = (struct mtk_md1_smem_entry_info){
+		.ap_phy = 0x8e039000ULL,
+		.md_view_phy = 0x48000000U,
+		.size = 0xb4400U,
+		.valid = true,
+	};
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -ENODATA);
+	assert(!hs.hs2_sent && env.send_hs2_calls == 0U);
+
+	layout.nc_smem[MTK_SMEM_USER_CCISM_MCU].valid = false;
+	layout.c_smem[MTK_SMEM_USER_CCISM_MCU] = (struct mtk_md1_smem_entry_info){
+		.ap_phy = 0x8a039000ULL,
+		.md_view_phy = 0x48039000U,
+		.size = 0xb4400U,
+		.valid = true,
+	};
+	assert(mtk_md1_run_hs_sequence(&hs, &layout, &ops, true) == -ENODATA);
+	assert(!hs.hs2_sent && env.send_hs2_calls == 0U);
+
+	/* 4. LK layout overflow for 0x13 -> -EFAULT */
+	build_synth_lk_tags(tag_buf, true, MTK_CCCI_SMEM_RUNTIME_TOTAL_SZ);
+	ent = tag_buf + 240U + 7U * MD1_LK_SMEM_ENTRY_BYTES;
+	put_smem_ent(ent, 0x8e039000ULL, MTK_SMEM_USER_CCISM_MCU,
+		     0xb4400U, 1U, 0xbffffff0U);
+	assert(mtk_md1_parse_lk_layout_buf(tag_buf, sizeof(tag_buf), 3U, &layout) == -EFAULT);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -4945,6 +5086,8 @@ int main(int argc, char **argv)
 		test_smem_clear_rules_and_bounds();
 	} else if (strcmp(argv[1], "ccism_scp_feature14") == 0) {
 		test_ccism_scp_feature14();
+	} else if (strcmp(argv[1], "ccif_smem_feature2") == 0) {
+		test_ccif_smem_feature2();
 	} else {
 		return 2;
 	}
@@ -5080,6 +5223,9 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
 
     def test_hs_integration_ccism_scp_feature14(self):
         subprocess.run([str(self.bin_path), "ccism_scp_feature14"], check=True)
+
+    def test_hs_integration_ccif_smem_feature2(self):
+        subprocess.run([str(self.bin_path), "ccif_smem_feature2"], check=True)
 
 
 if __name__ == "__main__":

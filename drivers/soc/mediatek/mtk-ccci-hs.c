@@ -296,6 +296,23 @@ static void encode_misc_words(u8 payload[16], u32 w0, u32 w1, u32 w2, u32 w3)
 	put_le32_at(payload, 12, w3);
 }
 
+static bool smem_desc_in_bank4_nc(const struct mtk_ccci_hs2_cfg *cfg,
+				  const struct mtk_ccci_smem_desc *desc,
+				  u32 min_size)
+{
+	if (!desc->md_view_phy || !desc->size || desc->size < min_size)
+		return false;
+	if (desc->md_view_phy > ~(u32)0 - desc->size)
+		return false;
+	if (cfg->bank4_nc_size > 0 &&
+	    (cfg->bank4_nc_md_phy > ~(u32)0 - cfg->bank4_nc_size ||
+	     desc->md_view_phy < cfg->bank4_nc_md_phy ||
+	     desc->md_view_phy + desc->size >
+	     cfg->bank4_nc_md_phy + cfg->bank4_nc_size))
+		return false;
+	return true;
+}
+
 static int append_feature_payload(u8 *smem_buf, size_t smem_cap, size_t *pos,
 				  u8 feat_id, u8 mask, u8 ver,
 				  const struct mtk_ccci_hs2_cfg *cfg,
@@ -321,28 +338,34 @@ static int append_feature_payload(u8 *smem_buf, size_t smem_cap, size_t *pos,
 				   MTK_CCCI_EE_SMEM_TOTAL_SIZE, payload, announced_mask);
 		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
 
-	case MTK_CCCI_FT_CCIF_SMEM:
-		encode_shm_payload(cfg, MTK_SMEM_USER_CCISM_MCU, 0, payload, announced_mask);
-		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask, ver, payload, 8);
+	case MTK_CCCI_FT_CCIF_SMEM: {
+		u32 ring_total = mtk_ccci_ccism_ringbuf_total_size_gen97(false);
 
-	case MTK_CCCI_FT_CCISM_SMEM: {
-		const struct mtk_ccci_smem_desc *scp =
-			&cfg->smem[MTK_SMEM_USER_CCISM_SCP];
-
-		if (!scp->md_view_phy || !scp->size ||
-		    scp->md_view_phy > ~(u32)0 - scp->size)
+		/*
+		 * GPL md_ccif_ring_buf_init() sets ccism->size to the
+		 * initialized Q0..Q15 ring total (ccci_hif_ccif.c:1818) before
+		 * runtime-data prep (ccci_modem.c:1831-1837), rather than the
+		 * larger LK reservation.
+		 */
+		if (!smem_desc_in_bank4_nc(cfg,
+					   &cfg->smem[MTK_SMEM_USER_CCISM_MCU],
+					   ring_total))
 			return -EINVAL;
-		if (cfg->bank4_nc_size > 0 &&
-		    (cfg->bank4_nc_md_phy > ~(u32)0 - cfg->bank4_nc_size ||
-		     scp->md_view_phy < cfg->bank4_nc_md_phy ||
-		     scp->md_view_phy + scp->size >
-		     cfg->bank4_nc_md_phy + cfg->bank4_nc_size))
+		encode_shm_payload(cfg, MTK_SMEM_USER_CCISM_MCU, ring_total,
+				   payload, announced_mask);
+		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask,
+				     ver, payload, 8);
+	}
+
+	case MTK_CCCI_FT_CCISM_SMEM:
+		if (!smem_desc_in_bank4_nc(cfg,
+					   &cfg->smem[MTK_SMEM_USER_CCISM_SCP],
+					   1U))
 			return -EINVAL;
 		encode_shm_payload(cfg, MTK_SMEM_USER_CCISM_SCP, 0, payload,
 				   announced_mask);
 		return append_rt_tlv(smem_buf, smem_cap, pos, feat_id, mask,
 				     ver, payload, 8);
-	}
 
 	case MTK_CCCI_FT_CCB_SMEM:
 		for (i = MTK_SMEM_USER_CCB_DHL; i <= MTK_SMEM_USER_CCB_META; i++) {
@@ -916,14 +939,27 @@ int mtk_ccci_ccism_queue_geom_gen97(u32 qno, bool is_exp, u32 *off_out,
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_ccism_queue_geom_gen97);
 
+u32 mtk_ccci_ccism_ringbuf_total_size_gen97(bool is_exp)
+{
+	const u32 *rx_tbl = is_exp ? gen97_rx_exp_sizes : gen97_rx_q_sizes;
+	const u32 *tx_tbl = is_exp ? gen97_tx_exp_sizes : gen97_tx_q_sizes;
+	u32 total = 0;
+	u32 i;
+
+	for (i = 0; i < MTK_CCIF_QUEUE_NUM; i++)
+		total += MTK_CCCI_RINGBUF_CTL_LEN + rx_tbl[i] + tx_tbl[i];
+
+	return total;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_ccism_ringbuf_total_size_gen97);
+
 int mtk_ccci_ccism_ringbuf_init_gen97(void *smem_buf, size_t smem_cap,
 				      bool is_exp, u32 *total_bytes_out)
 {
 	const u32 *rx_tbl = is_exp ? gen97_rx_exp_sizes : gen97_rx_q_sizes;
 	const u32 *tx_tbl = is_exp ? gen97_tx_exp_sizes : gen97_tx_q_sizes;
-	const u32 expected_total = is_exp ?
-		MTK_CCIF_GEN97_EXP_SMEM_TOTAL_SIZE :
-		MTK_CCIF_GEN97_SMEM_TOTAL_SIZE;
+	const u32 expected_total =
+		mtk_ccci_ccism_ringbuf_total_size_gen97(is_exp);
 	u8 *p = smem_buf;
 	u32 total = 0;
 	u32 i;
