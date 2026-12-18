@@ -7,17 +7,19 @@ one bounded, reversible live probe of mtk-md1-boot + DPMAIF v3 + WWAN netdev:
 
   1. Baseline capture (boot_id, uptime, loaded modules, interrupts, link state)
   2. Module load in exact dependency order
-  3. Bounded observation window (strictly <= 60 s; zero TX, zero PDP attach)
+  3. Bounded observation window (strictly <= 60 s) including Q5 AT/MIPC & data check
   4. Reverse module unload (always attempted, even on load/observation failure)
-  5. Post-cycle verification (same boot_id, zero leftover modem modules/links)
+  5. Post-cycle verification (same boot_id, zero leftover modem modules/links/ports)
   6. Log parsing & sanitized summary emission (no paths/contents/IDs/cal data)
 
 Safety & privacy boundaries:
   - Never reads, writes, serves, fabricates, caches, or logs NVRAM, NVDATA,
-    NVCFG, protect_f/protect_s, IMEI/IMSI/ICCID/serials, calibration, or SIM
-    data; only passes an already-authorized mode token through to the driver.
+    NVCFG, protect_f/protect_s, IMEI/IMSI/ICCID/serials, calibration, model
+    strings, APNs, subscriber IPs, or SIM contents; only passes an
+    already-authorized mode token through to the driver and records booleans
+    and numeric counters.
   - Never touches md1img, EMI-MPU, /dev/mem, or modem storage partitions.
-  - Never reboots, flashes, kills processes, or runs PDP/carrier commands.
+  - Never reboots, flashes, kills processes, or restarts host services.
   - Uses noninteractive stdin (DEVNULL) and finite timeouts on every command.
 """
 
@@ -30,7 +32,9 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import select
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -258,6 +262,23 @@ RE_DPMAIF_NET_OK = re.compile(
 RE_DPMAIF_DISABLED = re.compile(r"DPMAIF\s+probe\s+disabled\s*\(allow_dpmaif_probe=0\)")
 RE_DPMAIF_L2_ERR = re.compile(r"DPMAIF\s+L2\s+err\s+irq=(-?\d+)")
 RE_DPMAIF_TXQ_ERR = re.compile(r"DPMAIF\s+TXQ(\d+)\s+done\s+err=(-?\d+)")
+RE_Q5_PORT_REG = re.compile(
+    r"Q5\s+WWAN\s+port\s+registered:\s*([A-Za-z0-9_]+)\s+type=(\d+)\s+"
+    r"rx_ch=(\d+)\s+tx_ch=(\d+)\s+preopen_allow=(\d+)"
+)
+RE_Q5_BIND_OK = re.compile(
+    r"Q5\s+CCIF\s+port\s+bind\s+OK:\s*q=(\d+)\s+off=(0x[0-9a-fA-F]+)\s+"
+    r"span=(0x[0-9a-fA-F]+)\s+\(at_rx_pkts=(\d+)\s+at_preopen=(\d+)\s+"
+    r"mipc_drops=(\d+)\)"
+)
+RE_Q5_PREOPEN = re.compile(
+    r"Q5\s+port\s+([A-Za-z0-9_]+)\s+buffered\s+pre-open\s+rx\s+len=(\d+)\s+\(cnt=(\d+)\)"
+)
+RE_Q5_PORT_CLOSE = re.compile(
+    r"Q5\s+WWAN\s+port\s+([A-Za-z0-9_]+)\s+close\s+\(rx_pkts=(\d+)\s+"
+    r"rx_bytes=(\d+)\s+tx_pkts=(\d+)\s+tx_bytes=(\d+)\s+rx_drops=(\d+)\)"
+)
+RE_Q5_ERR = re.compile(r"Q5\s+(?:RX\s+drain|port\s+[A-Za-z0-9_]+\s+TX)\s+err=(-?\d+)")
 RE_MTCMOS_OFF = re.compile(r"MD1\s+MTCMOS\s+powered\s+OFF")
 RE_MTCMOS_ALREADY_OFF = re.compile(r"MD1\s+MTCMOS\s+already\s+OFF")
 RE_MTCMOS_TIMEOUT = re.compile(r"MD1\s+MTCMOS\s+disable\s+timeout")
@@ -305,6 +326,7 @@ class SystemPaths:
     dt_mddriver: Path = Path("/sys/firmware/devicetree/base/soc/mddriver")
     backup_dir: Path = DEFAULT_BACKUP_DIR
     real_mount_base: Path = Path("/mnt/vendor")
+    dev_dir: Path = Path("/dev")
 
 
 def resolve_tool(name: str) -> str:
@@ -997,6 +1019,15 @@ def parse_kernel_log(log_text: str) -> dict[str, object]:
         "l2_err_count": 0,
         "tx_done_err_count": 0,
     }
+    q5: dict[str, object] = {
+        "bind_ok": False,
+        "ports_registered": [],
+        "at_preopen_pkts": 0,
+        "at_preopen_bytes": 0,
+        "mipc_preopen_drops": 0,
+        "ports_closed": [],
+        "err_count": 0,
+    }
     teardown: dict[str, object] = {
         "mtcmos_off": "not_observed",
         "flight_mode_on": False,
@@ -1185,6 +1216,55 @@ def parse_kernel_log(log_text: str) -> dict[str, object]:
             dpmaif["tx_done_err_count"] = int(dpmaif["tx_done_err_count"]) + 1
             continue
 
+        m = RE_Q5_PORT_REG.search(line)
+        if m:
+            ports_reg = q5["ports_registered"]
+            assert isinstance(ports_reg, list)
+            ports_reg.append(
+                {
+                    "name": m.group(1),
+                    "type": int(m.group(2)),
+                    "rx_ch": int(m.group(3)),
+                    "tx_ch": int(m.group(4)),
+                    "preopen_allow": bool(int(m.group(5))),
+                }
+            )
+            continue
+
+        m = RE_Q5_BIND_OK.search(line)
+        if m:
+            q5["bind_ok"] = True
+            q5["at_preopen_pkts"] = max(int(q5["at_preopen_pkts"]), int(m.group(5)))
+            q5["mipc_preopen_drops"] = int(m.group(6))
+            continue
+
+        m = RE_Q5_PREOPEN.search(line)
+        if m:
+            if m.group(1) in ("AT", "ttyC0"):
+                q5["at_preopen_bytes"] = int(q5["at_preopen_bytes"]) + int(m.group(2))
+                q5["at_preopen_pkts"] = max(int(q5["at_preopen_pkts"]), int(m.group(3)))
+            continue
+
+        m = RE_Q5_PORT_CLOSE.search(line)
+        if m:
+            ports_closed = q5["ports_closed"]
+            assert isinstance(ports_closed, list)
+            ports_closed.append(
+                {
+                    "name": m.group(1),
+                    "rx_pkts": int(m.group(2)),
+                    "rx_bytes": int(m.group(3)),
+                    "tx_pkts": int(m.group(4)),
+                    "tx_bytes": int(m.group(5)),
+                    "rx_drops": int(m.group(6)),
+                }
+            )
+            continue
+
+        if RE_Q5_ERR.search(line):
+            q5["err_count"] = int(q5["err_count"]) + 1
+            continue
+
         if RE_MTCMOS_TIMEOUT.search(line):
             teardown["mtcmos_off"] = "timeout"
             continue
@@ -1223,8 +1303,393 @@ def parse_kernel_log(log_text: str) -> dict[str, object]:
         "fs_sequence": fs_sequence,
         "exception": exception,
         "dpmaif": dpmaif,
+        "q5": q5,
         "teardown": teardown,
     }
+
+
+def parse_at_response_sanitized(cmd_name: str, raw_text: str) -> dict[str, object]:
+    """Parse an AT reply into booleans and integer codes only, discarding all text."""
+    lines = [ln.strip() for ln in raw_text.replace("\r", "\n").splitlines() if ln.strip()]
+    ok = any(ln == "OK" for ln in lines)
+    error = any(ln == "ERROR" for ln in lines)
+    cme_match = re.search(r"\+CME ERROR:\s*(\d+)", raw_text)
+    cms_match = re.search(r"\+CMS ERROR:\s*(\d+)", raw_text)
+    cme_err = int(cme_match.group(1)) if cme_match else None
+    cms_err = int(cms_match.group(1)) if cms_match else None
+    answered = bool(ok or error or cme_err is not None or cms_err is not None or lines)
+
+    res: dict[str, object] = {
+        "answered": answered,
+        "ok": ok,
+        "error": error,
+        "cme_err": cme_err,
+        "cms_err": cms_err,
+        "rx_len": len(raw_text),
+    }
+
+    if cmd_name == "AT+CGMM":
+        res["has_identity_line"] = any(
+            ln != "AT+CGMM"
+            and ln != "OK"
+            and ln != "ERROR"
+            and not ln.startswith("+CM")
+            for ln in lines
+        )
+    elif cmd_name == "AT+CFUN?":
+        m = re.search(r"\+CFUN:\s*(\d+)", raw_text)
+        res["cfun_mode"] = int(m.group(1)) if m else None
+    elif cmd_name == "AT+CPIN?":
+        res["pin_ready"] = bool(re.search(r"\+CPIN:\s*READY\b", raw_text))
+    elif cmd_name in ("AT+CREG?", "AT+CEREG?", "AT+C5GREG?"):
+        m = re.search(r"\+C(?:|E|5G)REG:\s*\d+\s*,\s*(\d+)", raw_text)
+        reg_stat = int(m.group(1)) if m else None
+        res["reg_stat"] = reg_stat
+        res["registered"] = reg_stat in (1, 5)
+    elif cmd_name == "AT+CGATT?":
+        m = re.search(r"\+CGATT:\s*(\d+)", raw_text)
+        res["cgatt"] = int(m.group(1)) if m else None
+    elif cmd_name == "AT+CGDCONT?":
+        cids = [int(m.group(1)) for m in re.finditer(r"^\+CGDCONT:\s*(\d+)\s*,", raw_text, re.MULTILINE)]
+        res["defined_cid_count"] = len(cids)
+        res["cid1_defined"] = 1 in cids
+    elif cmd_name == "AT+CGACT?":
+        m = re.search(r"\+CGACT:\s*1\s*,\s*(\d+)", raw_text)
+        res["cid1_active"] = bool(m and m.group(1) == "1")
+
+    return res
+
+
+def _wait_char_node(path: Path, deadline: float, monotonic_fn: Callable[[], float], sleep_fn: Callable[[float], None]) -> tuple[bool, bool]:
+    while True:
+        try:
+            st = os.stat(path)
+            return True, stat.S_ISCHR(st.st_mode)
+        except OSError:
+            rem = deadline - monotonic_fn()
+            if rem <= 0:
+                return False, False
+            sleep_fn(min(0.1, rem))
+
+
+def _drain_nonblock_fd(
+    fd: int,
+    timeout_s: float,
+    monotonic_fn: Callable[[], float],
+) -> tuple[int, int, bytes]:
+    deadline = monotonic_fn() + max(0.0, timeout_s)
+    chunks = 0
+    total = 0
+    buf = bytearray()
+    while True:
+        rem = deadline - monotonic_fn()
+        if rem <= 0:
+            break
+        rlist, _, _ = select.select([fd], [], [], min(0.25, rem))
+        if not rlist:
+            continue
+        try:
+            data = os.read(fd, 4096)
+        except BlockingIOError:
+            continue
+        except OSError:
+            break
+        if not data:
+            break
+        chunks += 1
+        total += len(data)
+        if len(buf) < 65536:
+            buf.extend(data[: 65536 - len(buf)])
+    return chunks, total, bytes(buf)
+
+
+def _send_at_sanitized(
+    fd: int,
+    cmd: str,
+    timeout_s: float,
+    monotonic_fn: Callable[[], float],
+    counters: dict[str, int],
+) -> dict[str, object]:
+    payload = (cmd + "\r").encode("ascii")
+    sent = 0
+    deadline = monotonic_fn() + max(0.1, timeout_s)
+    while sent < len(payload):
+        rem = deadline - monotonic_fn()
+        if rem <= 0:
+            return parse_at_response_sanitized(cmd, "")
+        _, wlist, _ = select.select([], [fd], [], rem)
+        if not wlist:
+            return parse_at_response_sanitized(cmd, "")
+        try:
+            n = os.write(fd, payload[sent:])
+            sent += n
+            counters["at_tx_bytes"] += n
+        except BlockingIOError:
+            continue
+        except OSError as exc:
+            return {
+                "answered": False,
+                "ok": False,
+                "error": True,
+                "write_errno": exc.errno,
+                "rx_len": 0,
+            }
+
+    rx = bytearray()
+    while True:
+        rem = deadline - monotonic_fn()
+        if rem <= 0:
+            break
+        rlist, _, _ = select.select([fd], [], [], min(0.25, rem))
+        if not rlist:
+            continue
+        try:
+            chunk = os.read(fd, 4096)
+        except BlockingIOError:
+            continue
+        except OSError:
+            break
+        if not chunk:
+            break
+        counters["at_rx_bytes"] += len(chunk)
+        rx.extend(chunk)
+        decoded = rx.decode("latin1", errors="ignore")
+        if re.search(r"(?:^|\r|\n)(?:OK|ERROR|\+CM[ES] ERROR:\s*\d+)\s*(?:\r|\n|$)", decoded):
+            break
+
+    decoded_final = rx.decode("latin1", errors="ignore")
+    parsed = parse_at_response_sanitized(cmd, decoded_final)
+    del rx, decoded_final
+    return parsed
+
+
+def _read_sys_net_int(path: Path) -> int | None:
+    try:
+        return int(read_text_ro(path, max_bytes=64).strip())
+    except (OSError, ValueError):
+        return None
+
+
+def probe_q5_wwan_channels(
+    *,
+    paths: SystemPaths,
+    hs3_only: bool,
+    deadline: float,
+    run_cmd: Callable[[Sequence[str], float], CmdResult],
+    monotonic_fn: Callable[[], float],
+    sleep_fn: Callable[[float], None],
+) -> dict[str, object]:
+    """Perform bounded, strictly sanitized Q5 AT/MIPC and SIM1/PDP checks."""
+    out: dict[str, object] = {
+        "at_dev_exists": False,
+        "at_dev_is_chr": False,
+        "mipc_dev_exists": False,
+        "mipc_dev_is_chr": False,
+        "at_open_ok": False,
+        "at_open_errno": None,
+        "at_preopen_rx_chunks": 0,
+        "at_preopen_rx_bytes": 0,
+        "at_tx_bytes": 0,
+        "at_rx_bytes": 0,
+        "at_ping_answered": False,
+        "at_ping_ok": False,
+        "at_cgmm_answered": False,
+        "at_cgmm_ok": False,
+        "at_cgmm_has_identity": False,
+        "mipc_open_ok": False,
+        "mipc_open_errno": None,
+        "mipc_rx_chunks": 0,
+        "mipc_rx_bytes": 0,
+        "cfun_before": None,
+        "cfun_after": None,
+        "sim1_pin_ready": False,
+        "sim1_creg_stat": None,
+        "sim1_cereg_stat": None,
+        "sim1_c5greg_stat": None,
+        "sim1_cgatt": None,
+        "sim1_registered": False,
+        "cgdcont_defined_count": 0,
+        "cgdcont_cid1_defined": False,
+        "wwan0_up_rc": None,
+        "cgact_activate_ok": False,
+        "cgact_activate_cme_err": None,
+        "cid1_active": False,
+        "wwan0_carrier": None,
+        "wwan0_operstate": None,
+        "wwan0_rx_packets": None,
+        "wwan0_tx_packets": None,
+        "wwan0_rx_bytes": None,
+        "wwan0_tx_bytes": None,
+        "wwan0_data_call_up": False,
+    }
+    counters = {"at_tx_bytes": 0, "at_rx_bytes": 0}
+    node_deadline = min(deadline, monotonic_fn() + 0.2)
+    at_path = paths.dev_dir / "wwan0at0"
+    mipc_path = paths.dev_dir / "wwan0mipc0"
+
+    at_ex, at_chr = _wait_char_node(at_path, node_deadline, monotonic_fn, sleep_fn)
+    mipc_ex, mipc_chr = _wait_char_node(mipc_path, node_deadline, monotonic_fn, sleep_fn)
+    out["at_dev_exists"] = at_ex
+    out["at_dev_is_chr"] = at_chr
+    out["mipc_dev_exists"] = mipc_ex
+    out["mipc_dev_is_chr"] = mipc_chr
+
+    if mipc_ex and mipc_chr and monotonic_fn() < deadline:
+        mfd = -1
+        try:
+            mfd = os.open(str(mipc_path), os.O_RDWR | os.O_NONBLOCK | os.O_NOCTTY)
+            out["mipc_open_ok"] = True
+            mc, mb, _ = _drain_nonblock_fd(
+                mfd, min(0.5, max(0.0, deadline - monotonic_fn())), monotonic_fn
+            )
+            out["mipc_rx_chunks"] = mc
+            out["mipc_rx_bytes"] = mb
+        except OSError as exc:
+            out["mipc_open_errno"] = exc.errno
+        finally:
+            if mfd >= 0:
+                os.close(mfd)
+
+    if at_ex and at_chr and monotonic_fn() < deadline:
+        afd = -1
+        activated_cid1 = False
+        set_link_up = False
+        try:
+            afd = os.open(str(at_path), os.O_RDWR | os.O_NONBLOCK | os.O_NOCTTY)
+            out["at_open_ok"] = True
+            ac, ab, _ = _drain_nonblock_fd(
+                afd, min(0.6, max(0.0, deadline - monotonic_fn())), monotonic_fn
+            )
+            out["at_preopen_rx_chunks"] = ac
+            out["at_preopen_rx_bytes"] = ab
+
+            ping = _send_at_sanitized(
+                afd, "AT", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+            )
+            if not ping.get("ok") and monotonic_fn() + 1.0 < deadline:
+                ping = _send_at_sanitized(
+                    afd, "AT", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                )
+            out["at_ping_answered"] = bool(ping.get("answered"))
+            out["at_ping_ok"] = bool(ping.get("ok"))
+
+            if out["at_ping_ok"] and monotonic_fn() + 0.5 < deadline:
+                cgmm = _send_at_sanitized(
+                    afd, "AT+CGMM", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                )
+                out["at_cgmm_answered"] = bool(cgmm.get("answered"))
+                out["at_cgmm_ok"] = bool(cgmm.get("ok"))
+                out["at_cgmm_has_identity"] = bool(cgmm.get("has_identity_line"))
+
+                cfun0 = _send_at_sanitized(
+                    afd, "AT+CFUN?", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                )
+                out["cfun_before"] = cfun0.get("cfun_mode")
+                if out["cfun_before"] in (0, 4) and monotonic_fn() + 5.0 < deadline:
+                    _send_at_sanitized(
+                        afd, "AT+CFUN=1", min(5.0, max(0.5, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    cfun1 = _send_at_sanitized(
+                        afd, "AT+CFUN?", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    out["cfun_after"] = cfun1.get("cfun_mode")
+                else:
+                    out["cfun_after"] = out["cfun_before"]
+
+                poll_until = min(deadline - 6.0, monotonic_fn() + 8.0)
+                while True:
+                    if monotonic_fn() + 0.5 >= deadline:
+                        break
+                    cpin = _send_at_sanitized(
+                        afd, "AT+CPIN?", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    out["sim1_pin_ready"] = bool(cpin.get("pin_ready"))
+                    creg = _send_at_sanitized(
+                        afd, "AT+CREG?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    cereg = _send_at_sanitized(
+                        afd, "AT+CEREG?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    c5greg = _send_at_sanitized(
+                        afd, "AT+C5GREG?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    cgatt = _send_at_sanitized(
+                        afd, "AT+CGATT?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    out["sim1_creg_stat"] = creg.get("reg_stat")
+                    out["sim1_cereg_stat"] = cereg.get("reg_stat")
+                    out["sim1_c5greg_stat"] = c5greg.get("reg_stat")
+                    out["sim1_cgatt"] = cgatt.get("cgatt")
+                    reg = bool(
+                        creg.get("registered")
+                        or cereg.get("registered")
+                        or c5greg.get("registered")
+                    )
+                    out["sim1_registered"] = reg
+                    if reg or monotonic_fn() >= poll_until:
+                        break
+                    sleep_fn(min(1.0, max(0.0, poll_until - monotonic_fn())))
+
+                if not hs3_only and monotonic_fn() + 2.0 < deadline:
+                    cgd = _send_at_sanitized(
+                        afd, "AT+CGDCONT?", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    out["cgdcont_defined_count"] = int(cgd.get("defined_cid_count") or 0)
+                    out["cgdcont_cid1_defined"] = bool(cgd.get("cid1_defined"))
+
+                    up_res = run_cmd(["ip", "link", "set", "dev", "wwan0", "up"], DEFAULT_CMD_TIMEOUT_SECONDS)
+                    out["wwan0_up_rc"] = up_res.returncode
+                    set_link_up = up_res.returncode == 0
+                    sleep_fn(min(0.5, max(0.0, deadline - monotonic_fn())))
+
+                    if monotonic_fn() + 1.5 < deadline:
+                        act = _send_at_sanitized(
+                            afd,
+                            "AT+CGACT=1,1",
+                            min(8.0, max(0.5, deadline - monotonic_fn())),
+                            monotonic_fn,
+                            counters,
+                        )
+                        out["cgact_activate_ok"] = bool(act.get("ok"))
+                        out["cgact_activate_cme_err"] = act.get("cme_err")
+                        activated_cid1 = bool(act.get("ok"))
+
+                    if monotonic_fn() + 0.8 < deadline:
+                        act_q = _send_at_sanitized(
+                            afd, "AT+CGACT?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        )
+                        out["cid1_active"] = bool(act_q.get("cid1_active"))
+
+                    net_dir = paths.sys_net / "wwan0"
+                    out["wwan0_carrier"] = _read_sys_net_int(net_dir / "carrier")
+                    try:
+                        st_txt = read_text_ro(net_dir / "operstate", max_bytes=64).strip()
+                        if st_txt in ("up", "down", "unknown", "dormant", "lowerlayerdown"):
+                            out["wwan0_operstate"] = st_txt
+                    except OSError:
+                        pass
+                    stats_dir = net_dir / "statistics"
+                    out["wwan0_rx_packets"] = _read_sys_net_int(stats_dir / "rx_packets")
+                    out["wwan0_tx_packets"] = _read_sys_net_int(stats_dir / "tx_packets")
+                    out["wwan0_rx_bytes"] = _read_sys_net_int(stats_dir / "rx_bytes")
+                    out["wwan0_tx_bytes"] = _read_sys_net_int(stats_dir / "tx_bytes")
+                    out["wwan0_data_call_up"] = bool(
+                        out["cid1_active"] and out["wwan0_carrier"] == 1
+                    )
+        except OSError as exc:
+            out["at_open_errno"] = exc.errno
+        finally:
+            if afd >= 0:
+                if activated_cid1:
+                    _send_at_sanitized(afd, "AT+CGACT=0,1", 2.0, monotonic_fn, counters)
+                os.close(afd)
+            if set_link_up:
+                run_cmd(["ip", "link", "set", "dev", "wwan0", "down"], DEFAULT_CMD_TIMEOUT_SECONDS)
+
+    out["at_tx_bytes"] = counters["at_tx_bytes"]
+    out["at_rx_bytes"] = counters["at_rx_bytes"]
+    return out
+
 
 
 def assert_sanitized_text(text: str) -> None:
@@ -1241,6 +1706,8 @@ def format_summary_text(summary: dict[str, object]) -> str:
     fs_seq = summary["fs_sequence"]
     exc = summary["exception"]
     dpm = summary["dpmaif"]
+    q5 = summary.get("q5")
+    q5_probe = summary.get("q5_probe")
     td = summary["teardown"]
     assert isinstance(hs, dict)
     assert isinstance(fs_seq, list)
@@ -1289,10 +1756,32 @@ def format_summary_text(summary: dict[str, object]) -> str:
         f"net_reg={dpm['net_registered']} l2_err={dpm['l2_err_count']} "
         f"tx_err={dpm['tx_done_err_count']}"
     )
+    if isinstance(q5, dict):
+        reg_names = [str(p.get("name")) for p in (q5.get("ports_registered") or []) if isinstance(p, dict)]
+        lines.append(
+            f"Q5: bind_ok={q5.get('bind_ok')} ports={reg_names} "
+            f"at_preopen_pkts={q5.get('at_preopen_pkts')} "
+            f"at_preopen_bytes={q5.get('at_preopen_bytes')} "
+            f"mipc_drops={q5.get('mipc_preopen_drops')} err={q5.get('err_count')}"
+        )
+    if isinstance(q5_probe, dict) and q5_probe:
+        lines.append(
+            f"Q5 probe: at_dev={q5_probe.get('at_dev_exists')} "
+            f"mipc_dev={q5_probe.get('mipc_dev_exists')} "
+            f"at_open={q5_probe.get('at_open_ok')} "
+            f"preopen_rx={q5_probe.get('at_preopen_rx_bytes')}B/{q5_probe.get('at_preopen_rx_chunks')}c "
+            f"at_ok={q5_probe.get('at_ping_ok')} cgmm_ok={q5_probe.get('at_cgmm_ok')} "
+            f"mipc_open={q5_probe.get('mipc_open_ok')} "
+            f"mipc_rx={q5_probe.get('mipc_rx_bytes')}B "
+            f"sim1_pin={q5_probe.get('sim1_pin_ready')} "
+            f"sim1_reg={q5_probe.get('sim1_registered')} "
+            f"pdp_up={q5_probe.get('wwan0_data_call_up')}"
+        )
     lines.append(
         f"Teardown: mtcmos={td['mtcmos_off']} flight_mode_1={td['flight_mode_on']} "
         f"rmmod_ok={td.get('rmmod_ok')} remaining={td.get('modules_remaining')} "
         f"wwan0_after={td.get('wwan0_present_after')} "
+        f"ports_after=(at={td.get('wwan0at0_present_after')},mipc={td.get('wwan0mipc0_present_after')}) "
         f"same_boot={td.get('same_boot_id')}"
     )
     text = "\n".join(lines) + "\n"
@@ -1397,6 +1886,7 @@ def execute_live_cycle(
     paths: SystemPaths = SystemPaths(),
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
+    port_probe_fn: Callable[..., dict[str, object]] | None = None,
 ) -> tuple[int, dict[str, object], str]:
     """Run one reversible load -> bounded observe -> reverse unload cycle."""
     import json
@@ -1420,6 +1910,7 @@ def execute_live_cycle(
     unload_errors: list[str] = []
     mount_errors: list[str] = []
     observed_wwan0_states: list[str] = []
+    q5_probe_result: dict[str, object] = {}
 
     try:
         if real_mode:
@@ -1493,6 +1984,15 @@ def execute_live_cycle(
 
         if not mount_errors and not load_errors:
             deadline = monotonic_fn() + observe_seconds
+            probe_fn = port_probe_fn or probe_q5_wwan_channels
+            q5_probe_result = probe_fn(
+                paths=paths,
+                hs3_only=hs3_only,
+                deadline=deadline,
+                run_cmd=run_cmd,
+                monotonic_fn=monotonic_fn,
+                sleep_fn=sleep_fn,
+            )
             while True:
                 if not hs3_only:
                     ip_res = run_cmd(
@@ -1545,10 +2045,13 @@ def execute_live_cycle(
     teardown["rmmod_ok"] = len(unload_errors) == 0
     teardown["modules_remaining"] = post["modem_modules_loaded"]
     teardown["wwan0_present_after"] = post["wwan0_present"]
+    teardown["wwan0at0_present_after"] = (paths.dev_dir / "wwan0at0").exists()
+    teardown["wwan0mipc0_present_after"] = (paths.dev_dir / "wwan0mipc0").exists()
     teardown["same_boot_id"] = baseline["boot_id"] == post["boot_id"]
     if real_mode:
         teardown["real_mounts_remaining_count"] = real_mounts_remaining
 
+    summary["q5_probe"] = q5_probe_result
     summary["cycle"] = {
         "utc": datetime.datetime.now(tz=datetime.timezone.utc).isoformat(timespec="seconds"),
         "kernel_release": os.uname().release,
@@ -1593,6 +2096,8 @@ def execute_live_cycle(
         and bool(teardown["same_boot_id"])
         and not post["modem_modules_loaded"]
         and not post["wwan0_present"]
+        and not teardown["wwan0at0_present_after"]
+        and not teardown["wwan0mipc0_present_after"]
         and bool(hs["hs3_verified"])
         and not bool(exc["ccif_ex"])
         and int(exc["kernel_fault_lines"]) == 0

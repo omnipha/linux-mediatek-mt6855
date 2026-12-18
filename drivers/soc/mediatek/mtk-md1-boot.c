@@ -46,6 +46,7 @@
 #include <linux/unaligned.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
+#include <linux/wwan.h>
 
 #include "mtk-ccci-hs.h"
 #include "mtk-dpmaif-plat.h"
@@ -208,6 +209,8 @@ MODULE_PARM_DESC(fs_real_roots,
 #define MD1_FS_MAX_DENIED_PKTS		64U
 #define MD1_FS_MAX_HANDLES		64U
 #define MD1_RPC_TRNG_SMC_ID		0xc200026aU
+#define MD1_Q5_RX_BUDGET		64U
+#define MD1_Q5_TX_RETRY_MAX		500U
 
 struct mtk_md1_smem_entry_info {
 	u64 ap_phy;
@@ -466,6 +469,48 @@ struct mtk_md1_q4_fs_io {
 	enum mtk_md1_q4_fs_err_stage err_stage;
 	size_t err_len;
 };
+
+enum mtk_md1_q5_err_stage {
+	MTK_MD1_Q5_ERR_NONE = 0,
+	MTK_MD1_Q5_ERR_DEQUEUE,
+	MTK_MD1_Q5_ERR_PARSE,
+	MTK_MD1_Q5_ERR_BUILD_TX,
+	MTK_MD1_Q5_ERR_TX_ENQUEUE,
+	MTK_MD1_Q5_ERR_CCIF_SEND,
+	MTK_MD1_Q5_ERR_DELIVER,
+};
+
+struct mtk_md1_q5_port_io_state {
+	const struct mtk_ccci_q5_port_cfg *cfg;
+	bool open;
+	u16 tx_seq;
+	u32 preopen_rx_cnt;
+	u64 rx_pkts;
+	u64 rx_bytes;
+	u64 tx_pkts;
+	u64 tx_bytes;
+	u64 rx_drop_cnt;
+};
+
+struct mtk_md1_q5_io {
+	void *priv;
+	void *q5_rb;
+	u32 q5_span;
+	u8 *rx_pkt_buf;
+	size_t rx_pkt_cap;
+	u8 *tx_pkt_buf;
+	size_t tx_pkt_cap;
+	u32 max_rx_pkts;
+	u32 unhandled_ch_cnt;
+	struct mtk_md1_q5_port_io_state *ports;
+	size_t port_cnt;
+	bool (*is_port_open)(void *priv, size_t port_idx);
+	int (*deliver_rx)(void *priv, size_t port_idx, const u8 *payload,
+			  size_t payload_len, bool is_open);
+	int (*send_q5)(void *priv);
+	enum mtk_md1_q5_err_stage err_stage;
+	u16 err_ch;
+};
 /* END_HOST_TESTABLE_HS_INTEGRATION */
 
 struct lk_modem_info_v2 {
@@ -496,6 +541,21 @@ struct mtk_md1_fs_handle {
 	char search_pattern[MTK_CCCI_SCRATCH_NAME_MAX];
 	u8 attr_req;
 	u8 attr_mask;
+};
+
+struct mtk_md1_q5_port {
+	struct mtk_md1_boot *ctx;
+	const struct mtk_ccci_q5_port_cfg *cfg;
+	enum wwan_port_type wwan_type;
+	struct wwan_port *wwan_port;
+	atomic_t usage_cnt;
+	u16 tx_seq;
+	u32 preopen_rx_cnt;
+	u64 rx_pkts;
+	u64 rx_bytes;
+	u64 tx_pkts;
+	u64 tx_bytes;
+	u64 rx_drop_cnt;
 };
 
 struct mtk_md1_boot {
@@ -568,6 +628,24 @@ struct mtk_md1_boot {
 	struct workqueue_struct *dpmaif_wq;
 	struct work_struct dpmaif_rx_refill_work;
 	struct work_struct dpmaif_tx_work[MTK_DPMAIF_V3_TXQ_NUM];
+
+	struct mutex ccif_send_lock;
+	struct mutex q5_tx_lock;
+	struct mtk_md1_q5_port q5_ports[MTK_CCCI_Q5_PORT_COUNT];
+	struct workqueue_struct *q5_wq;
+	struct work_struct q5_rx_work;
+	struct workqueue_struct *post_hs3_wq;
+	struct work_struct post_hs3_work;
+	void *ccism_va;
+	u32 ccism_size;
+	u32 q5_off;
+	u32 q5_span;
+	bool q5_active;
+	bool q5_tearing_down;
+	bool post_hs3_active;
+	u8 q5_rx_pkt_buf[MTK_CCCI_Q5_MAX_PKT_SIZE];
+	u8 q5_tx_pkt_buf[MTK_CCCI_Q5_MAX_PKT_SIZE];
+	u8 post_hs3_q0_buf[MTK_CCCI_CTRL_BUF_SIZE];
 };
 
 static struct platform_device *mtk_md1_boot_pdev;
@@ -3714,6 +3792,168 @@ static int mtk_md1_handle_q4_fs(struct mtk_md1_q4_fs_io *io,
 	return rc;
 }
 
+static int mtk_md1_q5_find_port_by_rx_ch(const struct mtk_md1_q5_io *io,
+					  u16 rx_ch)
+{
+	const struct mtk_ccci_q5_port_cfg *cfg;
+	size_t i;
+
+	cfg = mtk_ccci_q5_port_by_rx_ch(rx_ch);
+	if (!cfg || !io || !io->ports)
+		return -1;
+
+	for (i = 0U; i < io->port_cnt; i++) {
+		if (io->ports[i].cfg == cfg ||
+		    (io->ports[i].cfg && io->ports[i].cfg->rx_ch == rx_ch))
+			return (int)i;
+	}
+	return -1;
+}
+
+static int mtk_md1_q5_drain_rx(struct mtk_md1_q5_io *io, u32 *handled_out)
+{
+	u32 i, limit, handled = 0U;
+	int rc = 0;
+
+	if (handled_out)
+		*handled_out = 0U;
+	if (!io || !io->q5_rb || !io->rx_pkt_buf || !io->ports ||
+	    !io->deliver_rx)
+		return -EINVAL;
+
+	io->err_stage = MTK_MD1_Q5_ERR_NONE;
+	io->err_ch = 0U;
+	limit = io->max_rx_pkts ? io->max_rx_pkts : 64U;
+
+	for (i = 0U; i < limit; i++) {
+		struct mtk_md1_q5_port_io_state *ps;
+		const u8 *payload = NULL;
+		size_t pkt_len = 0U, payload_len = 0U;
+		u16 rx_ch = 0U, rx_seq = 0U;
+		bool assert_bit = false;
+		bool is_open;
+		int idx;
+
+		rc = mtk_ccci_ringbuf_dequeue_rx(io->q5_rb, io->q5_span,
+						 io->rx_pkt_buf,
+						 io->rx_pkt_cap, &pkt_len);
+		if (rc == -EAGAIN) {
+			rc = 0;
+			break;
+		}
+		if (rc < 0) {
+			io->err_stage = MTK_MD1_Q5_ERR_DEQUEUE;
+			break;
+		}
+
+		rc = mtk_ccci_parse_port_rx_pkt(io->rx_pkt_buf, pkt_len,
+						&rx_ch, &rx_seq, &assert_bit,
+						&payload, &payload_len);
+		if (rc < 0) {
+			io->err_stage = MTK_MD1_Q5_ERR_PARSE;
+			break;
+		}
+
+		idx = mtk_md1_q5_find_port_by_rx_ch(io, rx_ch);
+		if (idx < 0) {
+			io->unhandled_ch_cnt++;
+			handled++;
+			continue;
+		}
+
+		ps = &io->ports[idx];
+		is_open = io->is_port_open ?
+			  io->is_port_open(io->priv, (size_t)idx) : ps->open;
+		if (!is_open && !ps->cfg->allow_rx_when_closed) {
+			ps->rx_drop_cnt++;
+			handled++;
+			continue;
+		}
+		if (!is_open &&
+		    ps->preopen_rx_cnt >= MTK_CCCI_CHAR_MAX_QUEUE_LEN) {
+			ps->rx_drop_cnt++;
+			handled++;
+			continue;
+		}
+
+		rc = io->deliver_rx(io->priv, (size_t)idx, payload, payload_len,
+				    is_open);
+		if (rc < 0) {
+			io->err_stage = MTK_MD1_Q5_ERR_DELIVER;
+			io->err_ch = rx_ch;
+			break;
+		}
+
+		if (!is_open)
+			ps->preopen_rx_cnt++;
+		ps->rx_pkts++;
+		ps->rx_bytes += payload_len;
+		handled++;
+	}
+
+	if (handled_out)
+		*handled_out = handled;
+	return rc;
+}
+
+static int mtk_md1_q5_send_payload(struct mtk_md1_q5_io *io, size_t port_idx,
+				   const u8 *payload, size_t payload_len,
+				   bool assert_bit)
+{
+	struct mtk_md1_q5_port_io_state *ps;
+	size_t off = 0U;
+	int rc;
+
+	if (!io || !io->q5_rb || !io->tx_pkt_buf || !io->ports || !io->send_q5)
+		return -EINVAL;
+	if (port_idx >= io->port_cnt || !payload || !payload_len)
+		return -EINVAL;
+
+	ps = &io->ports[port_idx];
+	if (!ps->cfg)
+		return -EINVAL;
+
+	io->err_stage = MTK_MD1_Q5_ERR_NONE;
+	io->err_ch = ps->cfg->tx_ch;
+
+	while (off < payload_len) {
+		size_t chunk = payload_len - off;
+		size_t pkt_len = 0U;
+
+		if (chunk > MTK_CCCI_DEFAULT_NET_MTU)
+			chunk = MTK_CCCI_DEFAULT_NET_MTU;
+
+		rc = mtk_ccci_build_port_tx_pkt(ps->cfg->tx_ch, ps->tx_seq,
+						assert_bit, payload + off,
+						chunk, io->tx_pkt_buf,
+						io->tx_pkt_cap, &pkt_len);
+		if (rc < 0) {
+			io->err_stage = MTK_MD1_Q5_ERR_BUILD_TX;
+			return rc;
+		}
+
+		rc = mtk_ccci_ringbuf_enqueue_tx(io->q5_rb, io->q5_span,
+						 io->tx_pkt_buf, pkt_len);
+		if (rc < 0) {
+			io->err_stage = MTK_MD1_Q5_ERR_TX_ENQUEUE;
+			return rc;
+		}
+
+		ps->tx_seq++;
+		ps->tx_pkts++;
+		ps->tx_bytes += chunk;
+		off += chunk;
+
+		rc = io->send_q5(io->priv);
+		if (rc < 0) {
+			io->err_stage = MTK_MD1_Q5_ERR_CCIF_SEND;
+			return rc;
+		}
+	}
+
+	return 0;
+}
+
 static int
 mtk_md1_format_phy_cap_indicators(const struct mtk_md1_lk_layout *layout,
 				  char *buf, size_t buf_sz)
@@ -3832,6 +4072,10 @@ static void snapshot_ccif_sram(struct mtk_md1_boot *ctx)
 static irqreturn_t mtk_md1_ccif_irq0(int irq, void *data)
 {
 	struct mtk_md1_boot *ctx = data;
+	struct workqueue_struct *q5_wq = NULL;
+	struct workqueue_struct *post_hs3_wq = NULL;
+	bool sched_q5 = false;
+	bool sched_post_hs3 = false;
 	unsigned long flags;
 	u32 rchnum;
 
@@ -3842,8 +4086,25 @@ static irqreturn_t mtk_md1_ccif_irq0(int irq, void *data)
 	snapshot_ccif_sram(ctx);
 	if (rchnum & 0xffffU)
 		writel(rchnum & 0xffffU, ctx->ap_ccif + CCIF_ACK);
+	if (ctx->q5_active && !ctx->q5_tearing_down) {
+		if ((rchnum & BIT(MTK_CCIF_D2H_RINGQ5)) && ctx->q5_wq) {
+			q5_wq = ctx->q5_wq;
+			sched_q5 = true;
+		}
+		if (ctx->post_hs3_active && ctx->post_hs3_wq &&
+		    (rchnum & (BIT(MTK_CCIF_D2H_RINGQ0) |
+			       BIT(MTK_CCIF_D2H_RINGQ1) |
+			       BIT(MTK_CCIF_D2H_RINGQ4)))) {
+			post_hs3_wq = ctx->post_hs3_wq;
+			sched_post_hs3 = true;
+		}
+	}
 	spin_unlock_irqrestore(&ctx->lock, flags);
 
+	if (sched_q5)
+		queue_work(q5_wq, &ctx->q5_rx_work);
+	if (sched_post_hs3)
+		queue_work(post_hs3_wq, &ctx->post_hs3_work);
 	wake_up(&ctx->hs1_wq);
 	return IRQ_HANDLED;
 }
@@ -5013,15 +5274,16 @@ static int mtk_md1_ccif_send_q(struct mtk_md1_boot *ctx, u32 ccif_ch)
 	if (ccif_ch >= MTK_CCIF_CH_NUM)
 		return -EINVAL;
 
+	mutex_lock(&ctx->ccif_send_lock);
 	ret = readl_poll_timeout(ctx->ap_ccif + CCIF_BUSY, busy_val,
 				 !(busy_val & BIT(ccif_ch)), 10, 10000);
-	if (ret)
-		return ret;
-
-	writel(BIT(ccif_ch), ctx->ap_ccif + CCIF_BUSY);
-	wmb(); /* Publish TX ring write before ringing CCIF channel */
-	writel(ccif_ch, ctx->ap_ccif + CCIF_TCHNUM);
-	return 0;
+	if (!ret) {
+		writel(BIT(ccif_ch), ctx->ap_ccif + CCIF_BUSY);
+		wmb(); /* Publish TX ring write before ringing CCIF channel */
+		writel(ccif_ch, ctx->ap_ccif + CCIF_TCHNUM);
+	}
+	mutex_unlock(&ctx->ccif_send_lock);
+	return ret;
 }
 
 static atomic_t mtk_md1_scratch_instances = ATOMIC_INIT(0);
@@ -7910,8 +8172,437 @@ static int mtk_md1_init_ccb_ctrl_smem(struct mtk_md1_boot *ctx)
 	return 0;
 }
 
+static int mtk_md1_q5_port_start(struct wwan_port *wwan_port)
+{
+	struct mtk_md1_q5_port *port = wwan_port_get_drvdata(wwan_port);
+	struct mtk_md1_boot *ctx;
+
+	if (!allow_md1_release)
+		return -EPERM;
+	if (!port || !port->ctx)
+		return -ENODEV;
+
+	ctx = port->ctx;
+	if (READ_ONCE(ctx->q5_tearing_down) || !READ_ONCE(ctx->q5_active))
+		return -ENODEV;
+
+	atomic_inc(&port->usage_cnt);
+	if (ctx->q5_wq)
+		queue_work(ctx->q5_wq, &ctx->q5_rx_work);
+	dev_info(ctx->dev,
+		 "Q5 WWAN port %s open (rx_ch=%u tx_ch=%u usage=%d preopen_rx=%u rx_pkts=%llu rx_drops=%llu)\n",
+		 port->cfg->stock_name, port->cfg->rx_ch, port->cfg->tx_ch,
+		 atomic_read(&port->usage_cnt), port->preopen_rx_cnt,
+		 port->rx_pkts, port->rx_drop_cnt);
+	return 0;
+}
+
+static void mtk_md1_q5_port_stop(struct wwan_port *wwan_port)
+{
+	struct mtk_md1_q5_port *port = wwan_port_get_drvdata(wwan_port);
+
+	if (!port || !port->ctx)
+		return;
+
+	if (atomic_dec_return(&port->usage_cnt) < 0)
+		atomic_set(&port->usage_cnt, 0);
+	dev_info(port->ctx->dev,
+		 "Q5 WWAN port %s close (rx_pkts=%llu rx_bytes=%llu tx_pkts=%llu tx_bytes=%llu rx_drops=%llu)\n",
+		 port->cfg->stock_name, port->rx_pkts, port->rx_bytes,
+		 port->tx_pkts, port->tx_bytes, port->rx_drop_cnt);
+}
+
+static int mtk_md1_q5_send_ccif(void *priv)
+{
+	struct mtk_md1_boot *ctx = priv;
+
+	wmb(); /* Publish Q5 TX ring write before ringing H2D_RINGQ5 */
+	return mtk_md1_ccif_send_q(ctx, MTK_CCIF_H2D_RINGQ5);
+}
+
+static bool mtk_md1_q5_is_port_open(void *priv, size_t port_idx)
+{
+	struct mtk_md1_boot *ctx = priv;
+
+	if (!ctx || port_idx >= MTK_CCCI_Q5_PORT_COUNT)
+		return false;
+
+	return atomic_read(&ctx->q5_ports[port_idx].usage_cnt) > 0;
+}
+
+static int mtk_md1_q5_deliver_rx(void *priv, size_t port_idx,
+				 const u8 *payload, size_t payload_len,
+				 bool is_open)
+{
+	struct mtk_md1_boot *ctx = priv;
+	struct mtk_md1_q5_port *port;
+	struct sk_buff *skb;
+
+	if (!ctx || port_idx >= MTK_CCCI_Q5_PORT_COUNT)
+		return -EINVAL;
+
+	port = &ctx->q5_ports[port_idx];
+	if (!port->wwan_port)
+		return -ENODEV;
+
+	skb = alloc_skb(payload_len, GFP_KERNEL);
+	if (!skb)
+		return -ENOMEM;
+
+	if (payload_len)
+		skb_put_data(skb, payload, payload_len);
+	wwan_port_rx(port->wwan_port, skb);
+	if (!is_open)
+		dev_info(ctx->dev,
+			 "Q5 port %s buffered pre-open rx len=%zu (cnt=%u)\n",
+			 port->cfg->stock_name, payload_len,
+			 port->preopen_rx_cnt + 1U);
+	return 0;
+}
+
+static void mtk_md1_q5_init_io(struct mtk_md1_boot *ctx,
+			       struct mtk_md1_q5_io *io,
+			       struct mtk_md1_q5_port_io_state *states)
+{
+	size_t i;
+
+	memset(io, 0, sizeof(*io));
+	for (i = 0U; i < MTK_CCCI_Q5_PORT_COUNT; i++) {
+		states[i].cfg = ctx->q5_ports[i].cfg;
+		states[i].open = atomic_read(&ctx->q5_ports[i].usage_cnt) > 0;
+		states[i].tx_seq = ctx->q5_ports[i].tx_seq;
+		states[i].preopen_rx_cnt = ctx->q5_ports[i].preopen_rx_cnt;
+		states[i].rx_pkts = ctx->q5_ports[i].rx_pkts;
+		states[i].rx_bytes = ctx->q5_ports[i].rx_bytes;
+		states[i].tx_pkts = ctx->q5_ports[i].tx_pkts;
+		states[i].tx_bytes = ctx->q5_ports[i].tx_bytes;
+		states[i].rx_drop_cnt = ctx->q5_ports[i].rx_drop_cnt;
+	}
+
+	io->priv = ctx;
+	io->q5_rb = (u8 *)ctx->ccism_va + ctx->q5_off;
+	io->q5_span = ctx->q5_span;
+	io->rx_pkt_buf = ctx->q5_rx_pkt_buf;
+	io->rx_pkt_cap = sizeof(ctx->q5_rx_pkt_buf);
+	io->tx_pkt_buf = ctx->q5_tx_pkt_buf;
+	io->tx_pkt_cap = sizeof(ctx->q5_tx_pkt_buf);
+	io->max_rx_pkts = MD1_Q5_RX_BUDGET;
+	io->ports = states;
+	io->port_cnt = MTK_CCCI_Q5_PORT_COUNT;
+	io->is_port_open = mtk_md1_q5_is_port_open;
+	io->deliver_rx = mtk_md1_q5_deliver_rx;
+	io->send_q5 = mtk_md1_q5_send_ccif;
+}
+
+static void mtk_md1_q5_sync_io_back(struct mtk_md1_boot *ctx,
+				    const struct mtk_md1_q5_port_io_state *st)
+{
+	size_t i;
+
+	for (i = 0U; i < MTK_CCCI_Q5_PORT_COUNT; i++) {
+		ctx->q5_ports[i].tx_seq = st[i].tx_seq;
+		ctx->q5_ports[i].preopen_rx_cnt = st[i].preopen_rx_cnt;
+		ctx->q5_ports[i].rx_pkts = st[i].rx_pkts;
+		ctx->q5_ports[i].rx_bytes = st[i].rx_bytes;
+		ctx->q5_ports[i].tx_pkts = st[i].tx_pkts;
+		ctx->q5_ports[i].tx_bytes = st[i].tx_bytes;
+		ctx->q5_ports[i].rx_drop_cnt = st[i].rx_drop_cnt;
+	}
+}
+
+static int mtk_md1_q5_port_tx(struct wwan_port *wwan_port, struct sk_buff *skb,
+			      bool nonblock)
+{
+	struct mtk_md1_q5_port *port = wwan_port_get_drvdata(wwan_port);
+	struct mtk_md1_boot *ctx;
+	struct mtk_md1_q5_port_io_state states[MTK_CCCI_Q5_PORT_COUNT];
+	struct mtk_md1_q5_io io;
+	size_t port_idx;
+	u32 attempt;
+	int rc;
+
+	if (!allow_md1_release)
+		return -EPERM;
+	if (!port || !port->ctx || !skb)
+		return -ENODEV;
+
+	ctx = port->ctx;
+	port_idx = (size_t)(port - ctx->q5_ports);
+	if (port_idx >= MTK_CCCI_Q5_PORT_COUNT)
+		return -EINVAL;
+
+	rc = skb_linearize(skb);
+	if (rc)
+		return rc;
+	if (!skb->len) {
+		consume_skb(skb);
+		return 0;
+	}
+
+	for (attempt = 0U; attempt < MD1_Q5_TX_RETRY_MAX; attempt++) {
+		mutex_lock(&ctx->q5_tx_lock);
+		if (READ_ONCE(ctx->q5_tearing_down) ||
+		    !READ_ONCE(ctx->q5_active) || !ctx->ccism_va) {
+			mutex_unlock(&ctx->q5_tx_lock);
+			return -ENODEV;
+		}
+		mtk_md1_q5_init_io(ctx, &io, states);
+		rc = mtk_md1_q5_send_payload(&io, port_idx, skb->data, skb->len,
+					     false);
+		ctx->q5_ports[port_idx].tx_seq = states[port_idx].tx_seq;
+		ctx->q5_ports[port_idx].tx_pkts = states[port_idx].tx_pkts;
+		ctx->q5_ports[port_idx].tx_bytes = states[port_idx].tx_bytes;
+		mutex_unlock(&ctx->q5_tx_lock);
+
+		if (rc == 0) {
+			consume_skb(skb);
+			return 0;
+		}
+		if (nonblock || (rc != -ENOSPC && rc != -EAGAIN))
+			break;
+		usleep_range(500, 1000);
+	}
+
+	dev_warn(ctx->dev,
+		 "Q5 port %s TX err=%d stage=%d ch=%u len=%u\n",
+		 port->cfg->stock_name, rc, io.err_stage, io.err_ch, skb->len);
+	return rc;
+}
+
+static const struct wwan_port_ops mtk_md1_q5_wwan_ops = {
+	.start = mtk_md1_q5_port_start,
+	.stop = mtk_md1_q5_port_stop,
+	.tx = mtk_md1_q5_port_tx,
+};
+
+static void mtk_md1_q5_rx_work_fn(struct work_struct *work)
+{
+	struct mtk_md1_boot *ctx = container_of(work, struct mtk_md1_boot,
+						q5_rx_work);
+	struct mtk_md1_q5_port_io_state states[MTK_CCCI_Q5_PORT_COUNT];
+	struct mtk_md1_q5_io io;
+	u32 handled = 0U;
+	int rc;
+
+	if (!allow_md1_release || READ_ONCE(ctx->q5_tearing_down) ||
+	    !READ_ONCE(ctx->q5_active) || !ctx->ccism_va)
+		return;
+
+	rmb(); /* Observe MD1 Q5 RX ring writes before dequeuing */
+	mtk_md1_q5_init_io(ctx, &io, states);
+	rc = mtk_md1_q5_drain_rx(&io, &handled);
+	mtk_md1_q5_sync_io_back(ctx, states);
+
+	if (io.unhandled_ch_cnt)
+		dev_warn(ctx->dev, "Q5 RX saw %u unhandled channel pkts\n",
+			 io.unhandled_ch_cnt);
+	if (rc < 0)
+		dev_warn(ctx->dev, "Q5 RX drain err=%d stage=%d ch=%u\n",
+			 rc, io.err_stage, io.err_ch);
+
+	if (!READ_ONCE(ctx->q5_tearing_down) &&
+	    handled >= MD1_Q5_RX_BUDGET && ctx->q5_wq)
+		queue_work(ctx->q5_wq, &ctx->q5_rx_work);
+}
+
+static void mtk_md1_post_hs3_work_fn(struct work_struct *work)
+{
+	struct mtk_md1_boot *ctx = container_of(work, struct mtk_md1_boot,
+						post_hs3_work);
+	bool fs_seen = false;
+	bool fs_policy_stop = false;
+	u32 rpc_handled = 0U, fs_handled = 0U, unhandled_rpc = 0U;
+	int rc;
+
+	if (!allow_md1_release || READ_ONCE(ctx->q5_tearing_down) ||
+	    !READ_ONCE(ctx->post_hs3_active))
+		return;
+
+	if (ctx->ccism_va) {
+		for (;;) {
+			size_t q0_len = 0U;
+			int q0_rc;
+
+			rmb(); /* Observe post-HS3 Q0 writes */
+			q0_rc = mtk_ccci_q0_ringbuf_dequeue_ro(
+				ctx->ccism_va, MTK_CCIF_GEN97_Q0_TOTAL_SIZE,
+				&ctx->ccism_q0_rx_cursor, ctx->post_hs3_q0_buf,
+				sizeof(ctx->post_hs3_q0_buf), &q0_len);
+			if (q0_rc)
+				break;
+			mtk_md1_handle_ctrl_msg(&ctx->hs_ctx,
+						ctx->post_hs3_q0_buf, q0_len,
+						ktime_to_ms(ktime_get_boottime()));
+		}
+	}
+
+	rc = mtk_md1_ccif_poll_rpc(ctx, &rpc_handled, &fs_seen, &unhandled_rpc);
+	if (rc && rc != -EAGAIN)
+		dev_warn(ctx->dev, "post-HS3 Q1 RPC err=%d op=0x%x\n",
+			 rc, unhandled_rpc);
+
+	rc = mtk_md1_ccif_poll_fs(ctx, &fs_handled, &fs_policy_stop);
+	if (rc && rc != -EAGAIN)
+		dev_warn(ctx->dev, "post-HS3 Q4 FS err=%d policy_stop=%d\n",
+			 rc, fs_policy_stop);
+
+	if (rpc_handled || fs_handled)
+		dev_dbg(ctx->dev,
+			"post-HS3 handled rpc=%u fs=%u total_rpc=%u total_fs=%u\n",
+			rpc_handled, fs_handled, ctx->rpc_handled_cnt,
+			ctx->fs_handled_cnt);
+}
+
+static void mtk_md1_teardown_q5_ports(struct mtk_md1_boot *ctx)
+{
+	unsigned long flags;
+	struct workqueue_struct *q5_wq;
+	struct workqueue_struct *post_hs3_wq;
+	size_t i;
+
+	spin_lock_irqsave(&ctx->lock, flags);
+	ctx->q5_tearing_down = true;
+	ctx->q5_active = false;
+	ctx->post_hs3_active = false;
+	q5_wq = ctx->q5_wq;
+	ctx->q5_wq = NULL;
+	post_hs3_wq = ctx->post_hs3_wq;
+	ctx->post_hs3_wq = NULL;
+	spin_unlock_irqrestore(&ctx->lock, flags);
+
+	if (q5_wq) {
+		cancel_work_sync(&ctx->q5_rx_work);
+		destroy_workqueue(q5_wq);
+	}
+	if (post_hs3_wq) {
+		cancel_work_sync(&ctx->post_hs3_work);
+		destroy_workqueue(post_hs3_wq);
+	}
+
+	for (i = 0U; i < MTK_CCCI_Q5_PORT_COUNT; i++) {
+		struct mtk_md1_q5_port *port = &ctx->q5_ports[i];
+
+		if (port->wwan_port) {
+			wwan_remove_port(port->wwan_port);
+			port->wwan_port = NULL;
+		}
+	}
+
+	if (ctx->ccism_va) {
+		memunmap(ctx->ccism_va);
+		ctx->ccism_va = NULL;
+	}
+}
+
+static int mtk_md1_setup_q5_ports(struct mtk_md1_boot *ctx)
+{
+	const struct mtk_md1_smem_entry_info *ccism_smem;
+	const struct mtk_ccci_q5_port_cfg *cfgs;
+	struct device *wwan_parent;
+	size_t cfg_cnt = 0U, i;
+	u32 q5_off = 0U, q5_rx = 0U, q5_tx = 0U, q5_span;
+	unsigned long flags;
+	int ret;
+
+	if (!allow_md1_release)
+		return -EPERM;
+
+	ccism_smem = &ctx->lk_layout.nc_smem[MTK_SMEM_USER_CCISM_MCU];
+	if (!ccism_smem->valid || !ccism_smem->ap_phy ||
+	    ccism_smem->size < MTK_CCIF_GEN97_SMEM_TOTAL_SIZE)
+		return -ENODATA;
+
+	ret = mtk_ccci_ccism_queue_geom_gen97(MTK_CCCI_Q5_IDX, false,
+					      &q5_off, &q5_rx, &q5_tx);
+	if (ret)
+		return ret;
+	q5_span = MTK_CCCI_RINGBUF_CTL_LEN + q5_rx + q5_tx;
+	if (q5_off > ccism_smem->size || q5_span > ccism_smem->size - q5_off)
+		return -EINVAL;
+
+	cfgs = mtk_ccci_q5_port_cfgs(&cfg_cnt);
+	if (!cfgs || cfg_cnt != MTK_CCCI_Q5_PORT_COUNT)
+		return -EINVAL;
+
+	ctx->ccism_size = ccism_smem->size;
+	ctx->ccism_va = memremap((resource_size_t)ccism_smem->ap_phy,
+				 ccism_smem->size, MEMREMAP_WC);
+	if (!ctx->ccism_va)
+		return -ENOMEM;
+
+	ctx->q5_off = q5_off;
+	ctx->q5_span = q5_span;
+	INIT_WORK(&ctx->q5_rx_work, mtk_md1_q5_rx_work_fn);
+	INIT_WORK(&ctx->post_hs3_work, mtk_md1_post_hs3_work_fn);
+
+	ctx->q5_wq = alloc_workqueue("mtk_md1_q5",
+				     WQ_UNBOUND | WQ_MEM_RECLAIM | WQ_HIGHPRI,
+				     1);
+	ctx->post_hs3_wq = alloc_workqueue("mtk_md1_post_hs3",
+					   WQ_UNBOUND | WQ_MEM_RECLAIM, 1);
+	if (!ctx->q5_wq || !ctx->post_hs3_wq) {
+		ret = -ENOMEM;
+		goto err_teardown;
+	}
+
+	wwan_parent = (allow_dpmaif_probe && ctx->dpmaif_pdev) ?
+		      &ctx->dpmaif_pdev->dev : ctx->dev;
+
+	for (i = 0U; i < cfg_cnt; i++) {
+		struct mtk_md1_q5_port *port = &ctx->q5_ports[i];
+		struct wwan_port_caps caps = {
+			.frag_len = MTK_CCCI_DEFAULT_NET_MTU,
+			.headroom_len = MTK_CCCI_HDR_SIZE,
+		};
+		enum wwan_port_type type;
+
+		type = (cfgs[i].id == MTK_CCCI_Q5_PORT_MIPC0) ?
+		       WWAN_PORT_MIPC : WWAN_PORT_AT;
+		memset(port, 0, sizeof(*port));
+		port->ctx = ctx;
+		port->cfg = &cfgs[i];
+		port->wwan_type = type;
+		atomic_set(&port->usage_cnt, 0);
+
+		port->wwan_port = wwan_create_port(wwan_parent, type,
+						   &mtk_md1_q5_wwan_ops, &caps,
+						   port);
+		if (IS_ERR(port->wwan_port)) {
+			ret = PTR_ERR(port->wwan_port);
+			port->wwan_port = NULL;
+			goto err_teardown;
+		}
+		dev_info(ctx->dev,
+			 "Q5 WWAN port registered: %s type=%d rx_ch=%u tx_ch=%u preopen_allow=%d\n",
+			 port->cfg->stock_name, type, port->cfg->rx_ch,
+			 port->cfg->tx_ch, port->cfg->allow_rx_when_closed);
+	}
+
+	spin_lock_irqsave(&ctx->lock, flags);
+	ctx->q5_tearing_down = false;
+	ctx->q5_active = true;
+	ctx->post_hs3_active = true;
+	spin_unlock_irqrestore(&ctx->lock, flags);
+
+	queue_work(ctx->q5_wq, &ctx->q5_rx_work);
+	queue_work(ctx->post_hs3_wq, &ctx->post_hs3_work);
+	flush_work(&ctx->q5_rx_work);
+
+	dev_info(ctx->dev,
+		 "Q5 CCIF port bind OK: q=%u off=0x%x span=0x%x (at_rx_pkts=%llu at_preopen=%u mipc_drops=%llu)\n",
+		 MTK_CCCI_Q5_IDX, ctx->q5_off, ctx->q5_span,
+		 ctx->q5_ports[0].rx_pkts, ctx->q5_ports[0].preopen_rx_cnt,
+		 ctx->q5_ports[1].rx_drop_cnt);
+	return 0;
+
+err_teardown:
+	mtk_md1_teardown_q5_ports(ctx);
+	return ret;
+}
+
 static void unmap_all_resources(struct mtk_md1_boot *ctx)
 {
+	mtk_md1_teardown_q5_ports(ctx);
 	mtk_md1_teardown_dpmaif(ctx);
 	mtk_md1_amms_drdi_teardown(ctx);
 	mtk_md1_fs_close_all_handles(ctx);
@@ -8000,6 +8691,8 @@ static int mtk_md1_boot_probe(struct platform_device *pdev)
 
 	ctx->dev = &pdev->dev;
 	spin_lock_init(&ctx->lock);
+	mutex_init(&ctx->ccif_send_lock);
+	mutex_init(&ctx->q5_tx_lock);
 	init_waitqueue_head(&ctx->hs1_wq);
 	platform_set_drvdata(pdev, ctx);
 
@@ -8156,6 +8849,12 @@ static int mtk_md1_boot_probe(struct platform_device *pdev)
 		dev_info(ctx->dev,
 			 "DPMAIF probe disabled (allow_dpmaif_probe=0); HS3 ready without DPMAIF setup\n");
 	}
+
+	ret = mtk_md1_setup_q5_ports(ctx);
+	if (ret) {
+		md1_power_off_hw(ctx);
+		goto out_unmap;
+	}
 	goto out_put_nodes;
 
 out_unmap:
@@ -8175,6 +8874,7 @@ static void mtk_md1_boot_remove(struct platform_device *pdev)
 	struct mtk_md1_boot *ctx = platform_get_drvdata(pdev);
 
 	if (ctx) {
+		mtk_md1_teardown_q5_ports(ctx);
 		md1_power_off_hw(ctx);
 		unmap_all_resources(ctx);
 	}

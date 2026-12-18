@@ -23,6 +23,8 @@
 #define MTK_CCIF_D2H_RINGQ1		1U
 #define MTK_CCIF_H2D_RINGQ4		4U
 #define MTK_CCIF_D2H_RINGQ4		4U
+#define MTK_CCIF_H2D_RINGQ5		5U
+#define MTK_CCIF_D2H_RINGQ5		5U
 #define MTK_CCIF_H2D_SRAM		15U
 #define MTK_CCIF_D2H_SRAM		15U
 #define MTK_CCIF_D2H_EX_INIT		16U
@@ -974,5 +976,39 @@ void mtk_ccci_hs_fsm_init(struct mtk_ccci_hs_fsm *fsm);
 int mtk_ccci_hs_fsm_step(struct mtk_ccci_hs_fsm *fsm,
 			 enum mtk_ccci_hs_event ev, u64 now_ms);
 int mtk_ccci_hs_fsm_tick(struct mtk_ccci_hs_fsm *fsm, u64 now_ms);
+
+/*
+ * Gen97 CCIF Q5 WWAN control/data port bindings (beryl-u-oss
+ * eccci/port/port_cfg.c:23,365-367,484-487; eccci/port/port_char.c:25,180-205).
+ */
+#define MTK_CCCI_Q5_IDX			5U
+#define MTK_CCCI_Q5_MAX_PKT_SIZE	(MTK_CCCI_HDR_SIZE + MTK_CCCI_DEFAULT_NET_MTU)
+#define MTK_CCCI_CHAR_MAX_QUEUE_LEN	32U
+
+enum mtk_ccci_q5_port_id {
+	MTK_CCCI_Q5_PORT_AT = 0,
+	MTK_CCCI_Q5_PORT_MIPC0 = 1,
+	MTK_CCCI_Q5_PORT_COUNT,
+};
+
+struct mtk_ccci_q5_port_cfg {
+	enum mtk_ccci_q5_port_id id;
+	u16 tx_ch;
+	u16 rx_ch;
+	u8 q_idx;
+	bool allow_rx_when_closed;
+	const char *stock_name;
+};
+
+const struct mtk_ccci_q5_port_cfg *mtk_ccci_q5_port_cfgs(size_t *count_out);
+const struct mtk_ccci_q5_port_cfg *mtk_ccci_q5_port_by_rx_ch(u16 rx_ch);
+int mtk_ccci_build_port_tx_pkt(u16 tx_ch, u16 tx_seq, bool assert_bit,
+			       const void *payload, size_t payload_len,
+			       void *pkt_out, size_t pkt_cap,
+			       size_t *pkt_len_out);
+int mtk_ccci_parse_port_rx_pkt(const void *pkt, size_t pkt_len,
+			       u16 *rx_ch_out, u16 *rx_seq_out,
+			       bool *assert_out, const u8 **payload_out,
+			       size_t *payload_len_out);
 
 #endif /* __MTK_CCCI_HS_H__ */

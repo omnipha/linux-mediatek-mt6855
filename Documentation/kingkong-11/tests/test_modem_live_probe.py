@@ -1593,7 +1593,7 @@ class TestStaticAndSubprocessBoundaries(unittest.TestCase):
         ):
             code_strings.remove(tree.body[0].value.value)
         joined = "\n".join(code_strings)
-        for forbidden in ("/dev/mem", "md1img", "AT+CGACT", "AT+CGDCONT", "/sbin/reboot", "fastboot", "systemctl"):
+        for forbidden in ("/dev/mem", "md1img", "AT+CGSN", "AT+CIMI", "AT+CCID", "AT+CNUM", "/sbin/reboot", "fastboot", "systemctl"):
             self.assertNotIn(forbidden, joined)
         self.assertNotIn("os.kill", src)
         self.assertIn("stdin=subprocess.DEVNULL", src)
@@ -1665,6 +1665,128 @@ class TestStaticAndSubprocessBoundaries(unittest.TestCase):
         self.assertEqual(hs["rpc_unhandled_ops"], [{"op_hex": "0x400f", "err": -95}])
         summary_text = probe.format_summary_text(parsed)
         self.assertIn("unhandled=1 unhandled_ops=[0x400f:-95]", summary_text)
+
+    def test_parses_q5_logs_and_teardown(self) -> None:
+        log = "\n".join(
+            [
+                "Q5 WWAN port registered: AT type=0 rx_ch=10 tx_ch=12 preopen_allow=1",
+                "Q5 WWAN port registered: MIPC0 type=8 rx_ch=214 tx_ch=215 preopen_allow=0",
+                "Q5 port AT buffered pre-open rx len=43 (cnt=1)",
+                "Q5 CCIF port bind OK: q=5 off=0x860c8 span=0xa028 (at_rx_pkts=1 at_preopen=1 mipc_drops=0)",
+                "Q5 WWAN port AT close (rx_pkts=4 rx_bytes=91 tx_pkts=3 tx_bytes=21 rx_drops=0)",
+                "Q5 WWAN port MIPC0 close (rx_pkts=0 rx_bytes=0 tx_pkts=0 tx_bytes=0 rx_drops=0)",
+            ]
+        )
+        parsed = probe.parse_kernel_log(log)
+        q5 = parsed["q5"]
+        self.assertTrue(q5["bind_ok"])
+        self.assertEqual([p["name"] for p in q5["ports_registered"]], ["AT", "MIPC0"])
+        self.assertEqual(q5["at_preopen_pkts"], 1)
+        self.assertEqual(q5["at_preopen_bytes"], 43)
+        self.assertEqual(q5["mipc_preopen_drops"], 0)
+        self.assertEqual(len(q5["ports_closed"]), 2)
+        summary_text = probe.format_summary_text(parsed)
+        self.assertIn("Q5: bind_ok=True ports=['AT', 'MIPC0']", summary_text)
+
+    def test_parse_at_response_sanitized_discards_strings(self) -> None:
+        import json
+
+        cgmm = probe.parse_at_response_sanitized(
+            "AT+CGMM", "\r\nFakeSensitiveModel999\r\n\r\nOK\r\n"
+        )
+        self.assertTrue(cgmm["answered"])
+        self.assertTrue(cgmm["ok"])
+        self.assertTrue(cgmm["has_identity_line"])
+        self.assertNotIn("FakeSensitiveModel999", json.dumps(cgmm))
+
+        cereg = probe.parse_at_response_sanitized(
+            "AT+CEREG?", '\r\n+CEREG: 2,1,"ABCD","01234567",7\r\n\r\nOK\r\n'
+        )
+        self.assertTrue(cereg["registered"])
+        self.assertEqual(cereg["reg_stat"], 1)
+        self.assertNotIn("ABCD", json.dumps(cereg))
+
+        cgd = probe.parse_at_response_sanitized(
+            "AT+CGDCONT?", '\r\n+CGDCONT: 1,"IPV4V6","secret.carrier.apn","0.0.0.0",0,0\r\nOK\r\n'
+        )
+        self.assertTrue(cgd["cid1_defined"])
+        self.assertEqual(cgd["defined_cid_count"], 1)
+        self.assertNotIn("secret.carrier.apn", json.dumps(cgd))
+
+    def test_execute_live_cycle_tracks_q5_probe_and_leftover_ports(self) -> None:
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            mod_dir, base_paths = _make_fake_env(td, builtin_wwan=True)
+            dev_dir = td / "dev"
+            dev_dir.mkdir()
+            ev_dir = td / "ev"
+
+            paths = dataclasses.replace(base_paths, dev_dir=dev_dir)
+            base_dmesg = "\n".join(
+                [
+                    "HS3 verified: data0=0x0 ch=0 seq=0 assert=0 boot_ready_id=0x53000001",
+                    "DPMAIF v3 probe setup OK: cap=0x1 rst_ver=1 coda=0x1 infra=0x0 irq=(10,11) bat=128 pit=256",
+                    "DPMAIF WWAN netdev & data path registered: links=1 max_links=22 txq=4 depth=128 budget=64 mtu=1500..3000",
+                    "Q5 WWAN port registered: AT type=0 rx_ch=10 tx_ch=12 preopen_allow=1",
+                    "Q5 WWAN port registered: MIPC0 type=8 rx_ch=214 tx_ch=215 preopen_allow=0",
+                    "Q5 CCIF port bind OK: q=5 off=0x860c8 span=0xa028 (at_rx_pkts=1 at_preopen=1 mipc_drops=0)",
+                ]
+            )
+
+            clock = [0.0]
+
+            def fake_port_probe(**_kwargs):
+                return {
+                    "at_dev_exists": True,
+                    "mipc_dev_exists": True,
+                    "at_open_ok": True,
+                    "at_preopen_rx_bytes": 43,
+                    "at_preopen_rx_chunks": 1,
+                    "at_ping_ok": True,
+                    "at_cgmm_ok": True,
+                    "mipc_open_ok": True,
+                    "mipc_rx_bytes": 0,
+                    "sim1_pin_ready": True,
+                    "sim1_registered": False,
+                    "wwan0_data_call_up": False,
+                }
+
+            rc, summary, text = probe.execute_live_cycle(
+                sensitive_root_mode="option-a-tmpfs",
+                fs_mode_param="sensitive_root_mode",
+                observe_seconds=1.0,
+                module_dir=mod_dir,
+                evidence_dir=ev_dir,
+                allow_builtin_wwan=True,
+                run_cmd=FakeRunner(dmesg_after=base_dmesg),
+                paths=paths,
+                sleep_fn=lambda dt: clock.__setitem__(0, clock[0] + dt),
+                monotonic_fn=lambda: clock[0],
+                port_probe_fn=fake_port_probe,
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(summary["q5_probe"]["at_ping_ok"])
+            self.assertIn("Q5 probe: at_dev=True", text)
+
+            # Leftover /dev/wwan0at0 after rmmod must fail overall_ok
+            (dev_dir / "wwan0at0").write_text("", encoding="utf-8")
+            clock[0] = 0.0
+            rc2, summary2, _ = probe.execute_live_cycle(
+                sensitive_root_mode="option-a-tmpfs",
+                fs_mode_param="sensitive_root_mode",
+                hs3_only=True,
+                observe_seconds=1.0,
+                module_dir=mod_dir,
+                evidence_dir=ev_dir,
+                allow_builtin_wwan=True,
+                run_cmd=FakeRunner(dmesg_after="HS3 verified: data0=0x0 ch=0 seq=0 assert=0 boot_ready_id=0x53000001\n"),
+                paths=paths,
+                sleep_fn=lambda dt: clock.__setitem__(0, clock[0] + dt),
+                monotonic_fn=lambda: clock[0],
+                port_probe_fn=fake_port_probe,
+            )
+            self.assertEqual(rc2, 1)
+            self.assertTrue(summary2["teardown"]["wwan0at0_present_after"])
 
 
 if __name__ == "__main__":

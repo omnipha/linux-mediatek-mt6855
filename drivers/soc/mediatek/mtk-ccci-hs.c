@@ -4637,6 +4637,109 @@ int mtk_ccci_ccb_ctrl_init(void *ctrl_buf, size_t ctrl_cap, u32 *used_out)
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_ccb_ctrl_init);
 
+/*
+ * Registration order and queue assignment match MiCode beryl-u-oss
+ * eccci/port/port_cfg.c:365-367 (ttyC0 AT) -> 484-487 (ttyCMIPC0),
+ * both bound to DATA_AT_CMD_Q = 5.
+ */
+static const struct mtk_ccci_q5_port_cfg gen97_q5_port_cfgs[MTK_CCCI_Q5_PORT_COUNT] = {
+	[MTK_CCCI_Q5_PORT_AT] = {
+		.id = MTK_CCCI_Q5_PORT_AT,
+		.tx_ch = MTK_CCCI_CH_UART2_TX,
+		.rx_ch = MTK_CCCI_CH_UART2_RX,
+		.q_idx = MTK_CCCI_Q5_IDX,
+		.allow_rx_when_closed = true,
+		.stock_name = "ttyC0",
+	},
+	[MTK_CCCI_Q5_PORT_MIPC0] = {
+		.id = MTK_CCCI_Q5_PORT_MIPC0,
+		.tx_ch = MTK_CCCI_CH_MIPC0_TX,
+		.rx_ch = MTK_CCCI_CH_MIPC0_RX,
+		.q_idx = MTK_CCCI_Q5_IDX,
+		.allow_rx_when_closed = false,
+		.stock_name = "ttyCMIPC0",
+	},
+};
+
+const struct mtk_ccci_q5_port_cfg *mtk_ccci_q5_port_cfgs(size_t *count_out)
+{
+	if (count_out)
+		*count_out = ARRAY_SIZE(gen97_q5_port_cfgs);
+	return gen97_q5_port_cfgs;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_q5_port_cfgs);
+
+const struct mtk_ccci_q5_port_cfg *mtk_ccci_q5_port_by_rx_ch(u16 rx_ch)
+{
+	size_t i;
+
+	for (i = 0U; i < ARRAY_SIZE(gen97_q5_port_cfgs); i++) {
+		if (gen97_q5_port_cfgs[i].rx_ch == rx_ch)
+			return &gen97_q5_port_cfgs[i];
+	}
+	return NULL;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_q5_port_by_rx_ch);
+
+int mtk_ccci_build_port_tx_pkt(u16 tx_ch, u16 tx_seq, bool assert_bit,
+			       const void *payload, size_t payload_len,
+			       void *pkt_out, size_t pkt_cap,
+			       size_t *pkt_len_out)
+{
+	size_t total_len;
+
+	if (pkt_len_out)
+		*pkt_len_out = 0U;
+
+	if (!payload || !pkt_out || !pkt_len_out)
+		return -EINVAL;
+
+	if (payload_len == 0U || payload_len > MTK_CCCI_DEFAULT_NET_MTU)
+		return -EINVAL;
+
+	total_len = MTK_CCCI_HDR_SIZE + payload_len;
+	if (pkt_cap < total_len)
+		return -ENOSPC;
+
+	write_ccci_hdr(pkt_out, 0U, (u32)total_len, tx_ch, tx_seq, assert_bit,
+		       0U);
+	memcpy((u8 *)pkt_out + MTK_CCCI_HDR_SIZE, payload, payload_len);
+	*pkt_len_out = total_len;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_build_port_tx_pkt);
+
+int mtk_ccci_parse_port_rx_pkt(const void *pkt, size_t pkt_len,
+			       u16 *rx_ch_out, u16 *rx_seq_out,
+			       bool *assert_out, const u8 **payload_out,
+			       size_t *payload_len_out)
+{
+	u32 data0, data1, reserved;
+	u16 ch, seq;
+	bool assert_bit;
+
+	if (payload_out)
+		*payload_out = NULL;
+	if (payload_len_out)
+		*payload_len_out = 0U;
+
+	if (!pkt || !rx_ch_out || !rx_seq_out || !assert_out ||
+	    !payload_out || !payload_len_out)
+		return -EINVAL;
+
+	if (pkt_len < MTK_CCCI_HDR_SIZE || pkt_len > MTK_CCCI_Q5_MAX_PKT_SIZE)
+		return -EPROTO;
+
+	read_ccci_hdr(pkt, &data0, &data1, &ch, &seq, &assert_bit, &reserved);
+	*rx_ch_out = ch;
+	*rx_seq_out = seq;
+	*assert_out = assert_bit;
+	*payload_out = (const u8 *)pkt + MTK_CCCI_HDR_SIZE;
+	*payload_len_out = pkt_len - MTK_CCCI_HDR_SIZE;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_parse_port_rx_pkt);
+
 MODULE_AUTHOR("Omnipha");
 MODULE_DESCRIPTION("Pure MT6855 Gen97 CCCI HS1-HS3 handshake helpers");
 MODULE_LICENSE("GPL");

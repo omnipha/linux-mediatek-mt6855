@@ -431,6 +431,9 @@ typedef uint32_t __le32;
 #ifndef __packed
 #define __packed __attribute__((__packed__))
 #endif
+#ifndef ARRAY_SIZE
+#define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
+#endif
 #define cpu_to_le32(x) ((__le32)(uint32_t)(x))
 #define le32_to_cpu(x) ((uint32_t)(x))
 #endif
@@ -3677,6 +3680,155 @@ int main(void)
             shutil.copy2(HS_H, src_dir / "mtk-ccci-hs.h")
             test_c = src_dir / "test_amms_drdi.c"
             test_bin = td / "test_amms_drdi"
+            test_c.write_text(c_src)
+            subprocess.run(
+                [
+                    cc, "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined",
+                    f"-I{inc_dir}", f"-I{src_dir}",
+                    str(test_c), str(src_dir / "mtk-ccci-hs.c"),
+                    "-o", str(test_bin),
+                ],
+                check=True,
+            )
+            subprocess.run([str(test_bin)], check=True)
+
+    def test_q5_port_cfgs_and_pkt_helpers(self):
+        cc = _find_compiler()
+        self.assertIsNotNone(cc)
+        c_src = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <linux/errno.h>
+#include "mtk-ccci-hs.h"
+
+static void put_le16_raw(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xffU);
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void put_le32_raw(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffU);
+    p[1] = (uint8_t)((v >> 8) & 0xffU);
+    p[2] = (uint8_t)((v >> 16) & 0xffU);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+int main(void)
+{
+    size_t cnt = 0U, pkt_len = 0U, payload_len = 0U;
+    const struct mtk_ccci_q5_port_cfg *cfgs;
+    const struct mtk_ccci_q5_port_cfg *c;
+    uint8_t pkt[MTK_CCCI_Q5_MAX_PKT_SIZE];
+    uint8_t rx_pkt[MTK_CCCI_HDR_SIZE + 43U];
+    const uint8_t *out_payload = NULL;
+    uint16_t ch = 0U, seq = 0U;
+    bool assert_bit = true;
+    uint8_t *smem;
+    u32 q5_off = 0U, q5_rx = 0U, q5_tx = 0U, q5_span;
+    uint8_t rx_out[128];
+    size_t out_len = 0U;
+
+    /* 1. Port table order and queue bindings match stock gen97 */
+    cfgs = mtk_ccci_q5_port_cfgs(&cnt);
+    assert(cfgs != NULL && cnt == MTK_CCCI_Q5_PORT_COUNT && cnt == 2U);
+    assert(cfgs[0].id == MTK_CCCI_Q5_PORT_AT);
+    assert(strcmp(cfgs[0].stock_name, "ttyC0") == 0);
+    assert(cfgs[0].q_idx == MTK_CCCI_Q5_IDX);
+    assert(cfgs[0].rx_ch == 10U && cfgs[0].tx_ch == 12U);
+    assert(cfgs[0].allow_rx_when_closed == true);
+
+    assert(cfgs[1].id == MTK_CCCI_Q5_PORT_MIPC0);
+    assert(strcmp(cfgs[1].stock_name, "ttyCMIPC0") == 0);
+    assert(cfgs[1].q_idx == MTK_CCCI_Q5_IDX);
+    assert(cfgs[1].rx_ch == 214U && cfgs[1].tx_ch == 215U);
+    assert(cfgs[1].allow_rx_when_closed == false);
+
+    c = mtk_ccci_q5_port_by_rx_ch(10U);
+    assert(c == &cfgs[0]);
+    c = mtk_ccci_q5_port_by_rx_ch(214U);
+    assert(c == &cfgs[1]);
+    assert(mtk_ccci_q5_port_by_rx_ch(999U) == NULL);
+
+    /* 2. Build TX packet and parse back */
+    assert(mtk_ccci_build_port_tx_pkt(12U, 7U, false, "AT\r", 3U,
+                                      pkt, sizeof(pkt), &pkt_len) == 0);
+    assert(pkt_len == MTK_CCCI_HDR_SIZE + 3U);
+    assert(mtk_ccci_parse_port_rx_pkt(pkt, pkt_len, &ch, &seq, &assert_bit,
+                                      &out_payload, &payload_len) == 0);
+    assert(ch == 12U && seq == 7U && !assert_bit);
+    assert(payload_len == 3U && memcmp(out_payload, "AT\r", 3U) == 0);
+
+    /* Negative bounds checks */
+    assert(mtk_ccci_build_port_tx_pkt(12U, 0U, false, "AT", 0U,
+                                      pkt, sizeof(pkt), &pkt_len) == -EINVAL);
+    assert(mtk_ccci_build_port_tx_pkt(12U, 0U, false, "AT", 2U,
+                                      pkt, 17U, &pkt_len) == -ENOSPC);
+    assert(mtk_ccci_parse_port_rx_pkt(pkt, 15U, &ch, &seq, &assert_bit,
+                                      &out_payload, &payload_len) == -EPROTO);
+
+    /* 3. Gen97 Q5 ringbuf enqueue RX (59 B on ch=10 like stock) & dequeue */
+    smem = calloc(1U, MTK_CCIF_GEN97_SMEM_TOTAL_SIZE);
+    assert(smem != NULL);
+    {
+        u32 total_bytes = 0U;
+
+        assert(mtk_ccci_ccism_ringbuf_init_gen97(smem,
+                                                 MTK_CCIF_GEN97_SMEM_TOTAL_SIZE,
+                                                 false, &total_bytes) == 0);
+        assert(total_bytes > 0U);
+    }
+    assert(mtk_ccci_ccism_queue_geom_gen97(MTK_CCCI_Q5_IDX, false,
+                                           &q5_off, &q5_rx, &q5_tx) == 0);
+    assert(q5_off == 0x860c8U && q5_rx == 0x5000U && q5_tx == 0x5000U);
+    q5_span = MTK_CCCI_RINGBUF_CTL_LEN + q5_rx + q5_tx;
+
+    memset(rx_pkt, 0, sizeof(rx_pkt));
+    put_le32_raw(rx_pkt + 0, 0U);
+    put_le32_raw(rx_pkt + 4, sizeof(rx_pkt));
+    put_le16_raw(rx_pkt + 8, 10U);
+    put_le16_raw(rx_pkt + 10, 0U);
+    put_le32_raw(rx_pkt + 12, 0U);
+    memcpy(rx_pkt + MTK_CCCI_HDR_SIZE, "\r\n+EIND: 128\r\n", 14U);
+
+    /* Simulate MD writing rx_pkt into AP RX ring with ringbuf framing */
+    {
+        uint32_t padded = ((uint32_t)sizeof(rx_pkt) + 16U + 7U) & ~7U;
+        uint8_t *ring_rx = smem + q5_off + 0x20U;
+
+        put_le32_raw(ring_rx + 0U, MTK_CCCI_RB_PKT_HDR_MAGIC);
+        put_le32_raw(ring_rx + 4U, (uint32_t)sizeof(rx_pkt));
+        memcpy(ring_rx + 8U, rx_pkt, sizeof(rx_pkt));
+        put_le32_raw(ring_rx + padded - 8U, MTK_CCCI_RB_PKT_FTR_MAGIC);
+        put_le32_raw(ring_rx + padded - 4U, MTK_CCCI_RB_PKT_FTR_MAGIC);
+        put_le32_raw(smem + q5_off + 0x0cU, padded); /* rx.write */
+    }
+
+    assert(mtk_ccci_ringbuf_dequeue_rx(smem + q5_off, q5_span,
+                                       rx_out, sizeof(rx_out), &out_len) == 0);
+    assert(out_len == 59U);
+    assert(mtk_ccci_parse_port_rx_pkt(rx_out, out_len, &ch, &seq, &assert_bit,
+                                      &out_payload, &payload_len) == 0);
+    assert(ch == 10U && payload_len == 43U);
+
+    free(smem);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            inc_dir = td / "include"
+            src_dir = td / "src"
+            src_dir.mkdir(parents=True)
+            _write_shims(inc_dir)
+            shutil.copy2(HS_C, src_dir / "mtk-ccci-hs.c")
+            shutil.copy2(HS_H, src_dir / "mtk-ccci-hs.h")
+            test_c = src_dir / "test_q5_ports.c"
+            test_bin = td / "test_q5_ports"
             test_c.write_text(c_src)
             subprocess.run(
                 [

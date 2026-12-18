@@ -104,6 +104,9 @@ class TestMtkMd1Boot(unittest.TestCase):
             "mtk_md1_ccif_poll_fs",
             "mtk_md1_ccif_wait_ctrl_msg",
             "release_md1_and_verify_hs1",
+            "mtk_md1_setup_q5_ports",
+            "mtk_md1_q5_port_start",
+            "mtk_md1_q5_port_tx",
         ):
             fn_body = src.split(f"{fn}(", 1)[1].split("\n}\n", 1)[0]
             self.assertIn("if (!allow_md1_release)", fn_body)
@@ -297,7 +300,9 @@ enum step_id {{
     STEP_ENSURE_POWER,
     STEP_RELEASE_HS1,
     STEP_SETUP_NET,
+    STEP_SETUP_Q5,
     STEP_POWER_OFF_HW,
+    STEP_TD_Q5,
     STEP_DISABLE_IRQ,
     STEP_TD_NET,
     STEP_TD_DATA,
@@ -318,6 +323,7 @@ struct mtk_md1_boot {{
     bool dpmaif_active;
     bool dpmaif_data_active;
     bool dpmaif_net_active;
+    bool q5_active;
     struct mtk_dpmaif_plat_state dpmaif;
     struct fake_pdev *dpmaif_pdev;
     void *dpmaif_np;
@@ -378,6 +384,14 @@ static int mtk_md1_setup_dpmaif_net(struct mtk_md1_boot *ctx) {{
     return 0;
 }}
 
+static int mtk_md1_setup_q5_ports(struct mtk_md1_boot *ctx) {{
+    record(ctx, STEP_SETUP_Q5);
+    if (ctx->fail_at == STEP_SETUP_Q5)
+        return -12;
+    ctx->q5_active = true;
+    return 0;
+}}
+
 static int md1_power_off_hw(struct mtk_md1_boot *ctx) {{
     record(ctx, STEP_POWER_OFF_HW);
     return 0;
@@ -415,7 +429,15 @@ static void mtk_md1_teardown_dpmaif(struct mtk_md1_boot *ctx) {{
 {td_body}
 }}
 
+static void mtk_md1_teardown_q5_ports(struct mtk_md1_boot *ctx) {{
+    if (ctx->q5_active) {{
+        record(ctx, STEP_TD_Q5);
+        ctx->q5_active = false;
+    }}
+}}
+
 static void unmap_all_resources(struct mtk_md1_boot *ctx) {{
+    mtk_md1_teardown_q5_ports(ctx);
     mtk_md1_teardown_dpmaif(ctx);
     record(ctx, STEP_UNMAP_REST);
 }}
@@ -438,16 +460,16 @@ static void check_seq(const struct mtk_md1_boot *ctx, const int *exp, int n) {{
 int main(void) {{
     struct mtk_md1_boot ctx;
 
-    /* 1. Default allow_dpmaif_probe=0: zero DPMAIF setup on success */
+    /* 1. Default allow_dpmaif_probe=0: zero DPMAIF setup on success, Q5 still up */
     allow_dpmaif_probe = false;
     memset(&ctx, 0, sizeof(ctx));
     ctx.dev = &ctx.dev_dummy;
     assert(run_flow(&ctx) == 0);
     {{
-        const int exp[] = {{ STEP_ENSURE_POWER, STEP_RELEASE_HS1 }};
-        check_seq(&ctx, exp, 2);
+        const int exp[] = {{ STEP_ENSURE_POWER, STEP_RELEASE_HS1, STEP_SETUP_Q5 }};
+        check_seq(&ctx, exp, 3);
     }}
-    assert(!ctx.dpmaif_active && !ctx.dpmaif_data_active && !ctx.dpmaif_net_active);
+    assert(!ctx.dpmaif_active && !ctx.dpmaif_data_active && !ctx.dpmaif_net_active && ctx.q5_active);
 
     /* 2. Default allow_dpmaif_probe=0: release failure cleans up without DPMAIF */
     memset(&ctx, 0, sizeof(ctx));
@@ -461,7 +483,7 @@ int main(void) {{
         check_seq(&ctx, exp, 4);
     }}
 
-    /* 3. allow_dpmaif_probe=1: HW/rings/BAT/IRQ before release, netdev after HS3 */
+    /* 3. allow_dpmaif_probe=1: HW/rings/BAT/IRQ before release, netdev + Q5 after HS3 */
     allow_dpmaif_probe = true;
     memset(&ctx, 0, sizeof(ctx));
     ctx.dev = &ctx.dev_dummy;
@@ -469,23 +491,23 @@ int main(void) {{
     {{
         const int exp[] = {{
             STEP_SETUP_DPMAIF, STEP_SETUP_DATA, STEP_ENSURE_POWER,
-            STEP_RELEASE_HS1, STEP_SETUP_NET
+            STEP_RELEASE_HS1, STEP_SETUP_NET, STEP_SETUP_Q5
         }};
-        check_seq(&ctx, exp, 5);
+        check_seq(&ctx, exp, 6);
     }}
-    assert(ctx.dpmaif_active && ctx.dpmaif_data_active && ctx.dpmaif_net_active);
-    /* Remove path: power_off_hw then reverse DPMAIF teardown */
+    assert(ctx.dpmaif_active && ctx.dpmaif_data_active && ctx.dpmaif_net_active && ctx.q5_active);
+    /* Remove path: power_off_hw then Q5 teardown then reverse DPMAIF teardown */
     ctx.nseq = 0;
     md1_power_off_hw(&ctx);
     unmap_all_resources(&ctx);
     {{
         const int exp[] = {{
-            STEP_POWER_OFF_HW, STEP_DISABLE_IRQ, STEP_TD_NET, STEP_TD_DATA,
-            STEP_TD_PLAT, STEP_UNMAP_REST
+            STEP_POWER_OFF_HW, STEP_TD_Q5, STEP_DISABLE_IRQ, STEP_TD_NET,
+            STEP_TD_DATA, STEP_TD_PLAT, STEP_UNMAP_REST
         }};
-        check_seq(&ctx, exp, 6);
+        check_seq(&ctx, exp, 7);
     }}
-    assert(!ctx.dpmaif_active && !ctx.dpmaif_data_active && !ctx.dpmaif_net_active);
+    assert(!ctx.dpmaif_active && !ctx.dpmaif_data_active && !ctx.dpmaif_net_active && !ctx.q5_active);
 
     /* 4. Failure at STEP_SETUP_DPMAIF: no power/release/data/net */
     memset(&ctx, 0, sizeof(ctx));
@@ -555,7 +577,23 @@ int main(void) {{
         }};
         check_seq(&ctx, exp, 10);
     }}
-    assert(!ctx.dpmaif_active && !ctx.dpmaif_data_active && !ctx.dpmaif_net_active);
+    assert(!ctx.dpmaif_active && !ctx.dpmaif_data_active && !ctx.dpmaif_net_active && !ctx.q5_active);
+
+    /* 9. Failure at STEP_SETUP_Q5: power_off + full reverse DPMAIF teardown */
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.dev = &ctx.dev_dummy;
+    ctx.fail_at = STEP_SETUP_Q5;
+    assert(run_flow(&ctx) == -12);
+    {{
+        const int exp[] = {{
+            STEP_SETUP_DPMAIF, STEP_SETUP_DATA, STEP_ENSURE_POWER,
+            STEP_RELEASE_HS1, STEP_SETUP_NET, STEP_SETUP_Q5,
+            STEP_POWER_OFF_HW, STEP_DISABLE_IRQ, STEP_TD_NET,
+            STEP_TD_DATA, STEP_TD_PLAT, STEP_UNMAP_REST
+        }};
+        check_seq(&ctx, exp, 12);
+    }}
+    assert(!ctx.dpmaif_active && !ctx.dpmaif_data_active && !ctx.dpmaif_net_active && !ctx.q5_active);
 
     return 0;
 }}
@@ -5796,6 +5834,210 @@ static void test_q4_fs_rx_frag_poll_boundary(void)
 	free(pattern);
 }
 
+struct synth_q5_env {
+	size_t rx_delivered[MTK_CCCI_Q5_PORT_COUNT];
+	u8 last_payload[MTK_CCCI_Q5_PORT_COUNT][256];
+	size_t last_len[MTK_CCCI_Q5_PORT_COUNT];
+	bool last_open[MTK_CCCI_Q5_PORT_COUNT];
+	u32 ccif_send_cnt;
+};
+
+static int synth_q5_deliver(void *priv, size_t port_idx, const u8 *payload,
+			    size_t payload_len, bool is_open)
+{
+	struct synth_q5_env *env = priv;
+
+	assert(port_idx < MTK_CCCI_Q5_PORT_COUNT);
+	env->rx_delivered[port_idx]++;
+	env->last_open[port_idx] = is_open;
+	env->last_len[port_idx] = payload_len;
+	if (payload_len && payload_len <= sizeof(env->last_payload[port_idx]))
+		memcpy(env->last_payload[port_idx], payload, payload_len);
+	return 0;
+}
+
+static int synth_q5_send_doorbell(void *priv)
+{
+	struct synth_q5_env *env = priv;
+
+	env->ccif_send_cnt++;
+	return 0;
+}
+
+static void q5_sim_md_push_rx(u8 *q5_rb, u32 q5_rx_size, u32 *rx_w,
+			      u16 rx_ch, u16 rx_seq, const void *payload,
+			      size_t payload_len)
+{
+	u8 rec[MTK_CCCI_Q5_MAX_PKT_SIZE + 32U];
+	u8 *pkt = rec + 8U;
+	size_t total = MTK_CCCI_HDR_SIZE + payload_len;
+	size_t padded = (total + 16U + 7U) & ~7U;
+	u8 *ring_base = q5_rb + 0x20U;
+	u32 pos = *rx_w;
+	size_t first;
+
+	assert(padded <= sizeof(rec) && padded < q5_rx_size);
+	memset(rec, 0, padded);
+	put_unaligned_le32(MTK_CCCI_RB_PKT_HDR_MAGIC, rec + 0U);
+	put_unaligned_le32((u32)total, rec + 4U);
+	put_unaligned_le32(0U, pkt + 0U);
+	put_unaligned_le32((u32)total, pkt + 4U);
+	pkt[8] = (u8)(rx_ch & 0xffU);
+	pkt[9] = (u8)(rx_ch >> 8);
+	pkt[10] = (u8)(rx_seq & 0xffU);
+	pkt[11] = (u8)(rx_seq >> 8);
+	if (payload_len)
+		memcpy(pkt + MTK_CCCI_HDR_SIZE, payload, payload_len);
+	put_unaligned_le32(MTK_CCCI_RB_PKT_FTR_MAGIC, rec + padded - 8U);
+	put_unaligned_le32(MTK_CCCI_RB_PKT_FTR_MAGIC, rec + padded - 4U);
+
+	first = q5_rx_size - pos;
+	if (first > padded)
+		first = padded;
+	memcpy(ring_base + pos, rec, first);
+	if (padded > first)
+		memcpy(ring_base, rec + first, padded - first);
+	*rx_w = (pos + (u32)padded) % q5_rx_size;
+	put_unaligned_le32(*rx_w, q5_rb + 0x0cU); /* rx.write */
+}
+
+static void q5_sim_md_pop_tx(u8 *q5_rb, u32 q5_rx_size, u32 q5_tx_size,
+			     u32 *tx_r, u16 *ch_out, u16 *seq_out,
+			     u8 *payload_out, size_t *payload_len_out)
+{
+	u8 *tx_base = q5_rb + 0x20U + q5_rx_size;
+	u32 tx_w = get_unaligned_le32(q5_rb + 0x18U);
+	u32 pos = *tx_r;
+	u8 rb_hdr[8];
+	u8 hdr[MTK_CCCI_HDR_SIZE];
+	u32 i, data1, padded;
+
+	assert(pos != tx_w);
+	for (i = 0U; i < 8U; i++) {
+		rb_hdr[i] = tx_base[pos];
+		pos = (pos + 1U) % q5_tx_size;
+	}
+	assert(get_unaligned_le32(rb_hdr + 0U) == MTK_CCCI_RB_PKT_HDR_MAGIC);
+	data1 = get_unaligned_le32(rb_hdr + 4U);
+	assert(data1 >= MTK_CCCI_HDR_SIZE && data1 <= MTK_CCCI_Q5_MAX_PKT_SIZE);
+	padded = (data1 + 16U + 7U) & ~7U;
+
+	for (i = 0U; i < MTK_CCCI_HDR_SIZE; i++) {
+		hdr[i] = tx_base[pos];
+		pos = (pos + 1U) % q5_tx_size;
+	}
+	assert(get_unaligned_le32(hdr + 4U) == data1);
+	*ch_out = (u16)(hdr[8] | ((u16)hdr[9] << 8));
+	*seq_out = (u16)(hdr[10] | ((u16)hdr[11] << 8));
+	*payload_len_out = data1 - MTK_CCCI_HDR_SIZE;
+	for (i = 0U; i < *payload_len_out; i++) {
+		payload_out[i] = tx_base[pos];
+		pos = (pos + 1U) % q5_tx_size;
+	}
+	*tx_r = (*tx_r + padded) % q5_tx_size;
+	put_unaligned_le32(*tx_r, q5_rb + 0x14U); /* tx.read */
+}
+
+static void test_q5_port_lifecycle(void)
+{
+	u8 *smem;
+	u32 q5_off = 0U, q5_rx = 0U, q5_tx = 0U, q5_span, total_bytes = 0U;
+	u32 rx_w = 0U, tx_r = 0U, handled = 0U, i;
+	const struct mtk_ccci_q5_port_cfg *cfgs;
+	size_t cnt = 0U, plen = 0U;
+	struct mtk_md1_q5_port_io_state states[MTK_CCCI_Q5_PORT_COUNT];
+	u8 rx_pkt_buf[MTK_CCCI_Q5_MAX_PKT_SIZE];
+	u8 tx_pkt_buf[MTK_CCCI_Q5_MAX_PKT_SIZE];
+	struct synth_q5_env env;
+	struct mtk_md1_q5_io io;
+	u8 md_payload[43];
+	u8 tx_out[64];
+	u16 ch = 0U, seq = 0U;
+
+	smem = calloc(1U, MTK_CCIF_GEN97_SMEM_TOTAL_SIZE);
+	assert(smem != NULL);
+	assert(mtk_ccci_ccism_ringbuf_init_gen97(smem, MTK_CCIF_GEN97_SMEM_TOTAL_SIZE,
+						 false, &total_bytes) == 0);
+	assert(total_bytes > 0U);
+	assert(mtk_ccci_ccism_queue_geom_gen97(MTK_CCCI_Q5_IDX, false,
+					       &q5_off, &q5_rx, &q5_tx) == 0);
+	q5_span = MTK_CCCI_RINGBUF_CTL_LEN + q5_rx + q5_tx;
+
+	cfgs = mtk_ccci_q5_port_cfgs(&cnt);
+	assert(cnt == MTK_CCCI_Q5_PORT_COUNT);
+
+	memset(&env, 0, sizeof(env));
+	memset(states, 0, sizeof(states));
+	for (i = 0U; i < cnt; i++)
+		states[i].cfg = &cfgs[i];
+
+	memset(&io, 0, sizeof(io));
+	io.priv = &env;
+	io.q5_rb = smem + q5_off;
+	io.q5_span = q5_span;
+	io.rx_pkt_buf = rx_pkt_buf;
+	io.rx_pkt_cap = sizeof(rx_pkt_buf);
+	io.tx_pkt_buf = tx_pkt_buf;
+	io.tx_pkt_cap = sizeof(tx_pkt_buf);
+	io.max_rx_pkts = 64U;
+	io.ports = states;
+	io.port_cnt = cnt;
+	io.deliver_rx = synth_q5_deliver;
+	io.send_q5 = synth_q5_send_doorbell;
+
+	/* 1. Pre-open: ch=10 AT 59 B delivered ready for read; ch=214 MIPC dropped */
+	memset(md_payload, 'A', sizeof(md_payload));
+	q5_sim_md_push_rx(smem + q5_off, q5_rx, &rx_w, 10U, 0U,
+			  md_payload, sizeof(md_payload));
+	q5_sim_md_push_rx(smem + q5_off, q5_rx, &rx_w, 214U, 0U,
+			  "MIPC", 4U);
+	q5_sim_md_push_rx(smem + q5_off, q5_rx, &rx_w, 999U, 0U,
+			  "UNKN", 4U);
+
+	assert(mtk_md1_q5_drain_rx(&io, &handled) == 0);
+	assert(handled == 3U && io.unhandled_ch_cnt == 1U);
+	assert(states[0].preopen_rx_cnt == 1U && states[0].rx_pkts == 1U);
+	assert(states[0].rx_bytes == 43U && env.rx_delivered[0] == 1U && !env.last_open[0]);
+	assert(memcmp(env.last_payload[0], md_payload, sizeof(md_payload)) == 0);
+	assert(states[1].rx_pkts == 0U && states[1].rx_drop_cnt == 1U);
+	assert(env.rx_delivered[1] == 0U);
+
+	/* 2. Pre-open AT cap at MTK_CCCI_CHAR_MAX_QUEUE_LEN (32) */
+	for (i = 1U; i <= MTK_CCCI_CHAR_MAX_QUEUE_LEN; i++)
+		q5_sim_md_push_rx(smem + q5_off, q5_rx, &rx_w, 10U, (u16)i,
+				  "PING", 4U);
+	assert(mtk_md1_q5_drain_rx(&io, &handled) == 0);
+	assert(states[0].preopen_rx_cnt == MTK_CCCI_CHAR_MAX_QUEUE_LEN);
+	assert(states[0].rx_drop_cnt == 1U);
+
+	/* 3. Open both ports: TX/RX AT & MIPC */
+	states[0].open = true;
+	states[1].open = true;
+
+	assert(mtk_md1_q5_send_payload(&io, 0U, (const u8 *)"AT\r", 3U, false) == 0);
+	assert(mtk_md1_q5_send_payload(&io, 0U, (const u8 *)"AT+CGMM\r", 8U, false) == 0);
+	assert(mtk_md1_q5_send_payload(&io, 1U, (const u8 *)"MIPC_TX", 7U, false) == 0);
+	assert(env.ccif_send_cnt == 3U);
+	assert(states[0].tx_seq == 2U && states[0].tx_pkts == 2U && states[0].tx_bytes == 11U);
+	assert(states[1].tx_seq == 1U && states[1].tx_pkts == 1U && states[1].tx_bytes == 7U);
+
+	q5_sim_md_pop_tx(smem + q5_off, q5_rx, q5_tx, &tx_r, &ch, &seq, tx_out, &plen);
+	assert(ch == 12U && seq == 0U && plen == 3U && memcmp(tx_out, "AT\r", 3U) == 0);
+	q5_sim_md_pop_tx(smem + q5_off, q5_rx, q5_tx, &tx_r, &ch, &seq, tx_out, &plen);
+	assert(ch == 12U && seq == 1U && plen == 8U && memcmp(tx_out, "AT+CGMM\r", 8U) == 0);
+	q5_sim_md_pop_tx(smem + q5_off, q5_rx, q5_tx, &tx_r, &ch, &seq, tx_out, &plen);
+	assert(ch == 215U && seq == 0U && plen == 7U && memcmp(tx_out, "MIPC_TX", 7U) == 0);
+
+	q5_sim_md_push_rx(smem + q5_off, q5_rx, &rx_w, 10U, 40U, "\r\nOK\r\n", 6U);
+	q5_sim_md_push_rx(smem + q5_off, q5_rx, &rx_w, 214U, 41U, "MIPC_RX", 7U);
+	assert(mtk_md1_q5_drain_rx(&io, &handled) == 0);
+	assert(handled == 2U && env.last_open[0] && env.last_open[1]);
+	assert(env.rx_delivered[1] == 1U && env.last_len[1] == 7U);
+	assert(memcmp(env.last_payload[1], "MIPC_RX", 7U) == 0);
+
+	free(smem);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -5846,6 +6088,8 @@ int main(int argc, char **argv)
 		test_phy_cap_indicators();
 	} else if (strcmp(argv[1], "q4_fs_rx_frag_poll_boundary") == 0) {
 		test_q4_fs_rx_frag_poll_boundary();
+	} else if (strcmp(argv[1], "q5_port_lifecycle") == 0) {
+		test_q5_port_lifecycle();
 	} else {
 		return 2;
 	}
@@ -6013,6 +6257,27 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
         self.assertIn("*unhandled_op_out = req.op_id", block)
         self.assertNotIn("arg_name", block)
         self.assertNotIn("rpc_req_buf", block)
+
+    def test_hs_integration_q5_port_lifecycle(self):
+        subprocess.run([str(self.bin_path), "q5_port_lifecycle"], check=True)
+
+    def test_q5_port_default_off_and_teardown_static(self):
+        src = DRV.read_text()
+        self.assertIn("mtk_md1_teardown_q5_ports(ctx);", src)
+        unmap_body = src.split("static void unmap_all_resources(", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(
+            unmap_body.find("mtk_md1_teardown_q5_ports(ctx)"),
+            unmap_body.find("mtk_md1_teardown_dpmaif(ctx)"),
+        )
+        rm_body = src.split("static void mtk_md1_boot_remove(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("mtk_md1_teardown_q5_ports(ctx);", rm_body)
+        td_body = src.split("static void mtk_md1_teardown_q5_ports(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("wwan_remove_port(", td_body)
+        self.assertIn("cancel_work_sync(&ctx->q5_rx_work);", td_body)
+        self.assertIn("destroy_workqueue(q5_wq);", td_body)
+        for fn in ("mtk_md1_q5_rx_work_fn", "mtk_md1_post_hs3_work_fn"):
+            fn_body = src.split(f"static void {fn}(", 1)[1].split("\n}\n", 1)[0]
+            self.assertIn("!allow_md1_release", fn_body)
 
 
 if __name__ == "__main__":
