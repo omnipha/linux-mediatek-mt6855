@@ -6736,6 +6736,21 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
             self.assertNotIn("kern_path(", body, fn_hdr)
             self.assertNotIn("start_creating_path(", body, fn_hdr)
 
+    def test_md1_power_on_restores_boot_regulator_voltages_static(self):
+        src = DRV.read_text()
+        self.assertIn("#define MD1_BOOT_VMODEM_UV\t\t825000", src)
+        self.assertIn("#define MD1_BOOT_VSRAM_UV\t\t825000", src)
+        pwr_fn = src.split("static int ensure_md1_power_and_clocks(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("restore_md_regulator_uv(ctx, ctx->reg_vmodem, \"md_vmodem\"", pwr_fn)
+        self.assertIn("restore_md_regulator_uv(ctx, ctx->reg_vsram, \"md_vsram\"", pwr_fn)
+        self.assertLess(
+            pwr_fn.index("restore_md_regulator_uv(ctx, ctx->reg_vmodem"),
+            pwr_fn.index("md1_topclkgen_set(ctx, false)"),
+        )
+        rest_fn = src.split("static int restore_md_regulator_uv(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("regulator_set_voltage(reg, target_uv, target_uv)", rest_fn)
+        self.assertIn("regulator_sync_voltage(reg)", rest_fn)
+
 
 if __name__ == "__main__":
     unittest.main()

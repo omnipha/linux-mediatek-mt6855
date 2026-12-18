@@ -155,6 +155,15 @@ MODULE_PARM_DESC(fs_real_roots,
 #define SPM_MD1_PWR_ACK			BIT(30)
 #define SPM_PWR_STA_MD1_BIT		BIT(0)
 
+/*
+ * Stock ccci_md_all.ko md_cd_power_on() target voltages for Gen97 MD1 boot
+ * (md_reg_table: md_vmodem=825000 uV, md_vsram=825000 uV). MD1 firmware DVFS
+ * lowers md_vmodem (mt6363_vbuck6) down to 575000 uV while running, so cold
+ * re-entry on the same AP boot must restore 825000 uV before MTCMOS ON.
+ */
+#define MD1_BOOT_VMODEM_UV		825000
+#define MD1_BOOT_VSRAM_UV		825000
+
 /* Gen97 AP_CCIF0 (0x10209000) / MD_CCIF0 (0x1020a000) */
 #define CCIF_CON			0x000
 #define CCIF_BUSY			0x004
@@ -4474,10 +4483,48 @@ static int md_start_platform_and_power_off(struct mtk_md1_boot *ctx)
 	return md1_power_off_hw(ctx);
 }
 
+static int restore_md_regulator_uv(struct mtk_md1_boot *ctx,
+				   struct regulator *reg, const char *name,
+				   int target_uv)
+{
+	int ret;
+
+	if (!reg)
+		return 0;
+
+	ret = regulator_set_voltage(reg, target_uv, target_uv);
+	if (ret) {
+		dev_err(ctx->dev, "%s: regulator_set_voltage(%d) err=%d\n",
+			name, target_uv, ret);
+		return ret;
+	}
+
+	ret = regulator_sync_voltage(reg);
+	if (ret) {
+		dev_err(ctx->dev, "%s: regulator_sync_voltage(%d) err=%d\n",
+			name, target_uv, ret);
+		return ret;
+	}
+
+	dev_info(ctx->dev, "%s: restored uV=%d\n", name,
+		 regulator_get_voltage(reg));
+	return 0;
+}
+
 static int ensure_md1_power_and_clocks(struct mtk_md1_boot *ctx)
 {
 	u32 val;
 	int ret;
+
+	/* 0. Restore MD1 boot rail voltages (md_cd_power_on md_reg_table) */
+	ret = restore_md_regulator_uv(ctx, ctx->reg_vmodem, "md_vmodem",
+				      MD1_BOOT_VMODEM_UV);
+	if (ret)
+		return ret;
+	ret = restore_md_regulator_uv(ctx, ctx->reg_vsram, "md_vsram",
+				      MD1_BOOT_VSRAM_UV);
+	if (ret)
+		return ret;
 
 	/* 1. md_cd_topclkgen_on (!(power_flow_cfg & BIT(4))) */
 	md1_topclkgen_set(ctx, false);
