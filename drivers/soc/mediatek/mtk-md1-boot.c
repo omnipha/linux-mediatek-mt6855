@@ -43,6 +43,7 @@
 
 #include "mtk-ccci-hs.h"
 #include "mtk-dpmaif-plat.h"
+#include "mtk-dpmaif-net.h"
 
 #define DRV_NAME			"mtk-md1-boot"
 
@@ -381,6 +382,8 @@ struct mtk_md1_boot {
 	int dpmaif_irq_aux;
 	struct mtk_dpmaif_plat_state dpmaif;
 	bool dpmaif_active;
+	struct mtk_dpmaif_net_state dpmaif_net;
+	bool dpmaif_net_active;
 };
 
 static struct platform_device *mtk_md1_boot_pdev;
@@ -3879,16 +3882,36 @@ static irqreturn_t mtk_md1_dpmaif_irq_handler(int irq, void *data)
 	struct mtk_md1_boot *ctx = data;
 	struct mtk_dpmaif_irq_snapshot snap;
 	unsigned long flags;
+	bool sched_rx = false;
+	u32 ul_qdone = 0U;
 
 	spin_lock_irqsave(&ctx->lock, flags);
 	if (ctx->dpmaif_active && ctx->dpmaif.hw_initialized &&
-	    mtk_dpmaif_plat_handle_irq(&ctx->dpmaif, &snap) == 0 &&
-	    (snap.ul_err || snap.dl_err))
-		dev_warn_ratelimited(ctx->dev,
-				     "DPMAIF L2 err irq=%d ul=0x%08x/0x%08x dl=0x%08x/0x%08x\n",
-				     irq, snap.ul_isr, snap.ul_mask,
-				     snap.dl_isr, snap.dl_mask);
+	    mtk_dpmaif_plat_handle_irq(&ctx->dpmaif, &snap) == 0) {
+		if (snap.ul_err || snap.dl_err)
+			dev_warn_ratelimited(ctx->dev,
+					     "DPMAIF L2 err irq=%d ul=0x%08x/0x%08x dl=0x%08x/0x%08x\n",
+					     irq, snap.ul_isr, snap.ul_mask,
+					     snap.dl_isr, snap.dl_mask);
+		if (ctx->dpmaif_net_active) {
+			if (snap.dl_isr & MTK_DPMAIF_DL_INT_QDONE_MSK)
+				sched_rx = true;
+			ul_qdone = snap.ul_isr & MTK_DPMAIF_UL_INT_QDONE_MSK;
+		}
+	}
 	spin_unlock_irqrestore(&ctx->lock, flags);
+
+	if (sched_rx)
+		(void)mtk_dpmaif_net_schedule_rx(&ctx->dpmaif_net, 0U);
+	if (ul_qdone) {
+		u8 q;
+
+		for (q = 0U; q < MTK_DPMAIF_V3_TXQ_NUM; q++) {
+			if (ul_qdone & BIT(q))
+				(void)mtk_dpmaif_net_tx_done_notify(
+					&ctx->dpmaif_net, q, 0U);
+		}
+	}
 	return IRQ_HANDLED;
 }
 
@@ -4135,8 +4158,17 @@ static void mtk_md1_dpmaif_udelay(void *priv, unsigned int usecs)
 	udelay(usecs);
 }
 
+static void mtk_md1_teardown_dpmaif_net(struct mtk_md1_boot *ctx)
+{
+	if (ctx->dpmaif_net_active) {
+		mtk_dpmaif_net_teardown(&ctx->dpmaif_net);
+		ctx->dpmaif_net_active = false;
+	}
+}
+
 static void mtk_md1_teardown_dpmaif(struct mtk_md1_boot *ctx)
 {
+	mtk_md1_teardown_dpmaif_net(ctx);
 	if (ctx->dpmaif_active) {
 		mtk_dpmaif_plat_teardown(&ctx->dpmaif);
 		ctx->dpmaif_active = false;
@@ -4149,6 +4181,39 @@ static void mtk_md1_teardown_dpmaif(struct mtk_md1_boot *ctx)
 		of_node_put(ctx->dpmaif_np);
 		ctx->dpmaif_np = NULL;
 	}
+}
+
+static int mtk_md1_setup_dpmaif_net(struct mtk_md1_boot *ctx)
+{
+	struct mtk_dpmaif_net_cfg net_cfg;
+	int ret;
+
+	if (!allow_md1_release || !allow_dpmaif_probe)
+		return -EPERM;
+
+	if (!ctx->dpmaif_active || !ctx->dpmaif.hw_initialized ||
+	    !ctx->dpmaif_pdev)
+		return -ENODEV;
+
+	mtk_dpmaif_net_cfg_init_defaults(&net_cfg, &ctx->dpmaif.cfg);
+	ctx->dpmaif_net_active = true;
+	ret = mtk_dpmaif_net_register(&ctx->dpmaif_net,
+				      &ctx->dpmaif_pdev->dev,
+				      &ctx->dpmaif,
+				      allow_md1_release,
+				      allow_dpmaif_probe,
+				      &net_cfg, NULL);
+	if (ret) {
+		ctx->dpmaif_net_active = false;
+		return ret;
+	}
+
+	dev_info(ctx->dev,
+		 "DPMAIF WWAN netdev & NAPI skeleton registered: links=%u max_links=%u txq=%u depth=%u budget=%u mtu=%u..%u\n",
+		 ctx->dpmaif_net.active_links, net_cfg.max_links,
+		 net_cfg.txq_num, net_cfg.txq_depth, net_cfg.napi_budget,
+		 net_cfg.default_mtu, net_cfg.max_mtu);
+	return 0;
 }
 
 static int mtk_md1_setup_dpmaif(struct mtk_md1_boot *ctx)
@@ -4417,6 +4482,11 @@ static int mtk_md1_boot_probe(struct platform_device *pdev)
 
 	if (allow_dpmaif_probe) {
 		ret = mtk_md1_setup_dpmaif(ctx);
+		if (ret) {
+			md1_power_off_hw(ctx);
+			goto out_unmap;
+		}
+		ret = mtk_md1_setup_dpmaif_net(ctx);
 		if (ret) {
 			md1_power_off_hw(ctx);
 			goto out_unmap;

@@ -143,9 +143,13 @@ config MTK_GNSS_STP_PROBE
 config MTK_MD1_BOOT
 	tristate "MediaTek MT6855 MD1 power/release and CCIF HS1 bring-up"
 	depends on ARCH_MEDIATEK && ARM64
+	depends on NETDEVICES
+	depends on GNSS || GNSS = n
+	select WWAN
 	select MTK_CCCI_HS
 	select MTK_DPMAIF_DESC
 	select MTK_DPMAIF_PLAT
+	select MTK_DPMAIF_NET
 	default n
 	help
 	  Performs the missing MD1 modem power, clock/srclken_o1, CCIF
@@ -183,5 +187,15 @@ config MTK_DPMAIF_PLAT
 	  Bounded DPMAIF v3 platform-probe resource setup, clock/reset/IRQ
 	  lifecycle, and descriptor/doorbell plumbing for MT6855 / Gen97,
 	  without registering WWAN netdevs or running a live modem probe.
+
+config MTK_DPMAIF_NET
+	tristate "MediaTek MT6855 DPMAIF v3 WWAN/CCMNI netdev and NAPI skeleton"
+	depends on MTK_DPMAIF_PLAT && NETDEVICES && WWAN
+	default n
+	help
+	  Bounded WWAN/CCMNI net-device (wwan0) and NAPI skeleton for MT6855
+	  Gen97 DPMAIF v3 (#97). Registers only when explicitly requested
+	  after guarded DPMAIF platform probe succeeds; performs no live
+	  packet transmission, PDP context attach, or carrier configuration.
 
 endmenu
