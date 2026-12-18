@@ -620,6 +620,7 @@ int mtk_ccci_rpc_eint_attr_val(const struct mtk_ccci_rpc_sim_eint_attr *attr,
 #define MTK_CCCI_FS_OPEN_DIR		0x00000800U
 #define MTK_CCCI_FS_CREATE		0x00010000U
 #define MTK_CCCI_FS_CREATE_ALWAYS	0x00020000U
+#define MTK_CCCI_FS_COMMITTED		0x01000000U
 #define MTK_CCCI_FS_NONBLOCK_MODE	0x10000000U
 #define MTK_CCCI_FS_PROTECTION_MODE	0x20000000U
 
@@ -703,6 +704,13 @@ enum mtk_ccci_fs_path_class {
 	MTK_CCCI_FS_PATH_SENSITIVE,
 	MTK_CCCI_FS_PATH_UNKNOWN_DRIVE,
 	MTK_CCCI_FS_PATH_SCRATCH,
+	MTK_CCCI_FS_PATH_REAL_RW,
+};
+
+enum mtk_ccci_fs_root_mode {
+	MTK_CCCI_FS_ROOT_DENY = 0,
+	MTK_CCCI_FS_ROOT_SCRATCH,
+	MTK_CCCI_FS_ROOT_REAL,
 };
 
 struct mtk_ccci_fs_disk_facts {
@@ -759,6 +767,14 @@ mtk_ccci_fs_classify_wpath_mode(const u8 *utf16le, size_t byte_len,
 				const char **class_label_out,
 				int *fs_err_out);
 enum mtk_ccci_fs_path_class
+mtk_ccci_fs_classify_wpath_root_mode(const u8 *utf16le, size_t byte_len,
+				     enum mtk_ccci_fs_root_mode mode,
+				     bool allow_root_only,
+				     char *drive_letter_out,
+				     char *host_path_out, size_t host_cap,
+				     const char **class_label_out,
+				     int *fs_err_out);
+enum mtk_ccci_fs_path_class
 mtk_ccci_fs_classify_disk_name(const u8 *raw, size_t byte_len,
 			       char *drive_letter_out,
 			       const char **host_root_out,
@@ -776,9 +792,23 @@ mtk_ccci_fs_classify_disk_name_mode(const u8 *raw, size_t byte_len,
 				    const char **host_root_out,
 				    const char **class_label_out,
 				    int *fs_err_out);
+enum mtk_ccci_fs_path_class
+mtk_ccci_fs_classify_disk_name_root_mode(const u8 *raw, size_t byte_len,
+					 enum mtk_ccci_fs_root_mode mode,
+					 char *drive_letter_out,
+					 const char **host_root_out,
+					 const char **class_label_out,
+					 int *fs_err_out);
 int mtk_ccci_fs_attr_from_mode(u32 mode);
 int mtk_ccci_fs_encode_disk_info(const struct mtk_ccci_fs_disk_facts *facts,
 				 void *out_buf, size_t out_cap);
+bool mtk_ccci_fs_pat_match(const char *pat, const char *str);
+void mtk_ccci_fs_encode_dos_entry_raw(u32 mode, u64 size, u8 lfn_match,
+				      u8 *out_buf, size_t out_cap);
+void mtk_ccci_fs_encode_wname(const char *name, u32 max_chars,
+			      u8 *wname_out, size_t wname_cap,
+			      size_t *wname_bytes_out, u8 *lfn_match_out);
+const char *mtk_ccci_real_drive_label(char drv);
 
 struct mtk_ccci_scratch_fs *
 mtk_ccci_scratch_fs_create(const struct mtk_ccci_scratch_mem_ops *mem_ops);

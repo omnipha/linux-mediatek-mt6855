@@ -11,6 +11,7 @@ probe.
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.machinery
 import importlib.util
 import io
@@ -131,6 +132,7 @@ class FakeRunner:
             "parm:           allow_md1_release:bool\n"
             "parm:           allow_dpmaif_probe:bool\n"
             "parm:           fs_scratch_roots:bool\n"
+            "parm:           fs_real_roots:bool\n"
         ),
         fail_insmod_target: str | None = None,
         dmesg_before: str = "[    0.000000] Booting Linux\n",
@@ -888,7 +890,7 @@ class TestPreconditionsAndDryRun(unittest.TestCase):
                     [
                         "--dry-run",
                         "--sensitive-root-mode",
-                        "option-b-real",
+                        "unsupported-mode-token",
                     ],
                     run_cmd=runner,
                     paths=paths,
@@ -1375,6 +1377,171 @@ class TestReversibleCycleOrchestration(unittest.TestCase):
                     run_cmd=FakeRunner(),
                     paths=paths,
                 )
+
+    def test_real_root_mode_hs3_only_mounts_preconditions_and_teardown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mod_dir, base_paths = _make_fake_env(root, include_clocks=False)
+            backup_dir = root / "backups"
+            backup_dir.mkdir()
+            for lbl in ("nvdata", "protect_f", "protect_s"):
+                (backup_dir / f"modem-root-backup-{lbl}-20261218.img").write_bytes(b"img")
+                (backup_dir / f"modem-root-backup-{lbl}-20261218.img.sha256").write_text("0  x\n", encoding="utf-8")
+            proc_mounts = root / "proc" / "mounts"
+            proc_mounts.write_text("/dev/root / ext4 ro 0 0\n", encoding="utf-8")
+            real_base = root / "mnt_vendor"
+            paths = dataclasses.replace(
+                base_paths,
+                proc_mounts=proc_mounts,
+                backup_dir=backup_dir,
+                real_mount_base=real_base,
+            )
+            ev_dir = root / "evidence"
+
+            class RealFakeRunner(FakeRunner):
+                def __init__(self, **kw):
+                    super().__init__(**kw)
+                    self.mounted: list[str] = []
+
+                def __call__(self, argv, timeout_s):
+                    cmd = tuple(str(a) for a in argv)
+                    prog = Path(cmd[0]).name
+                    if prog == "lsblk":
+                        self.calls.append(cmd)
+                        return probe.CmdResult(
+                            cmd, 0,
+                            "sdc6 nvdata ext4\nsdc15 protect1 ext4\nsdc16 protect2 ext4\n",
+                            "",
+                        )
+                    if prog == "mount":
+                        self.calls.append(cmd)
+                        self.mounted.append(cmd[-1])
+                        proc_mounts.write_text(
+                            "/dev/root / ext4 ro 0 0\n"
+                            + "".join(f"/dev/x {m} ext4 rw 0 0\n" for m in self.mounted),
+                            encoding="utf-8",
+                        )
+                        return probe.CmdResult(cmd, 0, "", "")
+                    if prog == "sync":
+                        self.calls.append(cmd)
+                        return probe.CmdResult(cmd, 0, "", "")
+                    if prog == "umount":
+                        self.calls.append(cmd)
+                        if cmd[-1] in self.mounted:
+                            self.mounted.remove(cmd[-1])
+                        proc_mounts.write_text(
+                            "/dev/root / ext4 ro 0 0\n"
+                            + "".join(f"/dev/x {m} ext4 rw 0 0\n" for m in self.mounted),
+                            encoding="utf-8",
+                        )
+                        return probe.CmdResult(cmd, 0, "", "")
+                    return super().__call__(argv, timeout_s)
+
+            # Mutually exclusive --hs3-only and --allow-dpmaif-probe
+            with redirect_stderr(io.StringIO()):
+                rc_conflict = probe.main(
+                    ["--dry-run", "--sensitive-root-mode", "real", "--hs3-only", "--allow-dpmaif-probe"]
+                )
+            self.assertEqual(rc_conflict, 2)
+
+            # Missing backup blocks check_preconditions in real mode
+            missing_bk = root / "missing_bk"
+            missing_bk.mkdir()
+            paths_nobk = dataclasses.replace(paths, backup_dir=missing_bk)
+            pre_fail = probe.check_preconditions(
+                execute_live=True,
+                confirm_token="CONFIRM",
+                owner_decision="issue96-opt-b",
+                allow_md1_release=True,
+                allow_dpmaif_probe=False,
+                hs3_only=True,
+                sensitive_root_mode="real",
+                fs_mode_param="fs_real_roots",
+                observe_seconds=2.0,
+                module_dir=mod_dir,
+                kernel_release="7.3.8-gtest1234",
+                geteuid_fn=lambda: 0,
+                run_cmd=RealFakeRunner(),
+                paths=paths_nobk,
+            )
+            self.assertFalse(all(r.passed for r in pre_fail))
+            self.assertTrue(any(r.name == "real_root_backups_present" and not r.passed for r in pre_fail))
+
+            # Full preconditions pass in real + hs3-only mode even without DPMAIF clock gates
+            pre_ok = probe.check_preconditions(
+                execute_live=True,
+                confirm_token="CONFIRM",
+                owner_decision="issue96-opt-b",
+                allow_md1_release=True,
+                allow_dpmaif_probe=False,
+                hs3_only=True,
+                sensitive_root_mode="real",
+                fs_mode_param="fs_real_roots",
+                observe_seconds=2.0,
+                module_dir=mod_dir,
+                kernel_release="7.3.8-gtest1234",
+                geteuid_fn=lambda: 0,
+                run_cmd=RealFakeRunner(),
+                paths=paths,
+            )
+            self.assertTrue(all(r.passed for r in pre_ok), str(pre_ok))
+
+            # Execute single cycle with --sensitive-root-mode real --hs3-only
+            hs3_dmesg = "\n".join(
+                [
+                    "[    0.000000] Booting Linux",
+                    "[ 100.00] post-release (hs_rc=0 fsm=4 fail=0): boot0=0x5443000c (exp=0x5443000c, ok) boot1=0x53320000 irq=(35,0) wdt_irq=0 rchnum=0x8000 ex=0",
+                    "[ 100.01] HS1 match=1 parsed=1 (data0=0xffffffff seq=0 feat_q=1) hs2_sent=1 (sram=172 smem=848) hs3=1 rpc=26 last_rpc=0x4005 rpc_unhandled=0 fs_seen=12 fs=12 fs_denied=0 last_fs=0x1005 fs_st=0 fs_unhandled=0 fs_pol_stop=0",
+                    "[ 100.02] HS3 verified: data0=0x0 ch=0 seq=1 assert=0 boot_ready_id=0x5443000c",
+                    "[ 100.03] DPMAIF probe disabled (allow_dpmaif_probe=0); HS3 ready without DPMAIF setup",
+                    "[ 102.00] MD1 MTCMOS powered OFF (con=0x0 sta=0x0)",
+                    "[ 102.01] SMC flight_mode(1): a0=0x0 a1=0x0",
+                ]
+            )
+            clock = [0.0]
+            runner = RealFakeRunner(dmesg_after=hs3_dmesg)
+            rc, summary, summary_text = probe.execute_live_cycle(
+                sensitive_root_mode="real",
+                fs_mode_param="fs_real_roots",
+                hs3_only=True,
+                observe_seconds=1.0,
+                module_dir=mod_dir,
+                evidence_dir=ev_dir,
+                allow_builtin_wwan=False,
+                run_cmd=runner,
+                paths=paths,
+                sleep_fn=lambda dt: clock.__setitem__(0, clock[0] + dt),
+                monotonic_fn=lambda: clock[0],
+            )
+            self.assertEqual(rc, 0, summary_text)
+            self.assertEqual(summary["dpmaif"]["status"], "disabled")
+            self.assertEqual(summary["teardown"]["real_mounts_remaining_count"], 0)
+            boot_insmod = [c for c in runner.calls if Path(c[0]).name == "insmod" and Path(c[1]).name == "mtk-md1-boot.ko"][0]
+            self.assertIn("allow_dpmaif_probe=0", boot_insmod)
+            self.assertIn("fs_real_roots=1", boot_insmod)
+            mount_calls = [c[-1] for c in runner.calls if Path(c[0]).name == "mount"]
+            umount_calls = [c[-1] for c in runner.calls if Path(c[0]).name == "umount"]
+            self.assertEqual(mount_calls, [str(real_base / "nvdata"), str(real_base / "protect_f"), str(real_base / "protect_s")])
+            self.assertEqual(umount_calls, list(reversed(mount_calls)))
+
+            # Failure during insmod must still unmount RW mounts in reverse order
+            fail_runner = RealFakeRunner(fail_insmod_target="mtk-md1-boot.ko", dmesg_after="")
+            rc_fail, sum_fail, _ = probe.execute_live_cycle(
+                sensitive_root_mode="real",
+                fs_mode_param="fs_real_roots",
+                hs3_only=True,
+                observe_seconds=1.0,
+                module_dir=mod_dir,
+                evidence_dir=ev_dir,
+                allow_builtin_wwan=False,
+                run_cmd=fail_runner,
+                paths=paths,
+                sleep_fn=lambda dt: clock.__setitem__(0, clock[0] + dt),
+                monotonic_fn=lambda: clock[0],
+            )
+            self.assertEqual(rc_fail, 1)
+            self.assertEqual(sum_fail["teardown"]["real_mounts_remaining_count"], 0)
+            self.assertEqual(fail_runner.mounted, [])
 
 
 class TestStaticAndSubprocessBoundaries(unittest.TestCase):

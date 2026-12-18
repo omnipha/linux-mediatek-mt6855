@@ -1903,9 +1903,44 @@ const char *mtk_ccci_scratch_drive_label(char drv)
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_scratch_drive_label);
 
+const char *mtk_ccci_real_drive_label(char drv)
+{
+	if (drv >= 'a' && drv <= 'z')
+		drv = (char)(drv - ('a' - 'A'));
+	switch (drv) {
+	case 'Z':
+		return "real:z";
+	case 'X':
+		return "real:x";
+	case 'Y':
+		return "real:y";
+	case 'V':
+		return "real:v";
+	default:
+		return NULL;
+	}
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_real_drive_label);
+
+static const char *fs_real_drive_root(char drv)
+{
+	switch (drv) {
+	case 'Z':
+		return "/mnt/vendor/nvdata/md";
+	case 'X':
+		return "/mnt/vendor/protect_f/md";
+	case 'Y':
+		return "/mnt/vendor/protect_s/md";
+	case 'V':
+		return "/mnt/vendor/nvdata/md_cmn";
+	default:
+		return NULL;
+	}
+}
+
 static enum mtk_ccci_fs_path_class
 fs_classify_drive_prefix(const char *conv, size_t len, bool disk_only,
-			 bool allow_scratch, char *drv_out,
+			 enum mtk_ccci_fs_root_mode mode, char *drv_out,
 			 const char **root_out, const char **class_label_out,
 			 int *fs_err_out)
 {
@@ -1927,7 +1962,12 @@ fs_classify_drive_prefix(const char *conv, size_t len, bool disk_only,
 			drv = (char)(drv - ('a' - 'A'));
 		sens_lbl = fs_sensitive_drive_label(drv);
 		if (sens_lbl) {
-			if (!allow_scratch) {
+			const char *real_root = (mode == MTK_CCCI_FS_ROOT_REAL) ?
+				fs_real_drive_root(drv) : NULL;
+			bool allow_drive = (mode == MTK_CCCI_FS_ROOT_SCRATCH) ||
+					   (real_root != NULL);
+
+			if (!allow_drive) {
 				if (class_label_out)
 					*class_label_out = sens_lbl;
 				if (fs_err_out)
@@ -1952,12 +1992,16 @@ fs_classify_drive_prefix(const char *conv, size_t len, bool disk_only,
 			if (drv_out)
 				*drv_out = drv;
 			if (root_out)
-				*root_out = NULL;
+				*root_out = real_root;
 			if (class_label_out)
-				*class_label_out = mtk_ccci_scratch_drive_label(drv);
+				*class_label_out = (mode == MTK_CCCI_FS_ROOT_REAL) ?
+					mtk_ccci_real_drive_label(drv) :
+					mtk_ccci_scratch_drive_label(drv);
 			if (fs_err_out)
 				*fs_err_out = MTK_CCCI_FS_NO_ERROR;
-			return MTK_CCCI_FS_PATH_SCRATCH;
+			return (mode == MTK_CCCI_FS_ROOT_REAL) ?
+			       MTK_CCCI_FS_PATH_REAL_RW :
+			       MTK_CCCI_FS_PATH_SCRATCH;
 		}
 	}
 
@@ -2025,19 +2069,55 @@ static bool fs_subpath_has_empty_component(const char *sub, size_t len)
 	return false;
 }
 
+static bool fs_copy_classified_subpath(const char *root, const char *sub,
+				       size_t sub_len, char *host_path_out,
+				       size_t host_cap)
+{
+	size_t root_len;
+
+	if (!host_path_out || host_cap == 0U)
+		return true;
+
+	if (!root) {
+		if (sub_len + 1U > host_cap)
+			return false;
+		if (sub_len > 0U)
+			memcpy(host_path_out, sub, sub_len);
+		host_path_out[sub_len] = '\0';
+		return true;
+	}
+
+	root_len = strlen(root);
+	if (sub_len == 0U) {
+		if (root_len + 1U > host_cap)
+			return false;
+		memcpy(host_path_out, root, root_len + 1U);
+		return true;
+	}
+
+	if (root_len + 1U + sub_len + 1U > host_cap)
+		return false;
+	memcpy(host_path_out, root, root_len);
+	host_path_out[root_len] = '/';
+	memcpy(host_path_out + root_len + 1U, sub, sub_len);
+	host_path_out[root_len + 1U + sub_len] = '\0';
+	return true;
+}
+
 enum mtk_ccci_fs_path_class
-mtk_ccci_fs_classify_wpath_mode(const u8 *utf16le, size_t byte_len,
-				bool allow_scratch, bool allow_root_only,
-				char *drive_letter_out,
-				char *host_path_out, size_t host_cap,
-				const char **class_label_out,
-				int *fs_err_out)
+mtk_ccci_fs_classify_wpath_root_mode(const u8 *utf16le, size_t byte_len,
+				     enum mtk_ccci_fs_root_mode mode,
+				     bool allow_root_only,
+				     char *drive_letter_out,
+				     char *host_path_out, size_t host_cap,
+				     const char **class_label_out,
+				     int *fs_err_out)
 {
 	char conv[MTK_CCCI_FS_PATH_MAX];
 	const char *root = NULL;
 	const char *sub;
 	enum mtk_ccci_fs_path_class cls;
-	size_t out_len = 0, root_len, sub_len;
+	size_t out_len = 0, sub_len;
 	char drv = '\0';
 
 	if (drive_letter_out)
@@ -2053,11 +2133,12 @@ mtk_ccci_fs_classify_wpath_mode(const u8 *utf16le, size_t byte_len,
 				     sizeof(conv), &out_len))
 		return MTK_CCCI_FS_PATH_INVALID;
 
-	cls = fs_classify_drive_prefix(conv, out_len, false, allow_scratch,
+	cls = fs_classify_drive_prefix(conv, out_len, false, mode,
 				       &drv, &root, class_label_out,
 				       fs_err_out);
 	if (cls != MTK_CCCI_FS_PATH_ALLOWED_RO &&
-	    cls != MTK_CCCI_FS_PATH_SCRATCH)
+	    cls != MTK_CCCI_FS_PATH_SCRATCH &&
+	    cls != MTK_CCCI_FS_PATH_REAL_RW)
 		return cls;
 
 	sub = conv + 2U;
@@ -2065,7 +2146,8 @@ mtk_ccci_fs_classify_wpath_mode(const u8 *utf16le, size_t byte_len,
 		sub++;
 	sub_len = strlen(sub);
 
-	if (cls == MTK_CCCI_FS_PATH_SCRATCH) {
+	if (cls == MTK_CCCI_FS_PATH_SCRATCH ||
+	    cls == MTK_CCCI_FS_PATH_REAL_RW) {
 		if (sub[0] == '/' ||
 		    (sub_len > 0U && fs_subpath_has_empty_component(sub, sub_len))) {
 			if (class_label_out)
@@ -2083,23 +2165,20 @@ mtk_ccci_fs_classify_wpath_mode(const u8 *utf16le, size_t byte_len,
 				*fs_err_out = MTK_CCCI_FS_INVALID_FILENAME;
 			return MTK_CCCI_FS_PATH_INVALID;
 		}
-		if (host_path_out && host_cap > 0) {
-			if (sub_len + 1U > host_cap) {
-				if (class_label_out)
-					*class_label_out = "invalid:overlen";
-				if (fs_err_out)
-					*fs_err_out = MTK_CCCI_FS_PATH_OVER_LEN;
-				return MTK_CCCI_FS_PATH_INVALID;
-			}
-			if (sub_len > 0U)
-				memcpy(host_path_out, sub, sub_len);
-			host_path_out[sub_len] = '\0';
+		if (!fs_copy_classified_subpath(
+			    cls == MTK_CCCI_FS_PATH_REAL_RW ? root : NULL,
+			    sub, sub_len, host_path_out, host_cap)) {
+			if (class_label_out)
+				*class_label_out = "invalid:overlen";
+			if (fs_err_out)
+				*fs_err_out = MTK_CCCI_FS_PATH_OVER_LEN;
+			return MTK_CCCI_FS_PATH_INVALID;
 		}
 		if (drive_letter_out)
 			*drive_letter_out = drv;
 		if (fs_err_out)
 			*fs_err_out = MTK_CCCI_FS_NO_ERROR;
-		return MTK_CCCI_FS_PATH_SCRATCH;
+		return cls;
 	}
 
 	if (sub[0] == '\0' || sub[0] == '/') {
@@ -2110,18 +2189,13 @@ mtk_ccci_fs_classify_wpath_mode(const u8 *utf16le, size_t byte_len,
 		return MTK_CCCI_FS_PATH_INVALID;
 	}
 
-	root_len = strlen(root);
-	if (host_path_out && host_cap > 0) {
-		if (root_len + 1U + sub_len + 1U > host_cap) {
-			if (class_label_out)
-				*class_label_out = "invalid:overlen";
-			if (fs_err_out)
-				*fs_err_out = MTK_CCCI_FS_PATH_OVER_LEN;
-			return MTK_CCCI_FS_PATH_INVALID;
-		}
-		memcpy(host_path_out, root, root_len);
-		host_path_out[root_len] = '/';
-		memcpy(host_path_out + root_len + 1U, sub, sub_len + 1U);
+	if (!fs_copy_classified_subpath(root, sub, sub_len,
+					host_path_out, host_cap)) {
+		if (class_label_out)
+			*class_label_out = "invalid:overlen";
+		if (fs_err_out)
+			*fs_err_out = MTK_CCCI_FS_PATH_OVER_LEN;
+		return MTK_CCCI_FS_PATH_INVALID;
 	}
 
 	if (drive_letter_out)
@@ -2129,6 +2203,22 @@ mtk_ccci_fs_classify_wpath_mode(const u8 *utf16le, size_t byte_len,
 	if (fs_err_out)
 		*fs_err_out = MTK_CCCI_FS_NO_ERROR;
 	return MTK_CCCI_FS_PATH_ALLOWED_RO;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_fs_classify_wpath_root_mode);
+
+enum mtk_ccci_fs_path_class
+mtk_ccci_fs_classify_wpath_mode(const u8 *utf16le, size_t byte_len,
+				bool allow_scratch, bool allow_root_only,
+				char *drive_letter_out,
+				char *host_path_out, size_t host_cap,
+				const char **class_label_out,
+				int *fs_err_out)
+{
+	return mtk_ccci_fs_classify_wpath_root_mode(
+		utf16le, byte_len,
+		allow_scratch ? MTK_CCCI_FS_ROOT_SCRATCH : MTK_CCCI_FS_ROOT_DENY,
+		allow_root_only, drive_letter_out, host_path_out, host_cap,
+		class_label_out, fs_err_out);
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_fs_classify_wpath_mode);
 
@@ -2157,12 +2247,12 @@ mtk_ccci_fs_classify_wpath(const u8 *utf16le, size_t byte_len,
 EXPORT_SYMBOL_GPL(mtk_ccci_fs_classify_wpath);
 
 enum mtk_ccci_fs_path_class
-mtk_ccci_fs_classify_disk_name_mode(const u8 *raw, size_t byte_len,
-				    bool allow_scratch,
-				    char *drive_letter_out,
-				    const char **host_root_out,
-				    const char **class_label_out,
-				    int *fs_err_out)
+mtk_ccci_fs_classify_disk_name_root_mode(const u8 *raw, size_t byte_len,
+					 enum mtk_ccci_fs_root_mode mode,
+					 char *drive_letter_out,
+					 const char **host_root_out,
+					 const char **class_label_out,
+					 int *fs_err_out)
 {
 	char conv[MTK_CCCI_FS_PATH_MAX];
 	const char *root = NULL;
@@ -2197,11 +2287,12 @@ mtk_ccci_fs_classify_disk_name_mode(const u8 *raw, size_t byte_len,
 	if (!decoded)
 		return MTK_CCCI_FS_PATH_INVALID;
 
-	cls = fs_classify_drive_prefix(conv, out_len, true, allow_scratch,
+	cls = fs_classify_drive_prefix(conv, out_len, true, mode,
 				       &drv, &root, class_label_out,
 				       fs_err_out);
 	if (cls != MTK_CCCI_FS_PATH_ALLOWED_RO &&
-	    cls != MTK_CCCI_FS_PATH_SCRATCH)
+	    cls != MTK_CCCI_FS_PATH_SCRATCH &&
+	    cls != MTK_CCCI_FS_PATH_REAL_RW)
 		return cls;
 
 	if (drive_letter_out)
@@ -2211,6 +2302,21 @@ mtk_ccci_fs_classify_disk_name_mode(const u8 *raw, size_t byte_len,
 	if (fs_err_out)
 		*fs_err_out = MTK_CCCI_FS_NO_ERROR;
 	return cls;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_fs_classify_disk_name_root_mode);
+
+enum mtk_ccci_fs_path_class
+mtk_ccci_fs_classify_disk_name_mode(const u8 *raw, size_t byte_len,
+				    bool allow_scratch,
+				    char *drive_letter_out,
+				    const char **host_root_out,
+				    const char **class_label_out,
+				    int *fs_err_out)
+{
+	return mtk_ccci_fs_classify_disk_name_root_mode(
+		raw, byte_len,
+		allow_scratch ? MTK_CCCI_FS_ROOT_SCRATCH : MTK_CCCI_FS_ROOT_DENY,
+		drive_letter_out, host_root_out, class_label_out, fs_err_out);
 }
 EXPORT_SYMBOL_GPL(mtk_ccci_fs_classify_disk_name_mode);
 
@@ -2769,12 +2875,15 @@ static int scratch_alloc_handle(struct mtk_ccci_scratch_fs *sfs, u32 *idx_out)
 	return MTK_CCCI_FS_TOO_MANY_FILES;
 }
 
-static bool scratch_pat_match(const char *pat, const char *str)
+bool mtk_ccci_fs_pat_match(const char *pat, const char *str)
 {
 	const char *p = pat;
 	const char *s = str;
 	const char *star_p = NULL;
 	const char *star_s = NULL;
+
+	if (!pat || !str)
+		return false;
 
 	/* Iterative wildcard matcher mirroring ccci_fsd.c:368-385 */
 	while (*s != '\0') {
@@ -2795,37 +2904,51 @@ static bool scratch_pat_match(const char *pat, const char *str)
 		p++;
 	return *p == '\0';
 }
+EXPORT_SYMBOL_GPL(mtk_ccci_fs_pat_match);
 
-static void scratch_encode_dos_entry(const struct mtk_ccci_scratch_node *node,
-				     u8 lfn_match, u8 *out_buf, size_t out_cap)
+void mtk_ccci_fs_encode_dos_entry_raw(u32 mode, u64 size, u8 lfn_match,
+				      u8 *out_buf, size_t out_cap)
 {
 	u32 fsz;
 
 	if (!out_buf || out_cap < MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE)
 		return;
 	memset(out_buf, 0, MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE);
-	if (!node)
-		return;
-
-	out_buf[0x0b] = (u8)mtk_ccci_fs_attr_from_mode(node->mode);
+	out_buf[0x0b] = (u8)mtk_ccci_fs_attr_from_mode(mode);
 	out_buf[0x0c] = lfn_match;
-	fsz = node->is_dir ? 0U :
-		(u32)(node->size > 0xffffffffU ? 0xffffffffU : node->size);
+	fsz = ((mode & 0170000U) == 0040000U) ? 0U :
+		(u32)(size > 0xffffffffU ? 0xffffffffU : size);
 	put_le32_at(out_buf, 0x1c, fsz);
 }
+EXPORT_SYMBOL_GPL(mtk_ccci_fs_encode_dos_entry_raw);
 
-static void scratch_encode_wname(const char *name, u32 max_chars,
-				 u8 *wname_out, size_t wname_cap,
-				 size_t *wname_bytes_out, u8 *lfn_match_out)
+static void scratch_encode_dos_entry(const struct mtk_ccci_scratch_node *node,
+				     u8 lfn_match, u8 *out_buf, size_t out_cap)
 {
-	size_t nlen = strlen(name);
-	size_t copy_chars, i;
+	if (!out_buf || out_cap < MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE)
+		return;
+	if (!node) {
+		memset(out_buf, 0, MTK_CCCI_FS_DOS_DIR_ENTRY_SIZE);
+		return;
+	}
+	mtk_ccci_fs_encode_dos_entry_raw(node->mode, node->size, lfn_match,
+					 out_buf, out_cap);
+}
 
+void mtk_ccci_fs_encode_wname(const char *name, u32 max_chars,
+			      u8 *wname_out, size_t wname_cap,
+			      size_t *wname_bytes_out, u8 *lfn_match_out)
+{
+	size_t nlen, copy_chars, i;
+
+	if (!wname_bytes_out || !lfn_match_out)
+		return;
 	*wname_bytes_out = 0U;
 	*lfn_match_out = MTK_CCCI_FS_FIND_NOT_MATCH;
-	if (!wname_out || max_chars == 0U || wname_cap < 2U)
+	if (!name || !wname_out || max_chars == 0U || wname_cap < 2U)
 		return;
 
+	nlen = strlen(name);
 	if (nlen < max_chars) {
 		copy_chars = nlen;
 		*lfn_match_out = MTK_CCCI_FS_FIND_LFN_MATCH;
@@ -2845,6 +2968,20 @@ static void scratch_encode_wname(const char *name, u32 max_chars,
 	wname_out[copy_chars * 2U] = 0U;
 	wname_out[copy_chars * 2U + 1U] = 0U;
 	*wname_bytes_out = (copy_chars + 1U) * 2U;
+}
+EXPORT_SYMBOL_GPL(mtk_ccci_fs_encode_wname);
+
+static bool scratch_pat_match(const char *pat, const char *str)
+{
+	return mtk_ccci_fs_pat_match(pat, str);
+}
+
+static void scratch_encode_wname(const char *name, u32 max_chars,
+				 u8 *wname_out, size_t wname_cap,
+				 size_t *wname_bytes_out, u8 *lfn_match_out)
+{
+	mtk_ccci_fs_encode_wname(name, max_chars, wname_out, wname_cap,
+				 wname_bytes_out, lfn_match_out);
 }
 
 struct mtk_ccci_scratch_fs *

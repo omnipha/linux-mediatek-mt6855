@@ -56,6 +56,11 @@ FS_PATH_ALLOWED_RO = 1
 FS_PATH_SENSITIVE = 2
 FS_PATH_UNKNOWN_DRIVE = 3
 FS_PATH_SCRATCH = 4
+FS_PATH_REAL_RW = 5
+
+FS_ROOT_DENY = 0
+FS_ROOT_SCRATCH = 1
+FS_ROOT_REAL = 2
 
 FS_OPEN_DIR = 0x00000800
 FS_CREATE = 0x00010000
@@ -762,6 +767,33 @@ def _compile_hs_library(tmpdir: Path) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_int),
     ]
     lib.mtk_ccci_fs_classify_disk_name_ex.restype = ctypes.c_int
+
+    lib.mtk_ccci_fs_classify_wpath_root_mode.argtypes = [
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_size_t,
+        ctypes.c_int,
+        ctypes.c_bool,
+        ctypes.POINTER(ctypes.c_char),
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.mtk_ccci_fs_classify_wpath_root_mode.restype = ctypes.c_int
+
+    lib.mtk_ccci_fs_classify_disk_name_root_mode.argtypes = [
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_size_t,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_char),
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.mtk_ccci_fs_classify_disk_name_root_mode.restype = ctypes.c_int
+
+    lib.mtk_ccci_real_drive_label.argtypes = [ctypes.c_char]
+    lib.mtk_ccci_real_drive_label.restype = ctypes.c_char_p
 
     lib.mtk_ccci_fs_attr_from_mode.argtypes = [ctypes.c_uint32]
     lib.mtk_ccci_fs_attr_from_mode.restype = ctypes.c_int
@@ -2715,6 +2747,72 @@ int main(void)
                 check=True,
             )
             subprocess.run([str(test_bin)], check=True)
+
+    def test_fs_real_root_mode_classification(self) -> None:
+        host_buf = ctypes.create_string_buffer(256)
+        cls_lbl = ctypes.c_char_p()
+        disk_root = ctypes.c_char_p()
+        fs_err = ctypes.c_int(0)
+        drv = ctypes.c_char(b"\x00")
+
+        # Real-root mode maps Z:, X:, Y:, V: into confined /mnt/vendor/... subtrees; U:/S: stay denied.
+        for wpath, exp_drv, exp_lbl, exp_host in (
+            ("Z:\\NVRAM\\MP0B_001\x00", b"Z", b"real:z", b"/mnt/vendor/nvdata/md/NVRAM/MP0B_001"),
+            ("X:\\item\x00", b"X", b"real:x", b"/mnt/vendor/protect_f/md/item"),
+            ("Y:\\item\x00", b"Y", b"real:y", b"/mnt/vendor/protect_s/md/item"),
+            ("V:\\cmn.dat\x00", b"V", b"real:v", b"/mnt/vendor/nvdata/md_cmn/cmn.dat"),
+        ):
+            raw = wpath.encode("utf-16-le")
+            c_w = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+            host_buf.value = b""
+            cls_on = self.lib.mtk_ccci_fs_classify_wpath_root_mode(
+                c_w, len(raw), FS_ROOT_REAL, False, ctypes.byref(drv),
+                host_buf, 256, ctypes.byref(cls_lbl), ctypes.byref(fs_err),
+            )
+            self.assertEqual(
+                (cls_on, fs_err.value, drv.value, cls_lbl.value, host_buf.value),
+                (FS_PATH_REAL_RW, FS_NO_ERROR, exp_drv, exp_lbl, exp_host),
+            )
+
+        for denied_path, exp_cls, exp_err in (
+            ("U:\\mdlpm.cfg\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED),
+            ("S:\\nvcfg\\item\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED),
+            ("W:\\WIFI_NVRAM.bin\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED),
+            ("Z:\\..\\etc\\passwd\x00", FS_PATH_INVALID, FS_ACCESS_DENIED),
+            ("Z:\\NVRAM\\.\\x\x00", FS_PATH_INVALID, FS_ACCESS_DENIED),
+            ("T:\\config\\mcfg.xml\x00", FS_PATH_ALLOWED_RO, FS_NO_ERROR),
+        ):
+            raw = denied_path.encode("utf-16-le")
+            c_w = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+            host_buf.value = b""
+            cls = self.lib.mtk_ccci_fs_classify_wpath_root_mode(
+                c_w, len(raw), FS_ROOT_REAL, False, ctypes.byref(drv),
+                host_buf, 256, ctypes.byref(cls_lbl), ctypes.byref(fs_err),
+            )
+            self.assertEqual((denied_path, cls, fs_err.value), (denied_path, exp_cls, exp_err))
+
+        # Root-only disk query and GETDISKINFO root resolution
+        for disk_w, exp_cls, exp_drv, exp_root, exp_lbl in (
+            ("Z:\\\x00", FS_PATH_REAL_RW, b"Z", b"/mnt/vendor/nvdata/md", b"real:z"),
+            ("X:\x00", FS_PATH_REAL_RW, b"X", b"/mnt/vendor/protect_f/md", b"real:x"),
+            ("Y:\\\x00", FS_PATH_REAL_RW, b"Y", b"/mnt/vendor/protect_s/md", b"real:y"),
+            ("V:\\\x00", FS_PATH_REAL_RW, b"V", b"/mnt/vendor/nvdata/md_cmn", b"real:v"),
+            ("U:\\\x00", FS_PATH_SENSITIVE, b"\x00", None, b"sensitive:mdlpm"),
+            ("S:\\\x00", FS_PATH_SENSITIVE, b"\x00", None, b"sensitive:nvcfg"),
+            ("T:\\\x00", FS_PATH_ALLOWED_RO, b"\x00", b"/vendor/etc/mdota", b"allowed-ro:mdota"),
+        ):
+            raw = disk_w.encode("utf-16-le")
+            c_w = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+            cls_d = self.lib.mtk_ccci_fs_classify_disk_name_root_mode(
+                c_w, len(raw), FS_ROOT_REAL, ctypes.byref(drv),
+                ctypes.byref(disk_root), ctypes.byref(cls_lbl), ctypes.byref(fs_err),
+            )
+            self.assertEqual(cls_d, exp_cls)
+            self.assertEqual(cls_lbl.value, exp_lbl)
+            if exp_cls == FS_PATH_REAL_RW:
+                self.assertEqual((drv.value, disk_root.value, fs_err.value), (exp_drv, exp_root, FS_NO_ERROR))
+        self.assertEqual(self.lib.mtk_ccci_real_drive_label(b"Z"), b"real:z")
+        self.assertIsNone(self.lib.mtk_ccci_real_drive_label(b"?"))
 
 
 if __name__ == "__main__":

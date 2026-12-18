@@ -150,6 +150,16 @@ class TestMtkMd1Boot(unittest.TestCase):
         self.assertIn("mtk_md1_scratch_allocs", exit_fn)
         self.assertIn("WARN(", exit_fn)
 
+        self.assertIn("static bool fs_real_roots;", src)
+        self.assertIn("module_param(fs_real_roots, bool, 0444);", src)
+        real_init_fn = src.split("mtk_md1_real_roots_init(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("if (!allow_md1_release)", real_init_fn)
+        self.assertIn("return -EPERM;", real_init_fn)
+        self.assertIn("if (!fs_real_roots)", real_init_fn)
+        self.assertIn("if (fs_scratch_roots)", real_init_fn)
+        self.assertIn("mtk_md1_real_roots_teardown", unmap_fn)
+        self.assertIn("if (fs_scratch_roots && fs_real_roots)", probe_body)
+
         td_fn = src.split("mtk_md1_teardown_dpmaif(", 1)[1].split("\n}\n", 1)[0]
         p_dis = td_fn.find("mtk_dpmaif_plat_disable_irq")
         p_net = td_fn.find("mtk_md1_teardown_dpmaif_net")
@@ -2949,6 +2959,418 @@ static void test_q4_fs_scratch_fault_injection(void)
 	assert(td_stats.clean && td_stats.alloc_balance == 0 && tr.live == 0);
 }
 
+struct synth_real_env {
+	bool restored_called;
+	bool opened_rw;
+	bool wrote_bytes;
+	bool deleted_x;
+	char last_drv;
+	char last_host[256];
+	u8 data[64];
+	u32 data_len;
+	u32 pos;
+	u32 attr_calls;
+	u32 find_idx;
+};
+
+static int synth_real_open_file(void *priv, char drv_letter,
+				const char *host_path, u32 flags,
+				bool writable_root, const char *class_label,
+				s32 *handle_out)
+{
+	struct synth_real_env *re = priv;
+
+	(void)class_label;
+	re->last_drv = drv_letter;
+	snprintf(re->last_host, sizeof(re->last_host), "%s", host_path);
+	if (!writable_root && !(flags & MTK_CCCI_FS_READ_ONLY))
+		return MTK_CCCI_FS_READ_ONLY_ERROR;
+	if (writable_root && !(flags & MTK_CCCI_FS_READ_ONLY))
+		re->opened_rw = true;
+	re->pos = 0U;
+	*handle_out = 10;
+	return 0;
+}
+
+static const char *synth_real_handle_class(void *priv, u32 handle)
+{
+	struct synth_real_env *re = priv;
+
+	if (handle != 10U)
+		return "real";
+	return mtk_ccci_real_drive_label(re->last_drv);
+}
+
+static int synth_real_write(void *priv, u32 handle, const u8 *buf,
+			    u32 num_bytes, u32 *written_out)
+{
+	struct synth_real_env *re = priv;
+
+	if (handle != 10U || re->pos + num_bytes > sizeof(re->data))
+		return MTK_CCCI_FS_PARAM_ERROR;
+	memcpy(re->data + re->pos, buf, num_bytes);
+	re->pos += num_bytes;
+	if (re->pos > re->data_len)
+		re->data_len = re->pos;
+	re->wrote_bytes = true;
+	*written_out = num_bytes;
+	return 0;
+}
+
+static int synth_real_read(void *priv, u32 handle, u8 *buf, u32 num_bytes,
+			   u32 *read_bytes_out)
+{
+	struct synth_real_env *re = priv;
+	u32 avail;
+
+	if (handle != 10U)
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+	avail = (re->pos < re->data_len) ? (re->data_len - re->pos) : 0U;
+	if (num_bytes < avail)
+		avail = num_bytes;
+	if (avail > 0U)
+		memcpy(buf, re->data + re->pos, avail);
+	re->pos += avail;
+	*read_bytes_out = avail;
+	return 0;
+}
+
+static int synth_real_seek(void *priv, u32 handle, s32 offset, u32 whence,
+			   s32 *pos_out)
+{
+	struct synth_real_env *re = priv;
+
+	if (handle != 10U || whence != MTK_CCCI_FS_SEEK_SET || offset < 0 ||
+	    (u32)offset > re->data_len)
+		return MTK_CCCI_FS_INVALID_FILE_POS;
+	re->pos = (u32)offset;
+	*pos_out = offset;
+	return 0;
+}
+
+static int synth_real_close(void *priv, u32 handle)
+{
+	(void)priv;
+	return (handle == 10U) ? 0 : MTK_CCCI_FS_INVALID_FILE_HANDLE;
+}
+
+static int synth_real_get_disk_info(void *priv, const char *host_root,
+				    char drive_letter, u32 flags,
+				    struct mtk_ccci_fs_disk_facts *facts_out)
+{
+	(void)priv;
+	(void)host_root;
+	(void)flags;
+	facts_out->drive_letter = drive_letter;
+	facts_out->write_protect = false;
+	facts_out->block_size = 4096U;
+	facts_out->total_blocks = 16384U;
+	facts_out->free_blocks = 8192U;
+	return 0;
+}
+
+static int synth_real_get_cluster_size(void *priv, char drv_letter,
+				       const char *host_root)
+{
+	(void)priv;
+	(void)drv_letter;
+	(void)host_root;
+	return 4096;
+}
+
+static int synth_real_get_attr(void *priv, const char *host_path)
+{
+	struct synth_real_env *re = priv;
+
+	re->attr_calls++;
+	if (strcmp(host_path, "/mnt/vendor/nvdata/md/NVRAM") == 0)
+		return MTK_CCCI_FS_ATTR_DIR;
+	return 0;
+}
+
+static int synth_real_mkdir(void *priv, char drv_letter, const char *host_path)
+{
+	struct synth_real_env *re = priv;
+
+	re->last_drv = drv_letter;
+	snprintf(re->last_host, sizeof(re->last_host), "%s", host_path);
+	return 0;
+}
+
+static int synth_real_xdelete(void *priv, char drv_letter,
+			      const char *host_path, u32 flags)
+{
+	struct synth_real_env *re = priv;
+
+	(void)flags;
+	re->last_drv = drv_letter;
+	snprintf(re->last_host, sizeof(re->last_host), "%s", host_path);
+	re->deleted_x = true;
+	return 1;
+}
+
+static int synth_real_find_first(void *priv, char drv_letter,
+				 const char *host_pattern, u8 attr,
+				 u8 attr_mask, u32 max_chars,
+				 u8 *dos_entry_out, size_t dos_entry_cap,
+				 u8 *wname_out, size_t wname_cap,
+				 size_t *wname_bytes_out,
+				 const char *class_label, s32 *handle_out)
+{
+	struct synth_real_env *re = priv;
+	u8 lfn = 0;
+
+	(void)drv_letter;
+	(void)host_pattern;
+	(void)attr;
+	(void)attr_mask;
+	(void)class_label;
+	re->find_idx = 0U;
+	mtk_ccci_fs_encode_wname("MP0B_001", max_chars, wname_out, wname_cap,
+				 wname_bytes_out, &lfn);
+	mtk_ccci_fs_encode_dos_entry_raw(0100644, re->data_len, lfn,
+					 dos_entry_out, dos_entry_cap);
+	*handle_out = 20;
+	return 0;
+}
+
+static int synth_real_find_next(void *priv, u32 handle, u32 max_chars,
+				u8 *dos_entry_out, size_t dos_entry_cap,
+				u8 *wname_out, size_t wname_cap,
+				size_t *wname_bytes_out)
+{
+	struct synth_real_env *re = priv;
+
+	(void)max_chars;
+	(void)dos_entry_out;
+	(void)dos_entry_cap;
+	(void)wname_out;
+	(void)wname_cap;
+	(void)wname_bytes_out;
+	if (handle != 20U)
+		return MTK_CCCI_FS_INVALID_FILE_HANDLE;
+	re->find_idx++;
+	return MTK_CCCI_FS_NO_MORE_FILES;
+}
+
+static int synth_real_find_close(void *priv, u32 handle)
+{
+	(void)priv;
+	return (handle == 20U) ? 0 : MTK_CCCI_FS_INVALID_FILE_HANDLE;
+}
+
+static int synth_real_restore_file(void *priv, char drv_letter,
+				   const char *host_path)
+{
+	struct synth_real_env *re = priv;
+
+	re->restored_called = true;
+	re->last_drv = drv_letter;
+	snprintf(re->last_host, sizeof(re->last_host), "%s", host_path);
+	return 0;
+}
+
+static void test_q4_fs_real_roundtrip(void)
+{
+	struct synth_real_env re;
+	struct mtk_md1_fs_env fs_env;
+	static const u8 payload[] = "REAL_NV";
+	u8 wp[128], req_buf[256], rep_pkt[1024], read_scratch[MTK_CCCI_FS_MAX_READ_CHUNK];
+	u8 fl[4], hword[4], offw[4], whw[4], lenw[4], attr[4], mask[4], maxc[4];
+	const char *pclass = NULL;
+	struct mtk_ccci_fs_req req;
+	size_t wp_len, off, rep_len = 0U;
+	u16 tx_seq = 0U;
+	int fs_status = 0;
+	bool denied = false;
+	s32 h, fh;
+
+	memset(&re, 0, sizeof(re));
+	memset(&fs_env, 0, sizeof(fs_env));
+	fs_env.priv = &re;
+	fs_env.allow_real_roots = true;
+	fs_env.open_file = synth_real_open_file;
+	fs_env.handle_class = synth_real_handle_class;
+	fs_env.seek = synth_real_seek;
+	fs_env.read = synth_real_read;
+	fs_env.write = synth_real_write;
+	fs_env.close = synth_real_close;
+	fs_env.get_attributes = synth_real_get_attr;
+	fs_env.get_disk_info = synth_real_get_disk_info;
+	fs_env.get_cluster_size = synth_real_get_cluster_size;
+	fs_env.mkdir = synth_real_mkdir;
+	fs_env.xdelete = synth_real_xdelete;
+	fs_env.find_first = synth_real_find_first;
+	fs_env.find_next = synth_real_find_next;
+	fs_env.find_close = synth_real_find_close;
+	fs_env.restore_file = synth_real_restore_file;
+
+	/* Confined Z:/X:/Y:/V: map to real:/mnt/vendor/... subtrees */
+	wp_len = encode_ascii_utf16le("Z:\\NVRAM\\MP0B_001", wp, sizeof(wp));
+	put_unaligned_le32(MTK_CCCI_FS_CREATE_ALWAYS | MTK_CCCI_FS_COMMITTED, fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN,
+			wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 10 && strcmp(pclass, "real:z") == 0);
+	assert(re.opened_rw && strcmp(re.last_host, "/mnt/vendor/nvdata/md/NVRAM/MP0B_001") == 0);
+	h = fs_status;
+
+	put_unaligned_le32((u32)h, hword);
+	put_unaligned_le32((u32)sizeof(payload), lenw);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_WRITE,
+			hword, 4U, payload, (u32)sizeof(payload), lenw, 4U, NULL, 0U, 3U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0 && re.wrote_bytes);
+
+	put_unaligned_le32(0U, offw);
+	put_unaligned_le32(MTK_CCCI_FS_SEEK_SET, whw);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_SEEK,
+			hword, 4U, offw, 4U, whw, 4U, NULL, 0U, 3U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(fs_status == 0);
+
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_READ,
+			hword, 4U, lenw, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(fs_status == 0 && get_unaligned_le32(rep_pkt + 0x24) == (u32)sizeof(payload));
+	assert(get_unaligned_le32(rep_pkt + 0x28) == (u32)sizeof(payload));
+	assert(memcmp(rep_pkt + 0x2c, payload, sizeof(payload)) == 0);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CLOSE,
+			hword, 4U, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(fs_status == 0);
+
+	/* GETDISKINFO / GETCLUSTERSIZE / CREATEDIR / FINDFIRST-NEXT-CLOSE / XDELETE / RESTORE */
+	wp_len = encode_ascii_utf16le("X:", wp, sizeof(wp));
+	put_unaligned_le32(MTK_CCCI_FS_DI_BASIC_INFO | MTK_CCCI_FS_DI_FREE_SPACE, fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETDISKINFO,
+			wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0 && strcmp(pclass, "real:x") == 0);
+
+	put_unaligned_le32((u32)'X', fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETCLUSTERSIZE,
+			fl, 4U, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 4096);
+
+	wp_len = encode_ascii_utf16le("Y:\\SUB", wp, sizeof(wp));
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CREATEDIR,
+			wp, (u32)wp_len, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0 && strcmp(re.last_host, "/mnt/vendor/protect_s/md/SUB") == 0);
+
+	wp_len = encode_ascii_utf16le("Z:\\NVRAM\\*", wp, sizeof(wp));
+	put_unaligned_le32(0U, attr);
+	put_unaligned_le32(0U, mask);
+	put_unaligned_le32(64U, maxc);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_FINDFIRST,
+			wp, (u32)wp_len, attr, 4U, mask, 4U, maxc, 4U, 4U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 20 && strcmp(pclass, "real:z") == 0);
+	fh = fs_status;
+	put_unaligned_le32((u32)fh, hword);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_FINDNEXT,
+			hword, 4U, maxc, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(fs_status == MTK_CCCI_FS_NO_MORE_FILES);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_FINDCLOSE,
+			hword, 4U, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(fs_status == 0);
+
+	wp_len = encode_ascii_utf16le("V:\\TMP", wp, sizeof(wp));
+	put_unaligned_le32(MTK_CCCI_FS_FILE_TYPE, fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_XDELETE,
+			wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 1 && re.deleted_x);
+
+	wp_len = encode_ascii_utf16le("Z:\\NVRAM\\MP0B_001", wp, sizeof(wp));
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_RESTORE,
+			wp, (u32)wp_len, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0 && re.restored_called);
+
+	/* U:/S:, OTP_*, BIN_REGION_ACCESS, T: write all stay denied; CMPT returns -EOPNOTSUPP */
+	for (u32 op_deny = 0; op_deny < 2; op_deny++) {
+		u32 op = (op_deny == 0) ? MTK_CCCI_FS_OP_OTP_READ : MTK_CCCI_FS_OP_BIN_REGION_ACCESS;
+
+		q4_dispatch_one(&fs_env, &tx_seq, op, NULL, 0U, NULL, 0U, NULL, 0U, NULL, 0U, 0U,
+				rep_pkt, sizeof(rep_pkt), &rep_len,
+				&fs_status, &denied, &pclass);
+		assert(denied && fs_status == MTK_CCCI_FS_ACCESS_DENIED);
+	}
+	wp_len = encode_ascii_utf16le("U:\\mdlpm.cfg", wp, sizeof(wp));
+	put_unaligned_le32(MTK_CCCI_FS_READ_ONLY, fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN,
+			wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(denied && fs_status == MTK_CCCI_FS_ACCESS_DENIED);
+
+	wp_len = encode_ascii_utf16le("T:\\config\\mcfg.xml", wp, sizeof(wp));
+	put_unaligned_le32(MTK_CCCI_FS_CREATE, fl);
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN,
+			wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(denied && fs_status == MTK_CCCI_FS_ACCESS_DENIED);
+
+	wp_len = encode_ascii_utf16le("T:\\sub", wp, sizeof(wp));
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_CREATEDIR,
+			wp, (u32)wp_len, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(denied && fs_status == MTK_CCCI_FS_READ_ONLY_ERROR);
+
+	/* LOCKFAT / CLEARDISKFLAG succeed safely as no-op in real mode */
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_LOCKFAT,
+			NULL, 0U, NULL, 0U, NULL, 0U, NULL, 0U, 0U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(!denied && fs_status == 0 && strcmp(pclass, "real:noop") == 0);
+
+	/* RESTORE denied when allow_real_roots=false */
+	fs_env.allow_real_roots = false;
+	wp_len = encode_ascii_utf16le("Z:\\NVRAM\\MP0B_001", wp, sizeof(wp));
+	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_RESTORE,
+			wp, (u32)wp_len, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
+			rep_pkt, sizeof(rep_pkt), &rep_len,
+			&fs_status, &denied, &pclass);
+	assert(denied && fs_status == MTK_CCCI_FS_ACCESS_DENIED);
+
+	/* CMPT_READ on real root stops cleanly with -EOPNOTSUPP when allow_real_roots=true */
+	fs_env.allow_real_roots = true;
+	memset(req_buf, 0, sizeof(req_buf));
+	off = MTK_CCCI_FS_HDR_SIZE;
+	put_unaligned_le32((u32)wp_len, req_buf + off);
+	off += 4U;
+	memcpy(req_buf + off, wp, wp_len);
+	off += (wp_len + 3U) & ~3U;
+	write_ccci_hdr_le(req_buf, 0U, (u32)off, MTK_CCCI_CH_FS_RX, 0U, true, 0U);
+	put_unaligned_le32(MTK_CCCI_FS_OP_CMPT_READ, req_buf + 0x10);
+	put_unaligned_le32(1U, req_buf + 0x14);
+	assert(mtk_ccci_fs_parse_req(req_buf, off, &req) == 0);
+	assert(mtk_md1_dispatch_fs_req(&req, &fs_env, &tx_seq, true,
+				       read_scratch, sizeof(read_scratch),
+				       rep_pkt, sizeof(rep_pkt), &rep_len,
+				       &fs_status, &denied, &pclass) == -EOPNOTSUPP);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -2977,6 +3399,8 @@ int main(int argc, char **argv)
 		test_q4_fs_scratch_roundtrip();
 	} else if (strcmp(argv[1], "q4_fs_scratch_fault_injection") == 0) {
 		test_q4_fs_scratch_fault_injection();
+	} else if (strcmp(argv[1], "q4_fs_real_roundtrip") == 0) {
+		test_q4_fs_real_roundtrip();
 	} else {
 		return 2;
 	}
@@ -3091,6 +3515,9 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
 
     def test_hs_integration_q4_fs_scratch_fault_injection(self):
         subprocess.run([str(self.bin_path), "q4_fs_scratch_fault_injection"], check=True)
+
+    def test_hs_integration_q4_fs_real_roundtrip(self):
+        subprocess.run([str(self.bin_path), "q4_fs_real_roundtrip"], check=True)
 
 
 if __name__ == "__main__":

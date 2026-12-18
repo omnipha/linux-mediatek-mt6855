@@ -42,8 +42,10 @@ SCHEMA_VERSION = 1
 MAX_OBSERVE_SECONDS = 60.0
 DEFAULT_OBSERVE_SECONDS = 15.0
 DEFAULT_CMD_TIMEOUT_SECONDS = 10.0
+INSMOD_MD1_BOOT_TIMEOUT_SECONDS = 45.0
 CONFIRM_TOKEN = "CONFIRM"
 DEFAULT_FS_MODE_PARAM = "fs_scratch_roots"
+REAL_FS_MODE_PARAM = "fs_real_roots"
 SCRATCH_MODE_PARAM_VALUES = {
     "scratch": "1",
     "scratch-roots": "1",
@@ -55,6 +57,19 @@ SCRATCH_MODE_PARAM_VALUES = {
     "deny-all": "0",
     "off": "0",
 }
+REAL_MODE_PARAM_VALUES = {
+    "real": "1",
+    "real-roots": "1",
+    "option-b": "1",
+    "option-b-real": "1",
+}
+REAL_ROOT_MOUNTS = (
+    ("nvdata", "nvdata", "nvdata"),
+    ("protect_f", "protect1", "protect_f"),
+    ("protect_s", "protect2", "protect_s"),
+)
+DEFAULT_BACKUP_DIR = Path("/home/user/stock-reference")
+BACKUP_DATE_TAG = "20261218"
 
 # Dependency order derived from drivers/soc/mediatek/{Kconfig,Makefile} and
 # drivers/net/wwan/Makefile.
@@ -278,12 +293,15 @@ class SystemPaths:
     boot_id: Path = Path("/proc/sys/kernel/random/boot_id")
     uptime: Path = Path("/proc/uptime")
     proc_modules: Path = Path("/proc/modules")
+    proc_mounts: Path = Path("/proc/mounts")
     proc_interrupts: Path = Path("/proc/interrupts")
     clk_summary: Path = Path("/sys/kernel/debug/clk/clk_summary")
     sys_net: Path = Path("/sys/class/net")
     sys_module_wwan: Path = Path("/sys/module/wwan")
     dt_dpmaif: Path = Path("/sys/firmware/devicetree/base/soc/dpmaif@10014000")
     dt_mddriver: Path = Path("/sys/firmware/devicetree/base/soc/mddriver")
+    backup_dir: Path = DEFAULT_BACKUP_DIR
+    real_mount_base: Path = Path("/mnt/vendor")
 
 
 def resolve_tool(name: str) -> str:
@@ -367,20 +385,82 @@ def validate_param_name(value: str | None) -> str:
     return value
 
 
-def resolve_fs_mode_param_arg(fs_mode_param: str, sensitive_root_mode: str) -> str:
-    """Map a named sensitive-root mode onto the driver's module parameter."""
+def resolve_fs_mode_param_pair(fs_mode_param: str, sensitive_root_mode: str) -> tuple[str, str]:
+    """Map a named sensitive-root mode onto (module_param_name, module_param_arg)."""
     param = validate_param_name(fs_mode_param)
     mode = validate_mode_token(sensitive_root_mode)
+    low = mode.lower()
     if param == DEFAULT_FS_MODE_PARAM:
-        mapped = SCRATCH_MODE_PARAM_VALUES.get(mode.lower())
+        if low in REAL_MODE_PARAM_VALUES:
+            return REAL_FS_MODE_PARAM, f"{REAL_FS_MODE_PARAM}={REAL_MODE_PARAM_VALUES[low]}"
+        mapped = SCRATCH_MODE_PARAM_VALUES.get(low)
         if mapped is None:
-            choices = ", ".join(sorted(SCRATCH_MODE_PARAM_VALUES))
+            choices = ", ".join(sorted({*SCRATCH_MODE_PARAM_VALUES, *REAL_MODE_PARAM_VALUES}))
             raise ValueError(
                 f"unsupported --sensitive-root-mode {mode!r} for {param}; "
                 f"expected one of: {choices}"
             )
-        return f"{param}={mapped}"
-    return f"{param}={mode}"
+        return param, f"{param}={mapped}"
+    if param == REAL_FS_MODE_PARAM:
+        mapped = REAL_MODE_PARAM_VALUES.get(low)
+        if mapped is None:
+            if low in ("deny", "deny-all", "off"):
+                mapped = "0"
+            else:
+                choices = ", ".join(sorted({*REAL_MODE_PARAM_VALUES, "deny", "deny-all", "off"}))
+                raise ValueError(
+                    f"unsupported --sensitive-root-mode {mode!r} for {param}; "
+                    f"expected one of: {choices}"
+                )
+        return param, f"{param}={mapped}"
+    return param, f"{param}={mode}"
+
+
+def resolve_fs_mode_param_arg(fs_mode_param: str, sensitive_root_mode: str) -> str:
+    """Map a named sensitive-root mode onto the driver's module parameter."""
+    _, arg = resolve_fs_mode_param_pair(fs_mode_param, sensitive_root_mode)
+    return arg
+
+
+def is_real_root_mode(fs_mode_param: str, sensitive_root_mode: str) -> bool:
+    """Return True only when the selected mode enables fs_real_roots=1."""
+    param, arg = resolve_fs_mode_param_pair(fs_mode_param, sensitive_root_mode)
+    return param == REAL_FS_MODE_PARAM and arg.endswith("=1")
+
+
+def parse_mount_points(proc_mounts_text: str) -> set[str]:
+    """Return set of mounted directory paths from /proc/mounts."""
+    mounts: set[str] = set()
+    for line in proc_mounts_text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            mounts.add(parts[1])
+    return mounts
+
+
+def parse_lsblk_partitions(lsblk_output: str) -> dict[str, tuple[str, str]]:
+    """Parse `lsblk -nr -o NAME,PARTLABEL,FSTYPE` into {partlabel: (/dev/name, fstype)}."""
+    parts_map: dict[str, tuple[str, str]] = {}
+    for line in lsblk_output.splitlines():
+        fields = line.split()
+        if len(fields) >= 3:
+            name, partlabel, fstype = fields[0], fields[1], fields[2]
+            if name and partlabel and fstype:
+                parts_map[partlabel] = (f"/dev/{name}", fstype)
+    return parts_map
+
+
+def check_real_backups(backup_dir: Path) -> list[str]:
+    """Verify non-empty raw backups and .sha256 files exist without reading contents."""
+    missing: list[str] = []
+    for label, _, _ in REAL_ROOT_MOUNTS:
+        img = backup_dir / f"modem-root-backup-{label}-{BACKUP_DATE_TAG}.img"
+        sha = backup_dir / f"modem-root-backup-{label}-{BACKUP_DATE_TAG}.img.sha256"
+        if not img.is_file() or img.stat().st_size <= 0:
+            missing.append(img.name)
+        if not sha.is_file() or sha.stat().st_size <= 0:
+            missing.append(sha.name)
+    return missing
 
 
 def validate_observe_seconds(value: float) -> float:
@@ -504,6 +584,7 @@ def check_preconditions(
     owner_decision: str | None,
     allow_md1_release: bool,
     allow_dpmaif_probe: bool,
+    hs3_only: bool = False,
     sensitive_root_mode: str,
     fs_mode_param: str,
     observe_seconds: float,
@@ -517,6 +598,8 @@ def check_preconditions(
     """Run every non-destructive precondition check without touching hardware."""
     results: list[PreconditionResult] = []
     rel = kernel_release or os.uname().release
+    effective_fs_param, _ = resolve_fs_mode_param_pair(fs_mode_param, sensitive_root_mode)
+    real_mode = is_real_root_mode(fs_mode_param, sensitive_root_mode)
 
     # 1. Explicit guard arguments
     guards_ok = (
@@ -524,7 +607,7 @@ def check_preconditions(
         and owner_decision is not None
         and bool(SAFE_TOKEN_RE.match(owner_decision.strip()))
         and allow_md1_release
-        and allow_dpmaif_probe
+        and (allow_dpmaif_probe != hs3_only)
     )
     if execute_live:
         results.append(
@@ -534,9 +617,9 @@ def check_preconditions(
                 detail=(
                     "all live guard flags present"
                     if guards_ok
-                    else "missing one or more live guards "
+                    else "missing or conflicting live guards "
                     "(--confirm-live-probe CONFIRM, --owner-decision, "
-                    "--allow-md1-release, --allow-dpmaif-probe)"
+                    "--allow-md1-release, and one of --allow-dpmaif-probe or --hs3-only)"
                 ),
             )
         )
@@ -547,6 +630,7 @@ def check_preconditions(
                 passed=True,
                 detail=(
                     f"sensitive_root_mode={sensitive_root_mode}, "
+                    f"hs3_only={hs3_only}, "
                     f"observe_seconds={observe_seconds:.1f}s "
                     f"(live_guards_armed={guards_ok})"
                 ),
@@ -598,39 +682,112 @@ def check_preconditions(
         )
     )
 
-    # 5. Kernel infracfg_ao clock gates check
-    try:
-        clk_names = parse_clk_summary_names(read_text_ro(paths.clk_summary, max_bytes=1048576))
-        missing_dpmaif = [g for g in REQUIRED_DPMAIF_GATES if g not in clk_names]
-        missing_ccif = [g for g in REQUIRED_CCIF_GATES if g not in clk_names]
-        if not missing_dpmaif and not missing_ccif:
-            results.append(
-                PreconditionResult(
-                    name="infracfg_ao_clock_gates",
-                    passed=True,
-                    detail="all 3 DPMAIF + 6 CCIF infracfg_ao gates registered",
-                )
+    # 5. Kernel infracfg_ao clock gates check (required for DPMAIF probe; skipped when --hs3-only)
+    if hs3_only:
+        results.append(
+            PreconditionResult(
+                name="infracfg_ao_clock_gates",
+                passed=True,
+                detail="skipped for --hs3-only (allow_dpmaif_probe=0)",
             )
-        else:
-            missing = missing_dpmaif + missing_ccif
+        )
+    else:
+        try:
+            clk_names = parse_clk_summary_names(read_text_ro(paths.clk_summary, max_bytes=1048576))
+            missing_dpmaif = [g for g in REQUIRED_DPMAIF_GATES if g not in clk_names]
+            missing_ccif = [g for g in REQUIRED_CCIF_GATES if g not in clk_names]
+            if not missing_dpmaif and not missing_ccif:
+                results.append(
+                    PreconditionResult(
+                        name="infracfg_ao_clock_gates",
+                        passed=True,
+                        detail="all 3 DPMAIF + 6 CCIF infracfg_ao gates registered",
+                    )
+                )
+            else:
+                missing = missing_dpmaif + missing_ccif
+                results.append(
+                    PreconditionResult(
+                        name="infracfg_ao_clock_gates",
+                        passed=False,
+                        detail=(
+                            f"missing gates in clk_summary: {', '.join(missing)} "
+                            "(kernel lacks 4f25cc23d; reboot into updated kernel required)"
+                        ),
+                    )
+                )
+        except OSError as exc:
             results.append(
                 PreconditionResult(
                     name="infracfg_ao_clock_gates",
                     passed=False,
+                    detail=f"cannot inspect {paths.clk_summary}: {exc}",
+                )
+            )
+
+    # 5b. Real-root backup, mount absence, and partition checks (only for --sensitive-root-mode real)
+    if real_mode:
+        missing_bak = check_real_backups(paths.backup_dir)
+        results.append(
+            PreconditionResult(
+                name="real_root_backups_present",
+                passed=(len(missing_bak) == 0),
+                detail=(
+                    "verified raw backup images and .sha256 files present"
+                    if not missing_bak
+                    else f"missing backup artifacts: {', '.join(missing_bak)}"
+                ),
+            )
+        )
+        try:
+            cur_mounts = parse_mount_points(read_text_ro(paths.proc_mounts))
+            busy_mnts = [
+                str(paths.real_mount_base / sub)
+                for _, _, sub in REAL_ROOT_MOUNTS
+                if str(paths.real_mount_base / sub) in cur_mounts
+            ]
+            results.append(
+                PreconditionResult(
+                    name="real_roots_unmounted",
+                    passed=(len(busy_mnts) == 0),
                     detail=(
-                        f"missing gates in clk_summary: {', '.join(missing)} "
-                        "(kernel lacks 4f25cc23d; reboot into updated kernel required)"
+                        "real root mountpoints currently unmounted"
+                        if not busy_mnts
+                        else f"already mounted: {', '.join(busy_mnts)}"
                     ),
                 )
             )
-    except OSError as exc:
-        results.append(
-            PreconditionResult(
-                name="infracfg_ao_clock_gates",
-                passed=False,
-                detail=f"cannot inspect {paths.clk_summary}: {exc}",
+        except OSError as exc:
+            results.append(
+                PreconditionResult(
+                    name="real_roots_unmounted",
+                    passed=False,
+                    detail=f"cannot inspect {paths.proc_mounts}: {exc}",
+                )
             )
-        )
+        lsblk_res = run_cmd(["lsblk", "-nr", "-o", "NAME,PARTLABEL,FSTYPE"], DEFAULT_CMD_TIMEOUT_SECONDS)
+        if lsblk_res.returncode != 0:
+            results.append(
+                PreconditionResult(
+                    name="real_root_partitions",
+                    passed=False,
+                    detail=f"lsblk failed ({lsblk_res.returncode}): {lsblk_res.stderr.strip()}",
+                )
+            )
+        else:
+            part_map = parse_lsblk_partitions(lsblk_res.stdout)
+            missing_parts = [lbl for lbl, pl, _ in REAL_ROOT_MOUNTS if pl not in part_map]
+            results.append(
+                PreconditionResult(
+                    name="real_root_partitions",
+                    passed=(len(missing_parts) == 0),
+                    detail=(
+                        "all 3 real-root partitions resolved with fstype"
+                        if not missing_parts
+                        else f"missing partitions in lsblk: {', '.join(missing_parts)}"
+                    ),
+                )
+            )
 
     # 6. DT nodes check
     dt_dpmaif_ok = paths.dt_dpmaif.is_dir()
@@ -723,7 +880,7 @@ def check_preconditions(
             )
         else:
             params = parse_modinfo_params(param_res.stdout)
-            needed = {"allow_md1_release", "allow_dpmaif_probe", fs_mode_param}
+            needed = {"allow_md1_release", "allow_dpmaif_probe", effective_fs_param}
             absent = sorted(needed - params)
             results.append(
                 PreconditionResult(
@@ -1121,6 +1278,7 @@ def format_dry_run_plan(
     *,
     sensitive_root_mode: str,
     fs_mode_param: str,
+    hs3_only: bool = False,
     observe_seconds: float,
     module_dir: Path | None,
     allow_builtin_wwan: bool,
@@ -1129,14 +1287,18 @@ def format_dry_run_plan(
     """Format the exact execution plan and precondition verdicts without side effects."""
     mod_dir_label = str(module_dir) if module_dir is not None else "<unset>"
     fs_param_arg = resolve_fs_mode_param_arg(fs_mode_param, sensitive_root_mode)
+    real_mode = is_real_root_mode(fs_mode_param, sensitive_root_mode)
+    dpmaif_val = "0" if hs3_only else "1"
     load_steps = []
+    if real_mode:
+        load_steps.append("  2.0. mount backed-up nvdata/protect_f/protect_s partitions rw under /mnt/vendor/")
     for idx, (mod_name, ko_file) in enumerate(MODULE_LOAD_ORDER, start=1):
         if mod_name == "wwan" and allow_builtin_wwan:
             load_steps.append(f"  2.{idx}. insmod {ko_file} (or skip if CONFIG_WWAN=y)")
         elif mod_name == "mtk_md1_boot":
             load_steps.append(
                 f"  2.{idx}. insmod {ko_file} allow_md1_release=1 "
-                f"allow_dpmaif_probe=1 {fs_param_arg}"
+                f"allow_dpmaif_probe={dpmaif_val} {fs_param_arg}"
             )
         else:
             load_steps.append(f"  2.{idx}. insmod {ko_file}")
@@ -1145,11 +1307,14 @@ def format_dry_run_plan(
         f"  4.{idx}. rmmod {mod_name}"
         for idx, (mod_name, _) in enumerate(reversed(MODULE_LOAD_ORDER), start=1)
     ]
+    if real_mode:
+        unload_steps.append("  4.8. sync and umount real root partitions")
 
     lines = [
         "DRY-RUN MODE: zero hardware calls, zero module loads, zero writes.",
         f"Module directory: {mod_dir_label}",
         f"Selected sensitive-root mode (pass-through only): {sensitive_root_mode} ({fs_param_arg})",
+        f"Probe scope: {'HS1-HS3 only (allow_dpmaif_probe=0)' if hs3_only else 'HS1-HS3 + DPMAIF v3 (allow_dpmaif_probe=1)'}",
         f"Observation cap: {observe_seconds:.1f} s (hard max {MAX_OBSERVE_SECONDS:.0f} s)",
         "",
         "Planned Single Reversible Cycle:",
@@ -1197,6 +1362,7 @@ def execute_live_cycle(
     *,
     sensitive_root_mode: str,
     fs_mode_param: str,
+    hs3_only: bool = False,
     observe_seconds: float,
     module_dir: Path,
     evidence_dir: Path,
@@ -1220,43 +1386,79 @@ def execute_live_cycle(
         raise RuntimeError("; ".join(missing_errs))
 
     fs_param_arg = resolve_fs_mode_param_arg(fs_mode_param, sensitive_root_mode)
+    real_mode = is_real_root_mode(fs_mode_param, sensitive_root_mode)
+    dpmaif_arg = "allow_dpmaif_probe=0" if hs3_only else "allow_dpmaif_probe=1"
     loaded_by_us: list[str] = []
+    mounted_by_us: list[str] = []
     load_errors: list[str] = []
     unload_errors: list[str] = []
+    mount_errors: list[str] = []
     observed_wwan0_states: list[str] = []
 
     try:
-        for mod_name, ko_path in plan:
-            if ko_path is None:
-                continue
-            argv = ["insmod", str(ko_path)]
-            if mod_name == "mtk_md1_boot":
-                argv.extend(
-                    [
-                        "allow_md1_release=1",
-                        "allow_dpmaif_probe=1",
-                        fs_param_arg,
-                    ]
-                )
-            res = run_cmd(argv, DEFAULT_CMD_TIMEOUT_SECONDS)
-            if res.returncode != 0:
-                load_errors.append(
-                    f"insmod {ko_path.name} rc={res.returncode}: {res.stderr.strip()}"
-                )
-                break
-            loaded_by_us.append(mod_name)
+        if real_mode:
+            lsblk_res = run_cmd(
+                ["lsblk", "-nr", "-o", "NAME,PARTLABEL,FSTYPE"],
+                DEFAULT_CMD_TIMEOUT_SECONDS,
+            )
+            if lsblk_res.returncode != 0:
+                mount_errors.append(f"lsblk rc={lsblk_res.returncode}")
+            else:
+                part_map = parse_lsblk_partitions(lsblk_res.stdout)
+                for _, partlabel, sub in REAL_ROOT_MOUNTS:
+                    if partlabel not in part_map:
+                        mount_errors.append(f"missing partition {partlabel}")
+                        break
+                    dev_node, fstype = part_map[partlabel]
+                    mnt_dir = paths.real_mount_base / sub
+                    mnt_point = str(mnt_dir)
+                    mnt_dir.mkdir(parents=True, exist_ok=True)
+                    mres = run_cmd(
+                        ["mount", "-t", fstype, "-o", "rw", dev_node, mnt_point],
+                        DEFAULT_CMD_TIMEOUT_SECONDS,
+                    )
+                    if mres.returncode != 0:
+                        mount_errors.append(
+                            f"mount {partlabel} rc={mres.returncode}: {mres.stderr.strip()}"
+                        )
+                        break
+                    mounted_by_us.append(mnt_point)
 
-        if not load_errors:
+        if not mount_errors:
+            for mod_name, ko_path in plan:
+                if ko_path is None:
+                    continue
+                argv = ["insmod", str(ko_path)]
+                cmd_timeout = DEFAULT_CMD_TIMEOUT_SECONDS
+                if mod_name == "mtk_md1_boot":
+                    argv.extend(
+                        [
+                            "allow_md1_release=1",
+                            dpmaif_arg,
+                            fs_param_arg,
+                        ]
+                    )
+                    cmd_timeout = INSMOD_MD1_BOOT_TIMEOUT_SECONDS
+                res = run_cmd(argv, cmd_timeout)
+                if res.returncode != 0:
+                    load_errors.append(
+                        f"insmod {ko_path.name} rc={res.returncode}: {res.stderr.strip()}"
+                    )
+                    break
+                loaded_by_us.append(mod_name)
+
+        if not mount_errors and not load_errors:
             deadline = monotonic_fn() + observe_seconds
             while True:
-                ip_res = run_cmd(
-                    ["ip", "-o", "link", "show", "dev", "wwan0"],
-                    DEFAULT_CMD_TIMEOUT_SECONDS,
-                )
-                if ip_res.returncode == 0:
-                    st = parse_link_states(ip_res.stdout).get("wwan0", "UNKNOWN")
-                    if not observed_wwan0_states or observed_wwan0_states[-1] != st:
-                        observed_wwan0_states.append(st)
+                if not hs3_only:
+                    ip_res = run_cmd(
+                        ["ip", "-o", "link", "show", "dev", "wwan0"],
+                        DEFAULT_CMD_TIMEOUT_SECONDS,
+                    )
+                    if ip_res.returncode == 0:
+                        st = parse_link_states(ip_res.stdout).get("wwan0", "UNKNOWN")
+                        if not observed_wwan0_states or observed_wwan0_states[-1] != st:
+                            observed_wwan0_states.append(st)
                 rem = deadline - monotonic_fn()
                 if rem <= 0:
                     break
@@ -1268,11 +1470,30 @@ def execute_live_cycle(
                 unload_errors.append(
                     f"rmmod {mod_name} rc={res.returncode}: {res.stderr.strip()}"
                 )
+        if mounted_by_us:
+            run_cmd(["sync"], DEFAULT_CMD_TIMEOUT_SECONDS)
+            for mnt_point in reversed(mounted_by_us):
+                ures = run_cmd(["umount", mnt_point], DEFAULT_CMD_TIMEOUT_SECONDS)
+                if ures.returncode != 0:
+                    unload_errors.append(
+                        f"umount rc={ures.returncode}: {ures.stderr.strip()}"
+                    )
 
     post = capture_snapshot(paths, run_cmd)
     dmesg_after_res = run_cmd(["dmesg"], DEFAULT_CMD_TIMEOUT_SECONDS)
     dmesg_after = dmesg_after_res.stdout if dmesg_after_res.returncode == 0 else ""
     new_lines = extract_new_dmesg_lines(dmesg_before, dmesg_after)
+
+    real_mounts_remaining = 0
+    if real_mode:
+        try:
+            cur_mounts = parse_mount_points(read_text_ro(paths.proc_mounts))
+            real_mounts_remaining = sum(
+                1 for _, _, sub in REAL_ROOT_MOUNTS
+                if str(paths.real_mount_base / sub) in cur_mounts
+            )
+        except OSError:
+            real_mounts_remaining = len(REAL_ROOT_MOUNTS)
 
     summary = parse_kernel_log("\n".join(new_lines))
     teardown = summary["teardown"]
@@ -1281,14 +1502,18 @@ def execute_live_cycle(
     teardown["modules_remaining"] = post["modem_modules_loaded"]
     teardown["wwan0_present_after"] = post["wwan0_present"]
     teardown["same_boot_id"] = baseline["boot_id"] == post["boot_id"]
+    if real_mode:
+        teardown["real_mounts_remaining_count"] = real_mounts_remaining
 
     summary["cycle"] = {
         "utc": datetime.datetime.now(tz=datetime.timezone.utc).isoformat(timespec="seconds"),
         "kernel_release": os.uname().release,
         "sensitive_root_mode": sensitive_root_mode,
         "fs_mode_param_arg": fs_param_arg,
+        "hs3_only": hs3_only,
         "observe_cap_s": observe_seconds,
         "observed_wwan0_states": observed_wwan0_states,
+        "mount_ok": len(mount_errors) == 0,
         "load_ok": len(load_errors) == 0,
         "load_error_count": len(load_errors),
         "unload_error_count": len(unload_errors),
@@ -1311,18 +1536,23 @@ def execute_live_cycle(
     assert isinstance(exc, dict)
     assert isinstance(dpm, dict)
 
+    dpmaif_ok = True if hs3_only else (
+        dpm["status"] in ("probe_ok", "net_registered")
+        and int(dpm["l2_err_count"]) == 0
+        and int(dpm["tx_done_err_count"]) == 0
+    )
     overall_ok = (
-        len(load_errors) == 0
+        len(mount_errors) == 0
+        and len(load_errors) == 0
         and len(unload_errors) == 0
+        and real_mounts_remaining == 0
         and bool(teardown["same_boot_id"])
         and not post["modem_modules_loaded"]
         and not post["wwan0_present"]
         and bool(hs["hs3_verified"])
         and not bool(exc["ccif_ex"])
         and int(exc["kernel_fault_lines"]) == 0
-        and dpm["status"] in ("probe_ok", "net_registered")
-        and int(dpm["l2_err_count"]) == 0
-        and int(dpm["tx_done_err_count"]) == 0
+        and dpmaif_ok
     )
     return (0 if overall_ok else 1), summary, summary_text
 
@@ -1375,6 +1605,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicit guard confirming allow_dpmaif_probe=1 for this single cycle.",
     )
     parser.add_argument(
+        "--hs3-only",
+        action="store_true",
+        help="Run HS1-HS3 cycle without DPMAIF probe (allow_dpmaif_probe=0); mutually exclusive with --allow-dpmaif-probe.",
+    )
+    parser.add_argument(
         "--module-dir",
         type=Path,
         default=None,
@@ -1422,15 +1657,19 @@ def main(
         fs_param = validate_param_name(args.fs_mode_param)
         resolve_fs_mode_param_arg(fs_param, mode)
         observe_s = validate_observe_seconds(args.observe_seconds)
+        if args.allow_dpmaif_probe and args.hs3_only:
+            raise ValueError(
+                "--allow-dpmaif-probe and --hs3-only are mutually exclusive"
+            )
         if args.execute_live:
             if args.confirm_live_probe != CONFIRM_TOKEN:
                 raise ValueError(
                     f"--confirm-live-probe must be {CONFIRM_TOKEN!r} for --execute-live"
                 )
             validate_owner_decision(args.owner_decision)
-            if not args.allow_md1_release or not args.allow_dpmaif_probe:
+            if not args.allow_md1_release or (not args.allow_dpmaif_probe and not args.hs3_only):
                 raise ValueError(
-                    "--execute-live requires both --allow-md1-release and --allow-dpmaif-probe"
+                    "--execute-live requires --allow-md1-release and either --allow-dpmaif-probe or --hs3-only"
                 )
             if args.module_dir is None:
                 raise ValueError("--execute-live requires --module-dir")
@@ -1446,6 +1685,7 @@ def main(
         owner_decision=args.owner_decision,
         allow_md1_release=bool(args.allow_md1_release),
         allow_dpmaif_probe=bool(args.allow_dpmaif_probe),
+        hs3_only=bool(args.hs3_only),
         sensitive_root_mode=mode,
         fs_mode_param=fs_param,
         observe_seconds=observe_s,
@@ -1460,6 +1700,7 @@ def main(
         plan_text = format_dry_run_plan(
             sensitive_root_mode=mode,
             fs_mode_param=fs_param,
+            hs3_only=bool(args.hs3_only),
             observe_seconds=observe_s,
             module_dir=args.module_dir,
             allow_builtin_wwan=bool(args.allow_builtin_wwan),
@@ -1488,6 +1729,7 @@ def main(
     rc, _summary, summary_text = execute_live_cycle(
         sensitive_root_mode=mode,
         fs_mode_param=fs_param,
+        hs3_only=bool(args.hs3_only),
         observe_seconds=observe_s,
         module_dir=args.module_dir,
         evidence_dir=args.evidence_dir,
