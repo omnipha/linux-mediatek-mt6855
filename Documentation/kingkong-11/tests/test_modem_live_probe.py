@@ -942,6 +942,31 @@ class TestLogParsingAndSanitization(unittest.TestCase):
         self.assertNotIn("NVRAM", text)
         self.assertIn("nvram_drval_fat.c:1104", text)
 
+    def test_parses_post_hs3_ccif_exception_and_ee_overview(self) -> None:
+        post_hs3_ee_log = "\n".join(
+            [
+                "post-release (hs_rc=0 fsm=4 fail=0): boot0=0x5443000c (exp=0x5443000c, expected) boot1=0x53320000 irq=(964,0) wdt_irq=0 rchnum=0x00008013 ex=0",
+                "HS1 match=1 parsed=1 (data0=0xffffffff seq=0 feat_q=1) hs2_sent=1 (sram=172 smem=864) hs3=1 rpc=33 last_rpc=0x4014 rpc_unhandled=0 fs_seen=1 fs=900 fs_denied=11 last_fs=0x1007 fs_st=-19 fs_unhandled=0 fs_pol_stop=0",
+                "HS3 verified: data0=0x00000000 ch=0 seq=1 assert=0 boot_ready_id=0x00000000",
+                "Q5 CCIF port bind OK: q=5 off=0x860c8 span=0xa028 (at_rx_pkts=2 at_preopen=2 mipc_drops=0)",
+                "CCIF exception channel raised post-HS3 (rchnum=0x00018073 irq=(979,1) wdt=0 AP_BUSY=0x30 MD_RCH=0x30)",
+                "MDSS EX_OVERVIEW v5: core=MD_CORE0 ex_type=0x50 class=2 elm=0x1 sys=(0x1,0x2,0x3) code=(0x10,0x20,0x30) line=1104 offender=MODEM file=mcu/service/nvram/src/nvram_drval_fat.c",
+                "MD1 MTCMOS powered OFF (con=0x0 sta=0x0)",
+                "SMC flight_mode(1): a0=0x0 a1=0x0",
+            ]
+        )
+        parsed = probe.parse_kernel_log(post_hs3_ee_log)
+        self.assertEqual(parsed["handshake"]["stage_reached"], "EXCEPTION")
+        self.assertTrue(parsed["exception"]["ccif_ex"])
+        self.assertEqual(parsed["exception"]["ex_type"], "0x50")
+        self.assertEqual(parsed["exception"]["line"], 1104)
+        self.assertEqual(parsed["exception"]["file_basename"], "nvram_drval_fat.c")
+        self.assertEqual(parsed["teardown"]["mtcmos_off"], "powered_off")
+        self.assertTrue(parsed["teardown"]["flight_mode_on"])
+        text = probe.format_summary_text(parsed)
+        self.assertNotIn("mcu/service", text)
+        self.assertIn("nvram_drval_fat.c:1104", text)
+
     def test_parses_full_hs3_and_dpmaif_success(self) -> None:
         success_log = "\n".join(
             [

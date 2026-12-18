@@ -241,7 +241,7 @@ RE_Q4_FS_IO_ERR = re.compile(
     r"Q4\s+(?:FS\s+(?:RX\s+dequeue|RX\s+parse|TX\s+ring\s+enqueue)|CCIF\s+H2D_RINGQ4\s+trigger)\s+err=(-?\d+)"
 )
 RE_CCIF_EX = re.compile(
-    r"CCIF\s+exception\s+channel\s+raised\s+while\s+waiting\s+Q0\s*\(rchnum=(0x[0-9a-fA-F]+)"
+    r"CCIF\s+exception\s+channel\s+raised\s+(?:while\s+waiting\s+Q0|post-HS3)\s*\(rchnum=(0x[0-9a-fA-F]+)"
 )
 RE_EX_OVERVIEW = re.compile(
     r"MDSS\s+EX_OVERVIEW\s+v5:.*?\bcore=([^\s]+)\s+ex_type=(0x[0-9a-fA-F]+)\s+"

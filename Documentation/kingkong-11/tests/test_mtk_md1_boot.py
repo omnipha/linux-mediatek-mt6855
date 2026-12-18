@@ -6294,6 +6294,22 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
         self.assertNotIn("mtk_md1_ccif_send_q(", ccif_fn)
         self.assertIn("ctx->md_ccif + CCIF_BUSY", ccif_fn)
 
+    def test_post_hs3_ccif_exception_dispatch_matches_gpl_static(self):
+        src = DRV.read_text()
+        irq1_fn = src.split("static irqreturn_t mtk_md1_ccif_irq1(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("rchnum & CCIF_EX_CH_MASK", irq1_fn)
+        self.assertIn("ctx->post_hs3_active", irq1_fn)
+        self.assertIn("queue_work(post_hs3_wq, &ctx->post_hs3_ee_work);", irq1_fn)
+
+        ee_fn = src.split("static void mtk_md1_post_hs3_ee_work_fn(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("!allow_md1_release", ee_fn)
+        self.assertIn("MTK_CCCI_FSM_EV_MD_EX", ee_fn)
+        self.assertIn("CCIF exception channel raised post-HS3", ee_fn)
+        self.assertIn('mtk_md1_dump_ee_and_queues(ctx, "post-hs3-ee");', ee_fn)
+
+        teardown_fn = src.split("static void mtk_md1_teardown_q5_ports(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("cancel_work_sync(&ctx->post_hs3_ee_work);", teardown_fn)
+
 
 if __name__ == "__main__":
     unittest.main()

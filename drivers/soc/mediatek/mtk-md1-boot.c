@@ -636,6 +636,8 @@ struct mtk_md1_boot {
 	struct work_struct q5_rx_work;
 	struct workqueue_struct *post_hs3_wq;
 	struct work_struct post_hs3_work;
+	struct work_struct post_hs3_ee_work;
+	atomic_t post_hs3_ee_seen;
 	void *ccism_va;
 	u32 ccism_size;
 	u32 q5_off;
@@ -4112,6 +4114,8 @@ static irqreturn_t mtk_md1_ccif_irq0(int irq, void *data)
 static irqreturn_t mtk_md1_ccif_irq1(int irq, void *data)
 {
 	struct mtk_md1_boot *ctx = data;
+	struct workqueue_struct *post_hs3_wq = NULL;
+	bool sched_ee = false;
 	unsigned long flags;
 	u32 rchnum;
 
@@ -4122,8 +4126,21 @@ static irqreturn_t mtk_md1_ccif_irq1(int irq, void *data)
 	snapshot_ccif_sram(ctx);
 	if (rchnum & 0x7fff8000U)
 		writel(rchnum & 0x7fff8000U, ctx->ap_ccif + CCIF_ACK);
+	/*
+	 * Match beryl-u-oss eccci/hif/ccci_hif_ccif.c:1962-1983
+	 * (md_cd_ccif_isr -> md_fsm_exp_info): dispatch D2H_EXCEPTION_INIT
+	 * and AP_MD_SEQ_ERROR even after HS3_READY so post-HS3 MD1 exceptions
+	 * are recorded and dumped instead of silently swallowed.
+	 */
+	if ((rchnum & CCIF_EX_CH_MASK) && ctx->post_hs3_active &&
+	    !ctx->q5_tearing_down && ctx->post_hs3_wq) {
+		post_hs3_wq = ctx->post_hs3_wq;
+		sched_ee = true;
+	}
 	spin_unlock_irqrestore(&ctx->lock, flags);
 
+	if (sched_ee)
+		queue_work(post_hs3_wq, &ctx->post_hs3_ee_work);
 	wake_up(&ctx->hs1_wq);
 	return IRQ_HANDLED;
 }
@@ -8499,6 +8516,28 @@ static void mtk_md1_post_hs3_work_fn(struct work_struct *work)
 			ctx->fs_handled_cnt);
 }
 
+static void mtk_md1_post_hs3_ee_work_fn(struct work_struct *work)
+{
+	struct mtk_md1_boot *ctx = container_of(work, struct mtk_md1_boot,
+						post_hs3_ee_work);
+	u32 irq0_cnt = 0, irq1_cnt = 0, rchnum;
+
+	if (!allow_md1_release)
+		return;
+	if (atomic_cmpxchg(&ctx->post_hs3_ee_seen, 0, 1) != 0)
+		return;
+
+	rchnum = mtk_md1_read_irq_snapshot(ctx, &irq0_cnt, &irq1_cnt);
+	mtk_ccci_hs_fsm_step(&ctx->hs_ctx.fsm, MTK_CCCI_FSM_EV_MD_EX,
+			     (u64)ktime_to_ms(ktime_get_boottime()));
+	dev_warn(ctx->dev,
+		 "CCIF exception channel raised post-HS3 (rchnum=0x%08x irq=(%u,%u) wdt=%u AP_BUSY=0x%x MD_RCH=0x%x)\n",
+		 rchnum, irq0_cnt, irq1_cnt, READ_ONCE(ctx->wdt_irq_cnt),
+		 ctx->ap_ccif ? readl(ctx->ap_ccif + CCIF_BUSY) : 0U,
+		 ctx->md_ccif ? readl(ctx->md_ccif + CCIF_RCHNUM) : 0U);
+	mtk_md1_dump_ee_and_queues(ctx, "post-hs3-ee");
+}
+
 static void mtk_md1_teardown_q5_ports(struct mtk_md1_boot *ctx)
 {
 	unsigned long flags;
@@ -8522,8 +8561,12 @@ static void mtk_md1_teardown_q5_ports(struct mtk_md1_boot *ctx)
 	}
 	if (post_hs3_wq) {
 		cancel_work_sync(&ctx->post_hs3_work);
+		cancel_work_sync(&ctx->post_hs3_ee_work);
 		destroy_workqueue(post_hs3_wq);
 	}
+	if ((mtk_md1_read_irq_snapshot(ctx, NULL, NULL) & CCIF_EX_CH_MASK) &&
+	    atomic_read(&ctx->post_hs3_ee_seen) == 0 && ctx->ccism_va)
+		mtk_md1_post_hs3_ee_work_fn(&ctx->post_hs3_ee_work);
 
 	for (i = 0U; i < MTK_CCCI_Q5_PORT_COUNT; i++) {
 		struct mtk_md1_q5_port *port = &ctx->q5_ports[i];
@@ -8578,8 +8621,10 @@ static int mtk_md1_setup_q5_ports(struct mtk_md1_boot *ctx)
 
 	ctx->q5_off = q5_off;
 	ctx->q5_span = q5_span;
+	atomic_set(&ctx->post_hs3_ee_seen, 0);
 	INIT_WORK(&ctx->q5_rx_work, mtk_md1_q5_rx_work_fn);
 	INIT_WORK(&ctx->post_hs3_work, mtk_md1_post_hs3_work_fn);
+	INIT_WORK(&ctx->post_hs3_ee_work, mtk_md1_post_hs3_ee_work_fn);
 
 	ctx->q5_wq = alloc_workqueue("mtk_md1_q5",
 				     WQ_UNBOUND | WQ_MEM_RECLAIM | WQ_HIGHPRI,
@@ -8632,6 +8677,8 @@ static int mtk_md1_setup_q5_ports(struct mtk_md1_boot *ctx)
 
 	queue_work(ctx->q5_wq, &ctx->q5_rx_work);
 	queue_work(ctx->post_hs3_wq, &ctx->post_hs3_work);
+	if (mtk_md1_read_irq_snapshot(ctx, NULL, NULL) & CCIF_EX_CH_MASK)
+		queue_work(ctx->post_hs3_wq, &ctx->post_hs3_ee_work);
 	flush_work(&ctx->q5_rx_work);
 
 	dev_info(ctx->dev,
