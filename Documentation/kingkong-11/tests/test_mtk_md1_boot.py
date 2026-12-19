@@ -6047,6 +6047,7 @@ static void test_q5_port_lifecycle(void)
 
 	assert(mtk_md1_q5_drain_rx(&io, &handled) == 0);
 	assert(handled == 3U && io.unhandled_ch_cnt == 1U);
+	assert(io.unhandled_ch_cnt <= 4U && io.ch_seen[0] == 999U);
 	assert(states[0].preopen_rx_cnt == 1U && states[0].rx_pkts == 1U);
 	assert(states[0].rx_bytes == 43U && env.rx_delivered[0] == 1U && !env.last_open[0]);
 	assert(memcmp(env.last_payload[0], md_payload, sizeof(md_payload)) == 0);

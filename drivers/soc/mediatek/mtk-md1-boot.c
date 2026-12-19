@@ -220,6 +220,7 @@ MODULE_PARM_DESC(fs_real_roots,
 #define MD1_RPC_TRNG_SMC_ID		0xc200026aU
 #define MD1_Q5_RX_BUDGET		64U
 #define MD1_Q5_TX_RETRY_MAX		500U
+#define MD1_Q5_CH_SEEN_MAX		4U
 
 struct mtk_md1_smem_entry_info {
 	u64 ap_phy;
@@ -511,6 +512,7 @@ struct mtk_md1_q5_io {
 	size_t tx_pkt_cap;
 	u32 max_rx_pkts;
 	u32 unhandled_ch_cnt;
+	u16 ch_seen[MD1_Q5_CH_SEEN_MAX];
 	struct mtk_md1_q5_port_io_state *ports;
 	size_t port_cnt;
 	bool (*is_port_open)(void *priv, size_t port_idx);
@@ -4012,6 +4014,8 @@ static int mtk_md1_q5_drain_rx(struct mtk_md1_q5_io *io, u32 *handled_out)
 		idx = mtk_md1_q5_find_port_by_rx_ch(io, rx_ch);
 		if (idx < 0) {
 			io->unhandled_ch_cnt++;
+			if (io->unhandled_ch_cnt <= MD1_Q5_CH_SEEN_MAX)
+				io->ch_seen[io->unhandled_ch_cnt - 1U] = rx_ch;
 			handled++;
 			continue;
 		}
@@ -9021,9 +9025,17 @@ static void mtk_md1_q5_rx_work_fn(struct work_struct *work)
 	rc = mtk_md1_q5_drain_rx(&io, &handled);
 	mtk_md1_q5_sync_io_back(ctx, states);
 
-	if (io.unhandled_ch_cnt)
-		dev_warn(ctx->dev, "Q5 RX saw %u unhandled channel pkts\n",
-			 io.unhandled_ch_cnt);
+	if (io.unhandled_ch_cnt) {
+		u16 first_ch = io.ch_seen[0];
+		u16 second_ch = (io.unhandled_ch_cnt > 1U) ? io.ch_seen[1] : 0U;
+		u16 third_ch = (io.unhandled_ch_cnt > 2U) ? io.ch_seen[2] : 0U;
+		u16 fourth_ch = (io.unhandled_ch_cnt > 3U) ? io.ch_seen[3] : 0U;
+
+		dev_warn(ctx->dev,
+			 "Q5 RX saw %u unhandled channel pkts (first ch: %u %u %u %u)\n",
+			 io.unhandled_ch_cnt, first_ch, second_ch, third_ch,
+			 fourth_ch);
+	}
 	if (rc < 0)
 		dev_warn(ctx->dev, "Q5 RX drain err=%d stage=%d ch=%u\n",
 			 rc, io.err_stage, io.err_ch);

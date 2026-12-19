@@ -1806,6 +1806,13 @@ def parse_at_response_sanitized(cmd_name: str, raw_text: str) -> dict[str, objec
     elif cmd_name == "AT+EFUN?":
         m = re.search(r"\+EFUN:\s*(\d+)", raw_text)
         res["efun_mode"] = int(m.group(1)) if m else None
+    elif cmd_name == "AT+EINFO?":
+        nums = [
+            int(x.strip())
+            for x in raw_text.replace("\r", "\n").replace("+EINFO:", "").split(",")
+            if x.strip().isdigit()
+        ]
+        res["int_fields"] = nums[:8]
     elif cmd_name == "AT+CPIN?":
         pin_ready, pin_state = _classify_pin_state(raw_text, cme_err)
         res["pin_ready"] = pin_ready
@@ -2756,6 +2763,133 @@ def _parse_crsm_sw(raw: str) -> tuple[int | None, int | None]:
     return int(m.group(1)), int(m.group(2))
 
 
+# USIM service numbers relevant to EPS/LTE attach (TS 31.102 EF_UST service table).
+USIM_EPS_SERVICES: tuple[tuple[int, str], ...] = (
+    (38, "gsm_security_context"),
+    (85, "eps_mobility_information"),
+    (96, "nas_config_by_usim"),
+    (87, "call_control_on_eps_pdn"),
+    (100, "usim_ip_connectivity_params"),
+)
+# EF_UST byte 1 (octet 1) bit 3 carries service n / 8 remainder; bit index = n % 8,
+# byte index = n // 8. Bit 0 = MSB of the byte (TS 31.101).
+EF_UST_FIDS: tuple[tuple[str, str], ...] = (
+    ("6F38", "ust"),
+)
+EPS_EF_PROBES: tuple[tuple[str, int, int, str, str], ...] = (
+    # (label, file_id_decimal, p3_length, path_suffix, kind)
+    ("epsloci", 28643, 18, "", "transparent"),
+    ("epsloci_7fff", 28643, 18, ',,"3F007FFF"', "transparent"),
+    ("epsnsc", 28644, 54, "", "record"),
+    ("epsnsc_7fff", 28644, 54, ',,"3F007FFF"', "record"),
+    ("nasconfig", 28648, 16, "", "transparent"),
+    ("nasconfig_7fff", 28648, 16, ',,"3F007FFF"', "transparent"),
+    ("hplmnwact", 28577, 4, "", "transparent"),
+    ("ust", 28472, 17, "", "transparent"),
+    ("ust_7fff", 28472, 17, ',,"3F007FFF"', "transparent"),
+)
+# EF_HPLMNwAcT access-technology bitmap byte 1: bit 4 (0x08) = E-UTRAN (TS 31.102 §4.2.50).
+HPLMNWACT_EUTRAN_BYTE_IDX = 0
+HPLMNWACT_EUTRAN_BIT = 0x08
+
+
+def _parse_crsm_hex(raw: str) -> tuple[int | None, int | None, str]:
+    """Parse a +CRSM response into (sw1, sw2, hex payload) without keeping text."""
+    m = re.search(r'\+CRSM:\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*"?([0-9a-fA-F]+)"?)?', raw)
+    if not m:
+        return None, None, ""
+    hex_s = m.group(3) or ""
+    return int(m.group(1)), int(m.group(2)), hex_s
+
+
+def _ust_service_numbers(hex_s: str) -> list[int]:
+    """Extract activated USIM service numbers (0-based set bits) from EF_UST hex."""
+    activated: list[int] = []
+    try:
+        raw = bytes.fromhex(hex_s)
+    except ValueError:
+        return activated
+    for byte_idx, b in enumerate(raw):
+        for bit in range(8):
+            if b & (0x80 >> bit):
+                activated.append(byte_idx * 8 + bit + 1)
+    return activated
+
+
+def _read_sim_eps_capability(
+    *,
+    afd: int,
+    deadline: float,
+    monotonic_fn: Callable[[], float],
+    counters: dict[str, int],
+) -> dict[str, object]:
+    """Read USIM EPS capability via +CRSM (read-only, RAM-only).
+
+    Reports booleans, numeric status words and service numbers only; file
+    contents are never stored or logged.
+    """
+    out: dict[str, object] = {"crsm_cmds_ok": 0, "crsm_cmds_err": 0}
+    ust_hex = ""
+    for label, fid, p3, path_sfx, kind in EPS_EF_PROBES:
+        cmd = f"AT+CRSM=176,{fid},0,0,{p3}{path_sfx}"
+        raw, _ = _send_at_raw(
+            afd, cmd, min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+        )
+        sw1, sw2, hex_s = _parse_crsm_hex(raw)
+        del raw
+        entry: dict[str, object] = {"sw1": sw1, "sw2": sw2}
+        if sw1 == 144:  # 0x90: normal ending, contents available
+            out["crsm_cmds_ok"] = int(out["crsm_cmds_ok"]) + 1
+            entry["present"] = True
+            if hex_s:
+                entry["len"] = len(hex_s) // 2
+            if label.startswith("ust"):
+                if len(hex_s) > len(ust_hex):
+                    ust_hex = hex_s
+        elif sw1 == 103:  # 0x67: file not found
+            out["crsm_cmds_err"] = int(out["crsm_cmds_err"]) + 1
+            entry["present"] = False
+            entry["not_found"] = True
+        else:
+            out["crsm_cmds_err"] = int(out["crsm_cmds_err"]) + 1
+            entry["present"] = None
+        out[label] = entry
+
+    services = _ust_service_numbers(ust_hex)
+    del ust_hex
+    out["ust_services"] = services
+    svc_map: dict[str, object] = {}
+    for num, name in USIM_EPS_SERVICES:
+        svc_map[name] = num in services
+    out["ust_eps_services"] = svc_map
+
+    hpl = out.get("hplmnwact")
+    if isinstance(hpl, dict):
+        hex_s = ""
+        if hpl.get("present") and hpl.get("len"):
+            raw2, _ = _send_at_raw(
+                afd,
+                f"AT+CRSM=176,28577,0,0,4",
+                min(1.5, max(0.1, deadline - monotonic_fn())),
+                monotonic_fn,
+                counters,
+            )
+            _sw1, _sw2, hex_s = _parse_crsm_hex(raw2)
+            del raw2, _sw1, _sw2
+        try:
+            raw = bytes.fromhex(hex_s)
+        except ValueError:
+            raw = b""
+        if len(raw) > HPLMNWACT_EUTRAN_BYTE_IDX:
+            out["hplmnwact_eutran_bit"] = bool(
+                raw[HPLMNWACT_EUTRAN_BYTE_IDX] & HPLMNWACT_EUTRAN_BIT
+            )
+        else:
+            out["hplmnwact_eutran_bit"] = None
+        del raw, hex_s
+    return out
+
+
 def _resolve_sim_plmn_candidates_in_memory(
     *,
     afd: int,
@@ -3197,8 +3331,8 @@ def probe_q5_wwan_channels(
     ue_cap_variants: bool = False,
     skip_gmss_clear: bool = False,
     stock_ril_init: bool = False,
+    icd_ota_probe: bool = False,
 ) -> dict[str, object]:
-    """Perform bounded, strictly sanitized Q5 AT/MIPC and SIM1/PDP checks."""
     out: dict[str, object] = {
         "at_dev_exists": False,
         "at_dev_is_chr": False,
@@ -3288,6 +3422,9 @@ def probe_q5_wwan_channels(
         "stock_data_seq_tried": False,
         "stock_data_seq": {},
         "no_data_setup": bool(no_data_setup),
+        "sim_eps_capability": {},
+        "icd_ota_probe_tried": False,
+        "icd_ota": {},
         "nr_ps_off_tried": False,
         "nr_ps_off_ok": None,
         "nr_ps_off_value": None,
@@ -3738,6 +3875,23 @@ def probe_q5_wwan_channels(
                     sleep_fn(min(1.0, max(0.0, sim_wait_until - monotonic_fn())))
 
                 # Stock RIL data allowance (AT+EDATASIM=1 / AT+EGTYPE=4).
+                if out["sim1_pin_ready"] and monotonic_fn() + 3.0 < deadline:
+                    out["sim_eps_capability"] = _read_sim_eps_capability(
+                        afd=afd, deadline=deadline, monotonic_fn=monotonic_fn, counters=counters
+                    )
+                if icd_ota_probe and out["sim1_pin_ready"] and monotonic_fn() + 4.0 < deadline:
+                    out["icd_ota_probe_tried"] = True
+                    icd: dict[str, object] = {}
+                    icd["einfo_set_ok"] = bool(
+                        _send_at_sanitized(
+                            afd, "AT+EINFO=8,4294967295,1,0",
+                            min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters,
+                        ).get("ok")
+                    )
+                    icd["einfo_q"] = _send_at_sanitized(
+                        afd, "AT+EINFO?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters,
+                    ).get("int_fields") or []
+                    out["icd_ota"] = icd
                 if stock_data_seq and reg_variations:
                     out["stock_data_seq_tried"] = True
                     if not isinstance(out.get("stock_data_seq"), dict):
@@ -4992,6 +5146,26 @@ def format_summary_text(summary: dict[str, object]) -> str:
             f"dns={q5_probe.get('dns_ok')} http={q5_probe.get('http_ok')} "
             f"wwan0_rx={q5_probe.get('wwan0_rx_bytes')}B"
         )
+        eps_cap = q5_probe.get("sim_eps_capability")
+        if isinstance(eps_cap, dict) and eps_cap:
+            svc = eps_cap.get("ust_eps_services")
+            svc_desc = (
+                ",".join(f"{k}={1 if v else 0}" for k, v in svc.items())
+                if isinstance(svc, dict)
+                else "none"
+            )
+            ef_desc = ",".join(
+                f"{lbl}={v.get('sw1')}/{1 if v.get('present') else 0}"
+                for lbl, v in eps_cap.items()
+                if isinstance(v, dict) and "sw1" in v
+            )
+            lines.append(
+                f"SIM EPS cap: crsm_ok={eps_cap.get('crsm_cmds_ok')} "
+                f"crsm_err={eps_cap.get('crsm_cmds_err')} svcs[{svc_desc}] "
+                f"ef[{ef_desc}] "
+                f"hplmnwact_eutran={eps_cap.get('hplmnwact_eutran_bit')} "
+                f"ust_n={len(eps_cap.get('ust_services') or [])}"
+            )
         rf_after = q5_probe.get("rf_cell_after") or q5_probe.get("rf_cell_before")
         if isinstance(rf_after, dict) and rf_after:
             lines.append(
@@ -5150,6 +5324,7 @@ def execute_live_cycle(
     ue_cap_variants: bool = False,
     skip_gmss_clear: bool = False,
     stock_ril_init: bool = False,
+    icd_ota_probe: bool = False,
     module_dir: Path,
     evidence_dir: Path,
     allow_builtin_wwan: bool,
@@ -5299,6 +5474,8 @@ def execute_live_cycle(
                 probe_kwargs["skip_gmss_clear"] = True
             if stock_ril_init:
                 probe_kwargs["stock_ril_init"] = True
+            if icd_ota_probe:
+                probe_kwargs["icd_ota_probe"] = True
             q5_probe_result = probe_fn(**probe_kwargs)
             while True:
                 if not hs3_only:
@@ -5577,6 +5754,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Send the stock libmtk-ril init items that touch attach/UE capability (ECAPABILITY, ENRCABAND, EDRAT, EMCCMNC, EONS, ECSG, EFCELL, ECELL, CTZR, ECAMPUI, ECAINFO, ECHINFO, E5GUW/E5GUC, ENRSCS, EPHYCONFIG, ESBP, EDSDA, CEVDP=4).",
     )
     parser.add_argument(
+        "--icd-ota-probe",
+        action="store_true",
+        help="Enable the modem ICD/EM-OTA event filter (AT+EINFO=8,4294967295,1,0) and query state; numeric fields only.",
+    )
+    parser.add_argument(
         "--no-data-setup",
         action="store_true",
         help=(
@@ -5698,6 +5880,7 @@ def main(
         ue_cap_variants=bool(args.ue_cap_variants),
         skip_gmss_clear=bool(args.skip_gmss_clear),
         stock_ril_init=bool(args.stock_ril_init),
+        icd_ota_probe=bool(args.icd_ota_probe),
         module_dir=args.module_dir,
         evidence_dir=args.evidence_dir,
         allow_builtin_wwan=bool(args.allow_builtin_wwan),
