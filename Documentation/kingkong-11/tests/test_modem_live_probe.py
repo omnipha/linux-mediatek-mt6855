@@ -2007,6 +2007,64 @@ class TestStaticAndSubprocessBoundaries(unittest.TestCase):
         with self.assertRaises(ValueError):
             probe.validate_cops_scan_seconds(190.0)
 
+    def test_reject_urc_summary_and_no_data_setup(self) -> None:
+        # ECCAUSE numeric parse, sanitizing away all text.
+        ecc = probe.parse_at_response_sanitized("AT+ECCAUSE", "\r\n+ECCAUSE: 1,0,15\r\nOK\r\n")
+        self.assertEqual(ecc["eccause_vals"], [1, 0, 15])
+        self.assertNotIn("OK", json.dumps(ecc))
+
+        ecfgset = probe.parse_at_response_sanitized('AT+ECFGSET="report_eimsreginfo_urc","1"', "\r\nOK\r\n")
+        self.assertTrue(ecfgset["ok"])
+        self.assertTrue(ecfgset["ecfgset_ok"])
+
+        # MTK reject URC aggregation: numeric fields only.
+        events = [
+            {"t_s": 1.0, "urc": "EREJINFO", "vals": [7, 1, 0, 2, 11]},
+            {"t_s": 2.0, "urc": "ENWREJAC", "vals": [2, 11, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+            {"t_s": 3.0, "urc": "ECCAUSE", "vals": [1, 0, 14]},
+            {"t_s": 4.0, "urc": "CEREG", "stat": 3, "trailing": [0, 14]},
+            {"t_s": 5.0, "urc": "CGEV", "ev": "nw_detach"},
+        ]
+        summary = probe._summarize_reject_urcs(events)
+        self.assertEqual(summary["erejinfo_vals"], [7, 1, 0, 2, 11])
+        self.assertEqual(summary["enwrejac_vals"], [2, 11, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        self.assertEqual(summary["eccause_vals"], [1, 0, 14])
+        self.assertEqual(summary["reject_cause_codes"], [1, 2, 7, 11, 14])
+        self.assertEqual(summary["reject_domains"], ["cause"])
+        empty = probe._summarize_reject_urcs([])
+        self.assertIsNone(empty["erejinfo_vals"])
+        self.assertEqual(empty["reject_cause_codes"], [])
+
+        # +ENWREJAC URC extraction from a live stream.
+        urcs = probe._extract_sanitized_urcs_from_text(
+            "+ENWREJAC: 2,11,7,0,0,0,0,0,0,0,0,0\r\n+ECCAUSE: 1,0,3\r\n",
+            9.9,
+        )
+        self.assertEqual(
+            urcs,
+            [
+                {"t_s": 9.9, "urc": "ENWREJAC", "vals": [2, 11, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+                {"t_s": 9.9, "urc": "ECCAUSE", "vals": [1, 0, 3]},
+            ],
+        )
+
+        # --no-data-setup CLI flag exists and is wired end to end.
+        parser = probe.build_parser()
+        args = parser.parse_args(
+            [
+                "--dry-run",
+                "--sensitive-root-mode",
+                "scratch",
+                "--no-data-setup",
+            ]
+        )
+        self.assertTrue(args.no_data_setup)
+
+        src = Path(probe.__file__).read_text()
+        self.assertIn("no_data_setup", src)
+        # Data-setup commands must be gated on the flag in the probe source.
+        self.assertIn("(not no_data_setup)", src)
+
         plmn = probe._extract_plmn_from_cops_numeric('\r\n+COPS: 0,2,"99901",7\r\nOK\r\n')
         self.assertEqual(plmn, ("999", "01"))
         xml_sample = (

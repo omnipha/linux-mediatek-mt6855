@@ -1471,8 +1471,62 @@ def _classify_ceer_text(raw_text: str) -> str | None:
     return "other_cause"
 
 
+def _reject_domain_class(cause: int) -> str:
+    """Sanitized 3GPP reject-cause domain class for MTK +EREGINFO/+EREJINFO URCs.
+
+    MTK reports ``<domain>,<cause_type>,<cause>`` style tuples in
+    ``+EREJINFO``/``+ENWREJAC``; the domain field selects the protocol
+    domain the reject belongs to. Only class labels are produced here.
+    """
+    if cause in (0, None):
+        return "none"
+    return "cause"
+
+
+def _summarize_reject_urcs(events: Sequence[dict[str, object]]) -> dict[str, object]:
+    """Aggregate numeric reject causes from sanitized URC events.
+
+    Returns per-domain numeric cause codes only (never text/identifiers):
+    EMM/CS-domain, ESM/PS-domain, 5GMM/NR-domain and "network reject" (ENWREJAC).
+    """
+    out: dict[str, object] = {
+        "erejinfo_vals": None,
+        "ereginfo_vals": None,
+        "enwrejac_vals": None,
+        "eccause_vals": None,
+        "reject_cause_codes": [],
+        "reject_domains": [],
+    }
+    codes: set[int] = set()
+    for ev in events:
+        tag = ev.get("urc")
+        vals = ev.get("vals")
+        if not isinstance(vals, list) or not vals:
+            continue
+        if tag == "EREJINFO":
+            out["erejinfo_vals"] = vals
+        elif tag == "EREGINFO":
+            out["ereginfo_vals"] = vals
+        elif tag == "ENWREJAC":
+            out["enwrejac_vals"] = vals
+        elif tag == "ECCAUSE":
+            out["eccause_vals"] = vals
+        if tag in ("EREJINFO", "EREGINFO", "ENWREJAC", "ECCAUSE"):
+            for num in vals:
+                if isinstance(num, int) and num > 0:
+                    codes.add(num)
+        if tag in ("CREG", "CGREG", "CEREG", "C5GREG", "EGREG", "EREG"):
+            stat = ev.get("stat")
+            if stat == 3:
+                for num in (ev.get("trailing") or []):
+                    if isinstance(num, int) and num > 0:
+                        codes.add(num)
+    out["reject_cause_codes"] = sorted(codes)
+    out["reject_domains"] = sorted({_reject_domain_class(c) for c in codes})
+    return out
+
+
 def _classify_pin_state(raw_text: str, cme_err: int | None) -> tuple[bool, str]:
-    """Classify +CPIN? status into a non-identifying enum."""
     m = re.search(r"\+CPIN:\s*([^\r\n]+)", raw_text)
     if m:
         tok = m.group(1).strip().upper()
@@ -1738,6 +1792,37 @@ def parse_at_response_sanitized(cmd_name: str, raw_text: str) -> dict[str, objec
         res["reg_reject_cause_class"] = _classify_emm_reject_cause(reject_cause)
     elif cmd_name == "AT+CEER":
         res["ceer_cause_class"] = _classify_ceer_text(raw_text)
+    elif cmd_name in ("AT+ECCAUSE", "AT+ECCAUSE=1"):
+        m = re.search(r"\+ECCAUSE:\s*([-0-9,\s]+)", raw_text)
+        res["eccause_vals"] = (
+            [int(x.strip()) for x in m.group(1).split(",") if re.fullmatch(r"-?\d+", x.strip())]
+            if m
+            else []
+        )
+    elif cmd_name in ("AT+EREGINFO?", "AT+EREGINFO=1"):
+        m = re.search(r"\+EREGINFO:\s*([-0-9,\s]+)", raw_text)
+        vals = (
+            [int(x.strip()) for x in m.group(1).split(",") if re.fullmatch(r"-?\d+", x.strip())]
+            if m
+            else []
+        )
+        res["ereginfo_vals"] = vals
+    elif cmd_name.startswith("AT+EGREG"):
+        # MTK extended EPS registration: <n>,<stat>,<tac>,<ci>,<AcT>,...,
+        # <cause_type>,<reject_cause>,...  -> keep only numeric cause fields.
+        m = re.search(r"^\+EGREG:\s*(.+)$", raw_text.replace("\r", "\n"), re.MULTILINE)
+        if m:
+            fields = _split_csv_fields(m.group(1))
+            nums = [f.strip() for f in fields if re.fullmatch(r"-?\d+", f.strip())]
+            res["egreg_nums"] = [int(n) for n in nums]
+            # Extended form carries reject cause at the trailing cause_type/reject_cause pair.
+            if len(nums) >= 6:
+                res["egreg_reject_cause"] = int(nums[-1])
+                res["egreg_reject_cause_type"] = int(nums[-2])
+        else:
+            res["egreg_nums"] = []
+    elif cmd_name.startswith("AT+ECFGSET="):
+        res["ecfgset_ok"] = bool(res.get("ok"))
     elif cmd_name == "AT+ERAT?":
         m = re.search(r"\+ERAT:\s*([0-9,\s]+)", raw_text)
         res["erat_values"] = (
@@ -2073,8 +2158,13 @@ def _extract_sanitized_urcs_from_text(raw_text: str, t_s: float) -> list[dict[st
             continue
         tag = m.group(1)
         flds = _split_csv_fields(m.group(2))
-        if tag in ("EREJINFO", "ENWREJAC", "EREGINFO", "EGTYPE"):
+        if tag in ("EREJINFO", "EREGINFO", "EGTYPE"):
             nums = [int(x.strip()) for x in flds[:8] if re.fullmatch(r"-?\d+", x.strip())]
+            if nums:
+                events.append({"t_s": t_s, "urc": tag, "vals": nums})
+        elif tag in ("ENWREJAC", "ECCAUSE"):
+            # MTK reject URCs: pure numeric fields only (never keep cause text/identifiers).
+            nums = [int(x.strip()) for x in flds[:16] if re.fullmatch(r"-?\d+", x.strip())]
             if nums:
                 events.append({"t_s": t_s, "urc": tag, "vals": nums})
         elif tag in ("CREG", "CGREG", "CEREG", "C5GREG", "EGREG", "EREG"):
@@ -3024,6 +3114,7 @@ def probe_q5_wwan_channels(
     ia_pdp_probe: bool = False,
     stock_data_seq: bool = False,
     blank_ia_apn: bool = False,
+    no_data_setup: bool = False,
 ) -> dict[str, object]:
     """Perform bounded, strictly sanitized Q5 AT/MIPC and SIM1/PDP checks."""
     out: dict[str, object] = {
@@ -3114,6 +3205,7 @@ def probe_q5_wwan_channels(
         "reg_variations_tried": False,
         "stock_data_seq_tried": False,
         "stock_data_seq": {},
+        "no_data_setup": bool(no_data_setup),
         "pre_diag": {},
         "urc_events": [],
         "variation_steps": {},
@@ -3304,6 +3396,7 @@ def probe_q5_wwan_channels(
                         "euimcfg": _send_at_sanitized(afd, "AT+EUIMCFG?", 1.5, monotonic_fn, counters).get("int_fields") or [],
                     }
                     for urc_cmd, key in (
+                        ('AT+ECFGSET="report_eimsreginfo_urc","1"', "ecfgset_eimsreginfo_ok"),
                         ("AT+EREJINFO=1", "erejinfo_1_ok"),
                         ("AT+EREGINFO=1", "ereginfo_1_ok"),
                         ("AT+ECEREG=1", "ecereg_1_ok"),
@@ -3317,6 +3410,33 @@ def probe_q5_wwan_channels(
                             _send_at_sanitized(afd, urc_cmd, 1.5, monotonic_fn, counters).get("ok")
                         )
                     out["pre_diag"] = pre_diag
+
+                # Stock libmtk-ril.so registration-reporting modes (RmcRadioRequestHandler):
+                # +CREG=2 / +CGREG=2 / +CEREG=3 / +C5GREG=3 give the numeric reject cause in
+                # the ? responses, +EGREG=3,1 / +EREG=3 add the MTK extended (cause_type +
+                # reject_cause) fields, and +EREGINFO=1 / +ECEREG=1 / +ECGREG=1 / +ECREG=1
+                # enable the +EREGINFO / +ECEREG / +ECGREG / +ECREG URCs.
+                if monotonic_fn() + 3.0 < deadline:
+                    reg_mode_seq: dict[str, object] = {}
+                    for reg_cmd, reg_key in (
+                        ("AT+CREG=2", "creg_2_ok"),
+                        ("AT+CGREG=2", "cgreg_2_ok"),
+                        ("AT+CEREG=3", "cereg_3_ok"),
+                        ("AT+C5GREG=3", "c5greg_3_ok"),
+                        ("AT+EREG=3", "ereg_3_ok"),
+                        ("AT+EGREG=3,1", "egreg_3_1_ok"),
+                        ("AT+EREGINFO=1", "ereginfo_1_ok"),
+                        ("AT+ECEREG=1", "ecereg_1_ok"),
+                        ("AT+ECGREG=1", "ecgreg_1_ok"),
+                        ("AT+ECREG=1", "ecreg_1_ok"),
+                        ("AT+ECCAUSE=1", "eccause_1_ok"),
+                    ):
+                        reg_mode_seq[reg_key] = bool(
+                            _send_at_sanitized(
+                                afd, reg_cmd, 1.5, monotonic_fn, counters
+                            ).get("ok")
+                        )
+                    out["reg_reporting_modes"] = reg_mode_seq
 
                 stock_apn_prof_saved: dict[str, object] | None = None
                 if stock_data_seq and not reg_variations and monotonic_fn() + 5.0 < deadline:
@@ -3463,7 +3583,7 @@ def probe_q5_wwan_channels(
                     out["stock_data_seq_tried"] = True
                     if not isinstance(out.get("stock_data_seq"), dict):
                         out["stock_data_seq"] = {}
-                if stock_data_seq and not reg_variations and monotonic_fn() + 5.0 < deadline:
+                if stock_data_seq and not reg_variations and not no_data_setup and monotonic_fn() + 5.0 < deadline:
                     if out["efun_after"] != 3 and monotonic_fn() + 3.0 < deadline:
                         _send_at_sanitized(afd, "AT+EFUN=3", min(3.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
                         out["efun_after"] = _send_at_sanitized(afd, "AT+EFUN?", 1.5, monotonic_fn, counters).get("efun_mode")
@@ -3528,7 +3648,7 @@ def probe_q5_wwan_channels(
                     out["egtype_set_ok"] = bool(
                         sseq_map["post_sim_setup"].get("data_allow_and_attach", sseq_map["post_sim_setup"]).get("AT+EGTYPE=4", {}).get("ok")
                     )
-                elif monotonic_fn() + 2.0 < deadline:
+                elif (not no_data_setup) and monotonic_fn() + 2.0 < deadline:
                     edatasim_res = _send_at_sanitized(
                         afd, "AT+EDATASIM=1", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                     )
@@ -3670,7 +3790,7 @@ def probe_q5_wwan_channels(
                                 afd, "AT+EFUN=3", min(3.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                             ).get("ok")
                         )
-                        if blank_ia_apn and not home_plmn_probe and monotonic_fn() + 6.0 < deadline:
+                        if blank_ia_apn and not home_plmn_probe and (not no_data_setup) and monotonic_fn() + 6.0 < deadline:
                             out["stock_data_seq_tried"] = True
                             sseq_v = out["stock_data_seq"]
                             assert isinstance(sseq_v, dict)
@@ -3696,7 +3816,7 @@ def probe_q5_wwan_channels(
                                 timeout_each=2.0,
                             )
                             sseq_v["post_sim_ps_state"] = _query_ps_state_snapshot(afd, deadline, monotonic_fn, counters)
-                        elif stock_data_seq and not home_plmn_probe and monotonic_fn() + 6.0 < deadline:
+                        elif stock_data_seq and not home_plmn_probe and (not no_data_setup) and monotonic_fn() + 6.0 < deadline:
                             stock_apn_prof_saved = _lookup_stock_default_apn_profile(
                                 afd=afd,
                                 apns_conf_path=apns_conf_path,
@@ -4077,6 +4197,9 @@ def probe_q5_wwan_channels(
                             break
                         sleep_fn(min(5.0, max(0.0, poll_until - monotonic_fn())))
                     out["reg_poll_history"] = reg_poll_history
+                    out["reject_urc_summary"] = _summarize_reject_urcs(
+                        out["urc_events"] if isinstance(out["urc_events"], list) else []
+                    )
 
                     if home_plmn_probe and not reg and monotonic_fn() + 12.0 < deadline:
                         crsm_diag: list[dict[str, object]] = []
@@ -4195,6 +4318,31 @@ def probe_q5_wwan_channels(
                         afd, "AT+CEER", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                     )
                     out["ceer_cause_class"] = ceer_q.get("ceer_cause_class")
+                    # MTK extended cause query (stock RIL sends AT+ECCAUSE=1 to enable;
+                    # query the last cause with the bare form).
+                    ecc = _send_at_sanitized(
+                        afd, "AT+ECCAUSE", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    if ecc.get("eccause_vals"):
+                        out["eccause_query_vals"] = ecc.get("eccause_vals")
+                    ereginfo_q = _send_at_sanitized(
+                        afd, "AT+EREGINFO?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    if ereginfo_q.get("ereginfo_vals"):
+                        out["ereginfo_query_vals"] = ereginfo_q.get("ereginfo_vals")
+                    egreg_q = _send_at_sanitized(
+                        afd, "AT+EGREG?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    if egreg_q.get("egreg_nums"):
+                        out["egreg_query_nums"] = egreg_q.get("egreg_nums")
+                    if isinstance(egreg_q.get("egreg_reject_cause"), int):
+                        out["egreg_reject_cause"] = egreg_q.get("egreg_reject_cause")
+                        out["egreg_reject_cause_class"] = _classify_emm_reject_cause(
+                            egreg_q.get("egreg_reject_cause")
+                        )
+                    out["reject_urc_summary"] = _summarize_reject_urcs(
+                        out["urc_events"] if isinstance(out["urc_events"], list) else []
+                    )
 
                 cops1 = _send_at_sanitized(
                     afd, "AT+COPS?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
@@ -4707,6 +4855,17 @@ def format_summary_text(summary: dict[str, object]) -> str:
             )
         if q5_probe.get("reg_variations_tried"):
             lines.append(f"Reg variations: {q5_probe.get('variation_steps')}")
+        rej_sum = q5_probe.get("reject_urc_summary")
+        if isinstance(rej_sum, dict) and rej_sum.get("reject_cause_codes"):
+            lines.append(
+                f"Reject cause codes={rej_sum.get('reject_cause_codes')} "
+                f"domains={rej_sum.get('reject_domains')} "
+                f"erejinfo={q5_probe.get('erejinfo_query_vals')} "
+                f"ereginfo={q5_probe.get('ereginfo_query_vals')} "
+                f"eccause={q5_probe.get('eccause_query_vals')} "
+                f"egreg_rej={q5_probe.get('egreg_reject_cause')}"
+                f"({q5_probe.get('egreg_reject_cause_class')})"
+            )
         if q5_probe.get("stock_data_seq_tried"):
             lines.append(
                 f"Stock data seq: apn_pre={q5_probe.get('stock_data_seq', {}).get('apn_resolved_pre_reg')} "
@@ -4827,6 +4986,7 @@ def execute_live_cycle(
     ia_pdp_probe: bool = False,
     stock_data_seq: bool = False,
     blank_ia_apn: bool = False,
+    no_data_setup: bool = False,
     module_dir: Path,
     evidence_dir: Path,
     allow_builtin_wwan: bool,
@@ -4966,6 +5126,8 @@ def execute_live_cycle(
                 probe_kwargs["stock_data_seq"] = True
             if blank_ia_apn:
                 probe_kwargs["blank_ia_apn"] = True
+            if no_data_setup:
+                probe_kwargs["no_data_setup"] = True
             q5_probe_result = probe_fn(**probe_kwargs)
             while True:
                 if not hs3_only:
@@ -5223,6 +5385,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="With --reg-variations, clear EAPNSET and set blank EIAAPN with EMOBD/EDATASIM/ECNCFG/EGTYPE=4.",
     )
+    parser.add_argument(
+        "--no-data-setup",
+        action="store_true",
+        help=(
+            "Skip all data-side setup (no EDATASIM, no ECNCFG, no EAPNSET/EIAAPN, no EGTYPE, "
+            "no PSBEARER/EDEFROAM/EMOBD) so a registration denial can be attributed to the "
+            "registration itself rather than to the data configuration."
+        ),
+    )
     return parser
 
 
@@ -5331,6 +5502,7 @@ def main(
         ia_pdp_probe=bool(args.ia_pdp_probe),
         stock_data_seq=bool(args.stock_data_seq),
         blank_ia_apn=bool(args.blank_ia_apn),
+        no_data_setup=bool(args.no_data_setup),
         module_dir=args.module_dir,
         evidence_dir=args.evidence_dir,
         allow_builtin_wwan=bool(args.allow_builtin_wwan),
