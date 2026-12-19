@@ -183,6 +183,28 @@ class TestGpuInitTemplate(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("vermagic", proc.stderr)
 
+    def test_template_fails_on_missing_mod_unload(self):
+        """Module missing mod_unload (stale autoconf.h, #98) must be refused."""
+        krel = _running_krel()
+        ko = self.fake_lib / krel / "extra" / "pvrsrvkm_mt6855.ko"
+        ko.parent.mkdir(parents=True, exist_ok=True)
+        ko.write_bytes(f"vermagic={krel} SMP preempt aarch64\x00".encode())
+        proc = self._run(krel)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("mod_unload", proc.stderr)
+
+    def test_template_fails_when_mfg_pwr_missing_mod_unload(self):
+        """Stale mt6855-mfg-pwr.ko without mod_unload (#98 regression) must fail."""
+        krel = _running_krel()
+        self._write_ko(krel, subdir="extra")
+        mfg = self.fake_lib / krel / "kernel/drivers/soc/mediatek/mt6855-mfg-pwr.ko"
+        mfg.parent.mkdir(parents=True, exist_ok=True)
+        mfg.write_bytes(f"vermagic={krel} SMP preempt aarch64\x00".encode())
+        proc = self._run(krel)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("mt6855-mfg-pwr.ko", proc.stderr)
+        self.assertIn("mod_unload", proc.stderr)
+
     def test_template_fails_when_render_node_never_appears(self):
         """Module present and matching, but no render node -> non-zero exit."""
         self._write_ko(_running_krel())

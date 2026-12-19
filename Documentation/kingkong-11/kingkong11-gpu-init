@@ -45,17 +45,32 @@ if [ -x /usr/local/sbin/mt6855-extract-pvr-ddk.sh ]; then
 	fi
 fi
 
+check_ko_vermagic() {
+	ko="$1"
+	label="$2"
+	vm_full="$(tr '\0' '\n' < "${ko}" 2>/dev/null | grep -a -o -m1 '^vermagic=.*' | head -n1 | sed 's/^vermagic=//')"
+	[ -n "${vm_full}" ] || die "cannot read vermagic from ${label} (${ko})"
+	vm_rel="${vm_full%% *}"
+	[ "${vm_rel}" = "${KREL}" ] || die "${label} vermagic '${vm_full}' != running kernel '${KREL}'; refusing to load ${ko}"
+	case " ${vm_full} " in
+		*" mod_unload "*) ;;
+		*) die "${label} vermagic '${vm_full}' missing mod_unload (stale autoconf.h); refusing to load ${ko}" ;;
+	esac
+}
+
 # The power driver must load: MT6363 VBUCK5, AOC ISO/LATCH, MFG1/MFG2,
 # MFGPLL, HWAPM and TF-A gpu_set_rgx_bus_secure all come from it.
+MFG_KO="/lib/modules/${KREL}/kernel/drivers/soc/mediatek/mt6855-mfg-pwr.ko"
+[ ! -f "${MFG_KO}" ] && MFG_KO="/usr/lib/modules/${KREL}/kernel/drivers/soc/mediatek/mt6855-mfg-pwr.ko"
+if [ -f "${MFG_KO}" ]; then
+	check_ko_vermagic "${MFG_KO}" "mt6855-mfg-pwr.ko"
+fi
 modprobe mt6855-mfg-pwr || die "modprobe mt6855-mfg-pwr failed (kernel ${KREL})"
 
 KO="$(find_ko)" || die "GPU module missing for kernel ${KREL}; kernel install must stage a matching pvrsrvkm_mt6855.ko (looked in /lib/modules/${KREL}/extra/, /usr/lib/modules/${KREL}/extra/, /usr/local/lib/modules/${KREL}/)"
 
-# The module must be built for THIS kernel release, never for another one.
-vermagic="$(grep -a -o -m1 'vermagic=[^ ]*' "${KO}" 2>/dev/null | sed 's/^vermagic=//' | head -n1)"
-vermagic="${vermagic%% *}"
-[ -n "${vermagic}" ] || die "cannot read vermagic from ${KO}"
-[ "${vermagic}" = "${KREL}" ] || die "GPU module vermagic '${vermagic}' != running kernel '${KREL}'; refusing to insmod ${KO}"
+# The module must be built for THIS kernel release with mod_unload, never stale.
+check_ko_vermagic "${KO}" "pvrsrvkm_mt6855.ko"
 
 if ! lsmod | grep -q "^pvrsrvkm_mt6855 "; then
 	insmod "${KO}" || die "insmod ${KO} failed"

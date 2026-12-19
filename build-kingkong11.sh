@@ -868,7 +868,76 @@ EOF
 	)
 }
 
+# Refuse stale source-tree generated headers that shadow O=OUT_DIR builds
+# (issue #98: stale include/generated/autoconf.h without CONFIG_MODULE_UNLOAD
+# produced modules missing mod_unload and broke Deck on reboot).
+check_clean_generated_headers() {
+	local repo_real out_real stale
+	repo_real="$(realpath "${REPO_ROOT}")"
+	out_real="$(realpath "${OUT_DIR}")"
+	if [ "${out_real}" != "${repo_real}" ]; then
+		for stale in "${REPO_ROOT}/include/generated" "${REPO_ROOT}/include/config"; do
+			if [ -e "${stale}" ]; then
+				echo "ERROR: stale source-tree generated headers at ${stale}; remove them before building with O=${OUT_DIR} (issue #98)" >&2
+				exit 1
+			fi
+		done
+	fi
+}
+
+# Verify OUT_DIR/include/generated/autoconf.h agrees with OUT_DIR/.config for
+# vermagic-affecting symbols and print the expected full vermagic string.
+expected_vermagic() {
+	python3 - "${OUT_DIR}" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+out = Path(sys.argv[1])
+cfg_path = out / ".config"
+hdr_path = out / "include" / "generated" / "autoconf.h"
+rel_path = out / "include" / "config" / "kernel.release"
+for p in (cfg_path, hdr_path, rel_path):
+    if not p.is_file():
+        sys.exit(f"ERROR: missing {p}; build the kernel / run modules_prepare first")
+
+cfg = {}
+for line in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    m = re.match(r"^(CONFIG_[A-Z0-9_]+)=(y|m)$", line)
+    if m:
+        cfg[m.group(1)] = m.group(2)
+
+hdr_txt = hdr_path.read_text(encoding="utf-8", errors="replace")
+hdr_on = set(re.findall(r"^#define (CONFIG_[A-Z0-9_]+)(?:_MODULE)? 1$", hdr_txt, re.M))
+
+for sym in ("CONFIG_SMP", "CONFIG_PREEMPT_RT", "CONFIG_PREEMPT_BUILD", "CONFIG_MODULE_UNLOAD", "CONFIG_MODVERSIONS"):
+    cfg_y = cfg.get(sym) == "y"
+    hdr_y = sym in hdr_on
+    if cfg_y != hdr_y:
+        sys.exit(f"ERROR: stale {hdr_path}: {sym} is {cfg_y} in .config but {hdr_y} in autoconf.h (issue #98)")
+
+krel = rel_path.read_text(encoding="utf-8").strip()
+if not krel:
+    sys.exit(f"ERROR: empty {rel_path}")
+
+tokens = [krel]
+if cfg.get("CONFIG_SMP") == "y":
+    tokens.append("SMP")
+if cfg.get("CONFIG_PREEMPT_RT") == "y":
+    tokens.append("preempt_rt")
+elif cfg.get("CONFIG_PREEMPT_BUILD") == "y":
+    tokens.append("preempt")
+if cfg.get("CONFIG_MODULE_UNLOAD") == "y":
+    tokens.append("mod_unload")
+if cfg.get("CONFIG_MODVERSIONS") == "y":
+    tokens.append("modversions")
+tokens.append("aarch64")
+print(" ".join(tokens))
+PY
+}
+
 build_kernel() {
+	check_clean_generated_headers
 	mkdir -p "${OUT_DIR}"
 	if [ ! -f "${OUT_DIR}/.config" ] || [ "${SYNC_DEFCONFIG}" = "1" ]; then
 		make O="${OUT_DIR}" ARCH=arm64 LLVM=1 "${DEFCONFIG}"
@@ -885,6 +954,9 @@ build_dtb() {
 }
 
 build_modules() {
+	check_clean_generated_headers
+	make -j"${JOBS}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 modules_prepare
+	expected_vermagic >/dev/null
 	make -j"${JOBS}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 modules
 	make O="${OUT_DIR}" ARCH=arm64 LLVM=1 INSTALL_MOD_PATH="${OUT_DIR}/modules" modules_install
 }
@@ -915,28 +987,56 @@ print(m.group(1).decode() if m else "")
 PY
 }
 
+# Full vermagic string ("7.3.8-gXXXX SMP preempt mod_unload aarch64") of a .ko.
+module_vermagic_full() {
+	python3 - "$1" <<'PY'
+import re
+import sys
+
+data = open(sys.argv[1], "rb").read()
+m = re.search(rb"vermagic=([^\x00\n]+)", data)
+print(m.group(1).decode(errors="replace").strip() if m else "")
+PY
+}
+
+# Verify a staged .ko matches the full expected vermagic (incl. mod_unload).
+verify_module_vermagic() {
+	local ko="$1"
+	local expected="$2"
+	local actual
+	[ -f "${ko}" ] || {
+		echo "ERROR: required module missing: ${ko} (issue #98)" >&2
+		exit 1
+	}
+	actual="$(module_vermagic_full "${ko}")"
+	if [ "${actual}" != "${expected}" ]; then
+		echo "ERROR: ${ko} vermagic '${actual}' != expected '${expected}' (issue #98)" >&2
+		exit 1
+	fi
+}
+
 # Build the out-of-tree PowerVR KM module and stage it into the modules tree
 # (issue #98). The GPU module lives in one directory per kernel version, so it
 # must be rebuilt and staged with every kernel install; a missing or
-# vermagic-mismatched module would leave keel without /dev/dri/renderD128.
+# vermagic-mismatched module (incl. missing mod_unload) leaves Deck down.
 stage_gpu_modules() {
-	"${REPO_ROOT}/scripts/build-mt6855-gpu.sh"
+	check_clean_generated_headers
+	local krel="$1"
+	local expected
+	expected="$(expected_vermagic)"
+	OUT_DIR="${OUT_DIR}" "${REPO_ROOT}/scripts/build-mt6855-gpu.sh"
 	local ko="${OUT_DIR}/gpu-modules/pvrsrvkm_mt6855.ko"
+	local dest="${OUT_DIR}/modules/lib/modules/${krel}/extra/pvrsrvkm_mt6855.ko"
+	local mfg_dest="${OUT_DIR}/modules/lib/modules/${krel}/kernel/drivers/soc/mediatek/mt6855-mfg-pwr.ko"
+	verify_module_vermagic "${mfg_dest}" "${expected}"
 	[ -f "${ko}" ] || {
 		echo "ERROR: GPU module build produced no ${ko}" >&2
 		exit 1
 	}
-	local krel="$1"
-	local dest="${OUT_DIR}/modules/lib/modules/${krel}/extra/pvrsrvkm_mt6855.ko"
 	mkdir -p "$(dirname "${dest}")"
 	install -m 0644 "${ko}" "${dest}"
-	local vm
-	vm="$(module_vermagic "${dest}")"
-	if [ "${vm}" != "${krel}" ]; then
-		echo "ERROR: staged ${dest} vermagic '${vm}' != kernel release '${krel}'" >&2
-		exit 1
-	fi
-	echo "== Staged pvrsrvkm_mt6855.ko into lib/modules/${krel}/extra (vermagic ${vm}) =="
+	verify_module_vermagic "${dest}" "${expected}"
+	echo "== Staged pvrsrvkm_mt6855.ko into lib/modules/${krel}/extra (vermagic ${expected}) =="
 }
 
 # Stage the modules tree into DIST_DIR/modules.tar.gz (the tarball the on-device
@@ -949,6 +1049,33 @@ pack_modules_tar() {
 		echo "ERROR: modules tree missing: ${modroot}" >&2
 		exit 1
 	}
+	local expected
+	expected="$(expected_vermagic)"
+	# Fail loudly if ANY staged module (incl. mt6855-mfg-pwr.ko,
+	# pvrsrvkm_mt6855.ko, or modem modules) has a stale vermagic or lacks
+	# mod_unload (issue #98).
+	verify_module_vermagic "${modroot}/kernel/drivers/soc/mediatek/mt6855-mfg-pwr.ko" "${expected}"
+	if [ "${WITH_GPU_MODULES}" = "1" ]; then
+		verify_module_vermagic "${modroot}/extra/pvrsrvkm_mt6855.ko" "${expected}"
+	fi
+	python3 - "${modroot}" "${expected}" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+modroot = Path(sys.argv[1])
+expected = sys.argv[2]
+bad = []
+for ko in sorted(modroot.rglob("*.ko")):
+    data = ko.read_bytes()
+    m = re.search(rb"vermagic=([^\x00\n]+)", data)
+    actual = m.group(1).decode(errors="replace").strip() if m else ""
+    if actual != expected:
+        bad.append(f"{ko.relative_to(modroot)}: '{actual}' != '{expected}'")
+if bad:
+    sys.exit("ERROR: module vermagic check failed (issue #98):\n  " + "\n  ".join(bad))
+print(f"== Verified all .ko modules in {modroot} match vermagic '{expected}' ==")
+PY
 	# make modules_install already ran depmod over this tree; re-run it after
 	# staging the out-of-tree GPU module so its modules.dep entry is current.
 	INSTALL_MOD_PATH="${tree}" objtree="${OUT_DIR}" \

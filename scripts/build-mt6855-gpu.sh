@@ -41,6 +41,102 @@ JOBS="${JOBS:-$(nproc)}"
 	exit 1
 }
 
+# Stale generated headers in the source tree shadow OUT_DIR/include/generated/
+# during out-of-tree M= builds (causing missing CONFIG_MODULE_UNLOAD and wrong
+# struct module layout, issue #98). Refuse to build unless headers are clean.
+REPO_REAL="$(realpath "${REPO_ROOT}")"
+OUT_REAL="$(realpath "${OUT_DIR}")"
+if [ "${OUT_REAL}" != "${REPO_REAL}" ]; then
+	for stale in "${REPO_ROOT}/include/generated" "${REPO_ROOT}/include/config"; do
+		if [ -e "${stale}" ]; then
+			echo "ERROR: stale source-tree generated headers at ${stale}; remove them so OUT_DIR=${OUT_DIR} headers are not shadowed (issue #98)" >&2
+			exit 1
+		fi
+	done
+fi
+
+# Verify OUT_DIR generated autoconf.h agrees with OUT_DIR/.config for all
+# vermagic-affecting options and compute the expected full vermagic string.
+EXPECTED_VERMAGIC="$(python3 - "${OUT_DIR}" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+out = Path(sys.argv[1])
+cfg_path = out / ".config"
+hdr_path = out / "include" / "generated" / "autoconf.h"
+rel_path = out / "include" / "config" / "kernel.release"
+for p in (cfg_path, hdr_path, rel_path):
+    if not p.is_file():
+        sys.exit(f"ERROR: missing {p}; run kernel build / modules_prepare first")
+
+cfg = {}
+for line in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    m = re.match(r"^(CONFIG_[A-Z0-9_]+)=(y|m)$", line)
+    if m:
+        cfg[m.group(1)] = m.group(2)
+
+hdr_txt = hdr_path.read_text(encoding="utf-8", errors="replace")
+hdr_on = set(re.findall(r"^#define (CONFIG_[A-Z0-9_]+)(?:_MODULE)? 1$", hdr_txt, re.M))
+
+for sym in ("CONFIG_SMP", "CONFIG_PREEMPT_RT", "CONFIG_PREEMPT_BUILD", "CONFIG_MODULE_UNLOAD", "CONFIG_MODVERSIONS"):
+    cfg_y = cfg.get(sym) == "y"
+    hdr_y = sym in hdr_on
+    if cfg_y != hdr_y:
+        sys.exit(f"ERROR: stale {hdr_path}: {sym} is {cfg_y} in .config but {hdr_y} in autoconf.h (issue #98)")
+
+krel = rel_path.read_text(encoding="utf-8").strip()
+if not krel:
+    sys.exit(f"ERROR: empty {rel_path}")
+
+tokens = [krel]
+if cfg.get("CONFIG_SMP") == "y":
+    tokens.append("SMP")
+if cfg.get("CONFIG_PREEMPT_RT") == "y":
+    tokens.append("preempt_rt")
+elif cfg.get("CONFIG_PREEMPT_BUILD") == "y":
+    tokens.append("preempt")
+if cfg.get("CONFIG_MODULE_UNLOAD") == "y":
+    tokens.append("mod_unload")
+if cfg.get("CONFIG_MODVERSIONS") == "y":
+    tokens.append("modversions")
+tokens.append("aarch64")
+print(" ".join(tokens))
+PY
+)"
+[ -n "${EXPECTED_VERMAGIC}" ] || {
+	echo "ERROR: could not compute expected vermagic from ${OUT_DIR}" >&2
+	exit 1
+}
+
+verify_ko_vermagic() {
+	local ko="$1"
+	local label="$2"
+	[ -f "${ko}" ] || {
+		echo "ERROR: ${label} missing: ${ko} (issue #98)" >&2
+		exit 1
+	}
+	local actual
+	actual="$(python3 - "${ko}" <<'PY'
+import re
+import sys
+
+data = open(sys.argv[1], "rb").read()
+m = re.search(rb"vermagic=([^\x00\n]+)", data)
+print(m.group(1).decode(errors="replace").strip() if m else "")
+PY
+)"
+	if [ "${actual}" != "${EXPECTED_VERMAGIC}" ]; then
+		echo "ERROR: ${label} (${ko}) vermagic '${actual}' != expected '${EXPECTED_VERMAGIC}' (issue #98)" >&2
+		exit 1
+	fi
+	echo "== Verified ${label} vermagic: ${actual} =="
+}
+
+# Verify in-tree mt6855-mfg-pwr.ko was built from clean headers with matching
+# full vermagic (including mod_unload when CONFIG_MODULE_UNLOAD=y).
+verify_ko_vermagic "${OUT_DIR}/drivers/soc/mediatek/mt6855-mfg-pwr.ko" "mt6855-mfg-pwr.ko"
+
 rm -rf "${SCRATCH}"
 mkdir -p "${SCRATCH}" "${OUT_MOD_DIR}"
 
@@ -542,25 +638,10 @@ make -j"${JOBS}" -C "${OUT_DIR}" ARCH=arm64 LLVM=1 \
 cp -f "${BLD}/pvrsrvkm_mt6855.ko" "${OUT_MOD_DIR}/pvrsrvkm_mt6855.ko"
 llvm-strip --strip-debug "${OUT_MOD_DIR}/pvrsrvkm_mt6855.ko" 2>/dev/null || true
 
-# The module must match the kernel it is built against: a vermagic mismatch
-# means the .ko can never load (issue #98).
-KREL="$(cat "${OUT_DIR}/include/config/kernel.release" 2>/dev/null || true)"
-[ -n "${KREL}" ] || {
-	echo "ERROR: ${OUT_DIR}/include/config/kernel.release missing; build the kernel first" >&2
-	exit 1
-}
-GPU_VERMAGIC="$(python3 - "${OUT_MOD_DIR}/pvrsrvkm_mt6855.ko" <<'PY'
-import re
-import sys
-
-data = open(sys.argv[1], "rb").read()
-m = re.search(rb"vermagic=([^\x00 ]+)", data)
-print(m.group(1).decode() if m else "")
-PY
-)"
-if [ "${GPU_VERMAGIC}" != "${KREL}" ]; then
-	echo "ERROR: pvrsrvkm_mt6855.ko vermagic '${GPU_VERMAGIC}' != kernel release '${KREL}'" >&2
-	exit 1
-fi
-echo "== Built MT6855 GPU module in ${OUT_MOD_DIR} (vermagic ${GPU_VERMAGIC}) =="
+# Both mt6855-mfg-pwr.ko and pvrsrvkm_mt6855.ko must match the full expected
+# vermagic string (including mod_unload when CONFIG_MODULE_UNLOAD=y); a partial
+# kernel-release check misses stale autoconf.h builds (issue #98).
+verify_ko_vermagic "${OUT_DIR}/drivers/soc/mediatek/mt6855-mfg-pwr.ko" "mt6855-mfg-pwr.ko"
+verify_ko_vermagic "${OUT_MOD_DIR}/pvrsrvkm_mt6855.ko" "pvrsrvkm_mt6855.ko"
+echo "== Built MT6855 GPU module in ${OUT_MOD_DIR} (vermagic ${EXPECTED_VERMAGIC}) =="
 ls -lh "${OUT_MOD_DIR}/pvrsrvkm_mt6855.ko"

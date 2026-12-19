@@ -40,21 +40,29 @@ WDT_SERVICE = "kingkong-11-watchdog.service"
 REQUIRED_MODULES = ("mt6855-mfg-pwr.ko", "pvrsrvkm_mt6855.ko")
 
 
+def module_vermagic_full(data: bytes) -> str:
+    """Full vermagic string ("7.3.8-gXXXX SMP preempt mod_unload aarch64")."""
+    m = re.search(rb"vermagic=([^\x00\n]+)", data)
+    return m.group(1).decode(errors="replace").strip() if m else ""
+
+
 def module_vermagic(data: bytes) -> str:
     """First vermagic token ("7.3.8-gXXXX") of a .ko image, empty if absent."""
-    m = re.search(rb"vermagic=([^\x00 ]+)", data)
-    return m.group(1).decode() if m else ""
+    full = module_vermagic_full(data)
+    return full.split()[0] if full else ""
 
 
 def verify_gpu_modules(tar_path: str) -> list[str]:
     """Check that a modules tarball stages the GPU modules for every kernel
-    release it carries, each with a matching vermagic.
+    release it carries, and that every .ko in the tarball has a matching
+    vermagic including the mod_unload flag.
 
-    Raises RuntimeError when a required module is missing or was built for a
-    different kernel, so a broken install fails loudly instead of leaving the
-    device without a GPU (issue #98).
+    Raises RuntimeError when a required module is missing or any module was
+    built for a different kernel or from stale generated headers without
+    CONFIG_MODULE_UNLOAD (issue #98).
     """
     found: dict[str, dict[str, str]] = {}
+    all_mods: dict[str, list[tuple[str, str]]] = {}
     with tarfile.open(tar_path, "r:gz") as tf:
         for m in tf.getmembers():
             if not m.isfile():
@@ -67,39 +75,52 @@ def verify_gpu_modules(tar_path: str) -> list[str]:
                 continue
             krel = parts[idx + 1]
             base = parts[-1]
-            if base not in REQUIRED_MODULES:
+            if not base.endswith(".ko"):
                 continue
             handle = tf.extractfile(m)
             if handle is None:
                 continue
-            found.setdefault(krel, {})[base] = module_vermagic(handle.read())
+            vm_full = module_vermagic_full(handle.read())
+            all_mods.setdefault(krel, []).append((base, vm_full))
+            if base in REQUIRED_MODULES:
+                found.setdefault(krel, {})[base] = vm_full
 
-    if not found:
+    if not all_mods:
         raise RuntimeError(
             f"{tar_path}: no kernel module tree found; the tarball must contain "
             "lib/modules/<kernel-release>/"
         )
 
     problems: list[str] = []
-    for krel, mods in sorted(found.items()):
+    for krel, ko_list in sorted(all_mods.items()):
+        mods = found.get(krel, {})
+        krel_problems = 0
         for req in REQUIRED_MODULES:
             if req not in mods:
                 problems.append(f"{krel}: {req} missing from modules tarball")
-                continue
-            vm = mods[req]
-            if vm != krel:
+                krel_problems += 1
+        for base, vm_full in ko_list:
+            tokens = vm_full.split()
+            vm_rel = tokens[0] if tokens else ""
+            if vm_rel != krel:
                 problems.append(
-                    f"{krel}: {req} vermagic '{vm}' != kernel release '{krel}'"
+                    f"{krel}: {base} vermagic '{vm_full}' != kernel release '{krel}'"
                 )
-        if not problems:
+                krel_problems += 1
+            elif "mod_unload" not in tokens:
+                problems.append(
+                    f"{krel}: {base} vermagic '{vm_full}' missing mod_unload (stale autoconf.h)"
+                )
+                krel_problems += 1
+        if krel_problems == 0:
             print(f"GPU modules for {krel}: " + ", ".join(
-                f"{n} (vermagic {mods[n]})" for n in REQUIRED_MODULES if n in mods
+                f"{n} (vermagic '{mods[n]}')" for n in REQUIRED_MODULES if n in mods
             ))
     if problems:
         raise RuntimeError(
             "GPU module verification failed: " + "; ".join(problems)
         )
-    return sorted(found)
+    return sorted(all_mods)
 
 
 def active_slot() -> str:

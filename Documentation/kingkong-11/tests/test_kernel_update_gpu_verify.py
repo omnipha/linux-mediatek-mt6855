@@ -131,6 +131,58 @@ class TestGpuModuleVerification(unittest.TestCase):
             kk11.REQUIRED_MODULES, ("mt6855-mfg-pwr.ko", "pvrsrvkm_mt6855.ko")
         )
 
+    def test_fails_when_mfg_pwr_missing_mod_unload(self):
+        """Regression #98 (22:25): mt6855-mfg-pwr.ko without mod_unload must fail."""
+        krel = "7.3.8-g0e1256c31112"
+        bad_ko = (
+            b"\x7fELF fake ko\nvermagic="
+            + krel.encode()
+            + b" SMP preempt aarch64\x00"
+        )
+        _make_tar(self.tar_path, {
+            f"lib/modules/{krel}/kernel/drivers/soc/mediatek/mt6855-mfg-pwr.ko": bad_ko,
+            f"lib/modules/{krel}/extra/pvrsrvkm_mt6855.ko": _fake_ko(krel),
+        })
+        with self.assertRaises(RuntimeError) as ctx:
+            kk11.verify_gpu_modules(str(self.tar_path))
+        self.assertIn("mt6855-mfg-pwr.ko", str(ctx.exception))
+        self.assertIn("mod_unload", str(ctx.exception))
+
+    def test_fails_when_pvrsrvkm_missing_mod_unload(self):
+        """pvrsrvkm_mt6855.ko without mod_unload must fail (#98)."""
+        krel = "7.3.8-g0e1256c31112"
+        bad_ko = (
+            b"\x7fELF fake ko\nvermagic="
+            + krel.encode()
+            + b" SMP preempt aarch64\x00"
+        )
+        _make_tar(self.tar_path, {
+            f"lib/modules/{krel}/kernel/drivers/soc/mediatek/mt6855-mfg-pwr.ko": _fake_ko(krel),
+            f"lib/modules/{krel}/extra/pvrsrvkm_mt6855.ko": bad_ko,
+        })
+        with self.assertRaises(RuntimeError) as ctx:
+            kk11.verify_gpu_modules(str(self.tar_path))
+        self.assertIn("pvrsrvkm_mt6855.ko", str(ctx.exception))
+        self.assertIn("mod_unload", str(ctx.exception))
+
+    def test_fails_when_other_module_missing_mod_unload(self):
+        """A stale modem module in a tarball must also fail (#98)."""
+        krel = "7.3.8-g0e1256c31112"
+        bad_ko = (
+            b"\x7fELF fake ko\nvermagic="
+            + krel.encode()
+            + b" SMP preempt aarch64\x00"
+        )
+        _make_tar(self.tar_path, {
+            f"lib/modules/{krel}/kernel/drivers/soc/mediatek/mt6855-mfg-pwr.ko": _fake_ko(krel),
+            f"lib/modules/{krel}/extra/pvrsrvkm_mt6855.ko": _fake_ko(krel),
+            f"lib/modules/{krel}/kernel/drivers/soc/mediatek/mtk-md1-boot.ko": bad_ko,
+        })
+        with self.assertRaises(RuntimeError) as ctx:
+            kk11.verify_gpu_modules(str(self.tar_path))
+        self.assertIn("mtk-md1-boot.ko", str(ctx.exception))
+        self.assertIn("mod_unload", str(ctx.exception))
+
     def test_vermagic_extraction_real_module(self):
         """The regex works on the freshly built real GPU module too."""
         ko = Path(__file__).resolve().parents[3] / "out" / "gpu-modules" / "pvrsrvkm_mt6855.ko"
@@ -139,6 +191,7 @@ class TestGpuModuleVerification(unittest.TestCase):
         data = ko.read_bytes()
         vm = kk11.module_vermagic(data)
         self.assertTrue(vm.startswith("7.3.8-"), vm)
+        self.assertIn("mod_unload", kk11.module_vermagic_full(data).split())
 
 
 if __name__ == "__main__":

@@ -51,13 +51,42 @@ class TestBuildScriptStaging(unittest.TestCase):
         self.assertIn("stage_gpu_modules", text)
         self.assertIn("build-mt6855-gpu.sh", text)
         self.assertIn("pack_modules_tar", text)
+        self.assertIn("check_clean_generated_headers", text)
+        self.assertIn("expected_vermagic", text)
+        self.assertIn("modules_prepare", text)
 
     def test_gpu_builder_generates_symvers_and_checks_vermagic(self):
-        """The GPU builder must not depend on a hand-maintained symvers."""
+        """The GPU builder must not depend on a hand-maintained symvers and
+        must check clean headers and full vermagic for both GPU modules."""
         text = GPU_BUILDER.read_text(encoding="utf-8")
         self.assertIn("mt6855-mfg-pwr.c", text)
         self.assertIn("MFG_SYMVERS", text)
         self.assertIn("vermagic", text)
+        self.assertIn("mod_unload", text)
+        self.assertIn("mt6855-mfg-pwr.ko", text)
+        self.assertIn("pvrsrvkm_mt6855.ko", text)
+        self.assertIn("include/generated", text)
+
+    def test_verify_module_vermagic_rejects_missing_mod_unload(self):
+        """build-kingkong11.sh's verify_module_vermagic must reject stale vermagic."""
+        text = BUILD_SCRIPT.read_text(encoding="utf-8")
+        m1 = re.search(r"^module_vermagic_full\(\) \{.*?^\}", text, re.M | re.S)
+        m2 = re.search(r"^verify_module_vermagic\(\) \{.*?^\}", text, re.M | re.S)
+        self.assertIsNotNone(m1)
+        self.assertIsNotNone(m2)
+        harness = self.root / "verify_harness.sh"
+        harness.write_text("#!/bin/sh\n" + m1.group(0) + "\n" + m2.group(0) + '\nverify_module_vermagic "$1" "$2"\n')
+        os.chmod(harness, 0o755)
+        expected = "7.3.8-g0e1256c31112 SMP preempt mod_unload aarch64"
+        good = self.root / "good.ko"
+        good.write_bytes(_fake_ko("7.3.8-g0e1256c31112"))
+        stale = self.root / "stale.ko"
+        stale.write_bytes(b"\x7fELF fake ko\nvermagic=7.3.8-g0e1256c31112 SMP preempt aarch64\x00")
+        res_ok = subprocess.run(["sh", str(harness), str(good), expected], capture_output=True, text=True)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        res_bad = subprocess.run(["sh", str(harness), str(stale), expected], capture_output=True, text=True)
+        self.assertNotEqual(res_bad.returncode, 0)
+        self.assertIn("vermagic", res_bad.stderr)
 
     def test_kernel_update_verifies_gpu_modules(self):
         """The OTA installer must gate on GPU module staging."""

@@ -907,10 +907,16 @@ def check_preconditions(
         if res.returncode != 0 or not res.stdout.strip():
             vermagic_failures.append(f"{ko_path.name}: modinfo failed ({res.stderr.strip()})")
             continue
-        actual_rel = res.stdout.strip().split()[0]
+        vm_full = res.stdout.strip()
+        vm_tokens = vm_full.split()
+        actual_rel = vm_tokens[0] if vm_tokens else ""
         if actual_rel != rel:
             vermagic_failures.append(
-                f"{ko_path.name}: vermagic {actual_rel!r} != running {rel!r}"
+                f"{ko_path.name}: vermagic {vm_full!r} != running {rel!r}"
+            )
+        elif "mod_unload" not in vm_tokens:
+            vermagic_failures.append(
+                f"{ko_path.name}: vermagic {vm_full!r} missing mod_unload (stale autoconf.h)"
             )
 
     results.append(
