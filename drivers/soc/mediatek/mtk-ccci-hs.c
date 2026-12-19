@@ -2354,6 +2354,8 @@ const char *mtk_ccci_real_drive_label(char drv)
 		return "real:y";
 	case 'V':
 		return "real:v";
+	case 'S':
+		return "real:s";
 	default:
 		return NULL;
 	}
@@ -2371,6 +2373,8 @@ static const char *fs_real_drive_root(char drv)
 		return "/mnt/vendor/protect_s/md";
 	case 'V':
 		return "/mnt/vendor/nvdata/md_cmn";
+	case 'S':
+		return "/mnt/vendor/nvcfg";
 	default:
 		return NULL;
 	}

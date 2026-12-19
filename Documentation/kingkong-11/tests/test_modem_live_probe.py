@@ -1415,6 +1415,8 @@ class TestReversibleCycleOrchestration(unittest.TestCase):
             for lbl in ("nvdata", "protect_f", "protect_s"):
                 (backup_dir / f"modem-root-backup-{lbl}-20261218.img").write_bytes(b"img")
                 (backup_dir / f"modem-root-backup-{lbl}-20261218.img.sha256").write_text("0  x\n", encoding="utf-8")
+            (backup_dir / "modem-root-backup-nvcfg-20261219.img").write_bytes(b"img")
+            (backup_dir / "modem-root-backup-nvcfg-20261219.img.sha256").write_text("0  x\n", encoding="utf-8")
             proc_mounts = root / "proc" / "mounts"
             proc_mounts.write_text("/dev/root / ext4 ro 0 0\n", encoding="utf-8")
             real_base = root / "mnt_vendor"
@@ -1444,7 +1446,7 @@ class TestReversibleCycleOrchestration(unittest.TestCase):
                         self.calls.append(cmd)
                         return probe.CmdResult(
                             cmd, 0,
-                            "sdc6 nvdata ext4\nsdc15 protect1 ext4\nsdc16 protect2 ext4\n",
+                            "sdc6 nvdata ext4\nsdc15 protect1 ext4\nsdc16 protect2 ext4\nsdc5 nvcfg ext4\n",
                             "",
                         )
                     if prog == "mount":
@@ -1556,8 +1558,8 @@ class TestReversibleCycleOrchestration(unittest.TestCase):
             mount_calls = [c[-1] for c in runner.calls if Path(c[0]).name == "mount"]
             sha_calls = [c[-1] for c in runner.calls if Path(c[0]).name == "env" and "sha256sum" in c]
             umount_calls = [c[-1] for c in runner.calls if Path(c[0]).name == "umount"]
-            self.assertEqual(len(sha_calls), 3)
-            self.assertEqual(mount_calls, [str(real_base / "nvdata"), str(real_base / "protect_f"), str(real_base / "protect_s")])
+            self.assertEqual(len(sha_calls), 4)
+            self.assertEqual(mount_calls, [str(real_base / "nvdata"), str(real_base / "protect_f"), str(real_base / "protect_s"), str(real_base / "nvcfg")])
             self.assertEqual(umount_calls, list(reversed(mount_calls)))
 
             # Checksum verification failure prevents mount and unmounts prior mount cleanly

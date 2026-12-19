@@ -534,6 +534,7 @@ enum mtk_md1_real_mnt_idx {
 	MD1_REAL_MNT_NVDATA = 0,
 	MD1_REAL_MNT_PROTECT_F,
 	MD1_REAL_MNT_PROTECT_S,
+	MD1_REAL_MNT_NVCFG,
 	MD1_REAL_MNT_COUNT,
 };
 
@@ -5674,6 +5675,8 @@ static struct vfsmount *mtk_md1_real_expected_mnt(struct mtk_md1_boot *ctx,
 		return ctx->real_mnts[MD1_REAL_MNT_PROTECT_F];
 	case 'Y':
 		return ctx->real_mnts[MD1_REAL_MNT_PROTECT_S];
+	case 'S':
+		return ctx->real_mnts[MD1_REAL_MNT_NVCFG];
 	default:
 		return NULL;
 	}
@@ -5694,6 +5697,9 @@ mtk_md1_real_expected_mnt_from_path(struct mtk_md1_boot *ctx,
 	if (strncmp(host_path, "/mnt/vendor/protect_s/", 22) == 0 ||
 	    strcmp(host_path, "/mnt/vendor/protect_s") == 0)
 		return ctx->real_mnts[MD1_REAL_MNT_PROTECT_S];
+	if (strncmp(host_path, "/mnt/vendor/nvcfg/", 18) == 0 ||
+	    strcmp(host_path, "/mnt/vendor/nvcfg") == 0)
+		return ctx->real_mnts[MD1_REAL_MNT_NVCFG];
 	return NULL;
 }
 
@@ -5885,6 +5891,7 @@ static int mtk_md1_real_roots_init(struct mtk_md1_boot *ctx)
 		"/mnt/vendor/nvdata",
 		"/mnt/vendor/protect_f",
 		"/mnt/vendor/protect_s",
+		"/mnt/vendor/nvcfg",
 	};
 	static const struct {
 		enum mtk_md1_real_mnt_idx mnt_idx;
@@ -5977,7 +5984,7 @@ static int mtk_md1_real_roots_init(struct mtk_md1_boot *ctx)
 	}
 
 	dev_info(ctx->dev,
-		 "CCCI FS real roots verified (nvdata/protect_f/protect_s mounted RW)\n");
+		 "CCCI FS real roots verified (nvdata/protect_f/protect_s/nvcfg mounted RW)\n");
 	return 0;
 
 err_out:
@@ -6690,7 +6697,8 @@ static int mtk_md1_fs_xdelete_real(void *priv, char drv_letter,
 	is_root = (strcmp(host_path, "/mnt/vendor/nvdata/md") == 0 ||
 		   strcmp(host_path, "/mnt/vendor/nvdata/md_cmn") == 0 ||
 		   strcmp(host_path, "/mnt/vendor/protect_f/md") == 0 ||
-		   strcmp(host_path, "/mnt/vendor/protect_s/md") == 0);
+		   strcmp(host_path, "/mnt/vendor/protect_s/md") == 0 ||
+		   strcmp(host_path, "/mnt/vendor/nvcfg") == 0);
 
 	return mtk_md1_xdelete_dir_rec(
 		ctx, expected_mnt, drv_letter, host_path, flags, 0U,

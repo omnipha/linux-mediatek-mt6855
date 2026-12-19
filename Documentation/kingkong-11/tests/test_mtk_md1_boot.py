@@ -4302,7 +4302,7 @@ static void test_q4_fs_cmpt_ops(void)
 		};
 		static const char *const bad_paths[] = {
 			"U:\\mdlpm.cfg",
-			"S:\\nvcfg\\a",
+			"U:\\mdlpm\\a",
 			"Z:\\..\\etc\\passwd",
 			"Z:\\.\\a",
 			"P:\\other\\cfg",
@@ -4718,7 +4718,7 @@ static void test_q4_fs_tx_frag_seq_and_wrap(void)
 	q4_push_rx_raw(smem_0x13 + q4_off, req_full, req_len);
 	/* Denied path still increments seq monotonically after wrap */
 	req_len = build_cmpt_req_pkt(req_full, MTK_CCCI_FS_MAX_FULL_BUF_SIZE,
-				     MTK_CCCI_FS_OP_CMPT_READ, "S:\\nvcfg\\denied",
+				     MTK_CCCI_FS_OP_CMPT_READ, "U:\\mdlpm\\denied",
 				     cmpt, sizeof(cmpt), NULL, 0U, 2U,
 				     0U, 41U, 2U);
 	q4_push_rx_raw(smem_0x13 + q4_off, req_full, req_len);
@@ -4785,23 +4785,24 @@ static void test_q4_fs_getfiledetail(void)
 	fs_env.allow_real_roots = true;
 	fs_env.get_file_detail = synth_real_get_file_detail;
 
-	/* 1. Authorized real roots (Z:/X:/Y:/V: + double-backslash + root dir + T:/W: RO) */
+	/* 1. Authorized real roots (Z:/X:/Y:/V:/S: + double-backslash + root dir + T:/W: RO) */
 	{
 		static const struct {
 			const char *wpath;
 			const char *exp_host;
 			const char *exp_cls;
-		} ok_cases[6] = {
+		} ok_cases[7] = {
 			{ "Z:\\\\NVRAM\\\\MP0B_001", "/mnt/vendor/nvdata/md/NVRAM/MP0B_001", "real:z" },
 			{ "X:\\\\SUB\\\\ITEM", "/mnt/vendor/protect_f/md/SUB/ITEM", "real:x" },
 			{ "Y:\\\\SUB\\\\ITEM", "/mnt/vendor/protect_s/md/SUB/ITEM", "real:y" },
 			{ "V:\\\\CMN", "/mnt/vendor/nvdata/md_cmn/CMN", "real:v" },
+			{ "S:\\mdota\\cfg", "/mnt/vendor/nvcfg/mdota/cfg", "real:s" },
 			{ "Z:\\", "/mnt/vendor/nvdata/md", "real:z" },
 			{ "W:\\modem.bin", "/vendor/firmware/modem.bin", "allowed-ro:firmware" },
 		};
 		u32 k;
 
-		for (k = 0U; k < 6U; k++) {
+		for (k = 0U; k < 7U; k++) {
 			wp_len = encode_ascii_utf16le(ok_cases[k].wpath, wp, sizeof(wp));
 			q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETFILEDETAIL,
 					wp, (u32)wp_len, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
@@ -4850,15 +4851,14 @@ static void test_q4_fs_getfiledetail(void)
 		}
 	}
 
-	/* 3. Denied roots (S:/U:/unknown), traversal escapes, embedded NUL, and bounds */
+	/* 3. Denied roots (U:/unknown), traversal escapes, embedded NUL, and bounds */
 	{
 		u32 before_calls = re.detail_calls;
 		static const struct {
 			const char *wpath;
 			int exp_rc;
 			const char *exp_cls;
-		} deny_cases[8] = {
-			{ "S:\\nvcfg\\item", MTK_CCCI_FS_ACCESS_DENIED, "sensitive:nvcfg" },
+		} deny_cases[7] = {
 			{ "U:\\mdlpm.cfg", MTK_CCCI_FS_ACCESS_DENIED, "sensitive:mdlpm" },
 			{ "P:\\outside", MTK_CCCI_FS_PATH_NOT_FOUND, "unknown-drive" },
 			{ "Z:\\..\\etc\\passwd", MTK_CCCI_FS_ACCESS_DENIED, "invalid:traversal" },
@@ -4869,7 +4869,7 @@ static void test_q4_fs_getfiledetail(void)
 		};
 		u32 k;
 
-		for (k = 0U; k < 8U; k++) {
+		for (k = 0U; k < 7U; k++) {
 			wp_len = encode_ascii_utf16le(deny_cases[k].wpath, wp, sizeof(wp));
 			q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_GETFILEDETAIL,
 					wp, (u32)wp_len, NULL, 0U, NULL, 0U, NULL, 0U, 1U,
@@ -6322,14 +6322,14 @@ static void test_q_drive_scratch_alongside_real_roots(void)
 			&fs_status, &denied, &pclass);
 	assert(!denied && fs_status == 4096 && strcmp(pclass, "real:z") == 0);
 
-	/* S:/U: stay closed, P: stays unknown-drive, R: is allowed-ro:md with FINDFIRST, RESTORE on Q: and cross-root RENAME stay denied */
-	wp_len = encode_ascii_utf16le("S:\\nvcfg\\item", wp, sizeof(wp));
+	/* U: stays closed, P: stays unknown-drive, R: is allowed-ro:md with FINDFIRST, RESTORE on Q: and cross-root RENAME stay denied */
+	wp_len = encode_ascii_utf16le("U:\\mdlpm\\item", wp, sizeof(wp));
 	put_unaligned_le32(MTK_CCCI_FS_READ_ONLY, fl);
 	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN,
 			wp, (u32)wp_len, fl, 4U, NULL, 0U, NULL, 0U, 2U,
 			rep_pkt, sizeof(rep_pkt), &rep_len,
 			&fs_status, &denied, &pclass);
-	assert(denied && fs_status == MTK_CCCI_FS_ACCESS_DENIED && strcmp(pclass, "sensitive:nvcfg") == 0);
+	assert(denied && fs_status == MTK_CCCI_FS_ACCESS_DENIED && strcmp(pclass, "sensitive:mdlpm") == 0);
 
 	wp_len = encode_ascii_utf16le("P:\\unknown\\x", wp, sizeof(wp));
 	q4_dispatch_one(&fs_env, &tx_seq, MTK_CCCI_FS_OP_OPEN,

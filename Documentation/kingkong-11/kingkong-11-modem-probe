@@ -76,6 +76,7 @@ REAL_ROOT_MOUNTS = (
     ("nvdata", "nvdata", "nvdata"),
     ("protect_f", "protect1", "protect_f"),
     ("protect_s", "protect2", "protect_s"),
+    ("nvcfg", "nvcfg", "nvcfg"),
 )
 DEFAULT_BACKUP_DIR = Path("/home/user/stock-reference")
 BACKUP_DATE_TAG = "20261218"
@@ -491,12 +492,18 @@ def parse_lsblk_partitions(lsblk_output: str) -> dict[str, tuple[str, str]]:
     return parts_map
 
 
+def real_backup_date_tag(label: str) -> str:
+    """Return the backup date tag used for one real-root partition label."""
+    return "20261219" if label == "nvcfg" else BACKUP_DATE_TAG
+
+
 def check_real_backups(backup_dir: Path) -> list[str]:
     """Verify non-empty raw backups and .sha256 files exist without reading contents."""
     missing: list[str] = []
     for label, _, _ in REAL_ROOT_MOUNTS:
-        img = backup_dir / f"modem-root-backup-{label}-{BACKUP_DATE_TAG}.img"
-        sha = backup_dir / f"modem-root-backup-{label}-{BACKUP_DATE_TAG}.img.sha256"
+        tag = real_backup_date_tag(label)
+        img = backup_dir / f"modem-root-backup-{label}-{tag}.img"
+        sha = backup_dir / f"modem-root-backup-{label}-{tag}.img.sha256"
         if not img.is_file() or img.stat().st_size <= 0:
             missing.append(img.name)
         if not sha.is_file() or sha.stat().st_size <= 0:
@@ -832,7 +839,7 @@ def check_preconditions(
                     name="real_root_partitions",
                     passed=(len(missing_parts) == 0),
                     detail=(
-                        "all 3 real-root partitions resolved with fstype"
+                        "all real-root partitions resolved with fstype"
                         if not missing_parts
                         else f"missing partitions in lsblk: {', '.join(missing_parts)}"
                     ),
@@ -3186,6 +3193,10 @@ def probe_q5_wwan_channels(
     stock_data_seq: bool = False,
     blank_ia_apn: bool = False,
     no_data_setup: bool = False,
+    nr_ps_off: bool = False,
+    ue_cap_variants: bool = False,
+    skip_gmss_clear: bool = False,
+    stock_ril_init: bool = False,
 ) -> dict[str, object]:
     """Perform bounded, strictly sanitized Q5 AT/MIPC and SIM1/PDP checks."""
     out: dict[str, object] = {
@@ -3277,6 +3288,13 @@ def probe_q5_wwan_channels(
         "stock_data_seq_tried": False,
         "stock_data_seq": {},
         "no_data_setup": bool(no_data_setup),
+        "nr_ps_off_tried": False,
+        "nr_ps_off_ok": None,
+        "nr_ps_off_value": None,
+        "ue_cap_variants_tried": False,
+        "ue_cap_variants": {},
+        "stock_ril_init_tried": False,
+        "stock_ril_init": {},
         "pre_diag": {},
         "urc_events": [],
         "variation_steps": {},
@@ -3466,7 +3484,7 @@ def probe_q5_wwan_channels(
                         "esimapp": _send_at_sanitized(afd, "AT+ESIMAPP=1,0", 1.5, monotonic_fn, counters).get("int_fields") or [],
                         "euimcfg": _send_at_sanitized(afd, "AT+EUIMCFG?", 1.5, monotonic_fn, counters).get("int_fields") or [],
                     }
-                    for urc_cmd, key in (
+                    pre_diag_urcs = [
                         ('AT+ECFGSET="report_eimsreginfo_urc","1"', "ecfgset_eimsreginfo_ok"),
                         ("AT+EREJINFO=1", "erejinfo_1_ok"),
                         ("AT+EREGINFO=1", "ereginfo_1_ok"),
@@ -3476,11 +3494,81 @@ def probe_q5_wwan_channels(
                         ("AT+EGREG=3,1", "egreg_3_1_ok"),
                         ("AT+EREG=3", "ereg_3_ok"),
                         ('AT+EGCMD=6,255,"GMSS_clear_lte_unavail_db"', "gmss_clear_ok"),
-                    ):
+                    ]
+                    if skip_gmss_clear:
+                        pre_diag_urcs = [u for u in pre_diag_urcs if "GMSS_clear" not in u[0]]
+                    for urc_cmd, key in pre_diag_urcs:
                         pre_diag[key] = bool(
                             _send_at_sanitized(afd, urc_cmd, 1.5, monotonic_fn, counters).get("ok")
                         )
                     out["pre_diag"] = pre_diag
+
+                # Measurement item 1: NR PS off (EN-DC data off) while keeping NR
+                # registration, and item 4 stock-RIL init parity items that touch
+                # attach/UE capability. All changes are RAM-only per cycle.
+                if (nr_ps_off or ue_cap_variants or stock_ril_init) and monotonic_fn() + 4.0 < deadline:
+                    cap_steps: dict[str, object] = {}
+                    if nr_ps_off:
+                        out["nr_ps_off_tried"] = True
+                        nrps = _send_at_sanitized(
+                            afd, 'AT+EPSCONFIG=1,"nr_ps",0', min(2.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        )
+                        cap_steps["epsconfig_nr_ps_0_ok"] = bool(nrps.get("ok"))
+                        cap_steps["epsconfig_nr_ps_0_cme"] = nrps.get("cme_err")
+                        nrps_q = _send_at_sanitized(
+                            afd, 'AT+EPSCONFIG?,"nr_ps"', min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        )
+                        cap_steps["epsconfig_nr_ps_after"] = nrps_q.get("epsconfig_nr_ps")
+                        out["nr_ps_off_ok"] = bool(nrps.get("ok"))
+                        out["nr_ps_off_value"] = nrps_q.get("epsconfig_nr_ps")
+                    if ue_cap_variants:
+                        out["ue_cap_variants_tried"] = True
+                        for cap_cmd, cap_key in (
+                            ("AT+CEUS=1", "ceus_data_centric_ok"),
+                            ("AT+CEVDP=2", "cevdp_2_ok"),
+                            ("AT+CEMODE=2", "cemode_2_ok"),
+                            ("AT+EIMSVOLTE=0", "eimsvolte_0_ok"),
+                            ('AT+EPSCONFIG=1,"ims",0', "epsconfig_ims_0_ok"),
+                        ):
+                            cr = _send_at_sanitized(
+                                afd, cap_cmd, min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                            )
+                            cap_steps[cap_key] = {"ok": bool(cr.get("ok")), "cme_err": cr.get("cme_err")}
+                        out["ue_cap_variants"] = cap_steps
+                    if stock_ril_init:
+                        out["stock_ril_init_tried"] = True
+                        cap_steps["stock_ril_init_seq"] = _run_at_seq(
+                            afd,
+                            (
+                                "AT+ECAPABILITY=1",
+                                "AT+ENRCABAND=1",
+                                "AT+EDRAT=1",
+                                "AT+EMCCMNC=0",
+                                "AT+EONS=1",
+                                "AT+ECSG=4,1",
+                                "AT+EFCELL=1",
+                                "AT+ECELL=4",
+                                "AT+ECELL=7,1",
+                                "AT+CTZR=3",
+                                "AT+ECAMPUI=1",
+                                "AT+ECAINFO=1",
+                                "AT+ECHINFO=1",
+                                "AT+E5GUW=1",
+                                "AT+E5GUC=1",
+                                "AT+ENRSCS=1",
+                                "AT+EPHYCONFIG=1",
+                                'AT+ESBP=5,"SBP_TERMINAL_CAPABILITY_FLEX",1',
+                                'AT+ESBP=5,"SBP_ETWS_FOR_AOSP_DESIGN",1',
+                                "AT+EDSDA=1",
+                                "AT+CEVDP=4",
+                            ),
+                            deadline,
+                            monotonic_fn,
+                            counters,
+                            timeout_each=1.5,
+                        )
+                    if out["ue_cap_variants_tried"] or out["stock_ril_init_tried"]:
+                        out["ue_cap_variants"] = cap_steps
 
                 # Stock libmtk-ril.so registration-reporting modes (RmcRadioRequestHandler):
                 # +CREG=2 / +CGREG=2 / +CEREG=3 / +C5GREG=3 give the numeric reject cause in
@@ -4974,7 +5062,7 @@ def format_dry_run_plan(
     dpmaif_val = "0" if hs3_only else "1"
     load_steps = []
     if real_mode:
-        load_steps.append("  2.0. mount backed-up nvdata/protect_f/protect_s partitions rw under /mnt/vendor/")
+        load_steps.append("  2.0. mount backed-up nvdata/protect_f/protect_s/nvcfg partitions rw under /mnt/vendor/")
     for idx, (mod_name, ko_file) in enumerate(MODULE_LOAD_ORDER, start=1):
         if mod_name == "wwan" and allow_builtin_wwan:
             load_steps.append(f"  2.{idx}. insmod {ko_file} (or skip if CONFIG_WWAN=y)")
@@ -5058,6 +5146,10 @@ def execute_live_cycle(
     stock_data_seq: bool = False,
     blank_ia_apn: bool = False,
     no_data_setup: bool = False,
+    nr_ps_off: bool = False,
+    ue_cap_variants: bool = False,
+    skip_gmss_clear: bool = False,
+    stock_ril_init: bool = False,
     module_dir: Path,
     evidence_dir: Path,
     allow_builtin_wwan: bool,
@@ -5107,7 +5199,7 @@ def execute_live_cycle(
                     if partlabel not in part_map:
                         mount_errors.append(f"missing partition {partlabel}")
                         break
-                    sha_name = f"modem-root-backup-{label}-{BACKUP_DATE_TAG}.img.sha256"
+                    sha_name = f"modem-root-backup-{label}-{real_backup_date_tag(label)}.img.sha256"
                     sha_res = run_cmd(
                         [
                             "env",
@@ -5199,6 +5291,14 @@ def execute_live_cycle(
                 probe_kwargs["blank_ia_apn"] = True
             if no_data_setup:
                 probe_kwargs["no_data_setup"] = True
+            if nr_ps_off:
+                probe_kwargs["nr_ps_off"] = True
+            if ue_cap_variants:
+                probe_kwargs["ue_cap_variants"] = True
+            if skip_gmss_clear:
+                probe_kwargs["skip_gmss_clear"] = True
+            if stock_ril_init:
+                probe_kwargs["stock_ril_init"] = True
             q5_probe_result = probe_fn(**probe_kwargs)
             while True:
                 if not hs3_only:
@@ -5457,6 +5557,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --reg-variations, clear EAPNSET and set blank EIAAPN with EMOBD/EDATASIM/ECNCFG/EGTYPE=4.",
     )
     parser.add_argument(
+        "--nr-ps-off",
+        action="store_true",
+        help="Set AT+EPSCONFIG=1,\"nr_ps\",0 (EN-DC data off) for this cycle; RAM-only.",
+    )
+    parser.add_argument(
+        "--ue-cap-variants",
+        action="store_true",
+        help="Set CEUS=1 (data centric), CEVDP=2, CEMODE=2, EIMSVOLTE=0, EPSConfig ims=0; RAM-only.",
+    )
+    parser.add_argument(
+        "--skip-gmss-clear",
+        action="store_true",
+        help="Do not send AT+EGCMD=6,255,\"GMSS_clear_lte_unavail_db\" in pre-diag.",
+    )
+    parser.add_argument(
+        "--stock-ril-init",
+        action="store_true",
+        help="Send the stock libmtk-ril init items that touch attach/UE capability (ECAPABILITY, ENRCABAND, EDRAT, EMCCMNC, EONS, ECSG, EFCELL, ECELL, CTZR, ECAMPUI, ECAINFO, ECHINFO, E5GUW/E5GUC, ENRSCS, EPHYCONFIG, ESBP, EDSDA, CEVDP=4).",
+    )
+    parser.add_argument(
         "--no-data-setup",
         action="store_true",
         help=(
@@ -5574,6 +5694,10 @@ def main(
         stock_data_seq=bool(args.stock_data_seq),
         blank_ia_apn=bool(args.blank_ia_apn),
         no_data_setup=bool(args.no_data_setup),
+        nr_ps_off=bool(args.nr_ps_off),
+        ue_cap_variants=bool(args.ue_cap_variants),
+        skip_gmss_clear=bool(args.skip_gmss_clear),
+        stock_ril_init=bool(args.stock_ril_init),
         module_dir=args.module_dir,
         evidence_dir=args.evidence_dir,
         allow_builtin_wwan=bool(args.allow_builtin_wwan),

@@ -2504,7 +2504,7 @@ class TestMtkCcciHs(unittest.TestCase):
             ("X:\\\\SUB\\\\ITEM\x00", FS_ROOT_REAL, FS_PATH_REAL_RW, FS_NO_ERROR, b"/mnt/vendor/protect_f/md/SUB/ITEM"),
             ("Y:\\\\SUB\\\\ITEM\x00", FS_ROOT_REAL, FS_PATH_REAL_RW, FS_NO_ERROR, b"/mnt/vendor/protect_s/md/SUB/ITEM"),
             ("V:\\\\CMN\x00", FS_ROOT_REAL, FS_PATH_REAL_RW, FS_NO_ERROR, b"/mnt/vendor/nvdata/md_cmn/CMN"),
-            ("S:\\\\NVCFG\x00", FS_ROOT_REAL, FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b""),
+            ("S:\\NVCFG\x00", FS_ROOT_REAL, FS_PATH_REAL_RW, FS_NO_ERROR, b"/mnt/vendor/nvcfg/NVCFG"),
             ("U:\\\\MDLPM\x00", FS_ROOT_REAL, FS_PATH_SENSITIVE, FS_ACCESS_DENIED, b""),
             ("Q:\\\\TEMP\\\\SUB\x00", FS_ROOT_REAL, FS_PATH_SCRATCH, FS_NO_ERROR, b"TEMP/SUB"),
             ("Q:\\\\TEMP\\\\SUB\x00", FS_ROOT_SCRATCH, FS_PATH_SCRATCH, FS_NO_ERROR, b"TEMP/SUB"),
@@ -3218,12 +3218,13 @@ int main(void)
         fs_err = ctypes.c_int(0)
         drv = ctypes.c_char(b"\x00")
 
-        # Real-root mode maps Z:, X:, Y:, V: into confined /mnt/vendor/... subtrees; U:/S: stay denied.
+        # Real-root mode maps Z:, X:, Y:, V: into confined /mnt/vendor/... subtrees; U: stays denied.
         for wpath, exp_drv, exp_lbl, exp_host in (
             ("Z:\\NVRAM\\MP0B_001\x00", b"Z", b"real:z", b"/mnt/vendor/nvdata/md/NVRAM/MP0B_001"),
             ("X:\\item\x00", b"X", b"real:x", b"/mnt/vendor/protect_f/md/item"),
             ("Y:\\item\x00", b"Y", b"real:y", b"/mnt/vendor/protect_s/md/item"),
             ("V:\\cmn.dat\x00", b"V", b"real:v", b"/mnt/vendor/nvdata/md_cmn/cmn.dat"),
+            ("S:\\mdota\\x.bin\x00", b"S", b"real:s", b"/mnt/vendor/nvcfg/mdota/x.bin"),
         ):
             raw = wpath.encode("utf-16-le")
             c_w = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
@@ -3239,7 +3240,6 @@ int main(void)
 
         for denied_path, exp_cls, exp_err in (
             ("U:\\mdlpm.cfg\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED),
-            ("S:\\nvcfg\\item\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED),
             ("W:\\WIFI_NVRAM.bin\x00", FS_PATH_SENSITIVE, FS_ACCESS_DENIED),
             ("Z:\\..\\etc\\passwd\x00", FS_PATH_INVALID, FS_ACCESS_DENIED),
             ("Z:\\NVRAM\\.\\x\x00", FS_PATH_INVALID, FS_ACCESS_DENIED),
@@ -3261,7 +3261,7 @@ int main(void)
             ("Y:\\\x00", FS_PATH_REAL_RW, b"Y", b"/mnt/vendor/protect_s/md", b"real:y"),
             ("V:\\\x00", FS_PATH_REAL_RW, b"V", b"/mnt/vendor/nvdata/md_cmn", b"real:v"),
             ("U:\\\x00", FS_PATH_SENSITIVE, b"\x00", None, b"sensitive:mdlpm"),
-            ("S:\\\x00", FS_PATH_SENSITIVE, b"\x00", None, b"sensitive:nvcfg"),
+            ("S:\\\x00", FS_PATH_REAL_RW, b"S", b"/mnt/vendor/nvcfg", b"real:s"),
             ("T:\\\x00", FS_PATH_ALLOWED_RO, b"\x00", b"/vendor/etc/mdota", b"allowed-ro:mdota"),
         ):
             raw = disk_w.encode("utf-16-le")
@@ -3275,6 +3275,7 @@ int main(void)
             if exp_cls == FS_PATH_REAL_RW:
                 self.assertEqual((drv.value, disk_root.value, fs_err.value), (exp_drv, exp_root, FS_NO_ERROR))
         self.assertEqual(self.lib.mtk_ccci_real_drive_label(b"Z"), b"real:z")
+        self.assertEqual(self.lib.mtk_ccci_real_drive_label(b"S"), b"real:s")
         self.assertIsNone(self.lib.mtk_ccci_real_drive_label(b"?"))
 
     def test_fs_rx_reassembly_and_tx_fragmentation(self) -> None:
