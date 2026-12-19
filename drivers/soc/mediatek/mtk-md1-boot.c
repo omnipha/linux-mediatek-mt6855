@@ -8905,13 +8905,14 @@ static void mtk_md1_q5_sync_io_back(struct mtk_md1_boot *ctx,
 {
 	size_t i;
 
+	/*
+	 * TX counters (tx_seq, tx_pkts, tx_bytes) are owned exclusively under
+	 * q5_tx_lock by the Q5 TX path; RX work must not clobber them.
+	 */
 	for (i = 0U; i < MTK_CCCI_Q5_PORT_COUNT; i++) {
-		ctx->q5_ports[i].tx_seq = st[i].tx_seq;
 		ctx->q5_ports[i].preopen_rx_cnt = st[i].preopen_rx_cnt;
 		ctx->q5_ports[i].rx_pkts = st[i].rx_pkts;
 		ctx->q5_ports[i].rx_bytes = st[i].rx_bytes;
-		ctx->q5_ports[i].tx_pkts = st[i].tx_pkts;
-		ctx->q5_ports[i].tx_bytes = st[i].tx_bytes;
 		ctx->q5_ports[i].rx_drop_cnt = st[i].rx_drop_cnt;
 	}
 }

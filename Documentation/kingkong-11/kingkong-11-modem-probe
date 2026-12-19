@@ -1594,6 +1594,33 @@ def _extract_pdp_net_params(
     }
 
 
+def _extract_epdn_addr_params(epdn_addr_raw: str) -> dict[str, object]:
+    """Extract IPv4/IPv6 from AT+EPDN=<aid>,"addr" lines in memory only."""
+    ipv4: str | None = None
+    ipv6: str | None = None
+    for ln in epdn_addr_raw.replace("\r", "\n").splitlines():
+        m = re.match(r"^\s*\+EPDN:\s*\d+\s*,(.*)$", ln)
+        if not m:
+            continue
+        for fld in _split_csv_fields(m.group(1)):
+            cand = _strip_quotes(fld).split("/", 1)[0].strip()
+            if not cand:
+                continue
+            try:
+                addr = ipaddress.ip_address(cand)
+            except ValueError:
+                continue
+            if addr.is_unspecified:
+                continue
+            if isinstance(addr, ipaddress.IPv4Address) and ipv4 is None:
+                ipv4 = str(addr)
+            elif isinstance(addr, ipaddress.IPv6Address) and (
+                ipv6 is None or (ipaddress.ip_address(ipv6).is_link_local and not addr.is_link_local)
+            ):
+                ipv6 = str(addr)
+    return {"ipv4": ipv4, "ipv6": ipv6}
+
+
 _COPS_STAT_CLASSES = {
     0: "unknown",
     1: "available",
@@ -1810,6 +1837,57 @@ def parse_at_response_sanitized(cmd_name: str, raw_text: str) -> dict[str, objec
     elif cmd_name == "AT+EGTYPE?":
         m = re.search(r"\+EGTYPE:\s*(\d+)", raw_text)
         res["egtype_mode"] = int(m.group(1)) if m else None
+    elif cmd_name == "AT+PSBEARER?":
+        m = re.search(r"\+PSBEARER:\s*([-0-9,\s]+)", raw_text)
+        res["psbearer_values"] = (
+            [int(x.strip()) for x in m.group(1).split(",") if re.fullmatch(r"-?\d+", x.strip())]
+            if m
+            else []
+        )
+    elif cmd_name == "AT+EPSB?":
+        m = re.search(r"\+EPSB:\s*(-?\d+)", raw_text)
+        res["epsb_val"] = int(m.group(1)) if m else None
+    elif cmd_name == "AT+EDEFROAM?":
+        m = re.search(r"\+EDEFROAM:\s*(-?\d+)", raw_text)
+        res["edefroam_val"] = int(m.group(1)) if m else None
+    elif cmd_name == "AT+EDATASIM?":
+        m = re.search(r"\+EDATASIM:\s*(-?\d+)", raw_text)
+        res["edatasim_val"] = int(m.group(1)) if m else None
+    elif cmd_name == "AT+EDALLOW?":
+        m = re.search(r"\+EDALLOW:\s*([-0-9,\s]+)", raw_text)
+        res["edallow_values"] = (
+            [int(x.strip()) for x in m.group(1).split(",") if re.fullmatch(r"-?\d+", x.strip())]
+            if m
+            else []
+        )
+    elif cmd_name == "AT+EROAMBAR?":
+        m = re.search(r"\+EROAMBAR:\s*([-0-9,\s]+)", raw_text)
+        res["eroambar_values"] = (
+            [int(x.strip()) for x in m.group(1).split(",") if re.fullmatch(r"-?\d+", x.strip())]
+            if m
+            else []
+        )
+    elif cmd_name.startswith("AT+EPSCONFIG?"):
+        m = re.search(r'\+EPSCONFIG:\s*"?nr_ps"?\s*,\s*(-?\d+)', raw_text)
+        res["epsconfig_nr_ps"] = int(m.group(1)) if m else None
+    elif cmd_name.startswith("AT+EAPNACT=1"):
+        m_act = re.search(r"\+CGEV:\s*ME PDN ACT\s+(\d+)", raw_text)
+        res["eapnact_aid"] = int(m_act.group(1)) if m_act else None
+        m_cause = re.search(r"\+EAPNACT:\s*\d+\s*,\s*(\d+)", raw_text)
+        res["eapnact_cause"] = int(m_cause.group(1)) if m_cause else None
+    elif cmd_name.startswith("AT+EPDN=") and '"addr"' in cmd_name:
+        parsed_net = _extract_epdn_addr_params(raw_text)
+        res["has_ipv4"] = parsed_net["ipv4"] is not None
+        res["has_ipv6"] = parsed_net["ipv6"] is not None
+    elif cmd_name.startswith("AT+EPDN=") and '"ran"' in cmd_name:
+        m = re.search(r"\+EPDN:\s*\d+\s*,\s*(?:\"[^\"]*\"|[A-Za-z_]+)\s*,\s*(-?\d+)", raw_text)
+        res["epdn_ran"] = int(m.group(1)) if m else None
+    elif cmd_name.startswith("AT+EPDN=") and '"mtu"' in cmd_name:
+        m = re.search(r"\+EPDN:\s*\d+\s*,\s*(?:\"[^\"]*\"|[A-Za-z_]+)\s*,\s*(-?\d+)", raw_text)
+        res["epdn_mtu"] = int(m.group(1)) if m else None
+    elif cmd_name.startswith("AT+EPDN=") and '"deact_info"' in cmd_name:
+        m = re.search(r"\+EPDN:\s*\d+\s*,\s*(?:\"[^\"]*\"|[A-Za-z_]+)\s*,\s*(-?\d+)", raw_text)
+        res["epdn_deact_cause"] = int(m.group(1)) if m else None
     elif cmd_name == "AT+CEMODE?":
         m = re.search(r"\+CEMODE:\s*(\d+)", raw_text)
         res["cemode"] = int(m.group(1)) if m else None
@@ -1832,6 +1910,40 @@ def parse_at_response_sanitized(cmd_name: str, raw_text: str) -> dict[str, objec
     elif cmd_name == "AT+ESIMMAP?":
         m = re.search(r"\+ESIMMAP:\s*(-?\d+)", raw_text)
         res["esimmap_val"] = int(m.group(1)) if m else None
+    elif cmd_name == "AT+ES3G?":
+        m = re.search(r"\+ES3G:\s*([-0-9,\s]+)", raw_text)
+        res["es3g_values"] = (
+            [int(x.strip()) for x in m.group(1).split(",") if re.fullmatch(r"-?\d+", x.strip())]
+            if m
+            else []
+        )
+    elif cmd_name == "AT+EMOBD?":
+        m = re.search(r"\+EMOBD:\s*(-?\d+)", raw_text)
+        res["emobd_val"] = int(m.group(1)) if m else None
+    elif cmd_name == "AT+EDRAT?":
+        m = re.search(r"\+EDRAT:\s*(-?\d+)", raw_text)
+        res["edrat_val"] = int(m.group(1)) if m else None
+    elif cmd_name == "AT+EGMSS?":
+        m = re.search(r"\+EGMSS:\s*([-0-9,\s]+)", raw_text)
+        res["egmss_values"] = (
+            [int(x.strip()) for x in m.group(1).split(",") if re.fullmatch(r"-?\d+", x.strip())]
+            if m
+            else []
+        )
+    elif cmd_name == "AT+EPCT?":
+        m = re.search(r"\+EPCT:\s*([-0-9,\s]+)", raw_text)
+        res["epct_values"] = (
+            [int(x.strip()) for x in m.group(1).split(",") if re.fullmatch(r"-?\d+", x.strip())]
+            if m
+            else []
+        )
+    elif cmd_name in ("AT+ETESTSIM?", "AT+EUSIM?", "AT+ESIMAPP=1,0", "AT+EUIMCFG?"):
+        m = re.search(r"\+[A-Z0-9]+:\s*(.+)$", raw_text.replace("\r", "\n"), re.MULTILINE)
+        res["int_fields"] = (
+            [int(x.strip()) for x in _split_csv_fields(m.group(1)) if re.fullmatch(r"-?\d+", x.strip())]
+            if m
+            else []
+        )
     elif cmd_name == "AT+EPBSEH?":
         m = re.search(r"\+EPBSEH:\s*(.+)$", raw_text.replace("\r", "\n"), re.MULTILINE)
         masks: list[str] = []
@@ -1936,6 +2048,64 @@ def _drain_nonblock_fd(
     return chunks, total, bytes(buf)
 
 
+_ACTIVE_URC_LOG: list[dict[str, object]] | None = None
+_ACTIVE_URC_T0: float = 0.0
+_ACTIVE_URC_MONO: Callable[[], float] | None = None
+
+
+def _extract_sanitized_urcs_from_text(raw_text: str, t_s: float) -> list[dict[str, object]]:
+    """Extract only numeric/class URC records from AT streams, stripping all IDs/strings."""
+    events: list[dict[str, object]] = []
+    for ln in raw_text.replace("\r", "\n").splitlines():
+        s = ln.strip()
+        if not s.startswith("+"):
+            continue
+        if s.startswith("+CGEV:"):
+            ev_cls = "other"
+            for tok in ("NW DETACH", "ME DETACH", "NW PDN DEACT", "ME PDN DEACT", "NW DEACT", "ME DEACT", "ME PDN ACT", "NW ACT"):
+                if tok in s:
+                    ev_cls = tok.lower().replace(" ", "_")
+                    break
+            events.append({"t_s": t_s, "urc": "CGEV", "ev": ev_cls})
+            continue
+        m = re.match(r"^\+([A-Z0-9]+):\s*(.+)$", s)
+        if not m:
+            continue
+        tag = m.group(1)
+        flds = _split_csv_fields(m.group(2))
+        if tag in ("EREJINFO", "ENWREJAC", "EREGINFO", "EGTYPE"):
+            nums = [int(x.strip()) for x in flds[:8] if re.fullmatch(r"-?\d+", x.strip())]
+            if nums:
+                events.append({"t_s": t_s, "urc": tag, "vals": nums})
+        elif tag in ("CREG", "CGREG", "CEREG", "C5GREG", "EGREG", "EREG"):
+            # Skip <lac>/<tac>/<ci> fields; keep only stat, optional AcT, and optional reject causes.
+            if len(flds) == 1 and re.fullmatch(r"-?\d+", flds[0].strip()):
+                events.append({"t_s": t_s, "urc": tag, "stat": int(flds[0].strip())})
+            elif len(flds) >= 2 and re.fullmatch(r"-?\d+", flds[0].strip()) and re.fullmatch(r"-?\d+", flds[1].strip()):
+                # Query response format: <n>,<stat>,... - ignore here (parsed by command parser).
+                continue
+            elif len(flds) >= 4 and re.fullmatch(r"-?\d+", flds[0].strip()):
+                rec: dict[str, object] = {"t_s": t_s, "urc": tag, "stat": int(flds[0].strip())}
+                if re.fullmatch(r"-?\d+", flds[3].strip()):
+                    rec["act"] = int(flds[3].strip())
+                trailing = [int(x.strip()) for x in flds[4:12] if re.fullmatch(r"-?\d+", x.strip())]
+                if trailing:
+                    rec["trailing"] = trailing
+                events.append(rec)
+    return events
+
+
+def _append_active_urcs(raw_text: str) -> None:
+    sink = _ACTIVE_URC_LOG
+    if sink is None or len(sink) >= 120 or not raw_text:
+        return
+    t_s = round(max(0.0, (_ACTIVE_URC_MONO() - _ACTIVE_URC_T0) if _ACTIVE_URC_MONO else 0.0), 1)
+    for ev in _extract_sanitized_urcs_from_text(raw_text, t_s):
+        if len(sink) >= 120:
+            break
+        sink.append(ev)
+
+
 def _send_at_raw(
     fd: int,
     cmd: str,
@@ -1944,6 +2114,7 @@ def _send_at_raw(
     counters: dict[str, int],
 ) -> tuple[str, int | None]:
     # Flush any unsolicited URCs already queued before sending the next command.
+    flushed = bytearray()
     while True:
         rlist, _, _ = select.select([fd], [], [], 0.0)
         if not rlist:
@@ -1955,6 +2126,11 @@ def _send_at_raw(
         if not stale:
             break
         counters["at_rx_bytes"] += len(stale)
+        if len(flushed) < 16384:
+            flushed.extend(stale[: 16384 - len(flushed)])
+    if flushed:
+        _append_active_urcs(flushed.decode("latin1", errors="ignore"))
+        del flushed
 
     payload = (cmd + "\r").encode("ascii")
     sent = 0
@@ -1997,7 +2173,9 @@ def _send_at_raw(
         if re.search(r"(?:^|\r|\n)(?:OK|ERROR|\+CM[ES] ERROR:\s*\d+)\s*(?:\r|\n)", decoded):
             break
 
-    return rx.decode("latin1", errors="ignore"), None
+    final_text = rx.decode("latin1", errors="ignore")
+    _append_active_urcs(final_text)
+    return final_text, None
 
 
 def _send_at_sanitized(
@@ -2196,13 +2374,21 @@ def _extract_plmn_from_cops_numeric(raw_text: str) -> tuple[str, str] | None:
 
 def _select_default_apn_from_xml(xml_text: str, mcc: str, mnc: str) -> tuple[str, str] | None:
     """Select default APN and protocol for (mcc, mnc) from apns-conf XML."""
+    prof = _select_default_apn_profile_from_xml(xml_text, mcc, mnc)
+    if prof is None:
+        return None
+    return str(prof["apn"]), str(prof["protocol"])
+
+
+def _select_default_apn_profile_from_xml(xml_text: str, mcc: str, mnc: str) -> dict[str, object] | None:
+    """Select full default APN profile for (mcc, mnc) from apns-conf XML in memory."""
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError:
         return None
 
-    best_non_mvno: tuple[str, str] | None = None
-    fallback_any: tuple[str, str] | None = None
+    best_non_mvno: dict[str, object] | None = None
+    fallback_any: dict[str, object] | None = None
     for el in root:
         if el.tag != "apn":
             continue
@@ -2214,12 +2400,35 @@ def _select_default_apn_from_xml(xml_text: str, mcc: str, mnc: str) -> tuple[str
         apn_val = attrib.get("apn", "").strip()
         if not apn_val:
             continue
-        types = {t.strip().lower() for t in attrib.get("type", "").split(",") if t.strip()}
-        if "default" not in types and "*" not in types:
+        types_raw = [t.strip().lower() for t in attrib.get("type", "").split(",") if t.strip()]
+        if "default" not in types_raw and "*" not in types_raw:
             continue
         proto_raw = attrib.get("protocol", "IPV4V6").strip().upper()
         proto = proto_raw if proto_raw in ("IP", "IPV6", "IPV4V6") else "IPV4V6"
-        cand = (apn_val, proto)
+        rproto_raw = attrib.get("roaming_protocol", "").strip().upper()
+        rproto = rproto_raw if rproto_raw in ("IP", "IPV6", "IPV4V6") else proto
+        try:
+            auth_raw = int(attrib.get("authtype", "0").strip() or "0")
+        except ValueError:
+            auth_raw = 0
+        auth_val = 2 if auth_raw == 3 else max(0, auth_raw)
+        try:
+            bm_val = int(attrib.get("bearer_bitmask", "0").strip() or "0")
+        except ValueError:
+            bm_val = 0
+        if bm_val == 0:
+            bm_val = 0x7FFDFFFF
+        apn_type_str = ",".join(t for t in types_raw if t != "*") or "default"
+        cand: dict[str, object] = {
+            "apn": apn_val,
+            "apn_type": apn_type_str,
+            "protocol": proto,
+            "roaming_protocol": rproto,
+            "authtype": auth_val,
+            "user": attrib.get("user", "").strip(),
+            "password": attrib.get("password", "").strip(),
+            "bearer_bitmask": bm_val,
+        }
         if not attrib.get("mvno_type", "").strip():
             if best_non_mvno is None:
                 best_non_mvno = cand
@@ -2227,6 +2436,76 @@ def _select_default_apn_from_xml(xml_text: str, mcc: str, mnc: str) -> tuple[str
         elif fallback_any is None:
             fallback_any = cand
     return best_non_mvno or fallback_any
+
+
+def _extract_ehplmn_plmn_candidates(ehplmn_crsm_raw: str) -> list[tuple[str, str]]:
+    """Decode PLMN (mcc, mnc) tuples from TS 31.102 EF_EHPLMN +CRSM hex response."""
+    m = re.search(r'\+CRSM:\s*\d+\s*,\s*\d+\s*,\s*"?([0-9a-fA-F]{6,})"?', ehplmn_crsm_raw)
+    if not m:
+        return []
+    hex_s = m.group(1)
+    cands: list[tuple[str, str]] = []
+    for off in range(0, len(hex_s) - 5, 6):
+        chunk = hex_s[off : off + 6].upper()
+        if chunk == "FFFFFF":
+            continue
+        b0 = int(chunk[0:2], 16)
+        b1 = int(chunk[2:4], 16)
+        b2 = int(chunk[4:6], 16)
+        mcc = f"{b0 & 0x0F}{(b0 >> 4) & 0x0F}{b1 & 0x0F}"
+        mnc_d1 = b2 & 0x0F
+        mnc_d2 = (b2 >> 4) & 0x0F
+        mnc_d3 = (b1 >> 4) & 0x0F
+        if not mcc.isdigit() or mnc_d1 > 9 or mnc_d2 > 9:
+            continue
+        mnc = f"{mnc_d1}{mnc_d2}" if mnc_d3 == 0xF else (f"{mnc_d1}{mnc_d2}{mnc_d3}" if mnc_d3 <= 9 else "")
+        if mnc and (mcc, mnc) not in cands:
+            cands.append((mcc, mnc))
+    return cands
+
+
+def _extract_sim_plmn_candidates_in_memory(
+    *,
+    ef_imsi_crsm_raw: str,
+    crsm_raw: str,
+) -> list[tuple[str, str]]:
+    """Derive candidate (mcc, mnc) pairs from SIM EF_IMSI (6F07) + EF_AD (6FAD) in memory only."""
+    digits: str | None = None
+    m_imsi = re.search(r'\+CRSM:\s*\d+\s*,\s*\d+\s*,\s*"?([0-9a-fA-F]{16,18})"?', ef_imsi_crsm_raw)
+    if m_imsi:
+        hx = m_imsi.group(1).upper()
+        # Byte 0 is byte length (typically 08), byte 1 low nibble is parity/identity (9 or 1),
+        # byte 1 high nibble is digit 1, then byte 2..8 low then high nibbles.
+        buf = [hx[2]]
+        for idx in range(4, len(hx) - 1, 2):
+            buf.append(hx[idx + 1])
+            buf.append(hx[idx])
+        cand_digits = "".join(ch for ch in buf if "0" <= ch <= "9")
+        if 14 <= len(cand_digits) <= 16:
+            digits = cand_digits
+        del hx, buf, cand_digits
+    if digits is None:
+        return []
+    mcc = digits[:3]
+    mnc_len: int | None = None
+    m_crsm = re.search(r'\+CRSM:\s*\d+\s*,\s*\d+\s*,\s*"?([0-9a-fA-F]{8,})"?', crsm_raw)
+    if m_crsm:
+        ef_ad = m_crsm.group(1)
+        try:
+            byte3 = int(ef_ad[6:8], 16)
+            if (byte3 & 0x0F) in (2, 3):
+                mnc_len = byte3 & 0x0F
+        except ValueError:
+            mnc_len = None
+    cands: list[tuple[str, str]] = []
+    if mnc_len in (2, 3):
+        cands.append((mcc, digits[3 : 3 + mnc_len]))
+    for ln_len in (2, 3):
+        pair = (mcc, digits[3 : 3 + ln_len])
+        if pair not in cands:
+            cands.append(pair)
+    del digits, mcc
+    return cands
 
 
 def _find_super_system_a_extent(super_dev: Path) -> tuple[int, int] | None:
@@ -2302,7 +2581,106 @@ def _read_stock_apns_xml_from_super(
         run_cmd([losetup_bin, "-d", loop_dev], DEFAULT_CMD_TIMEOUT_SECONDS)
 
 
-def _lookup_stock_default_apn(
+def _parse_crsm_sw(raw: str) -> tuple[int | None, int | None]:
+    m = re.search(r'\+CRSM:\s*(\d+)\s*,\s*(\d+)', raw)
+    if not m:
+        return None, None
+    return int(m.group(1)), int(m.group(2))
+
+
+def _resolve_sim_plmn_candidates_in_memory(
+    *,
+    afd: int,
+    deadline: float,
+    monotonic_fn: Callable[[], float],
+    counters: dict[str, int],
+    diag_sw: list[dict[str, object]] | None = None,
+) -> list[tuple[str, str]]:
+    """Resolve home (mcc, mnc) candidates in RAM only via EF_EHPLMN or EF_IMSI+EF_AD (CRSM)."""
+    def _record_sw(tag: str, sw1: int | None, sw2: int | None) -> None:
+        if diag_sw is not None:
+            diag_sw.append({"ef": tag, "sw1": sw1, "sw2": sw2})
+
+    # 1) EF_EHPLMN (0x6FD9 = 28633): try default path, then ADF_USIM (3F007FFF), auto-sizing on 0x6C (sw1=108).
+    for tag, cmd_tpl in (
+        ("6FD9", "AT+CRSM=176,28633,0,0,{p3}"),
+        ("6FD9_7FFF", 'AT+CRSM=176,28633,0,0,{p3},,"3F007FFF"'),
+    ):
+        ehplmn_raw, _ = _send_at_raw(
+            afd, cmd_tpl.format(p3=15), min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+        )
+        sw1, sw2 = _parse_crsm_sw(ehplmn_raw)
+        _record_sw(tag, sw1, sw2)
+        if sw1 == 108 and sw2 is not None and 3 <= sw2 <= 60:
+            del ehplmn_raw
+            ehplmn_raw, _ = _send_at_raw(
+                afd, cmd_tpl.format(p3=sw2), min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+            )
+            sw1, sw2 = _parse_crsm_sw(ehplmn_raw)
+            _record_sw(f"{tag}_sz", sw1, sw2)
+        elif sw1 == 103:
+            del ehplmn_raw
+            ehplmn_raw, _ = _send_at_raw(
+                afd, cmd_tpl.format(p3=6), min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+            )
+            sw1, sw2 = _parse_crsm_sw(ehplmn_raw)
+            _record_sw(f"{tag}_p6", sw1, sw2)
+        plmn_cands = _extract_ehplmn_plmn_candidates(ehplmn_raw)
+        del ehplmn_raw
+        if plmn_cands:
+            return plmn_cands
+
+    # 2) EF_IMSI (0x6F07 = 28423) + EF_AD (0x6FAD = 28589) strictly in RAM via +CRSM (no AT+CIMI).
+    for tag, path_sfx in (
+        ("6F07", ""),
+        ("6F07_7FFF", ',,"3F007FFF"'),
+        ("6F07_7F20", ',,"3F007F20"'),
+    ):
+        ef_imsi_raw, _ = _send_at_raw(
+            afd, f"AT+CRSM=176,28423,0,0,9{path_sfx}", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+        )
+        sw1, sw2 = _parse_crsm_sw(ef_imsi_raw)
+        _record_sw(tag, sw1, sw2)
+        crsm_raw, _ = _send_at_raw(
+            afd, f"AT+CRSM=176,28589,0,0,4{path_sfx}", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+        )
+        ad_sw1, ad_sw2 = _parse_crsm_sw(crsm_raw)
+        _record_sw(f"{tag}_AD", ad_sw1, ad_sw2)
+        plmn_cands = _extract_sim_plmn_candidates_in_memory(
+            ef_imsi_crsm_raw=ef_imsi_raw,
+            crsm_raw=crsm_raw,
+        )
+        del ef_imsi_raw, crsm_raw
+        if plmn_cands:
+            return plmn_cands
+
+    return []
+
+
+def _lookup_home_plmn_code_in_memory(
+    *,
+    afd: int,
+    deadline: float,
+    monotonic_fn: Callable[[], float],
+    counters: dict[str, int],
+    diag_sw: list[dict[str, object]] | None = None,
+) -> str | None:
+    """Resolve home MCC+MNC string in RAM only from EF_EHPLMN or EF_IMSI+EF_AD."""
+    if monotonic_fn() + 2.0 >= deadline:
+        return None
+    plmn_cands = _resolve_sim_plmn_candidates_in_memory(
+        afd=afd, deadline=deadline, monotonic_fn=monotonic_fn, counters=counters, diag_sw=diag_sw
+    )
+    if not plmn_cands:
+        return None
+    mcc, mnc = plmn_cands[0]
+    code = f"{mcc}{mnc}"
+    plmn_cands.clear()
+    del mcc, mnc
+    return code
+
+
+def _lookup_stock_default_apn_profile(
     *,
     afd: int,
     apns_conf_path: Path | None,
@@ -2310,17 +2688,26 @@ def _lookup_stock_default_apn(
     monotonic_fn: Callable[[], float],
     counters: dict[str, int],
     run_cmd: Callable[[Sequence[str], float], CmdResult],
-) -> tuple[str, str] | None:
-    """Resolve default (apn, protocol) in memory using PLMN and stock apns-conf.xml."""
+) -> dict[str, object] | None:
+    """Resolve full default APN profile in memory using PLMN, EF_EHPLMN, or EF_AD+EF_IMSI."""
     if monotonic_fn() + 2.0 >= deadline:
         return None
     _send_at_raw(afd, "AT+COPS=3,2", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
     cops_raw, _ = _send_at_raw(afd, "AT+COPS?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
     plmn = _extract_plmn_from_cops_numeric(cops_raw)
     del cops_raw
-    if plmn is None:
+
+    plmn_cands: list[tuple[str, str]] = []
+    if plmn is not None:
+        plmn_cands.append(plmn)
+        del plmn
+    else:
+        plmn_cands = _resolve_sim_plmn_candidates_in_memory(
+            afd=afd, deadline=deadline, monotonic_fn=monotonic_fn, counters=counters
+        )
+
+    if not plmn_cands:
         return None
-    mcc, mnc = plmn
 
     xml_text: str | None = None
     if apns_conf_path is not None and apns_conf_path.is_file():
@@ -2331,10 +2718,42 @@ def _lookup_stock_default_apn(
     else:
         xml_text = _read_stock_apns_xml_from_super(run_cmd)
     if not xml_text:
+        plmn_cands.clear()
         return None
-    chosen = _select_default_apn_from_xml(xml_text, mcc, mnc)
-    del xml_text, mcc, mnc
+
+    chosen: dict[str, object] | None = None
+    for mcc, mnc in plmn_cands:
+        chosen = _select_default_apn_profile_from_xml(xml_text, mcc, mnc)
+        if chosen is not None:
+            break
+    del xml_text
+    plmn_cands.clear()
     return chosen
+
+
+def _lookup_stock_default_apn(
+    *,
+    afd: int,
+    apns_conf_path: Path | None,
+    deadline: float,
+    monotonic_fn: Callable[[], float],
+    counters: dict[str, int],
+    run_cmd: Callable[[Sequence[str], float], CmdResult],
+) -> tuple[str, str] | None:
+    """Resolve default (apn, protocol) in memory using PLMN and stock apns-conf.xml."""
+    prof = _lookup_stock_default_apn_profile(
+        afd=afd,
+        apns_conf_path=apns_conf_path,
+        deadline=deadline,
+        monotonic_fn=monotonic_fn,
+        counters=counters,
+        run_cmd=run_cmd,
+    )
+    if prof is None:
+        return None
+    res = (str(prof["apn"]), str(prof["protocol"]))
+    prof.clear()
+    return res
 
 
 def _query_rf_and_cell_snapshot(
@@ -2435,6 +2854,156 @@ def _query_rf_and_cell_snapshot(
     return snap
 
 
+def _run_at_seq(
+    afd: int,
+    cmds: Sequence[str],
+    deadline: float,
+    monotonic_fn: Callable[[], float],
+    counters: dict[str, int],
+    *,
+    timeout_each: float = 1.5,
+) -> dict[str, dict[str, object]]:
+    """Run a list of AT commands and record sanitized ok/error/cme_err per command."""
+    results: dict[str, dict[str, object]] = {}
+    for cmd in cmds:
+        if monotonic_fn() + 0.5 >= deadline:
+            break
+        r = _send_at_sanitized(
+            afd, cmd, min(timeout_each, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+        )
+        key = cmd.split('"')[0].rstrip("=,?") if "EIAAPN" in cmd or "EAPNSET" in cmd else cmd
+        results[key] = {
+            "ok": bool(r.get("ok")),
+            "error": bool(r.get("error")),
+            "cme_err": r.get("cme_err"),
+        }
+    return results
+
+
+def _query_ps_state_snapshot(
+    afd: int,
+    deadline: float,
+    monotonic_fn: Callable[[], float],
+    counters: dict[str, int],
+) -> dict[str, object]:
+    """Query sanitized PS registration, attach, CEER, and bearer state."""
+    snap: dict[str, object] = {}
+    if monotonic_fn() + 1.0 >= deadline:
+        return snap
+    creg = _send_at_sanitized(afd, "AT+CREG?", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
+    cgreg = _send_at_sanitized(afd, "AT+CGREG?", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
+    cereg = _send_at_sanitized(afd, "AT+CEREG?", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
+    c5greg = _send_at_sanitized(afd, "AT+C5GREG?", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
+    cgatt = _send_at_sanitized(afd, "AT+CGATT?", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
+    ceer = _send_at_sanitized(afd, "AT+CEER", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
+    psb = _send_at_sanitized(afd, "AT+PSBEARER?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
+    epsb = _send_at_sanitized(afd, "AT+EPSB?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
+    egtype = _send_at_sanitized(afd, "AT+EGTYPE?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
+    ecncfg = _send_at_sanitized(afd, "AT+ECNCFG?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
+    edatasim = _send_at_sanitized(afd, "AT+EDATASIM?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
+    edallow = _send_at_sanitized(afd, "AT+EDALLOW?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
+    snap["creg_stat"] = creg.get("reg_stat")
+    snap["creg_act"] = creg.get("reg_act")
+    snap["cgreg_stat"] = cgreg.get("reg_stat")
+    snap["cgreg_act"] = cgreg.get("reg_act")
+    snap["cereg_stat"] = cereg.get("reg_stat")
+    snap["cereg_act"] = cereg.get("reg_act")
+    snap["cereg_rej"] = cereg.get("reg_reject_cause")
+    snap["c5greg_stat"] = c5greg.get("reg_stat")
+    snap["c5greg_rej"] = c5greg.get("reg_reject_cause")
+    snap["cgatt"] = cgatt.get("cgatt")
+    snap["ceer_class"] = ceer.get("ceer_cause_class")
+    snap["psbearer"] = psb.get("psbearer_values") or []
+    snap["epsb"] = epsb.get("epsb_val")
+    snap["egtype"] = egtype.get("egtype_mode")
+    snap["ecncfg"] = ecncfg.get("ecncfg_values") or []
+    snap["edatasim"] = edatasim.get("edatasim_val")
+    snap["edallow"] = edallow.get("edallow_values") or []
+    return snap
+
+
+def _apply_stock_apn_and_attach(
+    *,
+    afd: int,
+    apn_prof: dict[str, object],
+    deadline: float,
+    monotonic_fn: Callable[[], float],
+    counters: dict[str, int],
+) -> dict[str, object]:
+    """Execute exact libmtk-ril.so IA + EAPNSET + data-allow + EGTYPE=4 sequence."""
+    apn_val = str(apn_prof["apn"])
+    apn_type = str(apn_prof.get("apn_type") or "default")
+    proto = str(apn_prof.get("protocol") or "IPV4V6")
+    rproto = str(apn_prof.get("roaming_protocol") or proto)
+    auth = int(apn_prof.get("authtype") or 0)
+    user = str(apn_prof.get("user") or "")
+    password = str(apn_prof.get("password") or "")
+    bm = int(apn_prof.get("bearer_bitmask") or 0x7FFDFFFF)
+    pid = 2 if proto == "IPV4V6" else (1 if proto == "IPV6" else 0)
+
+    res: dict[str, object] = {}
+    res["eiamdprefer_1"] = _run_at_seq(afd, ("AT+EIAMDPREFER=1",), deadline, monotonic_fn, counters)
+    eia = _send_at_sanitized(
+        afd, f'AT+EIAAPN="{apn_val}",{pid}', min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+    )
+    res["eiaapn"] = {"ok": bool(eia.get("ok")), "error": bool(eia.get("error")), "cme_err": eia.get("cme_err")}
+
+    # RmcDcCommonReqHandler::requestSyncApnTable + syncApnItem exact format.
+    lock1 = _send_at_sanitized(afd, "AT+EAPNLOCK=1", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
+    clr = _send_at_sanitized(afd, "AT+EAPNSET", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
+    set1 = _send_at_sanitized(
+        afd,
+        f'AT+EAPNSET="{apn_val}",1,"{user}","{password}"',
+        min(2.0, max(0.1, deadline - monotonic_fn())),
+        monotonic_fn,
+        counters,
+    )
+    params_str = (
+        f"type={apn_type};protocol={proto};roaming_protocol={rproto};"
+        f"authtype={auth};carrier_enabled=1;max_conns=0;max_conns_time=0;"
+        f"wait_time=0;bearer_bitmask={bm};inactive_timer=0"
+    )
+    set2 = _send_at_sanitized(
+        afd,
+        f'AT+EAPNSET="{apn_val}",2,"{params_str}"',
+        min(2.0, max(0.1, deadline - monotonic_fn())),
+        monotonic_fn,
+        counters,
+    )
+    lock0 = _send_at_sanitized(afd, "AT+EAPNLOCK=0", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
+    res["eapnset_seq"] = {
+        "eapnlock_1_ok": bool(lock1.get("ok")),
+        "eapnset_clear_ok": bool(clr.get("ok")),
+        "eapnset_auth_ok": bool(set1.get("ok")),
+        "eapnset_auth_cme": set1.get("cme_err"),
+        "eapnset_params_ok": bool(set2.get("ok")),
+        "eapnset_params_cme": set2.get("cme_err"),
+        "eapnlock_0_ok": bool(lock0.get("ok")),
+    }
+    del apn_val, user, password, params_str
+
+    res["data_allow_and_attach"] = _run_at_seq(
+        afd,
+        (
+            "AT+EIAREG=1",
+            "AT+PSBEARER=1",
+            "AT+EDEFROAM=1",
+            "AT+EMOBD=1",
+            "AT+EDATASIM=1",
+            "AT+ECNCFG=1,1,,0",
+            "AT+EGTYPE=4",
+        ),
+        deadline,
+        monotonic_fn,
+        counters,
+        timeout_each=2.5,
+    )
+    res["post_attach_queries"] = _query_ps_state_snapshot(
+        afd, deadline, monotonic_fn, counters
+    )
+    return res
+
+
 def probe_q5_wwan_channels(
     *,
     paths: SystemPaths,
@@ -2450,7 +3019,11 @@ def probe_q5_wwan_channels(
     skip_cops2: bool = False,
     force_cgatt: bool = False,
     lte_attach_test: bool = False,
+    gsm_attach_test: bool = False,
+    home_plmn_probe: bool = False,
     ia_pdp_probe: bool = False,
+    stock_data_seq: bool = False,
+    blank_ia_apn: bool = False,
 ) -> dict[str, object]:
     """Perform bounded, strictly sanitized Q5 AT/MIPC and SIM1/PDP checks."""
     out: dict[str, object] = {
@@ -2539,6 +3112,10 @@ def probe_q5_wwan_channels(
         "cops_scan_oper_count": None,
         "cops_scan_entries": [],
         "reg_variations_tried": False,
+        "stock_data_seq_tried": False,
+        "stock_data_seq": {},
+        "pre_diag": {},
+        "urc_events": [],
         "variation_steps": {},
         "cops_after_mode": None,
         "cops_after_oper_present": False,
@@ -2556,6 +3133,15 @@ def probe_q5_wwan_channels(
         "cgact_activate_ok": False,
         "cgact_activate_error": False,
         "cgact_activate_cme_err": None,
+        "eapnact_activate_ok": False,
+        "eapnact_activate_cme_err": None,
+        "eapnact_aid": None,
+        "eapnact_cause": None,
+        "epdn_ifst_ok": False,
+        "epdn_addr_ok": False,
+        "epdn_ran": None,
+        "epdn_mtu": None,
+        "epdn_deact_cause": None,
         "cid1_active": False,
         "cgact_after_active_cids": [],
         "pdp_has_ipv4": False,
@@ -2606,6 +3192,7 @@ def probe_q5_wwan_channels(
     if at_ex and at_chr and monotonic_fn() < deadline:
         afd = -1
         activated_cid1 = False
+        activated_eapn_aid: int | None = None
         set_link_up = False
         try:
             afd = os.open(str(at_path), os.O_RDWR | os.O_NONBLOCK | os.O_NOCTTY)
@@ -2695,28 +3282,127 @@ def probe_q5_wwan_channels(
                     }
                 out["ril_boot_seq"] = ril_boot_seq
 
-                # Enable extended registration reporting (+CEREG=3 / +CGREG=2 / +CREG=2 / +C5GREG=3)
-                # so reject causes and AcT are available in ? responses.
-                _send_at_sanitized(
-                    afd, "AT+CREG=2", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
-                )
-                _send_at_sanitized(
-                    afd, "AT+CGREG=2", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
-                )
-                cereg_m = _send_at_sanitized(
-                    afd, "AT+CEREG=3", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
-                )
-                if not cereg_m.get("ok"):
-                    cereg_m = _send_at_sanitized(
-                        afd, "AT+CEREG=2", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                global _ACTIVE_URC_LOG, _ACTIVE_URC_T0, _ACTIVE_URC_MONO
+                _ACTIVE_URC_T0 = monotonic_fn()
+                _ACTIVE_URC_MONO = monotonic_fn
+                _ACTIVE_URC_LOG = []
+                out["urc_events"] = _ACTIVE_URC_LOG
+
+                if (stock_data_seq or reg_variations or cops_scan_seconds > 0.0) and monotonic_fn() + 3.0 < deadline:
+                    pre_diag: dict[str, object] = {
+                        "es3g": _send_at_sanitized(afd, "AT+ES3G?", 1.5, monotonic_fn, counters).get("es3g_values") or [],
+                        "emobd": _send_at_sanitized(afd, "AT+EMOBD?", 1.5, monotonic_fn, counters).get("emobd_val"),
+                        "edrat": _send_at_sanitized(afd, "AT+EDRAT?", 1.5, monotonic_fn, counters).get("edrat_val"),
+                        "egmss": _send_at_sanitized(afd, "AT+EGMSS?", 1.5, monotonic_fn, counters).get("egmss_values") or [],
+                        "epct": _send_at_sanitized(afd, "AT+EPCT?", 1.5, monotonic_fn, counters).get("epct_values") or [],
+                        "epsb": _send_at_sanitized(afd, "AT+EPSB?", 1.5, monotonic_fn, counters).get("epsb_val"),
+                        "egtype": _send_at_sanitized(afd, "AT+EGTYPE?", 1.5, monotonic_fn, counters).get("egtype_mode"),
+                        "epsconfig_nr_ps": _send_at_sanitized(afd, 'AT+EPSCONFIG?,"nr_ps"', 1.5, monotonic_fn, counters).get("epsconfig_nr_ps"),
+                        "etestsim": _send_at_sanitized(afd, "AT+ETESTSIM?", 1.5, monotonic_fn, counters).get("int_fields") or [],
+                        "eusim": _send_at_sanitized(afd, "AT+EUSIM?", 1.5, monotonic_fn, counters).get("int_fields") or [],
+                        "esimapp": _send_at_sanitized(afd, "AT+ESIMAPP=1,0", 1.5, monotonic_fn, counters).get("int_fields") or [],
+                        "euimcfg": _send_at_sanitized(afd, "AT+EUIMCFG?", 1.5, monotonic_fn, counters).get("int_fields") or [],
+                    }
+                    for urc_cmd, key in (
+                        ("AT+EREJINFO=1", "erejinfo_1_ok"),
+                        ("AT+EREGINFO=1", "ereginfo_1_ok"),
+                        ("AT+ECEREG=1", "ecereg_1_ok"),
+                        ("AT+ECGREG=1", "ecgreg_1_ok"),
+                        ("AT+ECREG=1", "ecreg_1_ok"),
+                        ("AT+EGREG=3,1", "egreg_3_1_ok"),
+                        ("AT+EREG=3", "ereg_3_ok"),
+                        ('AT+EGCMD=6,255,"GMSS_clear_lte_unavail_db"', "gmss_clear_ok"),
+                    ):
+                        pre_diag[key] = bool(
+                            _send_at_sanitized(afd, urc_cmd, 1.5, monotonic_fn, counters).get("ok")
+                        )
+                    out["pre_diag"] = pre_diag
+
+                stock_apn_prof_saved: dict[str, object] | None = None
+                if stock_data_seq and not reg_variations and monotonic_fn() + 5.0 < deadline:
+                    out["stock_data_seq_tried"] = True
+                    sseq: dict[str, object] = {}
+                    sseq["pre_rf_init"] = _run_at_seq(
+                        afd,
+                        (
+                            "AT+EREG=3",
+                            "AT+EGREG=3,1",
+                            "AT+EGREG=3",
+                            "AT+CREG=2",
+                            "AT+CGREG=2",
+                            "AT+CEREG=3",
+                            "AT+C5GREG=3",
+                            "AT+PSBEARER=1",
+                            "AT+ECSQ=1",
+                            "AT+EMODCFG=1",
+                            "AT+EIMSESS=1",
+                            "AT+CSCON=3",
+                            "AT+ECAMPUI=1",
+                            "AT+ECAINFO=1",
+                            'AT+EPSCONFIG=1,"nr_ps",1',
+                            "AT+EDEFROAM=1",
+                            "AT+EMDRSRA=1",
+                            "AT+EIAREG=1",
+                            "AT+ECCAUSE=1",
+                            "AT+ECNCFG=1,1,,0",
+                            "AT+EDATASIM=1",
+                        ),
+                        deadline,
+                        monotonic_fn,
+                        counters,
+                        timeout_each=1.5,
                     )
-                out["cereg_mode_set_ok"] = bool(cereg_m.get("ok"))
-                c5_m = _send_at_sanitized(
-                    afd, "AT+C5GREG=3", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
-                )
-                if not c5_m.get("ok"):
+                    if lte_attach_test:
+                        erat_cmd_r = _send_at_sanitized(afd, "AT+ERAT=3", 2.0, monotonic_fn, counters)
+                    else:
+                        erat_pre = _send_at_sanitized(afd, "AT+ERAT?", 1.5, monotonic_fn, counters).get("erat_values") or []
+                        erat_cmd_r = {"ok": True}
+                        if not (len(erat_pre) >= 3 and erat_pre[2] == 22):
+                            erat_cmd_r = _send_at_sanitized(afd, "AT+ERAT=22,128", 2.0, monotonic_fn, counters)
+                            erat_chk = _send_at_sanitized(afd, "AT+ERAT?", 1.5, monotonic_fn, counters).get("erat_values") or []
+                            if not (len(erat_chk) >= 3 and erat_chk[2] == 22):
+                                _send_at_sanitized(afd, "AT+ERAT=6", 2.0, monotonic_fn, counters)
+                    sseq["pre_rf_erat_set"] = {
+                        "ok": bool(erat_cmd_r.get("ok")),
+                        "cme_err": erat_cmd_r.get("cme_err"),
+                    }
+                    sseq["pre_rf_queries"] = {
+                        **_query_ps_state_snapshot(afd, deadline, monotonic_fn, counters),
+                        "cemode": _send_at_sanitized(afd, "AT+CEMODE?", 1.5, monotonic_fn, counters).get("cemode"),
+                        "cgclass": _send_at_sanitized(afd, "AT+CGCLASS?", 1.5, monotonic_fn, counters).get("cgclass"),
+                        "edefroam": _send_at_sanitized(afd, "AT+EDEFROAM?", 1.5, monotonic_fn, counters).get("edefroam_val"),
+                        "eroambar": _send_at_sanitized(afd, "AT+EROAMBAR?", 1.5, monotonic_fn, counters).get("eroambar_values") or [],
+                        "erat": _send_at_sanitized(afd, "AT+ERAT?", 1.5, monotonic_fn, counters).get("erat_values") or [],
+                    }
+                    out["stock_data_seq"] = sseq
+                else:
+                    # Enable extended registration reporting (+CEREG=3 / +CGREG=2 / +CREG=2 / +C5GREG=3)
+                    # so reject causes and AcT are available in ? responses.
                     _send_at_sanitized(
-                        afd, "AT+C5GREG=2", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        afd, "AT+CREG=2", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    _send_at_sanitized(
+                        afd, "AT+CGREG=2", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    cereg_m = _send_at_sanitized(
+                        afd, "AT+CEREG=3", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    if not cereg_m.get("ok"):
+                        cereg_m = _send_at_sanitized(
+                            afd, "AT+CEREG=2", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        )
+                    out["cereg_mode_set_ok"] = bool(cereg_m.get("ok"))
+                    c5_m = _send_at_sanitized(
+                        afd, "AT+C5GREG=3", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                    )
+                    if not c5_m.get("ok"):
+                        _send_at_sanitized(
+                            afd, "AT+C5GREG=2", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                        )
+
+                if stock_data_seq and not reg_variations:
+                    out["cereg_mode_set_ok"] = bool(
+                        out["stock_data_seq"].get("pre_rf_init", {}).get("AT+CEREG=3", {}).get("ok")
                     )
 
                 # Step 2: test AT+CFUN=1 first, then stock MTK AT+EFUN=1 if RF stays 0.
@@ -2772,8 +3458,77 @@ def probe_q5_wwan_channels(
                         break
                     sleep_fn(min(1.0, max(0.0, sim_wait_until - monotonic_fn())))
 
-                # Stock RIL data allowance (AT+EDATASIM=1 / AT+EDALLOW=1 / AT+EGTYPE=4).
-                if monotonic_fn() + 2.0 < deadline:
+                # Stock RIL data allowance (AT+EDATASIM=1 / AT+EGTYPE=4).
+                if stock_data_seq and reg_variations:
+                    out["stock_data_seq_tried"] = True
+                    if not isinstance(out.get("stock_data_seq"), dict):
+                        out["stock_data_seq"] = {}
+                if stock_data_seq and not reg_variations and monotonic_fn() + 5.0 < deadline:
+                    if out["efun_after"] != 3 and monotonic_fn() + 3.0 < deadline:
+                        _send_at_sanitized(afd, "AT+EFUN=3", min(3.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
+                        out["efun_after"] = _send_at_sanitized(afd, "AT+EFUN?", 1.5, monotonic_fn, counters).get("efun_mode")
+                    if lte_attach_test:
+                        _send_at_sanitized(afd, "AT+ERAT=3", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
+                    else:
+                        erat_now = _send_at_sanitized(afd, "AT+ERAT?", 1.5, monotonic_fn, counters).get("erat_values") or []
+                        if not (len(erat_now) >= 3 and erat_now[2] in (6, 22)):
+                            _send_at_sanitized(afd, "AT+ERAT=22,128", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
+                            erat_now2 = _send_at_sanitized(afd, "AT+ERAT?", 1.5, monotonic_fn, counters).get("erat_values") or []
+                            if not (len(erat_now2) >= 3 and erat_now2[2] in (6, 22)):
+                                _send_at_sanitized(afd, "AT+ERAT=6", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters)
+                    if configured_apn and configured_apn.strip():
+                        stock_apn_prof_saved = {
+                            "apn": configured_apn.strip(),
+                            "apn_type": "default",
+                            "protocol": "IPV4V6",
+                            "roaming_protocol": "IPV4V6",
+                            "authtype": 0,
+                            "user": "",
+                            "password": "",
+                            "bearer_bitmask": 0x7FFDFFFF,
+                        }
+                    else:
+                        stock_apn_prof_saved = _lookup_stock_default_apn_profile(
+                            afd=afd,
+                            apns_conf_path=apns_conf_path,
+                            deadline=deadline,
+                            monotonic_fn=monotonic_fn,
+                            counters=counters,
+                            run_cmd=run_cmd,
+                        )
+                    sseq_map = out["stock_data_seq"]
+                    assert isinstance(sseq_map, dict)
+                    sseq_map["apn_resolved_pre_reg"] = stock_apn_prof_saved is not None
+                    if stock_apn_prof_saved is not None:
+                        out["apn_configured_by_probe"] = True
+                        out["apn_source"] = "configured" if (configured_apn and configured_apn.strip()) else "stock_apns_conf"
+                        sseq_map["post_sim_setup"] = _apply_stock_apn_and_attach(
+                            afd=afd,
+                            apn_prof=stock_apn_prof_saved,
+                            deadline=deadline,
+                            monotonic_fn=monotonic_fn,
+                            counters=counters,
+                        )
+                    else:
+                        sseq_map["post_sim_setup"] = _run_at_seq(
+                            afd,
+                            ("AT+EDATASIM=1", "AT+EDALLOW=1", "AT+EDALLOW=2,1", "AT+ECNCFG=1,1,,0", "AT+EGTYPE=4"),
+                            deadline,
+                            monotonic_fn,
+                            counters,
+                            timeout_each=2.5,
+                        )
+                    sseq_map["post_sim_ps_state"] = _query_ps_state_snapshot(afd, deadline, monotonic_fn, counters)
+                    out["edatasim_set_ok"] = bool(
+                        sseq_map["post_sim_setup"].get("data_allow_and_attach", sseq_map["post_sim_setup"]).get("AT+EDATASIM=1", {}).get("ok")
+                    )
+                    out["edallow_set_ok"] = bool(
+                        sseq_map["post_sim_setup"].get("data_allow_and_attach", sseq_map["post_sim_setup"]).get("AT+EDALLOW=1", {}).get("ok")
+                    )
+                    out["egtype_set_ok"] = bool(
+                        sseq_map["post_sim_setup"].get("data_allow_and_attach", sseq_map["post_sim_setup"]).get("AT+EGTYPE=4", {}).get("ok")
+                    )
+                elif monotonic_fn() + 2.0 < deadline:
                     edatasim_res = _send_at_sanitized(
                         afd, "AT+EDATASIM=1", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                     )
@@ -2874,6 +3629,18 @@ def probe_q5_wwan_channels(
                                 afd, "AT+CFUN=1", min(4.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                             ).get("ok")
                         )
+                        for urc_cmd in (
+                            "AT+EREJINFO=1",
+                            "AT+EREGINFO=1",
+                            "AT+CEREG=3",
+                            "AT+CGREG=2",
+                            "AT+CREG=2",
+                            "AT+EGREG=3,1",
+                            "AT+EREG=3",
+                            "AT+ECCAUSE=1",
+                        ):
+                            if monotonic_fn() + 1.0 < deadline:
+                                _send_at_sanitized(afd, urc_cmd, 1.5, monotonic_fn, counters)
                         sleep_fn(min(1.0, max(0.0, deadline - monotonic_fn())))
                         v_sim_until = min(deadline - 5.0, monotonic_fn() + 6.0)
                         while monotonic_fn() < v_sim_until:
@@ -2903,10 +3670,69 @@ def probe_q5_wwan_channels(
                                 afd, "AT+EFUN=3", min(3.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                             ).get("ok")
                         )
+                        if blank_ia_apn and not home_plmn_probe and monotonic_fn() + 6.0 < deadline:
+                            out["stock_data_seq_tried"] = True
+                            sseq_v = out["stock_data_seq"]
+                            assert isinstance(sseq_v, dict)
+                            sseq_v["blank_ia_apn"] = _run_at_seq(
+                                afd,
+                                (
+                                    "AT+EIAMDPREFER=1",
+                                    'AT+EIAAPN="",0',
+                                    "AT+EAPNLOCK=0",
+                                    'AT+EAPNSET="",1,"",""',
+                                    "AT+EAPNLOCK=1",
+                                    "AT+EDATASIM=1",
+                                    "AT+EMOBD=1",
+                                    "AT+ECNCFG=1,1,,0",
+                                    "AT+PSBEARER=1",
+                                    "AT+EIAREG=1",
+                                    "AT+EDEFROAM=1",
+                                    "AT+EGTYPE=4",
+                                ),
+                                deadline,
+                                monotonic_fn,
+                                counters,
+                                timeout_each=2.0,
+                            )
+                            sseq_v["post_sim_ps_state"] = _query_ps_state_snapshot(afd, deadline, monotonic_fn, counters)
+                        elif stock_data_seq and not home_plmn_probe and monotonic_fn() + 6.0 < deadline:
+                            stock_apn_prof_saved = _lookup_stock_default_apn_profile(
+                                afd=afd,
+                                apns_conf_path=apns_conf_path,
+                                deadline=deadline,
+                                monotonic_fn=monotonic_fn,
+                                counters=counters,
+                                run_cmd=run_cmd,
+                            )
+                            sseq_v = out["stock_data_seq"]
+                            assert isinstance(sseq_v, dict)
+                            sseq_v["apn_resolved_pre_reg"] = stock_apn_prof_saved is not None
+                            if stock_apn_prof_saved is not None:
+                                out["apn_configured_by_probe"] = True
+                                out["apn_source"] = "stock_apns_conf"
+                                sseq_v["post_sim_setup"] = _apply_stock_apn_and_attach(
+                                    afd=afd,
+                                    apn_prof=stock_apn_prof_saved,
+                                    deadline=deadline,
+                                    monotonic_fn=monotonic_fn,
+                                    counters=counters,
+                                )
+                            else:
+                                sseq_v["post_sim_setup"] = _run_at_seq(
+                                    afd,
+                                    ("AT+EDATASIM=1", "AT+EMOBD=1", "AT+ECNCFG=1,1,,0", "AT+PSBEARER=1", "AT+EGTYPE=4"),
+                                    deadline,
+                                    monotonic_fn,
+                                    counters,
+                                    timeout_each=2.0,
+                                )
+                            sseq_v["post_sim_ps_state"] = _query_ps_state_snapshot(afd, deadline, monotonic_fn, counters)
                         if lte_attach_test or ia_pdp_probe:
+                            ecncfg_cmd = "AT+ECNCFG=1,1,,1"
                             vsteps["ecncfg_set_ok"] = bool(
                                 _send_at_sanitized(
-                                    afd, "AT+ECNCFG=1,1,,1", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                                    afd, ecncfg_cmd, min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                                 ).get("ok")
                             )
                             vsteps["cemode_set_ok"] = bool(
@@ -2935,19 +3761,29 @@ def probe_q5_wwan_channels(
                                 afd, "AT+ERAT=3", min(3.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                             )
                             vsteps["erat_lte3_set_ok"] = bool(erat_lte.get("ok"))
+                        elif gsm_attach_test:
+                            erat_gsm = _send_at_sanitized(
+                                afd, "AT+ERAT=0", min(3.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                            )
+                            vsteps["erat_gsm0_set_ok"] = bool(erat_gsm.get("ok"))
                         erat_cur = _send_at_sanitized(
                             afd, "AT+ERAT?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                         ).get("erat_values") or []
                         vsteps["erat_before_set"] = erat_cur
                         if lte_attach_test:
                             vsteps["erat_auto_set_ok"] = vsteps.get("erat_lte3_set_ok")
+                        elif gsm_attach_test:
+                            vsteps["erat_auto_set_ok"] = vsteps.get("erat_gsm0_set_ok")
                         elif len(erat_cur) >= 3 and erat_cur[2] == 22:
                             vsteps["erat_auto_set_ok"] = True
                         else:
                             erat_set = _send_at_sanitized(
                                 afd, "AT+ERAT=22,128", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                             )
-                            if not erat_set.get("ok") and monotonic_fn() + 2.0 < deadline:
+                            erat_chk = _send_at_sanitized(
+                                afd, "AT+ERAT?", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                            ).get("erat_values") or []
+                            if (not erat_set.get("ok") or not (len(erat_chk) >= 3 and erat_chk[2] == 22)) and monotonic_fn() + 2.0 < deadline:
                                 erat_set = _send_at_sanitized(
                                     afd, "AT+ERAT=6", min(2.0, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
                                 )
@@ -3005,15 +3841,16 @@ def probe_q5_wwan_channels(
                             out["cgatt_set_error"] = bool(cgatt_set.get("error"))
                             out["cgatt_set_cme_err"] = cgatt_set.get("cme_err")
 
-                    # Step 3: SIM1 + 90 s registration + signal poll (5 s interval, reserve >= 12 s for PDP/traffic).
-                    reserve_s = 2.0 if hs3_only else 12.0
+                    # Step 3: SIM1 + registration + signal poll (5 s interval).
+                    reserve_s = 2.0 if hs3_only else ((60.0 if gsm_attach_test else 48.0) if home_plmn_probe else (22.0 if stock_data_seq else 12.0))
                     reg_start = monotonic_fn()
-                    poll_until = min(deadline - reserve_s, reg_start + 90.0)
+                    poll_until = min(deadline - reserve_s, reg_start + ((22.0 if gsm_attach_test else 45.0) if home_plmn_probe else 90.0))
                     tried_esimpower = False
                     cgatt_post_reg_tried = False
                     ia_apn_set_tried = False
                     ia_pdp_act_tried = False
-                    variation_tried = reg_variations
+                    stock_post_reg_refreshed = False
+                    variation_tried = reg_variations or stock_data_seq
                     reg = False
                     reg_poll_history: list[dict[str, object]] = []
                     while True:
@@ -3086,24 +3923,62 @@ def probe_q5_wwan_channels(
                             or c5greg.get("registered")
                         )
                         out["sim1_registered"] = reg
-                        reg_poll_history.append(
-                            {
-                                "t_s": round(max(0.0, monotonic_fn() - reg_start), 1),
-                                "creg_stat": creg.get("reg_stat"),
-                                "creg_act": creg.get("reg_act"),
-                                "cgreg_stat": cgreg.get("reg_stat"),
-                                "cgreg_act": cgreg.get("reg_act"),
-                                "cereg_stat": cereg.get("reg_stat"),
-                                "cereg_act": cereg.get("reg_act"),
-                                "cereg_reject_cause": cereg.get("reg_reject_cause"),
-                                "cereg_reject_cause_class": cereg.get("reg_reject_cause_class"),
-                                "c5greg_stat": c5greg.get("reg_stat"),
-                                "cgatt": cgatt.get("cgatt"),
-                                "csq_rssi": csq_p.get("csq_rssi"),
-                                "cops_oper_present": bool(cops_p.get("cops_oper_present")),
-                            }
+                        poll_entry: dict[str, object] = {
+                            "t_s": round(max(0.0, monotonic_fn() - reg_start), 1),
+                            "creg_stat": creg.get("reg_stat"),
+                            "creg_act": creg.get("reg_act"),
+                            "cgreg_stat": cgreg.get("reg_stat"),
+                            "cgreg_act": cgreg.get("reg_act"),
+                            "cereg_stat": cereg.get("reg_stat"),
+                            "cereg_act": cereg.get("reg_act"),
+                            "cereg_reject_cause": cereg.get("reg_reject_cause"),
+                            "cereg_reject_cause_class": cereg.get("reg_reject_cause_class"),
+                            "c5greg_stat": c5greg.get("reg_stat"),
+                            "cgatt": cgatt.get("cgatt"),
+                            "csq_rssi": csq_p.get("csq_rssi"),
+                            "cops_oper_present": bool(cops_p.get("cops_oper_present")),
+                        }
+                        if 3 in (creg.get("reg_stat"), cgreg.get("reg_stat"), cereg.get("reg_stat"), c5greg.get("reg_stat")):
+                            ceer_rej = _send_at_sanitized(
+                                afd, "AT+CEER", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
+                            ).get("ceer_cause_class")
+                            poll_entry["ceer_class"] = ceer_rej
+                            if ceer_rej and ceer_rej != "none":
+                                out["ceer_cause_class"] = ceer_rej
+                        reg_poll_history.append(poll_entry)
+                        ps_now = bool(
+                            out["sim1_cgatt"] == 1
+                            or cgreg.get("registered")
+                            or cereg.get("registered")
+                            or c5greg.get("registered")
                         )
-                        if reg and out["sim1_cgatt"] == 1:
+                        if stock_data_seq and reg and not ps_now:
+                            if stock_apn_prof_saved is None and monotonic_fn() + 10.0 < poll_until:
+                                stock_apn_prof_saved = _lookup_stock_default_apn_profile(
+                                    afd=afd,
+                                    apns_conf_path=apns_conf_path,
+                                    deadline=deadline,
+                                    monotonic_fn=monotonic_fn,
+                                    counters=counters,
+                                    run_cmd=run_cmd,
+                                )
+                                if stock_apn_prof_saved is not None:
+                                    out["apn_configured_by_probe"] = True
+                                    out["apn_source"] = "stock_apns_conf"
+                                    out["stock_data_seq"]["post_reg_setup"] = _apply_stock_apn_and_attach(
+                                        afd=afd,
+                                        apn_prof=stock_apn_prof_saved,
+                                        deadline=deadline,
+                                        monotonic_fn=monotonic_fn,
+                                        counters=counters,
+                                    )
+                            elif not stock_post_reg_refreshed and (monotonic_fn() - reg_start) >= 15.0 and monotonic_fn() + 8.0 < poll_until:
+                                stock_post_reg_refreshed = True
+                                _send_at_sanitized(afd, "AT+EGTYPE=4", 2.0, monotonic_fn, counters)
+                                out["stock_data_seq"]["post_reg_ps_state"] = _query_ps_state_snapshot(
+                                    afd, deadline, monotonic_fn, counters
+                                )
+                        if reg and ps_now:
                             break
                         if (
                             ia_pdp_probe
@@ -3170,6 +4045,7 @@ def probe_q5_wwan_channels(
                             and reg
                             and out["sim1_cgatt"] != 1
                             and not cgatt_post_reg_tried
+                            and (not stock_data_seq or stock_post_reg_refreshed)
                             and len(reg_poll_history) >= 2
                             and monotonic_fn() + 10.0 < poll_until
                         ):
@@ -3179,6 +4055,10 @@ def probe_q5_wwan_channels(
                             )
                             out["cgatt_set_ok"] = bool(cg_post.get("ok")) or bool(out["cgatt_set_ok"])
                             out["cgatt_set_cme_err"] = cg_post.get("cme_err")
+                            if not cg_post.get("ok"):
+                                out["ceer_cause_class"] = _send_at_sanitized(
+                                    afd, "AT+CEER", 1.5, monotonic_fn, counters
+                                ).get("ceer_cause_class")
                         if (
                             not reg
                             and not variation_tried
@@ -3197,6 +4077,110 @@ def probe_q5_wwan_channels(
                             break
                         sleep_fn(min(5.0, max(0.0, poll_until - monotonic_fn())))
                     out["reg_poll_history"] = reg_poll_history
+
+                    if home_plmn_probe and not reg and monotonic_fn() + 12.0 < deadline:
+                        crsm_diag: list[dict[str, object]] = []
+                        plmn_str = _lookup_home_plmn_code_in_memory(
+                            afd=afd,
+                            deadline=deadline,
+                            monotonic_fn=monotonic_fn,
+                            counters=counters,
+                            diag_sw=crsm_diag,
+                        )
+                        hp_res: dict[str, object] = {
+                            "home_plmn_resolved": plmn_str is not None,
+                            "crsm_status": crsm_diag,
+                        }
+                        if plmn_str is not None:
+                            rat_targets = (("gsm", 0),) if gsm_attach_test else (("lte", 7), ("gsm", 0))
+                            for rat_label, rat_act in rat_targets:
+                                if monotonic_fn() + 8.0 >= deadline:
+                                    break
+                                if stock_data_seq and stock_apn_prof_saved is None:
+                                    stock_apn_prof_saved = _lookup_stock_default_apn_profile(
+                                        afd=afd,
+                                        apns_conf_path=apns_conf_path,
+                                        deadline=deadline,
+                                        monotonic_fn=monotonic_fn,
+                                        counters=counters,
+                                        run_cmd=run_cmd,
+                                    )
+                                    if stock_apn_prof_saved is not None and isinstance(out.get("stock_data_seq"), dict):
+                                        out["apn_configured_by_probe"] = True
+                                        out["apn_source"] = "stock_apns_conf"
+                                        out["stock_data_seq"]["pre_home_setup"] = _apply_stock_apn_and_attach(
+                                            afd=afd,
+                                            apn_prof=stock_apn_prof_saved,
+                                            deadline=deadline,
+                                            monotonic_fn=monotonic_fn,
+                                            counters=counters,
+                                        )
+                                cops_t0 = monotonic_fn()
+                                cops_max_wait = 45.0 if len(rat_targets) == 1 else 25.0
+                                raw_cops1, _ = _send_at_raw(
+                                    afd,
+                                    f'AT+COPS=1,2,"{plmn_str}",{rat_act}',
+                                    min(cops_max_wait, max(2.0, deadline - monotonic_fn() - 10.0)),
+                                    monotonic_fn,
+                                    counters,
+                                )
+                                san_cops1 = parse_at_response_sanitized("AT+COPS=1,2", raw_cops1)
+                                del raw_cops1
+                                cops_done = bool(san_cops1.get("ok")) or bool(san_cops1.get("error"))
+                                st_snap = (
+                                    _query_ps_state_snapshot(afd, deadline, monotonic_fn, counters)
+                                    if cops_done
+                                    else {}
+                                )
+                                hp_res[rat_label] = {
+                                    "answered": bool(san_cops1.get("answered")),
+                                    "ok": bool(san_cops1.get("ok")),
+                                    "error": bool(san_cops1.get("error")),
+                                    "timed_out": not cops_done,
+                                    "elapsed_s": round(max(0.0, monotonic_fn() - cops_t0), 1),
+                                    "cme_err": san_cops1.get("cme_err"),
+                                    **st_snap,
+                                }
+                                if not cops_done:
+                                    break
+                                out["sim1_creg_stat"] = st_snap.get("creg_stat")
+                                out["sim1_creg_act"] = st_snap.get("creg_act")
+                                out["sim1_cgreg_stat"] = st_snap.get("cgreg_stat")
+                                out["sim1_cgreg_act"] = st_snap.get("cgreg_act")
+                                out["sim1_cereg_stat"] = st_snap.get("cereg_stat")
+                                out["sim1_cereg_act"] = st_snap.get("cereg_act")
+                                out["sim1_cereg_reject_cause"] = st_snap.get("cereg_rej")
+                                out["sim1_c5greg_stat"] = st_snap.get("c5greg_stat")
+                                out["sim1_c5greg_reject_cause"] = st_snap.get("c5greg_rej")
+                                out["sim1_cgatt"] = st_snap.get("cgatt")
+                                reg = bool(
+                                    st_snap.get("creg_stat") in (1, 5)
+                                    or st_snap.get("cgreg_stat") in (1, 5)
+                                    or st_snap.get("cereg_stat") in (1, 5)
+                                    or st_snap.get("c5greg_stat") in (1, 5)
+                                )
+                                out["sim1_registered"] = reg
+                                if reg:
+                                    ps_hp = bool(
+                                        st_snap.get("cgatt") == 1
+                                        or st_snap.get("cgreg_stat") in (1, 5)
+                                        or st_snap.get("cereg_stat") in (1, 5)
+                                        or st_snap.get("c5greg_stat") in (1, 5)
+                                    )
+                                    if not ps_hp and force_cgatt and monotonic_fn() + 8.0 < deadline:
+                                        cg_hp = _send_at_sanitized(afd, "AT+CGATT=1", 8.0, monotonic_fn, counters)
+                                        out["cgatt_set_ok"] = bool(cg_hp.get("ok")) or bool(out["cgatt_set_ok"])
+                                        out["cgatt_set_cme_err"] = cg_hp.get("cme_err")
+                                        st_snap2 = _query_ps_state_snapshot(afd, deadline, monotonic_fn, counters)
+                                        hp_res[f"{rat_label}_post_cgatt"] = st_snap2
+                                        out["sim1_cgatt"] = st_snap2.get("cgatt")
+                                        out["sim1_cgreg_stat"] = st_snap2.get("cgreg_stat")
+                                        out["sim1_cereg_stat"] = st_snap2.get("cereg_stat")
+                                    break
+                            del plmn_str
+                        if isinstance(out.get("stock_data_seq"), dict):
+                            out["stock_data_seq"]["home_plmn_probe"] = hp_res
+
                     if monotonic_fn() + 1.5 < deadline:
                         out["rf_cell_after"] = _query_rf_and_cell_snapshot(
                             afd, deadline, monotonic_fn, counters,
@@ -3249,6 +4233,7 @@ def probe_q5_wwan_channels(
                         reg
                         and ps_attached
                         and not out["cgdcont_cid1_apn_configured"]
+                        and not (stock_data_seq and stock_apn_prof_saved is not None)
                         and monotonic_fn() + 3.0 < deadline
                     ):
                         apn_tuple: tuple[str, str] | None = None
@@ -3256,6 +4241,12 @@ def probe_q5_wwan_channels(
                         if configured_apn and configured_apn.strip():
                             apn_tuple = (configured_apn.strip(), "IPV4V6")
                             apn_src = "configured"
+                        elif stock_apn_prof_saved is not None:
+                            apn_tuple = (
+                                str(stock_apn_prof_saved["apn"]),
+                                str(stock_apn_prof_saved.get("protocol") or "IPV4V6"),
+                            )
+                            apn_src = "stock_apns_conf"
                         else:
                             apn_tuple = _lookup_stock_default_apn(
                                 afd=afd,
@@ -3309,22 +4300,128 @@ def probe_q5_wwan_channels(
                     out["cgact_before_active_cids"] = act_before.get("active_cids") or []
 
                     if (
+                        stock_data_seq
+                        and reg
+                        and not ps_attached
+                        and monotonic_fn() + 2.5 < deadline
+                        and isinstance(out.get("stock_data_seq"), dict)
+                    ):
+                        out["stock_data_seq"]["step4_pre_ps_state"] = {
+                            **_query_ps_state_snapshot(afd, deadline, monotonic_fn, counters),
+                            "cemode": _send_at_sanitized(afd, "AT+CEMODE?", 1.5, monotonic_fn, counters).get("cemode"),
+                            "cgclass": _send_at_sanitized(afd, "AT+CGCLASS?", 1.5, monotonic_fn, counters).get("cgclass"),
+                            "edefroam": _send_at_sanitized(afd, "AT+EDEFROAM?", 1.5, monotonic_fn, counters).get("edefroam_val"),
+                        }
+
+                    if (
                         not act_before.get("cid1_active")
                         and reg
-                        and ps_attached
+                        and (ps_attached or (stock_data_seq and stock_apn_prof_saved is not None))
                         and monotonic_fn() + 1.5 < deadline
                     ):
-                        act = _send_at_sanitized(
-                            afd,
-                            "AT+CGACT=1,1",
-                            min(6.0, max(0.5, deadline - monotonic_fn())),
-                            monotonic_fn,
-                            counters,
-                        )
-                        out["cgact_activate_ok"] = bool(act.get("ok"))
-                        out["cgact_activate_error"] = bool(act.get("error"))
-                        out["cgact_activate_cme_err"] = act.get("cme_err")
-                        activated_cid1 = bool(act.get("ok"))
+                        if stock_data_seq and stock_apn_prof_saved is not None:
+                            apn_val = str(stock_apn_prof_saved["apn"])
+                            apn_type = str(stock_apn_prof_saved.get("apn_type") or "default")
+                            eapn = _send_at_sanitized(
+                                afd,
+                                f'AT+EAPNACT=1,"{apn_val}","{apn_type}",0',
+                                min(8.0, max(0.5, deadline - monotonic_fn())),
+                                monotonic_fn,
+                                counters,
+                            )
+                            del apn_val
+                            out["eapnact_activate_ok"] = bool(eapn.get("ok"))
+                            out["eapnact_activate_cme_err"] = eapn.get("cme_err")
+                            out["eapnact_aid"] = eapn.get("eapnact_aid")
+                            out["eapnact_cause"] = eapn.get("eapnact_cause")
+                            if eapn.get("ok"):
+                                out["apn_configured_by_probe"] = True
+                                out["apn_source"] = "configured" if (configured_apn and configured_apn.strip()) else "stock_apns_conf"
+                                aid_val = eapn.get("eapnact_aid")
+                                if aid_val is None and monotonic_fn() + 1.0 < deadline:
+                                    # +CGEV: ME PDN ACT <aid> can trail OK slightly as a URC.
+                                    urc_buf = bytearray()
+                                    urc_wait_until = min(deadline, monotonic_fn() + 0.8)
+                                    while monotonic_fn() < urc_wait_until:
+                                        rlist, _, _ = select.select(
+                                            [afd], [], [], max(0.05, urc_wait_until - monotonic_fn())
+                                        )
+                                        if not rlist:
+                                            break
+                                        try:
+                                            chunk = os.read(afd, 4096)
+                                        except (BlockingIOError, OSError):
+                                            break
+                                        if not chunk:
+                                            break
+                                        counters["at_rx_bytes"] += len(chunk)
+                                        urc_buf.extend(chunk)
+                                        m_cgev = re.search(
+                                            r"\+CGEV:\s*ME PDN ACT\s+(\d+)",
+                                            urc_buf.decode("latin1", errors="ignore"),
+                                        )
+                                        if m_cgev:
+                                            aid_val = int(m_cgev.group(1))
+                                            out["eapnact_aid"] = aid_val
+                                            break
+                                if aid_val is None:
+                                    act_mid = _send_at_sanitized(
+                                        afd,
+                                        "AT+CGACT?",
+                                        min(1.5, max(0.1, deadline - monotonic_fn())),
+                                        monotonic_fn,
+                                        counters,
+                                    )
+                                    mid_cids = act_mid.get("active_cids") or []
+                                    aid_val = int(mid_cids[0]) if isinstance(mid_cids, list) and mid_cids else 0
+                                    out["eapnact_aid"] = aid_val
+                                activated_eapn_aid = int(aid_val)
+                                activated_cid1 = True
+                                ifst_r = _send_at_sanitized(
+                                    afd,
+                                    f'AT+EPDN={activated_eapn_aid},"ifst",16',
+                                    min(1.5, max(0.1, deadline - monotonic_fn())),
+                                    monotonic_fn,
+                                    counters,
+                                )
+                                out["epdn_ifst_ok"] = bool(ifst_r.get("ok"))
+                                epdn_ran_r = _send_at_sanitized(
+                                    afd,
+                                    f'AT+EPDN={activated_eapn_aid},"ran"',
+                                    min(1.5, max(0.1, deadline - monotonic_fn())),
+                                    monotonic_fn,
+                                    counters,
+                                )
+                                out["epdn_ran"] = epdn_ran_r.get("epdn_ran")
+                                epdn_mtu_r = _send_at_sanitized(
+                                    afd,
+                                    f'AT+EPDN={activated_eapn_aid},"mtu"',
+                                    min(1.5, max(0.1, deadline - monotonic_fn())),
+                                    monotonic_fn,
+                                    counters,
+                                )
+                                out["epdn_mtu"] = epdn_mtu_r.get("epdn_mtu")
+                            else:
+                                deact_r = _send_at_sanitized(
+                                    afd,
+                                    'AT+EPDN=0,"deact_info"',
+                                    min(1.5, max(0.1, deadline - monotonic_fn())),
+                                    monotonic_fn,
+                                    counters,
+                                )
+                                out["epdn_deact_cause"] = deact_r.get("epdn_deact_cause")
+                        if not activated_cid1 and monotonic_fn() + 1.5 < deadline:
+                            act = _send_at_sanitized(
+                                afd,
+                                "AT+CGACT=1,1",
+                                min(6.0, max(0.5, deadline - monotonic_fn())),
+                                monotonic_fn,
+                                counters,
+                            )
+                            out["cgact_activate_ok"] = bool(act.get("ok"))
+                            out["cgact_activate_error"] = bool(act.get("error"))
+                            out["cgact_activate_cme_err"] = act.get("cme_err")
+                            activated_cid1 = bool(act.get("ok"))
                         if not activated_cid1 and monotonic_fn() + 3.0 < deadline:
                             cgdata = _send_at_sanitized(
                                 afd,
@@ -3335,7 +4432,12 @@ def probe_q5_wwan_channels(
                             )
                             out["cgdata_activate_ok"] = bool(cgdata.get("ok"))
                             activated_cid1 = bool(cgdata.get("ok"))
-                        if not activated_cid1 and apn_tuple_saved is not None and monotonic_fn() + 3.0 < deadline:
+                        if (
+                            not activated_cid1
+                            and not (stock_data_seq and stock_apn_prof_saved is not None)
+                            and apn_tuple_saved is not None
+                            and monotonic_fn() + 3.0 < deadline
+                        ):
                             eapn_val, eapn_proto = apn_tuple_saved
                             eapn = _send_at_sanitized(
                                 afd,
@@ -3346,10 +4448,14 @@ def probe_q5_wwan_channels(
                             )
                             del eapn_val, eapn_proto
                             out["eapnact_activate_ok"] = bool(eapn.get("ok"))
+                            out["eapnact_activate_cme_err"] = eapn.get("cme_err")
+                            out["eapnact_aid"] = eapn.get("eapnact_aid")
+                            out["eapnact_cause"] = eapn.get("eapnact_cause")
                             activated_cid1 = bool(eapn.get("ok"))
                     elif act_before.get("cid1_active"):
                         out["cgact_activate_ok"] = True
                     apn_tuple_saved = None
+                    stock_apn_prof_saved = None
 
                     if monotonic_fn() + 0.8 < deadline:
                         act_q = _send_at_sanitized(
@@ -3362,6 +4468,8 @@ def probe_q5_wwan_channels(
                     active_cids_after = out["cgact_after_active_cids"]
                     if not out["cid1_active"] and isinstance(active_cids_after, list) and active_cids_after:
                         target_cid = int(active_cids_after[0])
+                    elif not out["cid1_active"] and activated_eapn_aid is not None:
+                        target_cid = activated_eapn_aid
 
                     cgp_raw, _ = _send_at_raw(
                         afd, f"AT+CGPADDR={target_cid}", min(1.5, max(0.1, deadline - monotonic_fn())), monotonic_fn, counters
@@ -3371,6 +4479,24 @@ def probe_q5_wwan_channels(
                     )
                     net_params = _extract_pdp_net_params(cgp_raw, cgc_raw)
                     del cgp_raw, cgc_raw
+                    if activated_eapn_aid is not None and monotonic_fn() + 0.8 < deadline:
+                        epdn_addr_raw, _ = _send_at_raw(
+                            afd,
+                            f'AT+EPDN={activated_eapn_aid},"addr"',
+                            min(1.5, max(0.1, deadline - monotonic_fn())),
+                            monotonic_fn,
+                            counters,
+                        )
+                        epdn_addr = _extract_epdn_addr_params(epdn_addr_raw)
+                        del epdn_addr_raw
+                        out["epdn_addr_ok"] = (
+                            epdn_addr["ipv4"] is not None or epdn_addr["ipv6"] is not None
+                        )
+                        if net_params["ipv4"] is None and epdn_addr["ipv4"] is not None:
+                            net_params["ipv4"] = epdn_addr["ipv4"]
+                        if net_params["ipv6"] is None and epdn_addr["ipv6"] is not None:
+                            net_params["ipv6"] = epdn_addr["ipv6"]
+                        del epdn_addr
                     ipv4_val = net_params["ipv4"]
                     ipv6_val = net_params["ipv6"]
                     dns_v4_val = net_params["dns_v4"]
@@ -3405,8 +4531,13 @@ def probe_q5_wwan_channels(
                     out["wwan0_tx_packets"] = _read_sys_net_int(stats_dir / "tx_packets")
                     out["wwan0_rx_bytes"] = _read_sys_net_int(stats_dir / "rx_bytes")
                     out["wwan0_tx_bytes"] = _read_sys_net_int(stats_dir / "tx_bytes")
-                    out["wwan0_data_call_up"] = bool(
+                    any_pdn_active = bool(
                         out["cid1_active"]
+                        or (isinstance(active_cids_after, list) and len(active_cids_after) > 0)
+                        or out["eapnact_activate_ok"]
+                    )
+                    out["wwan0_data_call_up"] = bool(
+                        any_pdn_active
                         and out["wwan0_carrier"] == 1
                         and (out["pdp_has_ipv4"] or out["pdp_has_ipv6"])
                         and int(out["http_rx_bytes"] or 0) > 0
@@ -3415,9 +4546,19 @@ def probe_q5_wwan_channels(
         except OSError as exc:
             out["at_open_errno"] = exc.errno
         finally:
+            _ACTIVE_URC_LOG = None
+            _ACTIVE_URC_MONO = None
+            stock_apn_prof_saved = None
             if afd >= 0:
-                if activated_cid1:
+                if activated_eapn_aid is not None:
+                    _send_at_sanitized(afd, f"AT+EAPNACT=0,{activated_eapn_aid},0", 2.0, monotonic_fn, counters)
+                elif activated_cid1:
                     _send_at_sanitized(afd, "AT+CGACT=0,1", 2.0, monotonic_fn, counters)
+                if lte_attach_test or gsm_attach_test or home_plmn_probe:
+                    _send_at_sanitized(afd, "AT+ERAT=22,128", 2.0, monotonic_fn, counters)
+                if home_plmn_probe:
+                    _send_at_sanitized(afd, "AT+CFUN=4", 2.0, monotonic_fn, counters)
+                    _send_at_sanitized(afd, "AT+COPS=0", 2.0, monotonic_fn, counters)
                 os.close(afd)
             if set_link_up:
                 run_cmd(["ip", "link", "set", "dev", "wwan0", "down"], DEFAULT_CMD_TIMEOUT_SECONDS)
@@ -3566,6 +4707,14 @@ def format_summary_text(summary: dict[str, object]) -> str:
             )
         if q5_probe.get("reg_variations_tried"):
             lines.append(f"Reg variations: {q5_probe.get('variation_steps')}")
+        if q5_probe.get("stock_data_seq_tried"):
+            lines.append(
+                f"Stock data seq: apn_pre={q5_probe.get('stock_data_seq', {}).get('apn_resolved_pre_reg')} "
+                f"eapnact_ok={q5_probe.get('eapnact_activate_ok')} aid={q5_probe.get('eapnact_aid')} "
+                f"cause={q5_probe.get('eapnact_cause')} epdn_ifst={q5_probe.get('epdn_ifst_ok')} "
+                f"epdn_addr={q5_probe.get('epdn_addr_ok')} ran={q5_probe.get('epdn_ran')} "
+                f"mtu={q5_probe.get('epdn_mtu')} deact_cause={q5_probe.get('epdn_deact_cause')}"
+            )
     lines.append(
         f"Teardown: mtcmos={td['mtcmos_off']} flight_mode_1={td['flight_mode_on']} "
         f"rmmod_ok={td.get('rmmod_ok')} remaining={td.get('modules_remaining')} "
@@ -3673,7 +4822,11 @@ def execute_live_cycle(
     skip_cops2: bool = False,
     force_cgatt: bool = False,
     lte_attach_test: bool = False,
+    gsm_attach_test: bool = False,
+    home_plmn_probe: bool = False,
     ia_pdp_probe: bool = False,
+    stock_data_seq: bool = False,
+    blank_ia_apn: bool = False,
     module_dir: Path,
     evidence_dir: Path,
     allow_builtin_wwan: bool,
@@ -3803,8 +4956,16 @@ def execute_live_cycle(
                 probe_kwargs["force_cgatt"] = True
             if lte_attach_test:
                 probe_kwargs["lte_attach_test"] = True
+            if gsm_attach_test:
+                probe_kwargs["gsm_attach_test"] = True
+            if home_plmn_probe:
+                probe_kwargs["home_plmn_probe"] = True
             if ia_pdp_probe:
                 probe_kwargs["ia_pdp_probe"] = True
+            if stock_data_seq:
+                probe_kwargs["stock_data_seq"] = True
+            if blank_ia_apn:
+                probe_kwargs["blank_ia_apn"] = True
             q5_probe_result = probe_fn(**probe_kwargs)
             while True:
                 if not hs3_only:
@@ -4038,9 +5199,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --reg-variations, set ECNCFG=1,1,,1, CEMODE=2, CGCLASS=B, and ERAT=3 (LTE-only).",
     )
     parser.add_argument(
+        "--gsm-attach-test",
+        action="store_true",
+        help="With --reg-variations, set ERAT=0 (GSM-only, restoring ERAT=22,128 on teardown) to skip 36 s NR/LTE search.",
+    )
+    parser.add_argument(
+        "--home-plmn-probe",
+        action="store_true",
+        help="If unregistered after 40 s, attempt direct AT+COPS=1,2,<home> LTE then GSM registration in RAM only.",
+    )
+    parser.add_argument(
         "--ia-pdp-probe",
         action="store_true",
         help="With --reg-variations, set EIAREG=1/EIAMDPREFER=1 and configure EIAAPN/CGDCONT on registration.",
+    )
+    parser.add_argument(
+        "--stock-data-seq",
+        action="store_true",
+        help="Run exact stock libmtk-ril.so pre-RF, EIAAPN/EAPNSET, EDATASIM/EDALLOW/ECNCFG/EGTYPE=4, and EAPNACT/EPDN sequence.",
+    )
+    parser.add_argument(
+        "--blank-ia-apn",
+        action="store_true",
+        help="With --reg-variations, clear EAPNSET and set blank EIAAPN with EMOBD/EDATASIM/ECNCFG/EGTYPE=4.",
     )
     return parser
 
@@ -4145,7 +5326,11 @@ def main(
         skip_cops2=bool(args.skip_cops2),
         force_cgatt=bool(args.force_cgatt),
         lte_attach_test=bool(args.lte_attach_test),
+        gsm_attach_test=bool(args.gsm_attach_test),
+        home_plmn_probe=bool(args.home_plmn_probe),
         ia_pdp_probe=bool(args.ia_pdp_probe),
+        stock_data_seq=bool(args.stock_data_seq),
+        blank_ia_apn=bool(args.blank_ia_apn),
         module_dir=args.module_dir,
         evidence_dir=args.evidence_dir,
         allow_builtin_wwan=bool(args.allow_builtin_wwan),

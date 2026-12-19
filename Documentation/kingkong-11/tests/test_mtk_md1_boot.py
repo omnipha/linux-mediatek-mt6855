@@ -6817,6 +6817,17 @@ class TestMtkMd1BootIntegration(unittest.TestCase):
         self.assertIn("mtk_md1_q4_record_fs_stat(", done_fn)
         self.assertIn("Q4 FS stat[%u]: op=0x%04x class=%s st=%d post_hs3=%u denied=%u cnt=%u", sum_fn)
 
+    def test_q5_sync_io_back_does_not_overwrite_tx_counters(self):
+        src = DRV.read_text()
+        sync_fn = src.split("static void mtk_md1_q5_sync_io_back(", 1)[1].split("\n}\n", 1)[0]
+        self.assertNotIn(".tx_seq", sync_fn)
+        self.assertNotIn(".tx_pkts", sync_fn)
+        self.assertNotIn(".tx_bytes", sync_fn)
+        self.assertIn(".preopen_rx_cnt = st[i].preopen_rx_cnt", sync_fn)
+        self.assertIn(".rx_pkts = st[i].rx_pkts", sync_fn)
+        self.assertIn(".rx_bytes = st[i].rx_bytes", sync_fn)
+        self.assertIn(".rx_drop_cnt = st[i].rx_drop_cnt", sync_fn)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2047,6 +2047,171 @@ class TestStaticAndSubprocessBoundaries(unittest.TestCase):
         self.assertTrue(cli_args.ia_pdp_probe)
         self.assertTrue(cli_args.force_cgatt)
 
+        psbearer = probe.parse_at_response_sanitized("AT+PSBEARER?", "\r\n+PSBEARER: 1,1\r\nOK\r\n")
+        self.assertEqual(psbearer["psbearer_values"], [1, 1])
+        epsb = probe.parse_at_response_sanitized("AT+EPSB?", "\r\n+EPSB: 1\r\nOK\r\n")
+        self.assertEqual(epsb["epsb_val"], 1)
+        edefroam = probe.parse_at_response_sanitized("AT+EDEFROAM?", "\r\n+EDEFROAM: 1\r\nOK\r\n")
+        self.assertEqual(edefroam["edefroam_val"], 1)
+        edatasim = probe.parse_at_response_sanitized("AT+EDATASIM?", "\r\n+EDATASIM: 1\r\nOK\r\n")
+        self.assertEqual(edatasim["edatasim_val"], 1)
+        edallow = probe.parse_at_response_sanitized("AT+EDALLOW?", "\r\n+EDALLOW: 2,1\r\nOK\r\n")
+        self.assertEqual(edallow["edallow_values"], [2, 1])
+        eroambar = probe.parse_at_response_sanitized("AT+EROAMBAR?", "\r\n+EROAMBAR: 0,0\r\nOK\r\n")
+        self.assertEqual(eroambar["eroambar_values"], [0, 0])
+        epscfg = probe.parse_at_response_sanitized(
+            'AT+EPSCONFIG?,"nr_ps"', '\r\n+EPSCONFIG: "nr_ps",0\r\nOK\r\n'
+        )
+        self.assertEqual(epscfg["epsconfig_nr_ps"], 0)
+
+        eapnact_ok = probe.parse_at_response_sanitized(
+            'AT+EAPNACT=1,"main.internet","default",0',
+            "\r\n+EAPNACT: 0,0\r\n+CGEV: ME PDN ACT 3\r\nOK\r\n",
+        )
+        self.assertTrue(eapnact_ok["ok"])
+        self.assertEqual(eapnact_ok["eapnact_aid"], 3)
+        self.assertEqual(eapnact_ok["eapnact_cause"], 0)
+
+        epdn_addr_raw = '\r\n+EPDN: 3,"addr","192.0.2.10","2001:db8::10"\r\nOK\r\n'
+        epdn_addr_san = probe.parse_at_response_sanitized('AT+EPDN=3,"addr"', epdn_addr_raw)
+        self.assertTrue(epdn_addr_san["has_ipv4"])
+        self.assertTrue(epdn_addr_san["has_ipv6"])
+        self.assertNotIn("192.0.2.10", json.dumps(epdn_addr_san))
+        self.assertNotIn("2001:db8::10", json.dumps(epdn_addr_san))
+        self.assertEqual(
+            probe._extract_epdn_addr_params(epdn_addr_raw),
+            {"ipv4": "192.0.2.10", "ipv6": "2001:db8::10"},
+        )
+        epdn_ran = probe.parse_at_response_sanitized('AT+EPDN=3,"ran"', '\r\n+EPDN: 3,"ran",2\r\nOK\r\n')
+        self.assertEqual(epdn_ran["epdn_ran"], 2)
+        epdn_mtu = probe.parse_at_response_sanitized('AT+EPDN=3,"mtu"', '\r\n+EPDN: 3,"mtu",1500\r\nOK\r\n')
+        self.assertEqual(epdn_mtu["epdn_mtu"], 1500)
+        epdn_deact = probe.parse_at_response_sanitized(
+            'AT+EPDN=0,"deact_info"', '\r\n+EPDN: 0,"deact_info",33\r\nOK\r\n'
+        )
+        self.assertEqual(epdn_deact["epdn_deact_cause"], 33)
+
+        prof = probe._select_default_apn_profile_from_xml(
+            (
+                '<apns count="1">'
+                '<apn carrier="FakeMain" mcc="999" mnc="01" apn="main.internet" '
+                'type="default,supl" protocol="IPV4V6" roaming_protocol="IP" authtype="3" '
+                'user="u" password="p" bearer_bitmask="0" />'
+                "</apns>"
+            ),
+            "999",
+            "01",
+        )
+        self.assertEqual(
+            prof,
+            {
+                "apn": "main.internet",
+                "apn_type": "default,supl",
+                "protocol": "IPV4V6",
+                "roaming_protocol": "IP",
+                "authtype": 2,
+                "user": "u",
+                "password": "p",
+                "bearer_bitmask": 0x7FFDFFFF,
+            },
+        )
+        self.assertEqual(
+            probe._extract_ehplmn_plmn_candidates('\r\n+CRSM: 144,0,"99F910FFFFFF"\r\nOK\r\n'),
+            [("999", "01")],
+        )
+        self.assertEqual(
+            probe._extract_sim_plmn_candidates_in_memory(
+                ef_imsi_crsm_raw='\r\n+CRSM: 144,0,"089999100000000001"\r\nOK\r\n',
+                crsm_raw='\r\n+CRSM: 144,0,"00000002"\r\nOK\r\n',
+            ),
+            [("999", "01"), ("999", "010")],
+        )
+        stock_cli = probe.build_parser().parse_args(
+            [
+                "--dry-run",
+                "--sensitive-root-mode",
+                "real",
+                "--stock-data-seq",
+                "--blank-ia-apn",
+                "--gsm-attach-test",
+                "--home-plmn-probe",
+            ]
+        )
+        self.assertTrue(stock_cli.stock_data_seq)
+        self.assertTrue(stock_cli.blank_ia_apn)
+        self.assertTrue(stock_cli.gsm_attach_test)
+        self.assertTrue(stock_cli.home_plmn_probe)
+
+        fake_counters = {"at_cmds": 0}
+        with mock.patch.object(
+            probe,
+            "_send_at_raw",
+            side_effect=[
+                ('\r\n+CRSM: 144,0,"99F910FFFFFF"\r\nOK\r\n', {"ok": True}),
+            ],
+        ):
+            self.assertEqual(
+                probe._lookup_home_plmn_code_in_memory(
+                    afd=10,
+                    deadline=100.0,
+                    monotonic_fn=lambda: 10.0,
+                    counters=fake_counters,
+                ),
+                "99901",
+            )
+        with mock.patch.object(
+            probe,
+            "_send_at_raw",
+            side_effect=[
+                ('\r\n+CRSM: 144,0,"FFFFFFFFFFFF"\r\nOK\r\n', {"ok": True}),
+                ('\r\n+CRSM: 144,0,"FFFFFFFFFFFF"\r\nOK\r\n', {"ok": True}),
+                ('\r\n+CRSM: 144,0,"089999100000000001"\r\nOK\r\n', {"ok": True}),
+                ('\r\n+CRSM: 144,0,"00000002"\r\nOK\r\n', {"ok": True}),
+            ],
+        ):
+            self.assertEqual(
+                probe._lookup_home_plmn_code_in_memory(
+                    afd=10,
+                    deadline=100.0,
+                    monotonic_fn=lambda: 10.0,
+                    counters=fake_counters,
+                ),
+                "99901",
+            )
+        with mock.patch.object(
+            probe,
+            "_send_at_raw",
+            side_effect=[
+                ('\r\n+CRSM: 106,130\r\nOK\r\n', {"ok": True}),
+                ('\r\n+CRSM: 108,6\r\nOK\r\n', {"ok": True}),
+                ('\r\n+CRSM: 144,0,"99F910FFFFFF"\r\nOK\r\n', {"ok": True}),
+            ],
+        ):
+            diag: list[dict[str, object]] = []
+            self.assertEqual(
+                probe._lookup_home_plmn_code_in_memory(
+                    afd=10,
+                    deadline=100.0,
+                    monotonic_fn=lambda: 10.0,
+                    counters=fake_counters,
+                    diag_sw=diag,
+                ),
+                "99901",
+            )
+            self.assertEqual(diag[-1]["sw1"], 144)
+
+        self.assertEqual(probe.parse_at_response_sanitized("AT+ES3G?", "+ES3G: 1,1\r\nOK\r\n")["es3g_values"], [1, 1])
+        self.assertEqual(probe.parse_at_response_sanitized("AT+EMOBD?", "+EMOBD: 0\r\nOK\r\n")["emobd_val"], 0)
+        self.assertEqual(probe.parse_at_response_sanitized("AT+EDRAT?", "+EDRAT: 1\r\nOK\r\n")["edrat_val"], 1)
+        self.assertEqual(probe.parse_at_response_sanitized("AT+ESIMAPP=1,0", '+ESIMAPP: 1, 2, "AIDHEX"\r\nOK\r\n')["int_fields"], [1, 2])
+        urcs = probe._extract_sanitized_urcs_from_text(
+            '+EREJINFO: 1, 14, 7, 1, 0, 2\r\n+CEREG: 2,"BEEF","12345678",7,0,14\r\n+CGEV: NW DETACH\r\n',
+            12.3,
+        )
+        self.assertEqual(urcs[0], {"t_s": 12.3, "urc": "EREJINFO", "vals": [1, 14, 7, 1, 0, 2]})
+        self.assertEqual(urcs[1], {"t_s": 12.3, "urc": "CEREG", "stat": 2, "act": 7, "trailing": [0, 14]})
+        self.assertEqual(urcs[2], {"t_s": 12.3, "urc": "CGEV", "ev": "nw_detach"})
+
 
 if __name__ == "__main__":
     unittest.main()

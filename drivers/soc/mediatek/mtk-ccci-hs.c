@@ -17,6 +17,7 @@
 #include <linux/unaligned.h>
 #ifdef __KERNEL__
 #include <asm/barrier.h>
+#include <linux/compiler.h>
 #endif
 
 #include "mtk-ccci-hs.h"
@@ -1426,13 +1427,20 @@ int mtk_ccci_ringbuf_enqueue_tx(void *buf, size_t buf_len, const void *pkt,
 	w = (w + MTK_CCCI_RB_PKT_FTR_LEN) % info.tx_len;
 
 #ifdef __KERNEL__
-	wmb(); /* Drain WC payload/header writes before advancing tx_write */
+	wmb(); /* Drain WC payload/header writes before readback sync */
+	(void)READ_ONCE(*(const u8 *)(tx_buf +
+				      ((w + info.tx_len -
+					MTK_CCCI_RB_PKT_FTR_LEN) %
+				       info.tx_len)));
+	mb(); /* Ensure MEMREMAP_WC payload retires to DRAM before tx_write */
 #else
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
 	put_le32_at(buf, 0x18, w);
 #ifdef __KERNEL__
-	wmb(); /* Ensure tx_write update is visible before CCIF kick */
+	wmb(); /* Drain tx_write update before readback sync */
+	(void)READ_ONCE(*(const u32 *)((const u8 *)buf + 0x18));
+	mb(); /* Ensure tx_write retires to DRAM before CCIF kick */
 #else
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
