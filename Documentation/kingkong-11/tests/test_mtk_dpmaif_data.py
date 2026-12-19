@@ -2066,6 +2066,8 @@ static void test_rx_ring_wrap_pit_seq_wrap_and_overflow_guards(void)
 	assert(mtk_dpmaif_net_register(&net, &dev, &plat, true, true, &ncfg,
 				       &net_ops) == 0);
 	assert(mtk_dpmaif_data_start(&data, true, true) == 0);
+	assert((g_sim.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_PD_DL_BAT_INIT_CON1 / 4U] &
+		MTK_DPMAIF_BAT_EN_MSK) != 0U);
 	assert(g_sim.links[0]->netdev_ops->ndo_open(g_sim.links[0]) == 0);
 
 	/* Run 150 packets (300 PITs -> wraps pit_seq 250->0 AND pit_ring & bat_ring) */

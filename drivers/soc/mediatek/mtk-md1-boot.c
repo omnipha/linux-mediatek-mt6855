@@ -8521,8 +8521,53 @@ static void mtk_md1_teardown_dpmaif_data(struct mtk_md1_boot *ctx)
 		flush_workqueue(wq);
 		destroy_workqueue(wq);
 	}
-	if (was_active)
+	if (was_active) {
+		u32 hw_pit_w = 0U;
+		u16 hw_bat_r = 0U, hw_drb_r = 0U;
+		u32 q;
+
+		if (ctx->dpmaif_active && ctx->dpmaif.hw_initialized) {
+			(void)mtk_dpmaif_plat_read_dl_pit_widx(&ctx->dpmaif,
+							       &hw_pit_w);
+			(void)mtk_dpmaif_plat_read_dl_bat_ridx(&ctx->dpmaif,
+							       false,
+							       &hw_bat_r);
+		}
+		dev_info(ctx->dev,
+			 "DPMAIF RX stats: pkts=%llu bytes=%llu drop=%llu err=%llu pit_tmo=%llu refill=%llu pit=(r=%u w=%u hw_w=%u) bat=(r=%u w=%u hw_r=%u) ul=(0x%08x/0x%08x) dl=(0x%08x/0x%08x)\n",
+			 ctx->dpmaif_data.rx.rx_packets,
+			 ctx->dpmaif_data.rx.rx_bytes,
+			 ctx->dpmaif_data.rx.rx_dropped,
+			 ctx->dpmaif_data.rx.rx_errors,
+			 ctx->dpmaif_data.rx.pit_seq_timeouts,
+			 ctx->dpmaif_data.rx.refill_calls,
+			 ctx->dpmaif_data.rx.pit_ring.rd_idx,
+			 ctx->dpmaif_data.rx.pit_ring.wr_idx, hw_pit_w,
+			 ctx->dpmaif_data.rx.bat.ring.rd_idx,
+			 ctx->dpmaif_data.rx.bat.ring.wr_idx, hw_bat_r,
+			 ctx->dpmaif.ul_l2_isr, ctx->dpmaif.ul_l2_mask,
+			 ctx->dpmaif.dl_l2_isr, ctx->dpmaif.dl_l2_mask);
+		for (q = 0U; q < MTK_DPMAIF_V3_TXQ_NUM; q++) {
+			struct mtk_dpmaif_txq_data *txq = &ctx->dpmaif_data.txq[q];
+
+			if (!txq->tx_packets && !txq->tx_done_cnt &&
+			    !txq->tx_errors && !txq->tx_dropped)
+				continue;
+			hw_drb_r = 0U;
+			if (ctx->dpmaif_active && ctx->dpmaif.hw_initialized)
+				(void)mtk_dpmaif_plat_read_ul_drb_ridx(&ctx->dpmaif,
+								       (u8)q,
+								       &hw_drb_r);
+			dev_info(ctx->dev,
+				 "DPMAIF TXQ[%u] stats: pkts=%llu bytes=%llu drbs=%llu done=%llu drop=%llu err=%llu busy=%llu drb=(rel=%u w=%u hw_r=%u)\n",
+				 q, txq->tx_packets, txq->tx_bytes,
+				 txq->tx_drbs, txq->tx_done_cnt,
+				 txq->tx_dropped, txq->tx_errors,
+				 txq->tx_busy_cnt, txq->ring.rel_idx,
+				 txq->ring.wr_idx, hw_drb_r);
+		}
 		mtk_dpmaif_data_teardown(&ctx->dpmaif_data);
+	}
 	memset(&ctx->dpmaif_net_ops, 0, sizeof(ctx->dpmaif_net_ops));
 }
 

@@ -341,6 +341,8 @@ int mtk_dpmaif_plat_hw_reset(struct mtk_dpmaif_plat_state *st);
 
 int mtk_dpmaif_plat_add_dl_bat(struct mtk_dpmaif_plat_state *st, u16 count,
 			       bool is_frag);
+int mtk_dpmaif_plat_set_dl_bat_en(struct mtk_dpmaif_plat_state *st,
+				  bool enable, bool is_frag);
 int mtk_dpmaif_plat_add_dl_pit(struct mtk_dpmaif_plat_state *st, u32 count);
 int mtk_dpmaif_plat_add_ul_drb(struct mtk_dpmaif_plat_state *st, u8 q_num,
 			       u16 entries);

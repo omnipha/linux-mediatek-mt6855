@@ -901,6 +901,46 @@ err_unwind:
 }
 EXPORT_SYMBOL_GPL(mtk_dpmaif_plat_probe_setup);
 
+int mtk_dpmaif_plat_set_dl_bat_en(struct mtk_dpmaif_plat_state *st,
+				  bool enable, bool is_frag)
+{
+	u32 init_val;
+	int ret;
+
+	if (!st || !st->mmio_mapped || !st->hw_initialized)
+		return -EINVAL;
+	if (is_frag && !st->cfg.enable_frg)
+		return -EOPNOTSUPP;
+
+	/*
+	 * drv3_dpmaif_dl_all_queue_en / drv3_dpmaif_dl_all_frg_queue_en:
+	 * toggle BIT(16) in PD_DL_BAT_INIT_CON1 and commit with ONLY
+	 * INIT_EN (plus FRG_INIT for frag) — never ALLSET after BAT fill,
+	 * otherwise HW resets the BAT pointers (ccci_dpmaif.ko 0x1a534/0x1c584).
+	 */
+	dpmaif_rmw32(st, MTK_DPMAIF_WIN_PD_UL, MTK_DPMAIF_PD_DL_BAT_INIT_CON1,
+		     MTK_DPMAIF_BAT_EN_MSK,
+		     enable ? MTK_DPMAIF_BAT_EN_MSK : 0U);
+
+	ret = dpmaif_poll_mask_clear(st, MTK_DPMAIF_WIN_PD_UL,
+				     MTK_DPMAIF_PD_DL_BAT_INIT,
+				     MTK_DPMAIF_DL_BAT_INIT_NOT_RDY);
+	if (ret)
+		return ret;
+
+	init_val = MTK_DPMAIF_DL_BAT_INIT_EN;
+	if (is_frag)
+		init_val |= MTK_DPMAIF_DL_BAT_FRG_INIT;
+
+	dpmaif_wr32(st, MTK_DPMAIF_WIN_PD_UL, MTK_DPMAIF_PD_DL_BAT_INIT,
+		    init_val);
+
+	return dpmaif_poll_mask_clear(st, MTK_DPMAIF_WIN_PD_UL,
+				      MTK_DPMAIF_PD_DL_BAT_INIT,
+				      MTK_DPMAIF_DL_BAT_INIT_NOT_RDY);
+}
+EXPORT_SYMBOL_GPL(mtk_dpmaif_plat_set_dl_bat_en);
+
 int mtk_dpmaif_plat_add_dl_bat(struct mtk_dpmaif_plat_state *st, u16 count,
 			       bool is_frag)
 {

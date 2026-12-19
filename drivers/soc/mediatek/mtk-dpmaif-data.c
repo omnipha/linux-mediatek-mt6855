@@ -1479,6 +1479,27 @@ int mtk_dpmaif_data_start(struct mtk_dpmaif_data_state *data,
 	    !data->plat || !data->plat->hw_initialized)
 		return -ENODEV;
 
+	/*
+	 * Enable DL FRG + normal BAT queues after initial BAT/FRG population,
+	 * matching stock ccci_dpmaif_bat_start_v3() (0x20e80..0x20eb0).
+	 */
+	if (data->cfg.enable_frg) {
+		int ret = mtk_dpmaif_plat_set_dl_bat_en(data->plat, true, true);
+
+		if (ret)
+			return ret;
+	}
+	{
+		int ret = mtk_dpmaif_plat_set_dl_bat_en(data->plat, true, false);
+
+		if (ret) {
+			if (data->cfg.enable_frg)
+				(void)mtk_dpmaif_plat_set_dl_bat_en(data->plat,
+								    false, true);
+			return ret;
+		}
+	}
+
 	for (q = 0U; q < data->cfg.txq_num; q++) {
 		unsigned long flags;
 
@@ -1500,6 +1521,12 @@ void mtk_dpmaif_data_stop(struct mtk_dpmaif_data_state *data)
 		return;
 
 	data->started = false;
+	if (data->plat && data->plat->hw_initialized) {
+		(void)mtk_dpmaif_plat_set_dl_bat_en(data->plat, false, false);
+		if (data->cfg.enable_frg)
+			(void)mtk_dpmaif_plat_set_dl_bat_en(data->plat, false,
+							    true);
+	}
 	for (q = 0U; q < MTK_DPMAIF_V3_TXQ_NUM; q++) {
 		unsigned long flags;
 

@@ -853,6 +853,22 @@ static void test_doorbells_status_and_irq(void)
 	hw.stick_mask_active = false;
 	hw.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_PD_DL_BAT_ADD / 4U] = 0U;
 
+	/* Explicit DL BAT enable/disable uses INIT_EN only (never ALLSET) */
+	assert(mtk_dpmaif_plat_set_dl_bat_en(&st, true, true) == 0);
+	assert((hw.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_PD_DL_BAT_INIT_CON1 / 4U] &
+		MTK_DPMAIF_BAT_EN_MSK) != 0U);
+	assert((hw.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_PD_DL_BAT_INIT / 4U] &
+		(MTK_DPMAIF_DL_BAT_INIT_ALLSET | MTK_DPMAIF_DL_BAT_FRG_INIT)) ==
+	       MTK_DPMAIF_DL_BAT_FRG_INIT);
+	assert(mtk_dpmaif_plat_set_dl_bat_en(&st, true, false) == 0);
+	assert((hw.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_PD_DL_BAT_INIT_CON1 / 4U] &
+		MTK_DPMAIF_BAT_EN_MSK) != 0U);
+	assert((hw.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_PD_DL_BAT_INIT / 4U] &
+		(MTK_DPMAIF_DL_BAT_INIT_ALLSET | MTK_DPMAIF_DL_BAT_FRG_INIT)) == 0U);
+	assert(mtk_dpmaif_plat_set_dl_bat_en(&st, false, false) == 0);
+	assert((hw.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_PD_DL_BAT_INIT_CON1 / 4U] &
+		MTK_DPMAIF_BAT_EN_MSK) == 0U);
+
 	/* Explicit disable_irq is idempotent with teardown */
 	mtk_dpmaif_plat_disable_irq(&st);
 	assert(hw.irq_enabled == 0 && !st.irq_enabled);

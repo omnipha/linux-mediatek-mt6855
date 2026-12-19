@@ -2352,6 +2352,119 @@ class TestStaticAndSubprocessBoundaries(unittest.TestCase):
         self.assertEqual(urcs[1], {"t_s": 12.3, "urc": "CEREG", "stat": 2, "act": 7, "trailing": [0, 14]})
         self.assertEqual(urcs[2], {"t_s": 12.3, "urc": "CGEV", "ev": "nw_detach"})
 
+    def test_mux_dsds_helpers_and_sanitization(self) -> None:
+        # 1. TS 27.010 basic-mode frame round-trip and corrupted-FCS rejection
+        f_sabm = probe._cmux_build_frame(8, 0x3F, b"", cr=1)
+        f_uih = probe._cmux_build_frame(8, 0xEF, b"AT+CPIN?\r", cr=1)
+        f_long = probe._cmux_build_frame(3, 0xEF, b"A" * 140, cr=1)
+        buf = bytearray(f_sabm + f_uih + f_long)
+        frames = probe._cmux_parse_frames(buf)
+        self.assertEqual(len(frames), 3)
+        self.assertEqual(frames[0], (8, 1, 0x3F, b"", True))
+        self.assertEqual(frames[1], (8, 1, 0xEF, b"AT+CPIN?\r", True))
+        self.assertEqual(frames[2], (3, 1, 0xEF, b"A" * 140, True))
+        self.assertEqual(len(buf), 1)  # trailing 0xF9 delimiter kept
+
+        bad = bytearray(f_uih)
+        bad[-2] ^= 0x01  # corrupt FCS byte
+        bad_frames = probe._cmux_parse_frames(bad)
+        self.assertEqual(len(bad_frames), 1)
+        self.assertFalse(bad_frames[0][4])
+
+        # 2. CGPADDR + CGCONTRDP (4-octet, 8-octet, and self-IP exclusion from DNS)
+        p4, p6 = probe._parse_cgpaddr_in_memory('+CGPADDR: 1,"192.0.2.10"\r\nOK\r\n')
+        self.assertEqual(p4, "192.0.2.10")
+        self.assertIsNone(p6)
+        rdp = probe._parse_cgcontrdp_in_memory(
+            '+CGCONTRDP: 1,5,"test.apn","192.0.2.10.255.255.255.0","",'
+            '"198.51.100.1","198.51.100.2"\r\nOK\r\n'
+        )
+        self.assertEqual(rdp["ipv4"], "192.0.2.10")
+        self.assertEqual(rdp["dns_v4"], ["198.51.100.1", "198.51.100.2"])
+        dns_only = probe._extract_dns_v4_excluding_self(
+            '+EPDN: 1,"addr",0,"192.0.2.10","198.51.100.9"\r\nOK\r\n',
+            "192.0.2.10",
+        )
+        self.assertEqual(dns_only, ["198.51.100.9"])
+
+        # 3. --mux-dsds CLI flag and sanitized MUX-DSDS summary line
+        args = probe.build_parser().parse_args(
+            ["--dry-run", "--sensitive-root-mode", "real", "--mux-dsds"]
+        )
+        self.assertTrue(args.mux_dsds)
+        sample = {
+            "handshake": {
+                "stage_reached": "HS3_READY",
+                "hs_rc": 0,
+                "fsm_state_name": "READY",
+                "fail_reason_name": "NONE",
+                "hs1_match": True,
+                "hs1_parsed": True,
+                "hs2_sent": True,
+                "hs3_verified": True,
+                "rpc_count": 33,
+                "rpc_unhandled": 0,
+                "fs_seen": True,
+                "fs_count": 10,
+                "fs_denied": 0,
+                "fs_stats": [],
+            },
+            "fs_sequence": [],
+            "exception": {
+                "ccif_ex": False,
+                "wdt_irq_count": 0,
+                "ex_overview_v5": False,
+                "ex_type": None,
+                "code": None,
+                "file_basename": None,
+                "line": None,
+                "kernel_fault_lines": 0,
+            },
+            "dpmaif": {
+                "status": "net_registered",
+                "ver": 3,
+                "coda_ver": "0x20171111",
+                "bat_entries": 8192,
+                "pit_entries": 16384,
+                "net_registered": True,
+                "l2_err_count": 0,
+                "tx_done_err_count": 0,
+            },
+            "q5": {
+                "bind_ok": True,
+                "ports_registered": [{"name": "ttyC0"}],
+                "at_preopen_pkts": 1,
+                "at_preopen_bytes": 40,
+                "mipc_preopen_drops": 0,
+                "err_count": 0,
+            },
+            "q5_probe": {
+                "mux_dsds": True, "cmux_ok": True, "dlcis_opened": 7, "mux_bad_fcs": 0,
+                "active_slot": 2, "reg_t_s": 50.6, "creg_stat": 1, "cgreg_stat": 1,
+                "cereg_stat": 1, "cgatt": 1, "eapnact_ok": True, "eapnact_aid": 1,
+                "epdn_ifst_ok": True, "pdp_has_ipv4": True, "pdp_has_dns": True,
+                "pdp_ip_configured": True, "dns_ok": True, "dns_has_a": True,
+                "http_ok": True, "http_status": 200, "http_rx_bytes": 930,
+                "wwan0_tx_packets": 8, "wwan0_tx_bytes": 481,
+                "wwan0_rx_packets": 7, "wwan0_rx_bytes": 1383,
+            },
+            "teardown": {
+                "mtcmos_off": "powered_off",
+                "flight_mode_on": True,
+                "rmmod_ok": True,
+                "modules_remaining": [],
+                "wwan0_present_after": False,
+                "wwan0at0_present_after": False,
+                "wwan0mipc0_present_after": False,
+                "same_boot_id": True,
+            },
+        }
+        rendered = probe.format_summary_text(sample)
+        self.assertIn("MUX-DSDS:", rendered)
+        self.assertIn("http=True(200,930B)", rendered)
+        self.assertIn("wwan0_rx=7p/1383B", rendered)
+        probe.assert_sanitized_text(rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

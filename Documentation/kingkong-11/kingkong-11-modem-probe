@@ -5060,6 +5060,711 @@ def probe_q5_wwan_channels(
 
 
 
+# --- GSM 07.10 (3GPP TS 27.010) basic-mode MUX + DSDS mobile data ---
+_CMUX_CRC_TBL: tuple[int, ...] = tuple(
+    (lambda b: [
+        b := ((b >> 1) ^ 0xE0) if (b & 1) else (b >> 1)
+        for _ in range(8)
+    ][-1])(i)
+    for i in range(256)
+)
+CMUX_SIM1_URC_DLCI = 2
+CMUX_SIM1_AT_DLCI = 3
+CMUX_SIM2_URC_DLCI = 7
+CMUX_SIM2_AT_DLCI = 8
+CMUX_NWURC_DLCI = 44
+CMUX_NWCMD_DLCI = 45
+CMUX_INIT_DLCIS: tuple[int, ...] = (0, 2, 3, 7, 8, 44, 45)
+
+
+def _cmux_fcs8(data: bytes) -> int:
+    crc = 0xFF
+    for b in data:
+        crc = _CMUX_CRC_TBL[crc ^ b]
+    return 0xFF - crc
+
+
+def _cmux_fcs8_ok(data: bytes, rx_fcs: int) -> bool:
+    crc = 0xFF
+    for b in data:
+        crc = _CMUX_CRC_TBL[crc ^ b]
+    crc = _CMUX_CRC_TBL[crc ^ rx_fcs]
+    return crc == 0xCF
+
+
+def _cmux_build_frame(dlci: int, ctrl: int, info: bytes = b"", cr: int = 1) -> bytes:
+    addr = ((dlci & 0x3F) << 2) | ((cr & 1) << 1) | 1
+    n = len(info)
+    if n <= 127:
+        len_b = bytes([(n << 1) | 1])
+    else:
+        len_b = bytes([((n & 0x7F) << 1), ((n >> 7) & 0xFF)])
+    hdr = bytes([addr, ctrl]) + len_b
+    return b"\xF9" + hdr + info + bytes([_cmux_fcs8(hdr)]) + b"\xF9"
+
+
+def _cmux_parse_frames(buf: bytearray) -> list[tuple[int, int, int, bytes, bool]]:
+    out: list[tuple[int, int, int, bytes, bool]] = []
+    while True:
+        start = buf.find(b"\xF9")
+        if start < 0:
+            buf.clear()
+            break
+        if start > 0:
+            del buf[:start]
+        i = 0
+        while i < len(buf) and buf[i] == 0xF9:
+            i += 1
+        if i > 1:
+            del buf[: i - 1]
+        end = buf.find(b"\xF9", 1)
+        if end < 0:
+            break
+        raw = bytes(buf[1:end])
+        del buf[:end]
+        if len(raw) < 4:
+            continue
+        addr = raw[0]
+        ctrl = raw[1]
+        if raw[2] & 1:
+            length = raw[2] >> 1
+            hdr_len = 3
+        else:
+            if len(raw) < 5:
+                continue
+            length = (raw[2] >> 1) | (raw[3] << 7)
+            hdr_len = 4
+        if len(raw) < hdr_len + length + 1:
+            continue
+        hdr = raw[:hdr_len]
+        info = raw[hdr_len : hdr_len + length]
+        rx_fcs = raw[hdr_len + length]
+        out.append(((addr >> 2) & 0x3F, (addr >> 1) & 1, ctrl, info, _cmux_fcs8_ok(hdr, rx_fcs)))
+    return out
+
+
+def _parse_ip_or_8octet(tok: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    s = tok.strip().strip('"').split("/", 1)[0].strip()
+    if not s:
+        return None
+    parts = s.split(".")
+    if len(parts) == 8 and all(p.isdigit() for p in parts):
+        s = ".".join(parts[:4])
+    try:
+        ip = ipaddress.ip_address(s)
+    except ValueError:
+        return None
+    return None if ip.is_unspecified else ip
+
+
+def _parse_cgpaddr_in_memory(raw: str) -> tuple[str | None, str | None]:
+    ipv4: str | None = None
+    ipv6: str | None = None
+    for ln in raw.replace("\r", "\n").splitlines():
+        if "+CGPADDR:" not in ln:
+            continue
+        for tok in re.findall(r'"([^"]*)"', ln):
+            ip = _parse_ip_or_8octet(tok)
+            if isinstance(ip, ipaddress.IPv4Address) and ipv4 is None:
+                ipv4 = str(ip)
+            elif isinstance(ip, ipaddress.IPv6Address) and ipv6 is None:
+                ipv6 = str(ip)
+    return ipv4, ipv6
+
+
+def _parse_cgcontrdp_in_memory(raw: str, self_ipv4: str | None = None) -> dict[str, object]:
+    """Parse TS 27.007 +CGCONTRDP fields strictly in RAM (excluding self IP from DNS)."""
+    ipv4: str | None = None
+    ipv6: str | None = None
+    dns_v4: list[str] = []
+    for ln in raw.replace("\r", "\n").splitlines():
+        m = re.match(r"^\s*\+CGCONTRDP:\s*(.*)$", ln)
+        if not m:
+            continue
+        flds = [f.strip() for f in m.group(1).split(",")]
+        if len(flds) >= 4:
+            ip = _parse_ip_or_8octet(flds[3])
+            if isinstance(ip, ipaddress.IPv4Address) and ipv4 is None:
+                ipv4 = str(ip)
+            elif isinstance(ip, ipaddress.IPv6Address) and ipv6 is None:
+                ipv6 = str(ip)
+        for idx in (5, 6):
+            if len(flds) > idx:
+                ip = _parse_ip_or_8octet(flds[idx])
+                if isinstance(ip, ipaddress.IPv4Address):
+                    s = str(ip)
+                    if s != (self_ipv4 or ipv4) and s not in dns_v4 and not s.startswith("255."):
+                        dns_v4.append(s)
+    return {"ipv4": ipv4, "ipv6": ipv6, "dns_v4": dns_v4}
+
+
+def _extract_dns_v4_excluding_self(raw: str, self_ipv4: str | None) -> list[str]:
+    found: list[str] = []
+    for ln in raw.replace("\r", "\n").splitlines():
+        if "+EPDN:" not in ln and "+CGCONTRDP:" not in ln:
+            continue
+        for tok in re.findall(r'"([^"]*)"', ln):
+            ip = _parse_ip_or_8octet(tok)
+            if isinstance(ip, ipaddress.IPv4Address):
+                s = str(ip)
+                if s != self_ipv4 and not s.startswith("255.") and s not in found:
+                    found.append(s)
+    return found
+
+
+def _send_cmux_cmd(
+    fd: int,
+    deadline: float,
+    monotonic_fn: Callable[[], float],
+    counters: dict[str, int],
+) -> bool:
+    payload = b"AT+CMUX=0,0,5,512\r"
+    off = 0
+    while off < len(payload):
+        rem = deadline - monotonic_fn()
+        if rem <= 0:
+            return False
+        _, wlist, _ = select.select([], [fd], [], min(1.0, rem))
+        if not wlist:
+            return False
+        try:
+            n = os.write(fd, payload[off:])
+        except BlockingIOError:
+            continue
+        except OSError:
+            return False
+        if n <= 0:
+            return False
+        off += n
+        counters["at_tx_bytes"] += n
+    buf = bytearray()
+    end = min(deadline, monotonic_fn() + 3.0)
+    while monotonic_fn() < end:
+        rlist, _, _ = select.select([fd], [], [], min(0.1, max(0.01, end - monotonic_fn())))
+        if not rlist:
+            continue
+        try:
+            chunk = os.read(fd, 4096)
+        except BlockingIOError:
+            continue
+        except OSError:
+            return False
+        if not chunk:
+            break
+        counters["at_rx_bytes"] += len(chunk)
+        buf.extend(chunk)
+        txt = buf.decode("latin1", errors="ignore")
+        if "+CMUX: READY" in txt or re.search(r"(?:^|[\r\n])OK(?:$|[\r\n])", txt):
+            return True
+        if re.search(r"(?:^|[\r\n])(?:ERROR|\+CME ERROR:)", txt):
+            return False
+    return False
+
+
+class _MuxSession:
+    def __init__(
+        self,
+        fd: int,
+        deadline: float,
+        monotonic_fn: Callable[[], float],
+        counters: dict[str, int],
+    ) -> None:
+        self.fd = fd
+        self.deadline = deadline
+        self.monotonic_fn = monotonic_fn
+        self.counters = counters
+        self.buf = bytearray()
+        self.dlci_rx: dict[int, bytearray] = {}
+        self.ua_seen: set[int] = set()
+        self.dm_seen: set[int] = set()
+        self.frames_tx = 0
+        self.frames_rx = 0
+        self.frames_bad_fcs = 0
+
+    def _write_all(self, data: bytes) -> bool:
+        off = 0
+        while off < len(data):
+            rem = self.deadline - self.monotonic_fn()
+            if rem <= 0:
+                return False
+            _, wlist, _ = select.select([], [self.fd], [], min(1.0, rem))
+            if not wlist:
+                return False
+            try:
+                n = os.write(self.fd, data[off:])
+            except BlockingIOError:
+                continue
+            except OSError:
+                return False
+            if n <= 0:
+                return False
+            off += n
+            self.counters["at_tx_bytes"] += n
+        return True
+
+    def pump(self, timeout_s: float) -> None:
+        end = min(self.deadline, self.monotonic_fn() + max(0.0, timeout_s))
+        while True:
+            rem = end - self.monotonic_fn()
+            if rem <= 0:
+                break
+            rlist, _, _ = select.select([self.fd], [], [], min(0.08, rem))
+            if not rlist:
+                continue
+            try:
+                chunk = os.read(self.fd, 4096)
+            except BlockingIOError:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            self.counters["at_rx_bytes"] += len(chunk)
+            self.buf.extend(chunk)
+            for dlci, _cr, ctrl, info, ok in _cmux_parse_frames(self.buf):
+                self.frames_rx += 1
+                if not ok:
+                    self.frames_bad_fcs += 1
+                    continue
+                base = ctrl & ~0x10
+                if base == 0x63:
+                    self.ua_seen.add(dlci)
+                elif base == 0x0F:
+                    self.dm_seen.add(dlci)
+                elif base == 0xEF:
+                    self.dlci_rx.setdefault(dlci, bytearray()).extend(info)
+            if any(v for k, v in self.dlci_rx.items() if k not in (2, 7, 44)):
+                end = min(self.deadline, self.monotonic_fn() + 0.02)
+
+    def open_dlci(self, dlci: int, timeout_s: float = 1.5) -> bool:
+        self.ua_seen.discard(dlci)
+        self.dm_seen.discard(dlci)
+        if not self._write_all(_cmux_build_frame(dlci, 0x3F, b"", cr=1)):
+            return False
+        self.frames_tx += 1
+        end = min(self.deadline, self.monotonic_fn() + timeout_s)
+        while self.monotonic_fn() < end:
+            self.pump(0.08)
+            if dlci in self.ua_seen:
+                return True
+            if dlci in self.dm_seen:
+                return False
+        return False
+
+    def send_at_raw(self, dlci: int, cmd: str, timeout_s: float = 2.0) -> str:
+        rx = self.dlci_rx.setdefault(dlci, bytearray())
+        rx.clear()
+        if not self._write_all(_cmux_build_frame(dlci, 0xEF, (cmd + "\r").encode("ascii"), cr=1)):
+            return ""
+        self.frames_tx += 1
+        end = min(self.deadline, self.monotonic_fn() + timeout_s)
+        while self.monotonic_fn() < end:
+            self.pump(0.08)
+            txt = rx.decode("latin1", errors="ignore")
+            if re.search(
+                r"(?:^|[\r\n])(?:OK|ERROR|\+CME ERROR:\s*\d+|\+CMS ERROR:\s*\d+)(?:$|[\r\n])",
+                txt,
+            ):
+                rx.clear()
+                return txt
+        txt = rx.decode("latin1", errors="ignore")
+        rx.clear()
+        return txt
+
+    def send_at_sanitized(self, dlci: int, cmd: str, timeout_s: float = 2.0) -> dict[str, object]:
+        raw = self.send_at_raw(dlci, cmd, timeout_s)
+        san = parse_at_response_sanitized(cmd, raw)
+        del raw
+        return san
+
+    def close_dlci(self, dlci: int) -> None:
+        self._write_all(_cmux_build_frame(dlci, 0x53, b"", cr=1))
+        self.frames_tx += 1
+        self.pump(0.08)
+
+
+def _try_wwan_dns_http(
+    *,
+    ipv4: str,
+    dns_candidates: list[str],
+    ifname: str,
+    run_cmd: Callable[[Sequence[str], float], CmdResult],
+    deadline: float,
+    monotonic_fn: Callable[[], float],
+) -> dict[str, object]:
+    """Run real UDP DNS + TCP HTTP GET over wwan0 (zero IP/DNS logging)."""
+    res: dict[str, object] = {
+        "pdp_ip_configured": False,
+        "dns_attempts": 0,
+        "dns_ok": False,
+        "dns_has_a": False,
+        "http_ok": False,
+        "http_status": None,
+        "http_rx_bytes": 0,
+    }
+    table_id = "197"
+    added_rule = False
+    try:
+        r_addr = run_cmd(
+            ["ip", "addr", "replace", f"{ipv4}/32", "dev", ifname],
+            DEFAULT_CMD_TIMEOUT_SECONDS,
+        )
+        if r_addr.returncode != 0:
+            return res
+        res["pdp_ip_configured"] = True
+        run_cmd(
+            ["ip", "route", "replace", "default", "dev", ifname, "table", table_id],
+            DEFAULT_CMD_TIMEOUT_SECONDS,
+        )
+        r_rule = run_cmd(
+            ["ip", "rule", "add", "from", ipv4, "lookup", table_id],
+            DEFAULT_CMD_TIMEOUT_SECONDS,
+        )
+        added_rule = r_rule.returncode == 0
+
+        target_ip: str | None = None
+        txid = 0x1971
+        for idx, dns_srv in enumerate(dns_candidates):
+            if monotonic_fn() + 2.0 >= deadline:
+                break
+            res["dns_attempts"] = idx + 1
+            udp_sock: socket.socket | None = None
+            try:
+                udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                udp_sock.settimeout(min(5.0, max(1.0, deadline - monotonic_fn())))
+                if hasattr(socket, "SO_BINDTODEVICE"):
+                    udp_sock.setsockopt(
+                        socket.SOL_SOCKET, socket.SO_BINDTODEVICE, ifname.encode() + b"\x00"
+                    )
+                udp_sock.bind((ipv4, 0))
+                udp_sock.sendto(_build_dns_a_query("example.com", txid + idx), (dns_srv, 53))
+                resp, _ = udp_sock.recvfrom(2048)
+                res["dns_ok"] = len(resp) >= 12
+                target_ip = _parse_dns_a_response(resp, txid + idx)
+                res["dns_has_a"] = target_ip is not None
+                if target_ip:
+                    break
+            except OSError:
+                pass
+            finally:
+                if udp_sock is not None:
+                    udp_sock.close()
+
+        if target_ip and monotonic_fn() + 2.0 < deadline:
+            tcp_sock: socket.socket | None = None
+            try:
+                tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                tcp_sock.settimeout(min(10.0, max(1.5, deadline - monotonic_fn())))
+                if hasattr(socket, "SO_BINDTODEVICE"):
+                    tcp_sock.setsockopt(
+                        socket.SOL_SOCKET, socket.SO_BINDTODEVICE, ifname.encode() + b"\x00"
+                    )
+                tcp_sock.bind((ipv4, 0))
+                tcp_sock.connect((target_ip, 80))
+                tcp_sock.sendall(
+                    b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+                )
+                chunks: list[bytes] = []
+                while monotonic_fn() < deadline:
+                    try:
+                        blk = tcp_sock.recv(4096)
+                    except OSError:
+                        break
+                    if not blk:
+                        break
+                    chunks.append(blk)
+                    if sum(len(c) for c in chunks) >= 16384:
+                        break
+                raw_http = b"".join(chunks)
+                res["http_rx_bytes"] = len(raw_http)
+                m = re.match(rb"HTTP/\d\.\d\s+(\d{3})\b", raw_http)
+                if m:
+                    res["http_status"] = int(m.group(1))
+                    res["http_ok"] = True
+            except OSError:
+                pass
+            finally:
+                if tcp_sock is not None:
+                    tcp_sock.close()
+    finally:
+        if added_rule:
+            run_cmd(
+                ["ip", "rule", "del", "from", ipv4, "lookup", table_id],
+                DEFAULT_CMD_TIMEOUT_SECONDS,
+            )
+            run_cmd(
+                ["ip", "route", "flush", "table", table_id],
+                DEFAULT_CMD_TIMEOUT_SECONDS,
+            )
+        run_cmd(["ip", "addr", "flush", "dev", ifname], DEFAULT_CMD_TIMEOUT_SECONDS)
+    return res
+
+
+def probe_mux_dsds_data(
+    *,
+    paths: SystemPaths,
+    hs3_only: bool,
+    deadline: float,
+    run_cmd: Callable[[Sequence[str], float], CmdResult],
+    monotonic_fn: Callable[[], float],
+    sleep_fn: Callable[[float], None],
+    configured_apn: str | None = None,
+    apns_conf_path: Path | None = None,
+) -> dict[str, object]:
+    """Bring up DSDS GSM 07.10 MUX, detect active SIM1/SIM2, attach, activate PDP,
+    verify DNS + HTTP + wwan0 RX > 0, and cleanly tear down. Strictly sanitized.
+    """
+    out: dict[str, object] = {
+        "mux_dsds": True,
+        "at_dev_exists": False,
+        "cmux_ok": False,
+        "dlcis_opened": 0,
+        "mux_bad_fcs": 0,
+        "active_slot": None,
+        "reg_t_s": None,
+        "creg_stat": None,
+        "cgreg_stat": None,
+        "cereg_stat": None,
+        "cgatt": None,
+        "apn_configured_by_probe": False,
+        "eapnact_ok": False,
+        "eapnact_aid": None,
+        "epdn_ifst_ok": False,
+        "pdp_has_ipv4": False,
+        "pdp_has_ipv6": False,
+        "pdp_has_dns": False,
+        "pdp_ip_configured": False,
+        "wwan0_up_rc": None,
+        "dns_ok": False,
+        "dns_has_a": False,
+        "http_ok": False,
+        "http_status": None,
+        "http_rx_bytes": 0,
+        "wwan0_tx_packets": 0,
+        "wwan0_rx_packets": 0,
+        "wwan0_tx_bytes": 0,
+        "wwan0_rx_bytes": 0,
+    }
+    if hs3_only:
+        return out
+
+    apns_xml: str | None = None
+    if not (configured_apn and configured_apn.strip()):
+        if apns_conf_path is not None and apns_conf_path.is_file():
+            try:
+                apns_xml = apns_conf_path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                apns_xml = None
+        else:
+            apns_xml = _read_stock_apns_xml_from_super(run_cmd)
+
+    at_dev = paths.dev_dir / "wwan0at0"
+    wait_end = min(deadline, monotonic_fn() + 5.0)
+    while not at_dev.exists() and monotonic_fn() < wait_end:
+        sleep_fn(0.1)
+    if not at_dev.exists():
+        return out
+    out["at_dev_exists"] = True
+
+    counters = {"at_rx_bytes": 0, "at_tx_bytes": 0}
+    fd = os.open(str(at_dev), os.O_RDWR | os.O_NONBLOCK | os.O_NOCTTY)
+    link_up = False
+    try:
+        sleep_fn(0.5)
+        for cmd in (
+            "AT", "ATE0Q0V1", "AT+CMEE=1", "AT+EBOOT=0", "AT+CMER=1,0,0,2,0",
+            "AT+ESIMS=1", "AT+EPOC", "AT+ESLOTSINFO=1", "AT+ESADM=3",
+        ):
+            _send_at_raw(fd, cmd, 1.5, monotonic_fn, counters)
+
+        if not _send_cmux_cmd(fd, deadline, monotonic_fn, counters):
+            return out
+        out["cmux_ok"] = True
+        sleep_fn(0.2)
+
+        mux = _MuxSession(fd, deadline, monotonic_fn, counters)
+        opened: list[int] = []
+        for dlci in CMUX_INIT_DLCIS:
+            if mux.open_dlci(dlci, 1.5):
+                opened.append(dlci)
+        out["dlcis_opened"] = len(opened)
+        if CMUX_SIM1_AT_DLCI not in opened and CMUX_SIM2_AT_DLCI not in opened:
+            return out
+
+        for dlci in (CMUX_SIM1_AT_DLCI, CMUX_SIM2_AT_DLCI):
+            if dlci in opened:
+                for cmd in (
+                    "AT", "ATE0Q0V1", "AT+CMEE=1", "AT+ESIMS=1",
+                    "AT+CREG=2", "AT+CGREG=2", "AT+CEREG=3", "AT+C5GREG=3",
+                    "AT+EREG=3", "AT+EGREG=3,1", "AT+EREGINFO=1", "AT+EREJINFO=1",
+                    "AT+ECCAUSE=1",
+                ):
+                    mux.send_at_sanitized(dlci, cmd, 1.5)
+
+        ctrl_dlci = CMUX_SIM1_AT_DLCI if CMUX_SIM1_AT_DLCI in opened else CMUX_SIM2_AT_DLCI
+        mux.send_at_sanitized(ctrl_dlci, "AT+EFUN=3", 3.0)
+        for dlci in (CMUX_SIM1_AT_DLCI, CMUX_SIM2_AT_DLCI):
+            if dlci in opened:
+                mux.send_at_sanitized(dlci, "AT+CFUN=1", 3.0)
+
+        active_dlci: int | None = None
+        active_slot: int | None = None
+        t_sim = monotonic_fn()
+        while monotonic_fn() < min(deadline - 45.0, t_sim + 20.0):
+            for slot_num, dlci in ((1, CMUX_SIM1_AT_DLCI), (2, CMUX_SIM2_AT_DLCI)):
+                if dlci not in opened:
+                    continue
+                if mux.send_at_sanitized(dlci, "AT+CPIN?", 1.5).get("pin_ready"):
+                    active_dlci = dlci
+                    active_slot = slot_num
+                    break
+            if active_dlci is not None:
+                break
+            sleep_fn(1.0)
+        out["active_slot"] = active_slot
+
+        if active_dlci is not None and active_slot is not None:
+            mux.send_at_sanitized(active_dlci, f"AT+EDATASIM={active_slot}", 1.5)
+            mux.send_at_sanitized(ctrl_dlci, f"AT+EDATASIM={active_slot}", 1.5)
+            mux.send_at_sanitized(active_dlci, "AT+EGTYPE=4", 1.5)
+            mux.send_at_sanitized(active_dlci, "AT+EPSB=1", 1.5)
+            mux.send_at_sanitized(active_dlci, "AT+EDEFROAM=0", 1.5)
+
+            apn_str = configured_apn.strip() if (configured_apn and configured_apn.strip()) else ""
+            proto = "IP"
+            if apn_str:
+                mux.send_at_sanitized(active_dlci, f'AT+CGDCONT=1,"{proto}","{apn_str}"', 2.0)
+
+            t0 = monotonic_fn()
+            attached = False
+            while monotonic_fn() < min(deadline - 25.0, t0 + 75.0):
+                mux.pump(1.5)
+                creg = mux.send_at_sanitized(active_dlci, "AT+CREG?", 1.5)
+                cgreg = mux.send_at_sanitized(active_dlci, "AT+CGREG?", 1.5)
+                cereg = mux.send_at_sanitized(active_dlci, "AT+CEREG?", 1.5)
+                cgatt = mux.send_at_sanitized(active_dlci, "AT+CGATT?", 1.5)
+                c_stat = creg.get("reg_stat")
+                g_stat = cgreg.get("reg_stat")
+                e_stat = cereg.get("reg_stat")
+                att_v = cgatt.get("cgatt")
+                out["creg_stat"] = c_stat
+                out["cgreg_stat"] = g_stat
+                out["cereg_stat"] = e_stat
+                out["cgatt"] = att_v
+                if att_v == 1 or g_stat in (1, 5) or e_stat in (1, 5):
+                    out["reg_t_s"] = round(monotonic_fn() - t0, 1)
+                    attached = True
+                    break
+                sleep_fn(2.5)
+
+            if attached and not apn_str and apns_xml:
+                # Resolve default APN strictly in RAM from current registered numeric PLMN.
+                mux.send_at_sanitized(active_dlci, "AT+COPS=3,2", 1.5)
+                raw_cops = mux.send_at_raw(active_dlci, "AT+COPS?", 1.5)
+                m_plmn = re.search(r'"(\d{5,6})"', raw_cops)
+                del raw_cops
+                if m_plmn:
+                    plmn_s = m_plmn.group(1)
+                    prof = _select_default_apn_profile_from_xml(
+                        apns_xml, plmn_s[:3], plmn_s[3:]
+                    )
+                    del plmn_s, m_plmn
+                    if prof is not None:
+                        apn_str = str(prof["apn"])
+                        proto = str(prof["protocol"] or "IP").upper()
+                        mux.send_at_sanitized(active_dlci, f'AT+CGDCONT=1,"{proto}","{apn_str}"', 2.0)
+
+            if attached and apn_str:
+                r_up = run_cmd(
+                    ["ip", "link", "set", "wwan0", "mtu", "1400", "up"],
+                    DEFAULT_CMD_TIMEOUT_SECONDS,
+                )
+                out["wwan0_up_rc"] = r_up.returncode
+                link_up = r_up.returncode == 0
+                raw_ea = mux.send_at_raw(
+                    active_dlci, f'AT+EAPNACT=1,"{apn_str}","{proto}",0', 8.0
+                )
+                san_ea = parse_at_response_sanitized("AT+EAPNACT=1", raw_ea)
+                del raw_ea
+                aid = int(san_ea["eapnact_aid"]) if san_ea.get("eapnact_aid") is not None else 1
+                activated = bool(san_ea.get("ok"))
+                out["eapnact_ok"] = activated
+                out["eapnact_aid"] = aid
+                if not activated:
+                    cg_act = mux.send_at_sanitized(active_dlci, "AT+CGACT=1,1", 8.0)
+                    activated = bool(cg_act.get("ok"))
+                    aid = 1
+                if activated:
+                    out["apn_configured_by_probe"] = True
+                    out["epdn_ifst_ok"] = bool(
+                        mux.send_at_sanitized(active_dlci, f'AT+EPDN={aid},"ifst",16', 1.5).get("ok")
+                    )
+                    sleep_fn(1.0)
+                    raw_addr = mux.send_at_raw(active_dlci, f'AT+EPDN={aid},"addr"', 2.0)
+                    parsed_epdn = _extract_epdn_addr_params(raw_addr)
+                    ipv4 = parsed_epdn.get("ipv4")
+                    ipv6 = parsed_epdn.get("ipv6")
+                    dns_v4 = _extract_dns_v4_excluding_self(raw_addr, ipv4)
+                    del raw_addr
+
+                    raw_paddr = mux.send_at_raw(active_dlci, f"AT+CGPADDR={aid}", 2.0)
+                    p4, p6 = _parse_cgpaddr_in_memory(raw_paddr)
+                    del raw_paddr
+                    if ipv4 is None and p4 is not None:
+                        ipv4 = p4
+                    if ipv6 is None and p6 is not None:
+                        ipv6 = p6
+
+                    raw_rdp = mux.send_at_raw(active_dlci, f"AT+CGCONTRDP={aid}", 2.0)
+                    rdp = _parse_cgcontrdp_in_memory(raw_rdp, ipv4)
+                    del raw_rdp
+                    if ipv4 is None and rdp.get("ipv4") is not None:
+                        ipv4 = str(rdp["ipv4"])
+                    if ipv6 is None and rdp.get("ipv6") is not None:
+                        ipv6 = str(rdp["ipv6"])
+                    for d_ip in rdp.get("dns_v4") or []:
+                        if d_ip != ipv4 and d_ip not in dns_v4:
+                            dns_v4.append(str(d_ip))
+
+                    out["pdp_has_ipv4"] = ipv4 is not None
+                    out["pdp_has_ipv6"] = ipv6 is not None
+                    out["pdp_has_dns"] = bool(dns_v4)
+                    if ipv4:
+                        dns_cands = list(dns_v4) + ["1.1.1.1", "8.8.8.8"]
+                        net_res = _try_wwan_dns_http(
+                            ipv4=ipv4,
+                            dns_candidates=dns_cands,
+                            ifname="wwan0",
+                            run_cmd=run_cmd,
+                            deadline=deadline - 3.0,
+                            monotonic_fn=monotonic_fn,
+                        )
+                        out.update(net_res)
+                        del dns_cands
+                    del ipv4, ipv6, dns_v4, rdp, parsed_epdn
+
+                    stats_dir = Path("/sys/class/net/wwan0/statistics")
+                    for key in ("tx_packets", "rx_packets", "tx_bytes", "rx_bytes"):
+                        val = _read_sys_net_int(stats_dir / key)
+                        out[f"wwan0_{key}"] = val if val is not None else 0
+
+                    mux.send_at_sanitized(active_dlci, f"AT+EAPNACT=0,{aid},0", 2.0)
+                    mux.send_at_sanitized(active_dlci, f"AT+CGACT=0,{aid}", 2.0)
+            del apn_str
+
+        out["mux_bad_fcs"] = mux.frames_bad_fcs
+        mux.send_at_sanitized(ctrl_dlci, "AT+EFUN=0", 2.0)
+        for dlci in reversed(opened):
+            mux.close_dlci(dlci)
+    finally:
+        os.close(fd)
+        if link_up:
+            run_cmd(["ip", "link", "set", "dev", "wwan0", "down"], DEFAULT_CMD_TIMEOUT_SECONDS)
+    out["at_tx_bytes"] = counters["at_tx_bytes"]
+    out["at_rx_bytes"] = counters["at_rx_bytes"]
+    return out
+
+
 def assert_sanitized_text(text: str) -> None:
     """Fail closed if a summary contains any path, identifier, or cal pattern."""
     for pat in FORBIDDEN_SUMMARY_PATTERNS:
@@ -5155,7 +5860,21 @@ def format_summary_text(summary: dict[str, object]) -> str:
             f"at_preopen_bytes={q5.get('at_preopen_bytes')} "
             f"mipc_drops={q5.get('mipc_preopen_drops')} err={q5.get('err_count')}"
         )
-    if isinstance(q5_probe, dict) and q5_probe:
+    if isinstance(q5_probe, dict) and q5_probe and q5_probe.get("mux_dsds"):
+        lines.append(
+            f"MUX-DSDS: cmux={q5_probe.get('cmux_ok')} dlcis={q5_probe.get('dlcis_opened')} "
+            f"bad_fcs={q5_probe.get('mux_bad_fcs')} slot={q5_probe.get('active_slot')} "
+            f"reg_t={q5_probe.get('reg_t_s')}s creg={q5_probe.get('creg_stat')} "
+            f"cgreg={q5_probe.get('cgreg_stat')} cereg={q5_probe.get('cereg_stat')} "
+            f"cgatt={q5_probe.get('cgatt')} eapnact={q5_probe.get('eapnact_ok')}(aid={q5_probe.get('eapnact_aid')}) "
+            f"ifst={q5_probe.get('epdn_ifst_ok')} ipv4={q5_probe.get('pdp_has_ipv4')} "
+            f"dns_cfg={q5_probe.get('pdp_has_dns')} ip_set={q5_probe.get('pdp_ip_configured')} "
+            f"dns={q5_probe.get('dns_ok')}(a={q5_probe.get('dns_has_a')}) "
+            f"http={q5_probe.get('http_ok')}({q5_probe.get('http_status')},{q5_probe.get('http_rx_bytes')}B) "
+            f"wwan0_tx={q5_probe.get('wwan0_tx_packets')}p/{q5_probe.get('wwan0_tx_bytes')}B "
+            f"wwan0_rx={q5_probe.get('wwan0_rx_packets')}p/{q5_probe.get('wwan0_rx_bytes')}B"
+        )
+    elif isinstance(q5_probe, dict) and q5_probe:
         lines.append(
             f"Q5 probe: at_dev={q5_probe.get('at_dev_exists')} "
             f"mipc_dev={q5_probe.get('mipc_dev_exists')} "
@@ -5355,6 +6074,7 @@ def execute_live_cycle(
     skip_gmss_clear: bool = False,
     stock_ril_init: bool = False,
     icd_ota_probe: bool = False,
+    mux_dsds: bool = False,
     module_dir: Path,
     evidence_dir: Path,
     allow_builtin_wwan: bool,
@@ -5463,7 +6183,7 @@ def execute_live_cycle(
         if not mount_errors and not load_errors:
             total_budget = observe_seconds + (cops_scan_seconds if cops_scan_seconds > 0.0 else 0.0)
             deadline = monotonic_fn() + total_budget
-            probe_fn = port_probe_fn or probe_q5_wwan_channels
+            probe_fn = port_probe_fn or (probe_mux_dsds_data if mux_dsds else probe_q5_wwan_channels)
             probe_kwargs: dict[str, object] = {
                 "paths": paths,
                 "hs3_only": hs3_only,
@@ -5474,38 +6194,39 @@ def execute_live_cycle(
                 "configured_apn": configured_apn,
                 "apns_conf_path": apns_conf_path,
             }
-            if cops_scan_seconds > 0.0:
-                probe_kwargs["cops_scan_seconds"] = cops_scan_seconds
-            if reg_variations:
-                probe_kwargs["reg_variations"] = True
-            if skip_cops2:
-                probe_kwargs["skip_cops2"] = True
-            if force_cgatt:
-                probe_kwargs["force_cgatt"] = True
-            if lte_attach_test:
-                probe_kwargs["lte_attach_test"] = True
-            if gsm_attach_test:
-                probe_kwargs["gsm_attach_test"] = True
-            if home_plmn_probe:
-                probe_kwargs["home_plmn_probe"] = True
-            if ia_pdp_probe:
-                probe_kwargs["ia_pdp_probe"] = True
-            if stock_data_seq:
-                probe_kwargs["stock_data_seq"] = True
-            if blank_ia_apn:
-                probe_kwargs["blank_ia_apn"] = True
-            if no_data_setup:
-                probe_kwargs["no_data_setup"] = True
-            if nr_ps_off:
-                probe_kwargs["nr_ps_off"] = True
-            if ue_cap_variants:
-                probe_kwargs["ue_cap_variants"] = True
-            if skip_gmss_clear:
-                probe_kwargs["skip_gmss_clear"] = True
-            if stock_ril_init:
-                probe_kwargs["stock_ril_init"] = True
-            if icd_ota_probe:
-                probe_kwargs["icd_ota_probe"] = True
+            if not mux_dsds:
+                if cops_scan_seconds > 0.0:
+                    probe_kwargs["cops_scan_seconds"] = cops_scan_seconds
+                if reg_variations:
+                    probe_kwargs["reg_variations"] = True
+                if skip_cops2:
+                    probe_kwargs["skip_cops2"] = True
+                if force_cgatt:
+                    probe_kwargs["force_cgatt"] = True
+                if lte_attach_test:
+                    probe_kwargs["lte_attach_test"] = True
+                if gsm_attach_test:
+                    probe_kwargs["gsm_attach_test"] = True
+                if home_plmn_probe:
+                    probe_kwargs["home_plmn_probe"] = True
+                if ia_pdp_probe:
+                    probe_kwargs["ia_pdp_probe"] = True
+                if stock_data_seq:
+                    probe_kwargs["stock_data_seq"] = True
+                if blank_ia_apn:
+                    probe_kwargs["blank_ia_apn"] = True
+                if no_data_setup:
+                    probe_kwargs["no_data_setup"] = True
+                if nr_ps_off:
+                    probe_kwargs["nr_ps_off"] = True
+                if ue_cap_variants:
+                    probe_kwargs["ue_cap_variants"] = True
+                if skip_gmss_clear:
+                    probe_kwargs["skip_gmss_clear"] = True
+                if stock_ril_init:
+                    probe_kwargs["stock_ril_init"] = True
+                if icd_ota_probe:
+                    probe_kwargs["icd_ota_probe"] = True
             q5_probe_result = probe_fn(**probe_kwargs)
             while True:
                 if not hs3_only:
@@ -5789,6 +6510,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable the modem ICD/EM-OTA event filter (AT+EINFO=8,4294967295,1,0) and query state; numeric fields only.",
     )
     parser.add_argument(
+        "--mux-dsds",
+        action="store_true",
+        help="Use TS 27.010 GSM 07.10 MUX (+CMUX: READY) with EFUN=3 DSDS to auto-select SIM1 (DLCI 3) or SIM2 (DLCI 8), attach, activate PDP, and verify DNS/HTTP/wwan0 RX.",
+    )
+    parser.add_argument(
         "--no-data-setup",
         action="store_true",
         help=(
@@ -5911,6 +6637,7 @@ def main(
         skip_gmss_clear=bool(args.skip_gmss_clear),
         stock_ril_init=bool(args.stock_ril_init),
         icd_ota_probe=bool(args.icd_ota_probe),
+        mux_dsds=bool(args.mux_dsds),
         module_dir=args.module_dir,
         evidence_dir=args.evidence_dir,
         allow_builtin_wwan=bool(args.allow_builtin_wwan),
