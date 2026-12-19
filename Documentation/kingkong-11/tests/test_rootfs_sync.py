@@ -20,6 +20,7 @@ sys.dont_write_bytecode = True
 DOC_DIR = Path(__file__).resolve().parent.parent
 SYNC_SCRIPT = DOC_DIR / "kingkong-11-rootfs-sync"
 GETTY_SCRIPT = DOC_DIR / "kingkong-11-ttygs0-getty"
+GPU_INIT_SCRIPT = DOC_DIR / "kingkong11-gpu-init"
 
 
 def _sha256(path):
@@ -128,6 +129,42 @@ class TestRootfsSyncIsolated(unittest.TestCase):
         )
         self.assertEqual(_sha256(staged_getty), _sha256(GETTY_SCRIPT))
         self.assertEqual(_sha256(staged_sync), _sha256(SYNC_SCRIPT))
+
+    def test_stages_strict_gpu_init_and_unit(self):
+        """Issue #98: strict gpu-init + unit staged, deck Requires it."""
+        res = self._run_sync()
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        staged_init = self.root / "usr/local/sbin/kingkong11-gpu-init"
+        unit = self.root / "etc/systemd/system/kingkong11-gpu-init.service"
+        want = self.root / "etc/systemd/system/multi-user.target.wants/kingkong11-gpu-init.service"
+        deck_dropin = self.root / "etc/systemd/system/deck.service.d/10-kingkong11.conf"
+
+        self.assertTrue(staged_init.is_file())
+        self.assertEqual(stat.S_IMODE(os.lstat(staged_init).st_mode), 0o755)
+        # Template and staged copy must be byte-identical (live == repo).
+        self.assertEqual(_sha256(staged_init), _sha256(GPU_INIT_SCRIPT))
+
+        self.assertTrue(unit.is_file())
+        self.assertEqual(stat.S_IMODE(os.lstat(unit).st_mode), 0o644)
+        unit_text = unit.read_text(encoding="utf-8")
+        self.assertIn("ExecStart=/usr/local/sbin/kingkong11-gpu-init", unit_text)
+        self.assertIn("Before=deck.service", unit_text)
+
+        self.assertTrue(want.is_symlink())
+        self.assertEqual(os.readlink(want), "../kingkong11-gpu-init.service")
+
+        deck_text = deck_dropin.read_text(encoding="utf-8")
+        # The GPU bring-up must be a hard requirement, not a soft want.
+        self.assertIn("Requires=kingkong11-gpu-init.service", deck_text)
+        self.assertNotIn("Wants=", deck_text.split("[Service]")[0].replace(
+            "Wants=dbus.service systemd-logind.service seatd.service", ""
+        ))
+
+        # The staged script must fail loudly instead of reporting success.
+        body = staged_init.read_text(encoding="utf-8")
+        self.assertIn("die()", body)
+        self.assertNotIn("pixman", body.lower())
 
     def test_invalid_argument_exits_nonzero_without_writing(self):
         res = self._run_sync("--unknown-flag")

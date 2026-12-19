@@ -34,6 +34,73 @@ CHUNK_SIZE = 1024 * 1024
 WDT_STATE_PATH = "/sys/class/watchdog/watchdog0/state"
 WDT_SERVICE = "kingkong-11-watchdog.service"
 
+# Modules every KingKong 11 kernel install must stage (issue #98): the in-tree
+# GPU power driver and the out-of-tree PowerVR KM driver. Without both, the
+# GPU stays down and keel restarts forever on /dev/dri/renderD128.
+REQUIRED_MODULES = ("mt6855-mfg-pwr.ko", "pvrsrvkm_mt6855.ko")
+
+
+def module_vermagic(data: bytes) -> str:
+    """First vermagic token ("7.3.8-gXXXX") of a .ko image, empty if absent."""
+    m = re.search(rb"vermagic=([^\x00 ]+)", data)
+    return m.group(1).decode() if m else ""
+
+
+def verify_gpu_modules(tar_path: str) -> list[str]:
+    """Check that a modules tarball stages the GPU modules for every kernel
+    release it carries, each with a matching vermagic.
+
+    Raises RuntimeError when a required module is missing or was built for a
+    different kernel, so a broken install fails loudly instead of leaving the
+    device without a GPU (issue #98).
+    """
+    found: dict[str, dict[str, str]] = {}
+    with tarfile.open(tar_path, "r:gz") as tf:
+        for m in tf.getmembers():
+            if not m.isfile():
+                continue
+            parts = [p for p in m.name.lstrip("./").split("/") if p]
+            if "modules" not in parts:
+                continue
+            idx = parts.index("modules")
+            if idx + 1 >= len(parts):
+                continue
+            krel = parts[idx + 1]
+            base = parts[-1]
+            if base not in REQUIRED_MODULES:
+                continue
+            handle = tf.extractfile(m)
+            if handle is None:
+                continue
+            found.setdefault(krel, {})[base] = module_vermagic(handle.read())
+
+    if not found:
+        raise RuntimeError(
+            f"{tar_path}: no kernel module tree found; the tarball must contain "
+            "lib/modules/<kernel-release>/"
+        )
+
+    problems: list[str] = []
+    for krel, mods in sorted(found.items()):
+        for req in REQUIRED_MODULES:
+            if req not in mods:
+                problems.append(f"{krel}: {req} missing from modules tarball")
+                continue
+            vm = mods[req]
+            if vm != krel:
+                problems.append(
+                    f"{krel}: {req} vermagic '{vm}' != kernel release '{krel}'"
+                )
+        if not problems:
+            print(f"GPU modules for {krel}: " + ", ".join(
+                f"{n} (vermagic {mods[n]})" for n in REQUIRED_MODULES if n in mods
+            ))
+    if problems:
+        raise RuntimeError(
+            "GPU module verification failed: " + "; ".join(problems)
+        )
+    return sorted(found)
+
 
 def active_slot() -> str:
     cmdline = open("/proc/cmdline", "r", encoding="utf-8").read()
@@ -263,6 +330,15 @@ def main() -> int:
         print(f"Verified boot.img ({os.path.getsize(boot_img)} B, v4+AVB1) sha256={boot_sha}")
         print(f"Cmdline: {cmdline}")
 
+        mod_tar = ""
+        if args.modules:
+            mod_tar = os.path.join(work, "modules.tar.gz")
+            fetch_to_file(args.modules, mod_tar)
+            if "modules.tar.gz" in sums and sums["modules.tar.gz"] != sha256_file(mod_tar):
+                raise RuntimeError("modules.tar.gz SHA-256 mismatch against SHA256SUMS")
+            krels = verify_gpu_modules(mod_tar)
+            print(f"Verified GPU module staging for kernel release(s): {', '.join(krels)}")
+
         if args.dry_run:
             wdt_state = read_watchdog_state()
             print(
@@ -280,8 +356,6 @@ def main() -> int:
         flash_succeeded = False
         try:
             if args.modules:
-                mod_tar = os.path.join(work, "modules.tar.gz")
-                fetch_to_file(args.modules, mod_tar)
                 krels: set[str] = set()
                 with tarfile.open(mod_tar, "r:gz") as tf:
                     for m in tf.getmembers():

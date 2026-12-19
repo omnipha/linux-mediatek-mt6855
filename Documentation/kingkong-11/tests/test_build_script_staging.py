@@ -1,0 +1,159 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""Issue #98: build-kingkong11.sh GPU staging + modules.tar.gz structure.
+
+Exercises only the pure shell helpers (module_vermagic) and validates the
+staging functions by sourcing the script in inspection mode (no kernel
+build): the GPU module must land in lib/modules/<krel>/extra/ of the modules
+tree, the packaged tarball must contain it under lib/modules/<krel>/, and a
+vermagic mismatch must abort the build.
+"""
+
+import io
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+BUILD_SCRIPT = REPO_ROOT / "build-kingkong11.sh"
+GPU_BUILDER = REPO_ROOT / "scripts" / "build-mt6855-gpu.sh"
+KERNEL_UPDATE = REPO_ROOT / "Documentation" / "kingkong-11" / "kingkong-11-kernel-update"
+
+
+def _fake_ko(vermagic: str) -> bytes:
+    return (
+        b"\x7fELF fake ko\n"
+        b"vermagic=" + vermagic.encode() + b" SMP preempt mod_unload aarch64\x00"
+    )
+
+
+class TestBuildScriptStaging(unittest.TestCase):
+    """GPU module staging contract between kernel build and OTA tarball."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory(prefix="kk11-build-test-")
+        self.addCleanup(self.tmpdir.cleanup)
+        self.root = Path(self.tmpdir.name).resolve()
+
+    # --- structural guarantees --------------------------------------------
+
+    def test_build_script_references_gpu_staging(self):
+        """The kernel build flow must build+stage the GPU module (#98)."""
+        text = BUILD_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("stage_gpu_modules", text)
+        self.assertIn("build-mt6855-gpu.sh", text)
+        self.assertIn("pack_modules_tar", text)
+
+    def test_gpu_builder_generates_symvers_and_checks_vermagic(self):
+        """The GPU builder must not depend on a hand-maintained symvers."""
+        text = GPU_BUILDER.read_text(encoding="utf-8")
+        self.assertIn("mt6855-mfg-pwr.c", text)
+        self.assertIn("MFG_SYMVERS", text)
+        self.assertIn("vermagic", text)
+
+    def test_kernel_update_verifies_gpu_modules(self):
+        """The OTA installer must gate on GPU module staging."""
+        text = KERNEL_UPDATE.read_text(encoding="utf-8")
+        self.assertIn("REQUIRED_MODULES", text)
+        self.assertIn("verify_gpu_modules", text)
+
+    # --- vermagic helper (sourced from the build script) -------------------
+
+    def _run_module_vermagic(self, payload: bytes) -> str:
+        """Extract build-kingkong11.sh's module_vermagic() and run it."""
+        text = BUILD_SCRIPT.read_text(encoding="utf-8")
+        m = re.search(
+            r"^module_vermagic\(\) \{.*?^\}", text, re.M | re.S
+        )
+        self.assertIsNotNone(m, "module_vermagic() not found in build script")
+        harness = self.root / "harness.sh"
+        harness.write_text(
+            "#!/bin/sh\n"
+            + m.group(0)
+            + "\nmodule_vermagic \"$1\"\n"
+        )
+        os.chmod(harness, 0o755)
+        ko = self.root / "test.ko"
+        ko.write_bytes(payload)
+        res = subprocess.run(
+            ["sh", str(harness), str(ko)], capture_output=True, text=True
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return res.stdout.strip()
+
+    def test_module_vermagic_reads_real_gpu_module(self):
+        ko = REPO_ROOT / "out" / "gpu-modules" / "pvrsrvkm_mt6855.ko"
+        if not ko.is_file():
+            self.skipTest("out/gpu-modules/pvrsrvkm_mt6855.ko not built")
+        vm = self._run_module_vermagic(ko.read_bytes())
+        self.assertRegex(vm, r"^7\.3\.8-g[0-9a-f]+")
+
+    def test_module_vermagic_empty_on_garbage(self):
+        self.assertEqual(self._run_module_vermagic(b"not a module"), "")
+
+    # --- end-to-end tarball shape (same contract as the OTA verifier) ------
+
+    def test_staged_tarball_shape_matches_ota_expectations(self):
+        """lib/modules/<krel>/extra/pvrsrvkm_mt6855.ko plus the in-tree
+        mt6855-mfg-pwr.ko must be what the OTA verifier accepts."""
+        import importlib.machinery
+        import importlib.util
+
+        krel = "7.3.8-gdeadbeefcafe"
+        tree = self.root / "modules"
+        pvrsrv = tree / f"lib/modules/{krel}/extra/pvrsrvkm_mt6855.ko"
+        pvrsrv.parent.mkdir(parents=True)
+        pvrsrv.write_bytes(_fake_ko(krel))
+        mfg = tree / f"lib/modules/{krel}/kernel/drivers/soc/mediatek/mt6855-mfg-pwr.ko"
+        mfg.parent.mkdir(parents=True)
+        mfg.write_bytes(_fake_ko(krel))
+
+        tar_path = self.root / "modules.tar.gz"
+        with tarfile.open(tar_path, "w:gz") as tf:
+            tf.add(tree, arcname=".")
+
+        loader = importlib.machinery.SourceFileLoader(
+            "kk11_kernel_update", str(KERNEL_UPDATE)
+        )
+        spec = importlib.util.spec_from_loader("kk11_kernel_update", loader)
+        kk11 = importlib.util.module_from_spec(spec)
+        loader.exec_module(kk11)
+        krels = kk11.verify_gpu_modules(str(tar_path))
+        self.assertEqual(krels, [krel])
+
+    def test_tarball_without_gpu_module_is_rejected(self):
+        """The OTA verifier must reject a tarball lacking pvrsrvkm (#98)."""
+        import importlib.machinery
+        import importlib.util
+
+        krel = "7.3.8-gfeedface0000"
+        tree = self.root / "modules"
+        mfg = tree / f"lib/modules/{krel}/kernel/drivers/soc/mediatek/mt6855-mfg-pwr.ko"
+        mfg.parent.mkdir(parents=True)
+        mfg.write_bytes(_fake_ko(krel))
+
+        tar_path = self.root / "modules.tar.gz"
+        with tarfile.open(tar_path, "w:gz") as tf:
+            tf.add(tree, arcname=".")
+
+        loader = importlib.machinery.SourceFileLoader(
+            "kk11_kernel_update", str(KERNEL_UPDATE)
+        )
+        spec = importlib.util.spec_from_loader("kk11_kernel_update", loader)
+        kk11 = importlib.util.module_from_spec(spec)
+        loader.exec_module(kk11)
+        with self.assertRaises(RuntimeError) as ctx:
+            kk11.verify_gpu_modules(str(tar_path))
+        self.assertIn("pvrsrvkm_mt6855.ko missing", str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

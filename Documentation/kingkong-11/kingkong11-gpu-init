@@ -1,0 +1,83 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Bring up the MT6855 IMG BXM-8-256 (PowerVR) GPU for the running kernel:
+# load the in-tree mt6855-mfg-pwr power driver, then the out-of-tree
+# pvrsrvkm_mt6855.ko built for THIS kernel release, and wait for the DRM
+# render node (issue #98).
+#
+# This script must never report success when the GPU is unavailable. A
+# missing or vermagic-mismatched module, a failed insmod, or a render node
+# that never appears all exit non-zero with a message in the journal, so
+# kingkong11-gpu-init.service fails visibly instead of leaving keel to loop
+# on /dev/dri/renderD128.
+
+set -eu
+
+KREL="$(uname -r)"
+
+die() {
+	echo "kingkong11-gpu-init: ERROR: $*" >&2
+	exit 1
+}
+
+# The GPU module is staged per kernel release. The kernel install flow puts it
+# into the modules tree (/lib/modules/<krel>/extra/, installed by
+# kingkong-11-kernel-update); older/manual installs used /usr/local. Accept
+# both, prefer the kernel modules tree.
+find_ko() {
+	for cand in \
+		"/lib/modules/${KREL}/extra/pvrsrvkm_mt6855.ko" \
+		"/usr/lib/modules/${KREL}/extra/pvrsrvkm_mt6855.ko" \
+		"/usr/local/lib/modules/${KREL}/pvrsrvkm_mt6855.ko"; do
+		if [ -f "${cand}" ]; then
+			printf '%s\n' "${cand}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# Idempotent preflight check for out-of-git PVR DDK 1.15 blobs + META firmware
+if [ -x /usr/local/sbin/mt6855-extract-pvr-ddk.sh ]; then
+	if ! /usr/local/sbin/mt6855-extract-pvr-ddk.sh --check >/dev/null 2>&1; then
+		echo "kingkong11-gpu-init: WARNING: PVR DDK 1.15 blobs or META firmware missing/SHA-256 mismatch; re-stage with: /usr/local/sbin/mt6855-extract-pvr-ddk.sh" >&2
+	fi
+fi
+
+# The power driver must load: MT6363 VBUCK5, AOC ISO/LATCH, MFG1/MFG2,
+# MFGPLL, HWAPM and TF-A gpu_set_rgx_bus_secure all come from it.
+modprobe mt6855-mfg-pwr || die "modprobe mt6855-mfg-pwr failed (kernel ${KREL})"
+
+KO="$(find_ko)" || die "GPU module missing for kernel ${KREL}; kernel install must stage a matching pvrsrvkm_mt6855.ko (looked in /lib/modules/${KREL}/extra/, /usr/lib/modules/${KREL}/extra/, /usr/local/lib/modules/${KREL}/)"
+
+# The module must be built for THIS kernel release, never for another one.
+vermagic="$(grep -a -o -m1 'vermagic=[^ ]*' "${KO}" 2>/dev/null | sed 's/^vermagic=//' | head -n1)"
+vermagic="${vermagic%% *}"
+[ -n "${vermagic}" ] || die "cannot read vermagic from ${KO}"
+[ "${vermagic}" = "${KREL}" ] || die "GPU module vermagic '${vermagic}' != running kernel '${KREL}'; refusing to insmod ${KO}"
+
+if ! lsmod | grep -q "^pvrsrvkm_mt6855 "; then
+	insmod "${KO}" || die "insmod ${KO} failed"
+fi
+lsmod | grep -q "^pvrsrvkm_mt6855 " || die "pvrsrvkm_mt6855 not loaded after insmod"
+
+# Wait for deferred probe of mediatek-drm (card0) + pvrsrvkm (renderD128, pvr_sync)
+i=0
+while [ "$i" -lt 300 ]; do
+	if [ -c /dev/dri/card0 ] && [ -c /dev/dri/renderD128 ] && [ -c /dev/pvr_sync ] && [ -c /dev/dma_heap/system ]; then
+		break
+	fi
+	sleep 0.1
+	i=$((i + 1))
+done
+udevadm settle --timeout=5 2>/dev/null || true
+
+[ -c /dev/dri/renderD128 ] || die "render node /dev/dri/renderD128 did not appear within 30 s (pvrsrvkm_mt6855 failed to probe)"
+[ -c /dev/dri/card0 ] || die "/dev/dri/card0 did not appear within 30 s (mediatek-drm failed to probe)"
+[ -c /dev/pvr_sync ] || die "/dev/pvr_sync did not appear within 30 s"
+[ -c /dev/dma_heap/system ] || die "/dev/dma_heap/system did not appear within 30 s"
+
+chgrp render /dev/dri/renderD128 && chmod 0660 /dev/dri/renderD128
+chgrp render /dev/pvr_sync && chmod 0660 /dev/pvr_sync
+chgrp render /dev/dma_heap/system && chmod 0660 /dev/dma_heap/system

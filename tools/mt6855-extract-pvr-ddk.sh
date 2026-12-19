@@ -323,6 +323,11 @@ for entry in "${MANIFEST[@]}"; do
 done
 
 ln -sf rgx.fw "${FW_DIR}/rogue_35.3.408.101_v1.fw"
+# pvrsrvkm first requests the BVNC-specific name before falling back to the
+# generic rgx.fw; the alias keeps the journal free of harmless PVR_K (Error)
+# -ENOENT lines (issue #98). Firmware content is never modified.
+ln -sf rgx.fw "${FW_DIR}/rgx.fw.35.3.408.101"
+ln -sf rgx.fw "${FW_DIR}/rgx.fw.35.3p.408.101"
 if [ "${CREATE_FW_SYMLINKS}" -eq 1 ]; then
 	install -d /lib/firmware /vendor/firmware
 	ln -sf "${FW_DIR}/rgx.fw" /lib/firmware/rgx.fw

@@ -431,13 +431,42 @@ exit 0
 EOF
 chmod 0755 "${ROOT}/usr/local/sbin/kingkong-11-deck-poststart"
 
+# MT6855 GPU bring-up (issue #98): strict one-shot that loads mt6855-mfg-pwr
+# + the kernel-matching pvrsrvkm_mt6855.ko and fails loudly (non-zero exit)
+# when the module is missing/mismatched or the render node never appears.
+# The script itself is copied below together with the other /usr/local/sbin
+# helpers from the in-repo template (kingkong11-gpu-init) so live == repo.
+cat > "${ROOT}/etc/systemd/system/kingkong11-gpu-init.service" <<'EOF'
+[Unit]
+Description=MT6855 PowerVR BXM-8-256 GPU bring-up (mfg-pwr + pvrsrvkm)
+DefaultDependencies=no
+After=local-fs.target systemd-udevd.service
+Before=deck.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/kingkong11-gpu-init
+
+[Install]
+WantedBy=multi-user.target
+EOF
+chmod 0644 "${ROOT}/etc/systemd/system/kingkong11-gpu-init.service"
+if [ -d "${ROOT}/etc/systemd/system/multi-user.target.wants" ]; then
+	ln -sf ../kingkong11-gpu-init.service \
+		"${ROOT}/etc/systemd/system/multi-user.target.wants/kingkong11-gpu-init.service"
+fi
+
 # MT6855 IMG BXM-8-256 GPU (PowerVR DDK 1.15 shim + pvrsrvkm_mt6855.ko):
 # run keel with wlroots GLES2 renderer on /dev/dri/renderD128, ordered after
-# kingkong11-gpu-init.service. Also harden startup ordering, PAM/XDG_RUNTIME_DIR
-# retry backoff, and VT7 recovery.
+# kingkong11-gpu-init.service. Requires (not merely wants) the GPU bring-up
+# unit so deck never starts on a device where the GPU failed (issue #98;
+# owner decision: no software fallback). Also harden startup ordering,
+# PAM/XDG_RUNTIME_DIR retry backoff, and VT7 recovery.
 cat > "${ROOT}/etc/systemd/system/deck.service.d/10-kingkong11.conf" <<'EOF'
 [Unit]
-Wants=dbus.service systemd-logind.service seatd.service kingkong11-gpu-init.service
+Requires=kingkong11-gpu-init.service
+Wants=dbus.service systemd-logind.service seatd.service
 After=dbus.socket dbus.service systemd-logind.service systemd-user-sessions.service seatd.service kingkong-11-early-setup.service kingkong11-gpu-init.service
 StartLimitIntervalSec=0
 
@@ -591,7 +620,7 @@ EOF
 chmod 0755 "${ROOT}/etc/systemd/system/serial-getty@ttyGS0.service.d"
 chmod 0644 "${ROOT}/etc/systemd/system/serial-getty@ttyGS0.service.d/10-kingkong11-udc.conf"
 
-for helper in kingkong-11-kernel-update kingkong-11-ufs-verify kingkong-11-rootfs-grow kingkong-11-watchdog kingkong-11-rootfs-sync kingkong-11-ttygs0-getty kingkong11-screen-idle; do
+for helper in kingkong-11-kernel-update kingkong-11-ufs-verify kingkong-11-rootfs-grow kingkong-11-watchdog kingkong-11-rootfs-sync kingkong-11-ttygs0-getty kingkong11-screen-idle kingkong11-gpu-init; do
 	src="${SRC_DIR}/${helper}"
 	dst="${ROOT}/usr/local/sbin/${helper}"
 	if [ -f "${src}" ]; then

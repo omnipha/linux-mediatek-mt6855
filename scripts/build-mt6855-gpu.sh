@@ -14,8 +14,15 @@
 # loaded first so MT6363 VBUCK5, AOC ISO/LATCH, MFG1/MFG2, MFG_RPC sleep-
 # protect clear, MFGPLL, HWAPM, and TF-A gpu_set_rgx_bus_secure are active.
 #
+# The mt6855_mfg_* symbol table required by modpost is generated
+# automatically from the kernel build tree (O=out/Module.symvers, refreshed by
+# `make modules`); an explicit KBUILD_EXTRA_SYMBOLS still takes precedence.
+# The built module is verified against the kernel release (vermagic) and a
+# mismatch fails the build instead of producing a module that cannot load.
+#
 # Produces in OUT_MOD_DIR (default: <out>/gpu-modules):
 #   - pvrsrvkm_mt6855.ko
+#   - mfg-pwr.symvers (generated from out/Module.symvers when absent)
 
 set -euo pipefail
 
@@ -492,17 +499,68 @@ p.write_text(s)
 PY
 
 echo "== Building pvrsrvkm_mt6855.ko against ${OUT_DIR} =="
-EXTRA_SYMVERS=()
+
+# The PowerVR KM driver links against the mt6855_mfg_* exports of the in-tree
+# mt6855-mfg-pwr module. modpost resolves them either from the kernel build's
+# own out/Module.symvers (read automatically via -i) or from an extra symbol
+# table passed through KBUILD_EXTRA_SYMBOLS. The table is derived from the
+# EXPORT_SYMBOL* lines of the in-tree source, so a kernel build whose
+# Module.symvers was clobbered by an external M= build still links instead of
+# failing at modpost with "mt6855_mfg_* undefined" (issue #98).
+MFG_SRC="${REPO_ROOT}/drivers/soc/mediatek/mt6855-mfg-pwr.c"
+MFG_SYMVERS="${OUT_MOD_DIR}/mfg-pwr.symvers"
+MFG_EXPORTS="$(grep -oE 'EXPORT_SYMBOL(_GPL)?\([A-Za-z0-9_]+' "${MFG_SRC}" \
+	| sed -E 's/^EXPORT_SYMBOL(_GPL)?\(/\1 /')"
+[ -n "${MFG_EXPORTS}" ] || {
+	echo "ERROR: no EXPORT_SYMBOL* lines found in ${MFG_SRC}" >&2
+	exit 1
+}
+MFG_MISSING=""
+while read -r gpl sym; do
+	grep -qE "^[0-9a-fx]+[[:space:]]+${sym}[[:space:]]" "${OUT_DIR}/Module.symvers" \
+		|| MFG_MISSING="${MFG_MISSING} ${sym}"
+done <<< "${MFG_EXPORTS}"
+
 if [ -n "${KBUILD_EXTRA_SYMBOLS:-}" ]; then
 	EXTRA_SYMVERS=(KBUILD_EXTRA_SYMBOLS="${KBUILD_EXTRA_SYMBOLS}")
-elif [ -f "${OUT_MOD_DIR}/mfg-pwr.symvers" ]; then
-	EXTRA_SYMVERS=(KBUILD_EXTRA_SYMBOLS="${OUT_MOD_DIR}/mfg-pwr.symvers")
-fi
+	elif [ -z "${MFG_MISSING}" ]; then
+		echo "== out/Module.symvers provides all mt6855_mfg_* exports =="
+		EXTRA_SYMVERS=()
+	else
+		echo "== out/Module.symvers missing:${MFG_MISSING} =="
+		echo "== generating ${MFG_SYMVERS} from ${MFG_SRC} (CRC 0, CONFIG_MODVERSIONS=n) =="
+		: > "${MFG_SYMVERS}"
+		while read -r gpl sym; do
+			printf '0x00000000\t%s\tmt6855-mfg-pwr\tEXPORT_SYMBOL%s\t\n' \
+				"${sym}" "${gpl}" >> "${MFG_SYMVERS}"
+		done <<< "${MFG_EXPORTS}"
+		EXTRA_SYMVERS=(KBUILD_EXTRA_SYMBOLS="${MFG_SYMVERS}")
+	fi
 make -j"${JOBS}" -C "${OUT_DIR}" ARCH=arm64 LLVM=1 \
 	M="${BLD}" MTK_PLATFORM=mt6855 "${EXTRA_SYMVERS[@]}" modules
 
 cp -f "${BLD}/pvrsrvkm_mt6855.ko" "${OUT_MOD_DIR}/pvrsrvkm_mt6855.ko"
 llvm-strip --strip-debug "${OUT_MOD_DIR}/pvrsrvkm_mt6855.ko" 2>/dev/null || true
 
-echo "== Built MT6855 GPU module in ${OUT_MOD_DIR} =="
+# The module must match the kernel it is built against: a vermagic mismatch
+# means the .ko can never load (issue #98).
+KREL="$(cat "${OUT_DIR}/include/config/kernel.release" 2>/dev/null || true)"
+[ -n "${KREL}" ] || {
+	echo "ERROR: ${OUT_DIR}/include/config/kernel.release missing; build the kernel first" >&2
+	exit 1
+}
+GPU_VERMAGIC="$(python3 - "${OUT_MOD_DIR}/pvrsrvkm_mt6855.ko" <<'PY'
+import re
+import sys
+
+data = open(sys.argv[1], "rb").read()
+m = re.search(rb"vermagic=([^\x00 ]+)", data)
+print(m.group(1).decode() if m else "")
+PY
+)"
+if [ "${GPU_VERMAGIC}" != "${KREL}" ]; then
+	echo "ERROR: pvrsrvkm_mt6855.ko vermagic '${GPU_VERMAGIC}' != kernel release '${KREL}'" >&2
+	exit 1
+fi
+echo "== Built MT6855 GPU module in ${OUT_MOD_DIR} (vermagic ${GPU_VERMAGIC}) =="
 ls -lh "${OUT_MOD_DIR}/pvrsrvkm_mt6855.ko"

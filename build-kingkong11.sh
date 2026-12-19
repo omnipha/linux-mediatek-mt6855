@@ -36,6 +36,7 @@ SKIP_KERNEL=0
 SKIP_DTB=0
 NO_INITRAMFS=0
 WITH_MODULES=1
+WITH_GPU_MODULES=1
 SYNC_DEFCONFIG=0
 ROOT_SPEC="${ROOT_SPEC:-}"
 ROOT_FSTYPE="${ROOT_FSTYPE:-ext4}"
@@ -76,6 +77,7 @@ Options:
   --skip-dtb                 Skip DTB build/packing
   --sync-defconfig           Force re-applying DEFCONFIG before building kernel
   --no-modules               Skip building kernel modules
+  --no-gpu-modules           Skip building the out-of-tree PowerVR GPU module
   --no-initramfs             Do not bundle an initramfs in boot.img
   --busybox PATH             Use an explicit aarch64 static busybox binary
   --dropbear-dir PATH        Use an explicit aarch64 Dropbear sysroot overlay
@@ -103,6 +105,7 @@ while [ "$#" -gt 0 ]; do
 		--skip-dtb) SKIP_DTB=1; shift ;;
 		--sync-defconfig) SYNC_DEFCONFIG=1; shift ;;
 		--no-modules) WITH_MODULES=0; shift ;;
+		--no-gpu-modules) WITH_GPU_MODULES=0; shift ;;
 		--no-initramfs) NO_INITRAMFS=1; shift ;;
 		--busybox) BUSYBOX="$2"; shift 2 ;;
 		--dropbear-dir) DROPBEAR_DIR="$2"; shift 2 ;;
@@ -886,6 +889,75 @@ build_modules() {
 	make O="${OUT_DIR}" ARCH=arm64 LLVM=1 INSTALL_MOD_PATH="${OUT_DIR}/modules" modules_install
 }
 
+# Read the kernel release this build tree produces (utsrelease).
+kernel_release() {
+	local rel
+	rel="$(cat "${OUT_DIR}/include/config/kernel.release" 2>/dev/null || true)"
+	if [ -z "${rel}" ] && [ -x "${OUT_DIR}/scripts/mod/modpost" ]; then
+		rel="$(make -s -C "${OUT_DIR}" ARCH=arm64 LLVM=1 kernelrelease 2>/dev/null || true)"
+	fi
+	[ -n "${rel}" ] || {
+		echo "ERROR: cannot determine kernel release from ${OUT_DIR}/include/config/kernel.release" >&2
+		exit 1
+	}
+	printf '%s\n' "${rel}"
+}
+
+# First vermagic token ("7.3.8-gXXXX") of a .ko or Image, empty if absent.
+module_vermagic() {
+	python3 - "$1" <<'PY'
+import re
+import sys
+
+data = open(sys.argv[1], "rb").read()
+m = re.search(rb"vermagic=([^\x00 ]+)", data)
+print(m.group(1).decode() if m else "")
+PY
+}
+
+# Build the out-of-tree PowerVR KM module and stage it into the modules tree
+# (issue #98). The GPU module lives in one directory per kernel version, so it
+# must be rebuilt and staged with every kernel install; a missing or
+# vermagic-mismatched module would leave keel without /dev/dri/renderD128.
+stage_gpu_modules() {
+	"${REPO_ROOT}/scripts/build-mt6855-gpu.sh"
+	local ko="${OUT_DIR}/gpu-modules/pvrsrvkm_mt6855.ko"
+	[ -f "${ko}" ] || {
+		echo "ERROR: GPU module build produced no ${ko}" >&2
+		exit 1
+	}
+	local krel="$1"
+	local dest="${OUT_DIR}/modules/lib/modules/${krel}/extra/pvrsrvkm_mt6855.ko"
+	mkdir -p "$(dirname "${dest}")"
+	install -m 0644 "${ko}" "${dest}"
+	local vm
+	vm="$(module_vermagic "${dest}")"
+	if [ "${vm}" != "${krel}" ]; then
+		echo "ERROR: staged ${dest} vermagic '${vm}' != kernel release '${krel}'" >&2
+		exit 1
+	fi
+	echo "== Staged pvrsrvkm_mt6855.ko into lib/modules/${krel}/extra (vermagic ${vm}) =="
+}
+
+# Stage the modules tree into DIST_DIR/modules.tar.gz (the tarball the on-device
+# kingkong-11-kernel-update installs) and record the kernel release next to it.
+pack_modules_tar() {
+	local krel="$1"
+	local tree="${OUT_DIR}/modules"
+	local modroot="${tree}/lib/modules/${krel}"
+	[ -d "${modroot}" ] || {
+		echo "ERROR: modules tree missing: ${modroot}" >&2
+		exit 1
+	}
+	# make modules_install already ran depmod over this tree; re-run it after
+	# staging the out-of-tree GPU module so its modules.dep entry is current.
+	INSTALL_MOD_PATH="${tree}" objtree="${OUT_DIR}" \
+		"${REPO_ROOT}/scripts/depmod.sh" "${krel}"
+	tar -C "${tree}" -czf "${DIST_DIR}/modules.tar.gz" "lib/modules/${krel}"
+	printf '%s\n' "${krel}" > "${DIST_DIR}/kernel-release"
+	echo "== Staged ${DIST_DIR}/modules.tar.gz for kernel ${krel} =="
+}
+
 pack_boot_img() {
 	local kernel="${OUT_DIR}/arch/arm64/boot/${KERNEL_IMAGE}"
 	[ -f "${kernel}" ] || { echo "ERROR: kernel image missing: ${kernel}" >&2; exit 1; }
@@ -953,6 +1025,12 @@ main() {
 	fi
 	if [ "${WITH_MODULES}" = "1" ] && [ "${SKIP_KERNEL}" != "1" ]; then
 		build_modules
+		local krel
+		krel="$(kernel_release)"
+		if [ "${WITH_GPU_MODULES}" = "1" ]; then
+			stage_gpu_modules "${krel}"
+		fi
+		pack_modules_tar "${krel}"
 	fi
 	pack_boot_img
 
