@@ -2065,6 +2065,46 @@ class TestStaticAndSubprocessBoundaries(unittest.TestCase):
         # Data-setup commands must be gated on the flag in the probe source.
         self.assertIn("(not no_data_setup)", src)
 
+    def test_mtk_extended_reg_urc_positional_parse(self) -> None:
+        # MTK extended +EGREG URC: <n>,"lac","ci",<eAct>,"rac",<nwk_existence>,
+        # <roam_indicator>,<cause_type>,<reject_cause>,<dcnr>,<endc_sib>,<endc_avail>.
+        # The quoted identifiers must never be stored.
+        raw = (
+            '+EGREG: 3,"A1B2","001234567",13,"2F",1,0,0,14,0,2,1\r\n'
+            '+EGREG: 3,"A1B2","001234567",4096,"FF",1,0,1,11,0,2,1\r\n'
+        )
+        evs = probe._parse_mtk_extended_reg_urcs(raw)
+        self.assertEqual(len(evs), 2)
+        self.assertEqual(
+            evs[0],
+            {
+                "urc": "EGREG",
+                "stat": 3,
+                "act": 13,
+                "cause_type": 0,
+                "reject_cause": 14,
+                "tail_nums": [0, 14, 0, 2, 1],
+            },
+        )
+        self.assertEqual(evs[1]["cause_type"], 1)
+        self.assertEqual(evs[1]["reject_cause"], 11)
+        text = json.dumps(evs)
+        self.assertNotIn("A1B2", text)
+        self.assertNotIn("001234567", text)
+        self.assertNotIn("2F", text)
+
+        summary = probe._summarize_reject_urcs([{"t_s": 0.0, **e} for e in evs])
+        self.assertEqual(summary["reject_cause_codes"], [11, 14])
+        self.assertEqual(summary["reject_cause_types"], [0, 1])
+        self.assertEqual(len(summary["ext_reg_reject"]), 2)
+        self.assertEqual(summary["ext_reg_reject"][0]["reject_cause"], 14)
+
+        # Non-reject stats must not contribute codes.
+        idle = probe._parse_mtk_extended_reg_urcs('+EGREG: 2,"A1B2","001234567",7,"FF",1,0,0,0,0,2,1\r\n')
+        self.assertEqual(idle[0]["stat"], 2)
+        empty_sum = probe._summarize_reject_urcs([{"t_s": 0.0, **idle[0]}])
+        self.assertEqual(empty_sum["reject_cause_codes"], [])
+
         plmn = probe._extract_plmn_from_cops_numeric('\r\n+COPS: 0,2,"99901",7\r\nOK\r\n')
         self.assertEqual(plmn, ("999", "01"))
         xml_sample = (

@@ -1496,32 +1496,51 @@ def _summarize_reject_urcs(events: Sequence[dict[str, object]]) -> dict[str, obj
         "eccause_vals": None,
         "reject_cause_codes": [],
         "reject_domains": [],
+        "reject_cause_types": [],
+        "ext_reg_reject": [],
     }
     codes: set[int] = set()
+    cause_types: set[int] = set()
     for ev in events:
         tag = ev.get("urc")
         vals = ev.get("vals")
-        if not isinstance(vals, list) or not vals:
-            continue
-        if tag == "EREJINFO":
-            out["erejinfo_vals"] = vals
-        elif tag == "EREGINFO":
-            out["ereginfo_vals"] = vals
-        elif tag == "ENWREJAC":
-            out["enwrejac_vals"] = vals
-        elif tag == "ECCAUSE":
-            out["eccause_vals"] = vals
         if tag in ("EREJINFO", "EREGINFO", "ENWREJAC", "ECCAUSE"):
-            for num in vals:
-                if isinstance(num, int) and num > 0:
-                    codes.add(num)
+            if isinstance(vals, list) and vals:
+                if tag == "EREJINFO":
+                    out["erejinfo_vals"] = vals
+                elif tag == "EREGINFO":
+                    out["ereginfo_vals"] = vals
+                elif tag == "ENWREJAC":
+                    out["enwrejac_vals"] = vals
+                elif tag == "ECCAUSE":
+                    out["eccause_vals"] = vals
+                for num in vals:
+                    if isinstance(num, int) and num > 0:
+                        codes.add(num)
         if tag in ("CREG", "CGREG", "CEREG", "C5GREG", "EGREG", "EREG"):
             stat = ev.get("stat")
             if stat == 3:
                 for num in (ev.get("trailing") or []):
                     if isinstance(num, int) and num > 0:
                         codes.add(num)
+        if tag in ("EGREG", "EREG") and ev.get("stat") == 3:
+            rej = ev.get("reject_cause")
+            ctype = ev.get("cause_type")
+            if isinstance(rej, int):
+                codes.add(rej)
+            if isinstance(ctype, int):
+                cause_types.add(ctype)
+            out["ext_reg_reject"].append(
+                {
+                    "urc": tag,
+                    "stat": ev.get("stat"),
+                    "act": ev.get("act"),
+                    "cause_type": ctype,
+                    "reject_cause": rej,
+                }
+            )
     out["reject_cause_codes"] = sorted(codes)
+    out["reject_cause_types"] = sorted(cause_types)
     out["reject_domains"] = sorted({_reject_domain_class(c) for c in codes})
     return out
 
@@ -1554,6 +1573,54 @@ def _classify_pin_state(raw_text: str, cme_err: int | None) -> tuple[bool, str]:
     if cme_err in (14, 15):
         return False, "not_ready"
     return False, "unknown"
+
+
+def _parse_mtk_extended_reg_urcs(raw_text: str) -> list[dict[str, object]]:
+    """Parse the MTK extended registration URCs (+EGREG/+EREG) positionally.
+
+    Firmware layout (stock modem firmware format strings) of the 5G NR-capable
+    variant ``+EGREG: <n>,"<lac>","<ci>",<eAct>,"<rac>",<nwk_existence>,
+    <roam_indicator>,<cause_type>,<reject_cause>,<dcnr_restricted>,<endc_sib>,
+    <endc_available>``:
+
+    - index 1..2, 4 are quoted identifiers (lac/ci/rac) and are **never stored**
+    - index 0 is ``<n>``, index 3 is ``<eAct>`` (AcT)
+    - the trailing pair ``<cause_type>,<reject_cause>`` carries the reject cause
+
+    Only numeric status/cause fields are kept.
+    """
+    events: list[dict[str, object]] = []
+    for ln in raw_text.replace("\r", "\n").splitlines():
+        s = ln.strip()
+        m = re.match(r"^\+(EGREG|EREG):\s*(.+)$", s)
+        if not m:
+            continue
+        tag = m.group(1)
+        fields = _split_csv_fields(m.group(2))
+        slots: list[int | None] = []
+        for fld in fields:
+            fld = fld.strip()
+            if re.fullmatch(r"-?\d+", fld):
+                slots.append(int(fld))
+            else:
+                slots.append(None)
+        stat = slots[0] if slots and isinstance(slots[0], int) else None
+        act = slots[3] if len(slots) > 3 and isinstance(slots[3], int) else None
+        ev: dict[str, object] = {"urc": tag}
+        if stat is not None:
+            ev["stat"] = stat
+        if act is not None:
+            ev["act"] = act
+        # <cause_type>,<reject_cause> are the trailing pair; keep only numeric
+        # slots so a shorter (non-NR) variant never yields a bogus code.
+        numeric_tail = [n for n in slots[4:] if isinstance(n, int)]
+        if len(numeric_tail) >= 2:
+            ev["cause_type"] = numeric_tail[-5] if len(numeric_tail) >= 5 else None
+            ev["reject_cause"] = numeric_tail[-4]
+        if numeric_tail:
+            ev["tail_nums"] = numeric_tail[-5:]
+        events.append(ev)
+    return events
 
 
 def _split_csv_fields(line: str) -> list[str]:
@@ -2194,6 +2261,10 @@ def _append_active_urcs(raw_text: str) -> None:
         if len(sink) >= 120:
             break
         sink.append(ev)
+    for ev in _parse_mtk_extended_reg_urcs(raw_text):
+        if len(sink) >= 120:
+            break
+        sink.append({"t_s": t_s, **ev})
 
 
 def _send_at_raw(
