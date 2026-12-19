@@ -4200,11 +4200,31 @@ static int parse_lk_layout(struct device *dev, struct device_node *md_np,
 
 	ret = mtk_md1_parse_lk_layout_buf(tags_va, (size_t)mem_size, tag_num,
 					  layout);
-	memunmap(tags_va);
 	if (ret) {
-		dev_err(dev, "failed to parse LK SMEM layout (%d)\n", ret);
+		u32 p0 = 0, i;
+		const u8 *b = tags_va;
+
+		dev_err(dev,
+			"failed to parse LK SMEM layout (%d): addr=0x%llx sz=%llu num=%u has_nc=%d has_c=%d ccism=(%d,%u)\n",
+			ret, mem_addr, mem_size, tag_num, layout->has_nc_layout,
+			layout->has_c_layout,
+			layout->nc_smem[MD1_LK_SMEM_USER_CCISM_RAW].valid,
+			layout->nc_smem[MD1_LK_SMEM_USER_CCISM_RAW].size);
+		for (i = 0; i < tag_num && p0 + MD1_LK_TAG_HDR_BYTES <= mem_size; i++) {
+			u32 doff = get_unaligned_le32(b + p0 + MD1_LK_TAG_NAME_MAX);
+			u32 dsz = get_unaligned_le32(b + p0 + MD1_LK_TAG_NAME_MAX + 4U);
+			u32 noff = get_unaligned_le32(b + p0 + MD1_LK_TAG_NAME_MAX + 8U);
+
+			dev_err(dev, "  tag[%u] off=%u name='%.32s' doff=%u dsz=%u noff=%u\n",
+				i, p0, (const char *)(b + p0), doff, dsz, noff);
+			if (noff <= p0)
+				break;
+			p0 = noff;
+		}
+		memunmap(tags_va);
 		return ret;
 	}
+	memunmap(tags_va);
 
 	chosen = of_find_node_by_path("/chosen");
 	atag_boot = chosen ? of_get_property(chosen, "atag,boot", &atag_len) : NULL;

@@ -106,6 +106,14 @@ def _make_fake_env(
         dt_dpmaif.mkdir()
         dt_md.mkdir()
 
+    dt_atag_boot = root / "atag,boot"
+    dt_atag_boot.write_bytes(
+        (16).to_bytes(4, "little")
+        + (0x41000802).to_bytes(4, "little")
+        + (0).to_bytes(4, "little")
+        + (2).to_bytes(4, "little")
+    )
+
     paths = probe.SystemPaths(
         boot_id=boot_id,
         uptime=uptime,
@@ -116,6 +124,7 @@ def _make_fake_env(
         sys_module_wwan=sys_wwan,
         dt_dpmaif=dt_dpmaif,
         dt_mddriver=dt_md,
+        dt_atag_boot=dt_atag_boot,
     )
     return mod_dir, paths
 
@@ -533,6 +542,37 @@ class TestPreconditionsAndDryRun(unittest.TestCase):
             self.assertIn("[PASS] infracfg_ao_clock_gates", text)
             self.assertIn("[PASS] no_modem_modules_loaded", text)
             self.assertFalse(any(Path(c[0]).name in ("insmod", "rmmod") for c in runner.calls))
+
+    def test_refuses_kpoc_bootmode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir, paths = _make_fake_env(Path(tmp))
+            paths.dt_atag_boot.write_bytes(
+                (16).to_bytes(4, "little")
+                + (0x41000802).to_bytes(4, "little")
+                + (8).to_bytes(4, "little")
+                + (2).to_bytes(4, "little")
+            )
+            runner = FakeRunner()
+            out = io.StringIO()
+            err = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err), mock.patch.object(
+                probe.os, "uname", return_value=type("U", (), {"release": "7.3.8-gtest1234"})()
+            ):
+                rc = probe.main(
+                    [
+                        "--dry-run",
+                        "--sensitive-root-mode",
+                        "option-a-tmpfs",
+                        "--module-dir",
+                        str(mod_dir),
+                    ],
+                    run_cmd=runner,
+                    paths=paths,
+                    geteuid_fn=lambda: 0,
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("lk_normal_bootmode", out.getvalue())
+            self.assertIn("bootmode=0x8", out.getvalue())
 
     def test_refuses_vermagic_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

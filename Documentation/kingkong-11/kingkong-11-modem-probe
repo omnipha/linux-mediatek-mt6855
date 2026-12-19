@@ -341,6 +341,7 @@ class SystemPaths:
     sys_module_wwan: Path = Path("/sys/module/wwan")
     dt_dpmaif: Path = Path("/sys/firmware/devicetree/base/soc/dpmaif@10014000")
     dt_mddriver: Path = Path("/sys/firmware/devicetree/base/soc/mddriver")
+    dt_atag_boot: Path = Path("/sys/firmware/devicetree/base/chosen/atag,boot")
     backup_dir: Path = DEFAULT_BACKUP_DIR
     real_mount_base: Path = Path("/mnt/vendor")
     dev_dir: Path = Path("/dev")
@@ -846,7 +847,7 @@ def check_preconditions(
                 )
             )
 
-    # 6. DT nodes check
+    # 6. DT nodes & LK bootmode check
     dt_dpmaif_ok = paths.dt_dpmaif.is_dir()
     dt_md_ok = paths.dt_mddriver.is_dir()
     results.append(
@@ -859,6 +860,29 @@ def check_preconditions(
             ),
         )
     )
+    if paths.dt_atag_boot.is_file():
+        try:
+            raw_atag = paths.dt_atag_boot.read_bytes()
+            if len(raw_atag) >= 16:
+                a_sz, a_tag, a_bootmode = struct.unpack_from("<III", raw_atag, 0)
+                if a_sz >= 16 and a_tag == 0x41000802:
+                    results.append(
+                        PreconditionResult(
+                            name="lk_normal_bootmode",
+                            passed=(a_bootmode == 0),
+                            detail=(
+                                "atag,boot bootmode=0x0 (normal)"
+                                if a_bootmode == 0
+                                else (
+                                    f"atag,boot bootmode=0x{a_bootmode:x} (non-normal/KPOC; "
+                                    "LK skips nc_smem_layout in mblock-25-ccci_tag_mem — "
+                                    "warm reboot required for bootmode=0x0)"
+                                )
+                            ),
+                        )
+                    )
+        except OSError:
+            pass
 
     # 7. Module directory, dependency files, vermagic, and modinfo parameters
     if module_dir is None or not module_dir.is_dir():
