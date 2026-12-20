@@ -73,6 +73,19 @@ RUN_DIR = Path("/run/kingkong-11-modem")
 CTL_SOCK_PATH = RUN_DIR / "ctl.sock"
 DNS_LIST_PATH = RUN_DIR / "dns.list"
 MM_READY_PATH = RUN_DIR / "mm-ready"
+DEFAULT_ATAG_BOOT_PATH = Path("/proc/device-tree/chosen/atag,boot")
+DEFAULT_RESERVED_MEM_DIR = Path("/proc/device-tree/reserved-memory")
+BOOTMODE_RETRY_INITIAL_S = 10.0
+BOOTMODE_RETRY_MAX_S = 120.0
+BOOTMODE_RETRY_MAX_ATTEMPTS = 6
+BOOTMODE_LABELS: dict[int, str] = {
+    0x0: "NORMAL",
+    0x1: "META",
+    0x4: "FACTORY",
+    0x5: "ADVMETA",
+    0x6: "ATE_FACTORY",
+    0x8: "KPOC",
+}
 NM_DISPATCHER_PATH = Path("/etc/NetworkManager/dispatcher.d/90-kingkong11-wwan0")
 WWAN_IFACE = "wwan0"
 WWAN_MTU = 1400
@@ -150,11 +163,40 @@ def parse_bootmode(raw: bytes) -> int | None:
     return words[2]
 
 
-def read_bootmode(path: Path = Path("/proc/device-tree/chosen/atag,boot")) -> int | None:
+def bootmode_label(bm: int) -> str:
+    return BOOTMODE_LABELS.get(bm, "NONZERO")
+
+
+def read_bootmode(path: Path = DEFAULT_ATAG_BOOT_PATH) -> int | None:
     try:
         return parse_bootmode(path.read_bytes())
     except OSError:
         return None
+
+
+def has_modem_smem_nodes(reserved_mem_dir: Path = DEFAULT_RESERVED_MEM_DIR) -> bool:
+    """Return True if LK populated both AP-MD non-cacheable and cacheable SMEM DT nodes."""
+    try:
+        if not reserved_mem_dir.is_dir():
+            return False
+        names = {p.name for p in reserved_mem_dir.iterdir()}
+    except OSError:
+        return False
+    return any(n.endswith("ap_md_nc_smem") for n in names) and any(
+        n.endswith("ap_md_c_smem") for n in names
+    )
+
+
+def bootmode_retry_delay(
+    attempt: int,
+    *,
+    initial_s: float = BOOTMODE_RETRY_INITIAL_S,
+    max_s: float = BOOTMODE_RETRY_MAX_S,
+) -> float:
+    """Return bounded exponential backoff delay in seconds for a 1-based attempt."""
+    if attempt < 1:
+        attempt = 1
+    return min(initial_s * (2 ** (attempt - 1)), max_s)
 
 
 def parse_mount_points(proc_mounts_text: str) -> set[str]:
@@ -869,6 +911,12 @@ class ModemDaemon:
         switch_major_sim: bool = False,
         no_data: bool = False,
         legacy_fallback: bool = False,
+        atag_boot_path: Path = DEFAULT_ATAG_BOOT_PATH,
+        reserved_mem_dir: Path = DEFAULT_RESERVED_MEM_DIR,
+        run_dir: Path | None = None,
+        bootmode_retry_initial_s: float = BOOTMODE_RETRY_INITIAL_S,
+        bootmode_retry_max_s: float = BOOTMODE_RETRY_MAX_S,
+        bootmode_max_attempts: int = BOOTMODE_RETRY_MAX_ATTEMPTS,
     ) -> None:
         self.at_dev = at_dev
         self.bridge_devs = tuple(bridge_devs)
@@ -877,6 +925,20 @@ class ModemDaemon:
         self.switch_major_sim = switch_major_sim
         self.no_data = no_data
         self.legacy_fallback = legacy_fallback
+        self.atag_boot_path = atag_boot_path
+        self.reserved_mem_dir = reserved_mem_dir
+        self._custom_run_dir = run_dir
+        self.bootmode_retry_initial_s = bootmode_retry_initial_s
+        self.bootmode_retry_max_s = bootmode_retry_max_s
+        self.bootmode_max_attempts = max(1, int(bootmode_max_attempts))
+
+        self.state = "init"
+        self.bootmode: int | None = None
+        self.bootmode_smem_present: bool | None = None
+        self.deferred_attempts = 0
+        self.deferred_waited_s = 0.0
+        self.deferred_next_retry_s = 0.0
+        self._bringup_started = False
 
         self.stop_requested = False
         self.fatal_error: str | None = None
@@ -937,6 +999,19 @@ class ModemDaemon:
         # (source, payload_bytes, is_sms, timeout_s, reply_fn)
         self.cmd_queue: list[tuple[str, bytes, bool, float, Callable[[bytes], None]]] = []
         self.inflight: dict[str, object] | None = None
+
+    def _run_dir(self) -> Path:
+        return self._custom_run_dir if self._custom_run_dir is not None else RUN_DIR
+
+    def _ctl_sock_path(self) -> Path:
+        if self._custom_run_dir is not None:
+            return self._custom_run_dir / "ctl.sock"
+        return CTL_SOCK_PATH
+
+    def _mm_ready_path(self) -> Path:
+        if self._custom_run_dir is not None:
+            return self._custom_run_dir / "mm-ready"
+        return MM_READY_PATH
 
     def _write_modem(self, data: bytes) -> bool:
         if self.modem_fd is None:
@@ -1406,6 +1481,7 @@ class ModemDaemon:
         ports = notify_udev_mm_ports(
             wwan_sys=wwan_sys,
             tty_sys_paths=tty_sys_paths,
+            ready_path=self._mm_ready_path(),
             had_stale_ready=self._had_stale_mm_ready,
             loaded_bridge_now=loaded_now,
         )
@@ -1414,13 +1490,15 @@ class ModemDaemon:
         log(f"opened AT bridge pipes and exposed {len(ports)} ports via mm-ready for ModemManager")
 
     def _setup_ctl_socket(self) -> None:
-        RUN_DIR.mkdir(parents=True, exist_ok=True)
-        os.chmod(RUN_DIR, 0o700)
-        if CTL_SOCK_PATH.exists():
-            CTL_SOCK_PATH.unlink()
+        run_dir = self._run_dir()
+        ctl_path = self._ctl_sock_path()
+        run_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(run_dir, 0o700)
+        if ctl_path.exists():
+            ctl_path.unlink()
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(str(CTL_SOCK_PATH))
-        os.chmod(CTL_SOCK_PATH, 0o600)
+        srv.bind(str(ctl_path))
+        os.chmod(ctl_path, 0o600)
         srv.listen(4)
         srv.setblocking(False)
         self.ctl_sock = srv
@@ -1706,6 +1784,13 @@ class ModemDaemon:
     def _status_dict(self) -> dict[str, object]:
         stats_dir = Path(f"/sys/class/net/{WWAN_IFACE}/statistics")
         return {
+            "state": self.state,
+            "bootmode": hex(self.bootmode) if self.bootmode is not None else None,
+            "bootmode_label": bootmode_label(self.bootmode) if self.bootmode is not None else None,
+            "smem_present": self.bootmode_smem_present,
+            "deferred_attempts": self.deferred_attempts,
+            "deferred_next_retry_s": self.deferred_next_retry_s,
+            "degraded": self.state in ("deferred", "deferred_terminal"),
             "active_slot": self.active_slot,
             "at_dlci": self.active_at_dlci,
             "urc_dlci": self.active_urc_dlci,
@@ -1753,18 +1838,24 @@ class ModemDaemon:
             if cmd == "status":
                 resp = {"ok": True, "status": self._status_dict()}
             elif cmd == "reconnect":
-                self.data_user_disabled = False
-                self.reconnect_needed = True
-                resp = {"ok": True}
-            elif cmd == "at":
-                dlci = int(req.get("dlci", self.active_at_dlci))
-                line = str(req.get("line", "")).strip()
-                timeout_s = float(req.get("timeout", 4.0))
-                if not line:
-                    resp = {"ok": False, "error": "empty line"}
+                if not self._bringup_started:
+                    resp = {"ok": False, "error": f"modem {self.state}"}
                 else:
-                    out = self._exec_at_sync(dlci, line, min(timeout_s, 30.0))
-                    resp = {"ok": True, "response": out}
+                    self.data_user_disabled = False
+                    self.reconnect_needed = True
+                    resp = {"ok": True}
+            elif cmd == "at":
+                if not self._bringup_started:
+                    resp = {"ok": False, "error": f"modem {self.state}"}
+                else:
+                    dlci = int(req.get("dlci", self.active_at_dlci))
+                    line = str(req.get("line", "")).strip()
+                    timeout_s = float(req.get("timeout", 4.0))
+                    if not line:
+                        resp = {"ok": False, "error": "empty line"}
+                    else:
+                        out = self._exec_at_sync(dlci, line, min(timeout_s, 30.0))
+                        resp = {"ok": True, "response": out}
             else:
                 resp = {"ok": False, "error": "unknown cmd"}
             conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
@@ -1827,6 +1918,103 @@ class ModemDaemon:
                         f"{int(NM_TAKEOVER_TIMEOUT_S)}s of mm-ready"
                     )
 
+    def _serve_ctl_during_wait(self, wait_s: float | None) -> None:
+        """Wait for wait_s seconds (or until stop_requested if None) while serving ctl.sock."""
+        deadline = None if wait_s is None else (time.monotonic() + max(0.0, wait_s))
+        while not self.stop_requested:
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return
+                timeout = min(1.0, rem)
+            else:
+                timeout = 1.0
+            rfds = [self.ctl_sock.fileno()] if self.ctl_sock is not None else []
+            if not rfds:
+                time.sleep(timeout)
+                continue
+            try:
+                rlist, _, _ = select.select(rfds, [], [], timeout)
+            except InterruptedError:
+                continue
+            if self.ctl_sock is not None and self.ctl_sock.fileno() in rlist:
+                try:
+                    conn, _ = self.ctl_sock.accept()
+                    self._handle_ctl_client(conn)
+                except OSError:
+                    pass
+
+    def _wait_for_normal_bootmode(self) -> bool:
+        """Check LK bootmode; defer with bounded backoff on readable non-zero values.
+
+        Returns True when normal bring-up (bootmode=0x0) may proceed, or False if
+        stop_requested arrived while deferred or in terminal degraded state.
+        Raises RuntimeError when bootmode cannot be read.
+        """
+        while not self.stop_requested:
+            bm = read_bootmode(self.atag_boot_path)
+            if bm is None:
+                raise RuntimeError(f"cannot read {self.atag_boot_path}")
+            self.bootmode = bm
+            if bm == 0:
+                self.bootmode_smem_present = has_modem_smem_nodes(self.reserved_mem_dir)
+                self.deferred_next_retry_s = 0.0
+                if self.deferred_attempts > 0:
+                    log(
+                        f"bootmode=0x0 {bootmode_label(bm)}: recovered after "
+                        f"{self.deferred_attempts} deferred attempt(s); starting modem bring-up"
+                    )
+                else:
+                    log("bootmode=0x0 OK")
+                self.state = "starting"
+                return True
+
+            self.bootmode_smem_present = has_modem_smem_nodes(self.reserved_mem_dir)
+            if self.ctl_sock is None:
+                # Safe degraded bring-up under non-zero bootmode: clear any stale
+                # mm-ready marker and expose ctl.sock for status without mounting
+                # calibration/NVRAM partitions or loading mtk_md1_boot.
+                if self._mm_ready_path().exists():
+                    log("clearing stale mm-ready marker while modem is deferred")
+                    withdraw_udev_mm_ports(
+                        wwan_sys=Path("/sys/class/net") / WWAN_IFACE,
+                        tty_sys_paths=[Path("/sys/class/tty") / p.name for p in self.tty_devs],
+                        ready_path=self._mm_ready_path(),
+                    )
+                self._setup_ctl_socket()
+
+            self.deferred_attempts += 1
+            label = bootmode_label(bm)
+            if self.deferred_attempts >= self.bootmode_max_attempts:
+                self.state = "deferred_terminal"
+                self.deferred_next_retry_s = 0.0
+                log(
+                    f"bootmode={bm:#x} {label}: modem deferred terminal state "
+                    f"(attempt {self.deferred_attempts}/{self.bootmode_max_attempts}, "
+                    f"waited={int(round(self.deferred_waited_s))}s, "
+                    f"max_wait={int(round(self.bootmode_retry_max_s))}s, "
+                    f"smem_present={self.bootmode_smem_present}); "
+                    "normal reboot (bootmode=0x0) required; staying up degraded"
+                )
+                self._serve_ctl_during_wait(None)
+                return False
+
+            delay_s = bootmode_retry_delay(
+                self.deferred_attempts,
+                initial_s=self.bootmode_retry_initial_s,
+                max_s=self.bootmode_retry_max_s,
+            )
+            self.state = "deferred"
+            self.deferred_next_retry_s = delay_s
+            log(
+                f"bootmode={bm:#x} {label}: modem deferred, retry in {int(round(delay_s))}s "
+                f"(attempt {self.deferred_attempts}/{self.bootmode_max_attempts}, "
+                f"smem_present={self.bootmode_smem_present})"
+            )
+            self._serve_ctl_during_wait(delay_s)
+            self.deferred_waited_s += delay_s
+        return False
+
     def run(self) -> int:
         def _sig_handler(signum: int, _frame: object) -> None:
             log(f"received signal {signum}; shutting down")
@@ -1837,31 +2025,31 @@ class ModemDaemon:
 
         exit_code = 0
         try:
-            bm = read_bootmode()
-            if bm is None:
-                raise RuntimeError("cannot read /proc/device-tree/chosen/atag,boot")
-            if bm != 0:
-                raise RuntimeError(f"refusing modem boot under non-zero LK bootmode={bm:#x}")
-            log("bootmode=0x0 OK")
+            if not self._wait_for_normal_bootmode():
+                return 0
 
-            self._had_stale_mm_ready = MM_READY_PATH.exists()
+            self._bringup_started = True
+            self._had_stale_mm_ready = self._mm_ready_path().exists()
             if self._had_stale_mm_ready:
                 log("clearing stale mm-ready marker before modem bring-up")
                 withdraw_udev_mm_ports(
                     wwan_sys=Path("/sys/class/net") / WWAN_IFACE,
                     tty_sys_paths=[Path("/sys/class/tty") / p.name for p in self.tty_devs],
+                    ready_path=self._mm_ready_path(),
                 )
             ensure_real_root_mounts()
             load_modem_modules()
             self._load_apns_xml()
             self._init_mux_and_sim()
             self._open_bridges_and_notify_mm()
-            self._setup_ctl_socket()
+            if self.ctl_sock is None:
+                self._setup_ctl_socket()
 
             # Pre-warm PDP without writing fallback IP/route/DNS so NetworkManager
             # owns wwan0 end to end unless --legacy-fallback is explicitly enabled.
             if not self.no_data:
                 self._activate_pdp_and_nm(apply_ip=self.legacy_fallback)
+            self.state = "running"
             self.last_health_t = time.monotonic()
 
             while not self.stop_requested and not self.fatal_error:
@@ -1919,11 +2107,34 @@ class ModemDaemon:
         return exit_code
 
     def shutdown(self) -> None:
+        ready_path = self._mm_ready_path()
+        ctl_path = self._ctl_sock_path()
+        if self.state in ("deferred", "deferred_terminal"):
+            if self._mm_ports_exposed or ready_path.exists():
+                withdraw_udev_mm_ports(
+                    wwan_sys=Path("/sys/class/net") / WWAN_IFACE,
+                    tty_sys_paths=[Path("/sys/class/tty") / p.name for p in self.tty_devs],
+                    ready_path=ready_path,
+                )
+                self._mm_ports_exposed = False
+            if self.ctl_sock is not None:
+                try:
+                    self.ctl_sock.close()
+                except OSError:
+                    pass
+                self.ctl_sock = None
+            if ctl_path.exists():
+                try:
+                    ctl_path.unlink()
+                except OSError:
+                    pass
+            return
         self._teardown_nm_connection()
-        if self._mm_ports_exposed or MM_READY_PATH.exists():
+        if self._mm_ports_exposed or ready_path.exists():
             withdraw_udev_mm_ports(
                 wwan_sys=Path("/sys/class/net") / WWAN_IFACE,
                 tty_sys_paths=[Path("/sys/class/tty") / p.name for p in self.tty_devs],
+                ready_path=ready_path,
             )
             self._mm_ports_exposed = False
         if self.ctl_sock is not None:
@@ -1932,9 +2143,9 @@ class ModemDaemon:
             except OSError:
                 pass
             self.ctl_sock = None
-        if CTL_SOCK_PATH.exists():
+        if ctl_path.exists():
             try:
-                CTL_SOCK_PATH.unlink()
+                ctl_path.unlink()
             except OSError:
                 pass
         for fd in self.bridge_fds:
@@ -1970,23 +2181,40 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-data", action="store_true", help="Skip PDP activation and NetworkManager setup")
     p.add_argument("--legacy-fallback", action="store_true", help="Apply direct iproute2 fallback route/DNS before NM takes over")
     p.add_argument("--apns-conf", type=Path, default=None, help="Optional apns-conf.xml path override")
+    p.add_argument("--atag-boot", type=Path, default=DEFAULT_ATAG_BOOT_PATH, help="Optional atag,boot path override")
+    p.add_argument("--run-dir", type=Path, default=None, help="Optional runtime state directory override")
     return p
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.check_only:
-        bm = read_bootmode()
+        bm = read_bootmode(args.atag_boot)
         kver = os.uname().release
         mod_root = Path("/lib/modules") / kver
         missing = [rel for _name, rel in MODULE_LOAD_ORDER + (BRIDGE_MODULE,) if not (mod_root / rel).is_file()]
-        log(f"check-only bootmode={hex(bm) if bm is not None else 'UNKNOWN'} missing_modules={missing}")
-        return 0 if (bm == 0 and not missing) else 1
+        if bm is None:
+            log(f"check-only bootmode=UNKNOWN state=fatal missing_modules={missing}")
+            return 1
+        if missing:
+            log(f"check-only bootmode={bm:#x} {bootmode_label(bm)} state=missing_modules missing_modules={missing}")
+            return 1
+        if bm != 0:
+            smem_ok = has_modem_smem_nodes()
+            log(
+                f"check-only bootmode={bm:#x} {bootmode_label(bm)} state=deferred "
+                f"smem_present={smem_ok} missing_modules={missing}"
+            )
+            return 0
+        log(f"check-only bootmode=0x0 {bootmode_label(bm)} state=ready missing_modules={missing}")
+        return 0
     daemon = ModemDaemon(
         apns_conf_path=args.apns_conf,
         switch_major_sim=bool(args.switch_major_sim),
         no_data=bool(args.no_data),
         legacy_fallback=bool(args.legacy_fallback),
+        atag_boot_path=args.atag_boot,
+        run_dir=args.run_dir,
     )
     return daemon.run()
 

@@ -3,6 +3,8 @@
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
+import json
+import socket
 import struct
 import subprocess
 import tempfile
@@ -176,6 +178,11 @@ class TestModemDaemonHelpers(unittest.TestCase):
         self.assertIn("Wants=NetworkManager.service ModemManager.service", unit)
         self.assertIn("ExecStart=/usr/local/sbin/kingkong-11-modem", unit)
         self.assertIn("Restart=on-failure", unit)
+        self.assertIn("RestartSec=30", unit)
+        self.assertIn("RestartSteps=3", unit)
+        self.assertIn("RestartMaxDelaySec=120", unit)
+        self.assertIn("StartLimitIntervalSec=300", unit)
+        self.assertIn("StartLimitBurst=3", unit)
         self.assertIn("WantedBy=multi-user.target", unit)
 
         udev = UDEV_PATH.read_text(encoding="utf-8")
@@ -541,6 +548,205 @@ class TestModemDaemonHelpers(unittest.TestCase):
         self.assertEqual(tried_protos, ["IP", "IPV4V6"])
         self.assertTrue(d2.pdp_active)
         self.assertFalse(d2.nm_connected)
+
+    def test_bootmode_helpers_and_backoff(self):
+        self.assertEqual(MOD.bootmode_label(0x0), "NORMAL")
+        self.assertEqual(MOD.bootmode_label(0x8), "KPOC")
+        self.assertEqual(MOD.bootmode_label(0x1), "META")
+        self.assertEqual(MOD.bootmode_label(0x4), "FACTORY")
+        self.assertEqual(MOD.bootmode_label(0x99), "NONZERO")
+        self.assertEqual(
+            [MOD.bootmode_retry_delay(i) for i in range(1, 7)],
+            [10.0, 20.0, 40.0, 80.0, 120.0, 120.0],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            atag = root / "atag,boot"
+            atag.write_bytes(struct.pack("<4I", 16, 0x41000802, 8, 2))
+            self.assertEqual(MOD.read_bootmode(atag), 8)
+            atag.write_bytes(struct.pack("<4I", 16, 0x41000802, 0, 2))
+            self.assertEqual(MOD.read_bootmode(atag), 0)
+            self.assertIsNone(MOD.read_bootmode(root / "missing"))
+
+            rmem = root / "reserved-memory"
+            rmem.mkdir()
+            (rmem / "mblock-25-ccci_tag_mem").mkdir()
+            self.assertFalse(MOD.has_modem_smem_nodes(rmem))
+            (rmem / "mblock-30-ap_md_nc_smem").mkdir()
+            self.assertFalse(MOD.has_modem_smem_nodes(rmem))
+            (rmem / "mblock-31-ap_md_c_smem").mkdir()
+            self.assertTrue(MOD.has_modem_smem_nodes(rmem))
+
+    def test_run_defers_under_kpoc_bootmode_with_bounded_backoff_and_ctl_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            atag = root / "atag,boot"
+            atag.write_bytes(struct.pack("<4I", 16, 0x41000802, 8, 2))
+            rmem = root / "reserved-memory"
+            rmem.mkdir()
+            (rmem / "mblock-25-ccci_tag_mem").mkdir()
+            run_dir = root / "run"
+            run_dir.mkdir()
+            stale_ready = run_dir / "mm-ready"
+            stale_ready.write_bytes(b"1\n")
+
+            daemon = MOD.ModemDaemon(
+                atag_boot_path=atag,
+                reserved_mem_dir=rmem,
+                run_dir=run_dir,
+            )
+            waits: list[float | None] = []
+            logs: list[str] = []
+
+            def fake_wait(wait_s):
+                waits.append(wait_s)
+                if wait_s is None:
+                    # Verify ctl.sock status while parked in deferred_terminal.
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    sock.settimeout(2.0)
+                    sock.connect(str(run_dir / "ctl.sock"))
+                    sock.sendall(json.dumps({"cmd": "status"}).encode("utf-8"))
+                    import threading
+                    t = threading.Thread(target=lambda: daemon._handle_ctl_client(daemon.ctl_sock.accept()[0]))
+                    t.start()
+                    raw = sock.recv(4096)
+                    t.join(timeout=2.0)
+                    sock.close()
+                    payload = json.loads(raw.decode("utf-8"))
+                    self.assertTrue(payload["ok"])
+                    st = payload["status"]
+                    self.assertEqual(st["state"], "deferred_terminal")
+                    self.assertEqual(st["bootmode"], "0x8")
+                    self.assertEqual(st["bootmode_label"], "KPOC")
+                    self.assertFalse(st["smem_present"])
+                    self.assertEqual(st["deferred_attempts"], 6)
+                    self.assertTrue(st["degraded"])
+                    daemon.stop_requested = True
+
+            with (
+                mock.patch.object(MOD, "log", side_effect=logs.append),
+                mock.patch.object(MOD, "withdraw_udev_mm_ports", side_effect=lambda **kw: kw["ready_path"].unlink(missing_ok=True)) as m_withdraw,
+                mock.patch.object(MOD, "ensure_real_root_mounts") as m_mount,
+                mock.patch.object(MOD, "load_modem_modules") as m_load,
+                mock.patch.object(daemon, "_init_mux_and_sim") as m_mux,
+                mock.patch.object(daemon, "_open_bridges_and_notify_mm") as m_open,
+                mock.patch.object(daemon, "_teardown_nm_connection") as m_td,
+                mock.patch.object(MOD, "unload_md1_boot") as m_unload,
+                mock.patch.object(daemon, "_serve_ctl_during_wait", side_effect=fake_wait),
+            ):
+                rc = daemon.run()
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(waits, [10.0, 20.0, 40.0, 80.0, 120.0, None])
+            self.assertEqual(daemon.state, "deferred_terminal")
+            self.assertFalse(stale_ready.exists())
+            self.assertFalse((run_dir / "ctl.sock").exists())
+            m_withdraw.assert_called_once()
+            m_mount.assert_not_called()
+            m_load.assert_not_called()
+            m_mux.assert_not_called()
+            m_open.assert_not_called()
+            m_td.assert_not_called()
+            m_unload.assert_not_called()
+            self.assertTrue(any("bootmode=0x8 KPOC: modem deferred, retry in 10s" in ln for ln in logs))
+            self.assertTrue(any("deferred terminal state" in ln for ln in logs))
+            self.assertFalse(any("FATAL:" in ln for ln in logs))
+
+    def test_run_recovers_when_bootmode_transitions_to_normal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            atag = root / "atag,boot"
+            atag.write_bytes(struct.pack("<4I", 16, 0x41000802, 8, 2))
+            rmem = root / "reserved-memory"
+            rmem.mkdir()
+            run_dir = root / "run"
+            run_dir.mkdir()
+
+            daemon = MOD.ModemDaemon(
+                atag_boot_path=atag,
+                reserved_mem_dir=rmem,
+                run_dir=run_dir,
+                no_data=True,
+            )
+            waits: list[float | None] = []
+            logs: list[str] = []
+
+            def fake_wait(wait_s):
+                waits.append(wait_s)
+                if len(waits) == 2:
+                    atag.write_bytes(struct.pack("<4I", 16, 0x41000802, 0, 2))
+
+            def fake_open_bridges():
+                daemon.stop_requested = True
+
+            with (
+                mock.patch.object(MOD, "log", side_effect=logs.append),
+                mock.patch.object(daemon, "_serve_ctl_during_wait", side_effect=fake_wait),
+                mock.patch.object(MOD, "ensure_real_root_mounts") as m_mount,
+                mock.patch.object(MOD, "load_modem_modules") as m_load,
+                mock.patch.object(daemon, "_load_apns_xml") as m_apn,
+                mock.patch.object(daemon, "_init_mux_and_sim") as m_mux,
+                mock.patch.object(daemon, "_open_bridges_and_notify_mm", side_effect=fake_open_bridges),
+                mock.patch.object(daemon, "_teardown_nm_connection"),
+                mock.patch.object(MOD, "unload_md1_boot"),
+            ):
+                rc = daemon.run()
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(waits, [10.0, 20.0])
+            self.assertEqual(daemon.state, "running")
+            self.assertEqual(daemon.deferred_attempts, 2)
+            m_mount.assert_called_once()
+            m_load.assert_called_once()
+            m_apn.assert_called_once()
+            m_mux.assert_called_once()
+            self.assertTrue(any("recovered after 2 deferred attempt(s)" in ln for ln in logs))
+
+    def test_run_unreadable_bootmode_remains_fatal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            daemon = MOD.ModemDaemon(atag_boot_path=root / "missing", run_dir=root / "run")
+            logs: list[str] = []
+            with (
+                mock.patch.object(MOD, "log", side_effect=logs.append),
+                mock.patch.object(daemon, "_teardown_nm_connection"),
+                mock.patch.object(MOD, "unload_md1_boot"),
+            ):
+                rc = daemon.run()
+            self.assertEqual(rc, 1)
+            self.assertTrue(any("FATAL: cannot read" in ln for ln in logs))
+
+    def test_check_only_semantics_for_normal_kpoc_unreadable_and_missing_modules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            atag_ok = root / "atag0"
+            atag_ok.write_bytes(struct.pack("<4I", 16, 0x41000802, 0, 2))
+            atag_kpoc = root / "atag8"
+            atag_kpoc.write_bytes(struct.pack("<4I", 16, 0x41000802, 8, 2))
+            atag_missing = root / "missing"
+            logs: list[str] = []
+
+            with (
+                mock.patch.object(MOD, "log", side_effect=logs.append),
+                mock.patch.object(Path, "is_file", return_value=True),
+                mock.patch.object(MOD, "has_modem_smem_nodes", return_value=False),
+            ):
+                self.assertEqual(MOD.main(["--check-only", "--atag-boot", str(atag_ok)]), 0)
+                self.assertEqual(MOD.main(["--check-only", "--atag-boot", str(atag_kpoc)]), 0)
+                self.assertEqual(MOD.main(["--check-only", "--atag-boot", str(atag_missing)]), 1)
+
+            self.assertTrue(any("bootmode=0x0 NORMAL state=ready" in ln for ln in logs))
+            self.assertTrue(any("bootmode=0x8 KPOC state=deferred smem_present=False" in ln for ln in logs))
+            self.assertTrue(any("bootmode=UNKNOWN state=fatal" in ln for ln in logs))
+
+            logs.clear()
+            with (
+                mock.patch.object(MOD, "log", side_effect=logs.append),
+                mock.patch.object(Path, "is_file", return_value=False),
+            ):
+                self.assertEqual(MOD.main(["--check-only", "--atag-boot", str(atag_ok)]), 1)
+                self.assertEqual(MOD.main(["--check-only", "--atag-boot", str(atag_kpoc)]), 1)
+            self.assertTrue(all("state=missing_modules" in ln for ln in logs))
 
 
 if __name__ == "__main__":

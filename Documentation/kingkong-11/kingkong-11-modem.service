@@ -2,12 +2,16 @@
 Description=Cubot KingKong 11 (MT6855) cellular modem MUX, data, and AT bridge
 After=local-fs.target systemd-udevd.service NetworkManager.service ModemManager.service
 Wants=NetworkManager.service ModemManager.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
 
 [Service]
 Type=simple
 ExecStart=/usr/local/sbin/kingkong-11-modem
 Restart=on-failure
-RestartSec=5
+RestartSec=30
+RestartSteps=3
+RestartMaxDelaySec=120
 TimeoutStartSec=120
 TimeoutStopSec=30
 StandardOutput=journal
