@@ -108,11 +108,7 @@ static const struct snd_soc_dapm_route mtk_dai_pcm_routes[] = {
 	{"PCM 2 Capture", NULL, "PCM_2_EN"},
 	{"PCM 2 Capture", NULL, "MD1_TO_AFE"},
 
-	/* Hostless Speech DL -> MD1 TX & Speaker/Earpiece DL */
-	{"PCM_2_PB_CH1", "ADDA_UL_CH1", "Hostless Speech DL"},
-	{"PCM_2_PB_CH1", "ADDA_UL_CH2", "Hostless Speech DL"},
-	{"PCM_2_PB_CH2", "ADDA_UL_CH1", "Hostless Speech DL"},
-	{"PCM_2_PB_CH2", "ADDA_UL_CH2", "Hostless Speech DL"},
+	/* DL/I2S -> PCM 2 TX */
 	{"PCM_2_PB_CH1", "DL2_CH1", "DL2"},
 	{"PCM_2_PB_CH2", "DL2_CH2", "DL2"},
 	{"PCM_2_PB_CH4", "DL1_CH1", "DL1"},
@@ -121,18 +117,31 @@ static const struct snd_soc_dapm_route mtk_dai_pcm_routes[] = {
 	{"PCM_2_PB_CH4", "I2S0_CH2", "I2S0"},
 	{"PCM_2_PB_CH5", "I2S0_CH2", "I2S0"},
 
+	/* MD1 RX -> UL2 (Capture_2, DMA monitor) */
+	{"UL2_CH1", "PCM_2_CAP_CH1", "PCM 2 Capture"},
+	{"UL2_CH2", "PCM_2_CAP_CH1", "PCM 2 Capture"},
+	{"UL2", NULL, "UL2_CH1"},
+	{"UL2", NULL, "UL2_CH2"},
+};
+
+/*
+ * Cross-component DAPM routes attached to mt6855-hostless-pcm so they are
+ * added after mt6855-audio widgets (Playback_1 links first) and Hostless
+ * Speech DAI widgets both exist.
+ */
+static const struct snd_soc_dapm_route mtk_dai_hostless_routes[] = {
+	/* Hostless Speech DL -> MD1 TX & Speaker/Earpiece DL */
+	{"PCM_2_PB_CH1", "ADDA_UL_CH1", "Hostless Speech DL"},
+	{"PCM_2_PB_CH1", "ADDA_UL_CH2", "Hostless Speech DL"},
+	{"PCM_2_PB_CH2", "ADDA_UL_CH1", "Hostless Speech DL"},
+	{"PCM_2_PB_CH2", "ADDA_UL_CH2", "Hostless Speech DL"},
+
 	{"ADDA_DL_CH1", "PCM_2_CAP_CH1", "Hostless Speech DL"},
 	{"ADDA_DL_CH2", "PCM_2_CAP_CH1", "Hostless Speech DL"},
 	{"ADDA_DL_CH2", "PCM_2_CAP_CH2", "Hostless Speech DL"},
 	{"I2S3_CH1", "PCM_2_CAP_CH1", "Hostless Speech DL"},
 	{"I2S3_CH2", "PCM_2_CAP_CH1", "Hostless Speech DL"},
 	{"I2S3_CH2", "PCM_2_CAP_CH2", "Hostless Speech DL"},
-
-	/* MD1 RX -> UL2 (Capture_2, DMA monitor) */
-	{"UL2_CH1", "PCM_2_CAP_CH1", "PCM 2 Capture"},
-	{"UL2_CH2", "PCM_2_CAP_CH1", "PCM 2 Capture"},
-	{"UL2", NULL, "UL2_CH1"},
-	{"UL2", NULL, "UL2_CH2"},
 
 	/* Hostless Speech UL keeps MD1 RX and ADDA mic capture powered */
 	{"Hostless Speech UL", NULL, "PCM 2 Capture"},
@@ -216,6 +225,9 @@ static struct snd_soc_dai_driver mtk_dai_pcm_driver[] = {
 		},
 		.ops = &mtk_dai_pcm_ops,
 	},
+};
+
+static struct snd_soc_dai_driver mtk_dai_hostless_driver[] = {
 	{
 		.name = "Hostless Speech DAI",
 		.id = MT6855_DAI_HOSTLESS_SPEECH,
@@ -455,6 +467,8 @@ static int mt6855_hostless_pcm_construct(struct snd_soc_component *component,
 
 static const struct snd_soc_component_driver mt6855_hostless_component = {
 	.name = MT6855_HOSTLESS_PCM_NAME,
+	.dapm_routes = mtk_dai_hostless_routes,
+	.num_dapm_routes = ARRAY_SIZE(mtk_dai_hostless_routes),
 	.open = mt6855_hostless_open,
 	.close = mt6855_hostless_close,
 	.hw_params = mt6855_hostless_hw_params,
@@ -466,20 +480,23 @@ static const struct snd_soc_component_driver mt6855_hostless_component = {
 
 static int mt6855_hostless_pcm_probe(struct platform_device *pdev)
 {
-	struct mtk_base_afe *afe = dev_get_drvdata(pdev->dev.parent);
+	struct mtk_base_afe *const *afe_p = dev_get_platdata(&pdev->dev);
 
-	if (!afe)
+	if (!afe_p || !*afe_p)
 		return -ENODEV;
 
 	/*
-	 * Register the hostless PCM component from a bound platform_driver
-	 * probe so pdev->dev.driver is non-NULL when ASoC fmt_single_name()
-	 * inspects dev->driver->name (#102).
+	 * Register the hostless PCM component and Hostless Speech DAI from a
+	 * bound platform_driver probe so pdev->dev.driver is non-NULL when
+	 * ASoC fmt_single_name() inspects dev->driver->name (#102), and keep
+	 * Hostless Speech DAI off the AFE component so mtk_afe_pcm_new() and
+	 * mtk_afe_pcm_pointer() never collide with Hostless_Speech (#100).
 	 */
-	platform_set_drvdata(pdev, afe);
+	platform_set_drvdata(pdev, *afe_p);
 	return devm_snd_soc_register_component(&pdev->dev,
 					       &mt6855_hostless_component,
-					       NULL, 0);
+					       mtk_dai_hostless_driver,
+					       ARRAY_SIZE(mtk_dai_hostless_driver));
 }
 
 static struct platform_driver mt6855_hostless_pcm_driver = {
@@ -528,7 +545,18 @@ int mt6855_dai_pcm_register(struct mtk_base_afe *afe)
 	if (!pdev)
 		return -ENOMEM;
 
-	pdev->dev.parent = afe->dev;
+	/*
+	 * Leave pdev->dev.parent unset: soc_component_to_node() falls back to
+	 * parent->of_node when dev.of_node is NULL, which caused this
+	 * component to match every AFE of_node DAI link (Playback_1..3,
+	 * Capture_1..2, etc.) and fail snd_soc_pcm_component_new() with
+	 * -EINVAL on double snd_pcm_set_managed_buffer_all() (#100).
+	 */
+	ret = platform_device_add_data(pdev, &afe, sizeof(afe));
+	if (ret) {
+		platform_device_put(pdev);
+		return ret;
+	}
 
 	ret = platform_device_add(pdev);
 	if (ret) {
