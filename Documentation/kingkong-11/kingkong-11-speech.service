@@ -1,0 +1,18 @@
+[Unit]
+Description=Cubot KingKong 11 (MT6855) MD1 speech control daemon over /dev/ccci_aud
+After=kingkong-11-modem.service sound.target
+Wants=kingkong-11-modem.service
+
+[Service]
+Type=simple
+RuntimeDirectory=kingkong-11-speech
+RuntimeDirectoryMode=0700
+ExecStart=/usr/local/sbin/kingkong-11-speech
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
