@@ -67,6 +67,9 @@ class TestModemDaemonHelpers(unittest.TestCase):
         self.assertEqual(MOD.should_intercept_mm_cmd("AT+CMUX=0,0,5,512", False), b"\r\nERROR\r\n")
         self.assertEqual(MOD.should_intercept_mm_cmd("ATD*99***1#", True), b"\r\nERROR\r\n")
         self.assertEqual(MOD.should_intercept_mm_cmd("AT+CGDCONT=1,\"IP\",\"x\"", True), b"\r\nOK\r\n")
+        self.assertIsNone(MOD.should_intercept_mm_cmd("AT+CGDCONT=2,\"IP\",\"x\"", True, pdp_aid=1))
+        self.assertEqual(MOD.should_intercept_mm_cmd("AT+CGDCONT=2,\"IP\",\"x\"", True, pdp_aid=2), b"\r\nOK\r\n")
+        self.assertEqual(MOD.should_intercept_mm_cmd("AT+CGACT=0,1", True, pdp_aid=1), b"\r\nOK\r\n")
         self.assertEqual(MOD.should_intercept_mm_cmd("AT*EMRDY?", False), b"\r\n*EMRDY: 1\r\n\r\nOK\r\n")
         self.assertEqual(MOD.should_intercept_mm_cmd("AT*EPIN?", False), b"\r\n*EPIN: 3, 10, 3, 10\r\n\r\nOK\r\n")
         self.assertEqual(MOD.should_intercept_mm_cmd("AT*E2NAP=1", False), b"\r\nOK\r\n")
@@ -413,6 +416,131 @@ class TestModemDaemonHelpers(unittest.TestCase):
 
             self.assertEqual(sd_order, ["teardown", "withdraw", "close:101", "close:102", "unload"])
             self.assertFalse(daemon._mm_ports_exposed)
+
+    def test_nm_ownership_mbm_lifecycle_and_takeover_alarm(self):
+        self.assertFalse(MOD.build_parser().parse_args([]).legacy_fallback)
+        self.assertTrue(MOD.build_parser().parse_args(["--legacy-fallback"]).legacy_fallback)
+
+        daemon = MOD.ModemDaemon()
+        daemon.pdp_active = True
+        daemon.pdp_ipv4 = "10.20.30.40"
+        daemon.pdp_dns_v4 = []
+        written: list[tuple[int, bytes]] = []
+        cmds: list[list[str]] = []
+
+        def fake_write(idx, data):
+            written.append((idx, data))
+
+        def fake_at(_dlci, cmd, _timeout=2.0):
+            if cmd.startswith("AT+CGPADDR="):
+                return '+CGPADDR: 1,"10.20.30.40"\r\nOK\r\n'
+            if cmd.startswith("AT+EPDN="):
+                return '+EPDN: 1,"addr","10.20.30.40","10.0.0.1","10.0.0.2"\r\nOK\r\n'
+            if cmd.startswith("AT+CGCONTRDP="):
+                return '+CGCONTRDP: 1,5,"x","10.20.30.40",,10.0.0.1,10.0.0.2\r\nOK\r\n'
+            return "OK\r\n"
+
+        def fake_run(argv, _timeout):
+            cmds.append(list(argv[1:]))
+            return subprocess.CompletedProcess(list(argv), 0, "", "")
+
+        with (
+            mock.patch.object(daemon, "_write_bridge", side_effect=fake_write),
+            mock.patch.object(daemon, "_exec_at_sync", side_effect=fake_at),
+            mock.patch.object(MOD, "run_cmd", side_effect=fake_run),
+            mock.patch.object(MOD, "DNS_LIST_PATH", Path("/tmp/nonexistent-kk11-dns-test")),
+        ):
+            # Pre-warmed PDP before NM connects reports *ENAP: 0.
+            self.assertTrue(daemon._handle_mbm_cmd(0, "AT*ENAP?"))
+            self.assertEqual(written[-1], (0, b"\r\n*ENAP: 0\r\n\r\nOK\r\n"))
+
+            # Takeover alarm fires once after NM_TAKEOVER_TIMEOUT_S.
+            daemon._mm_exposed_at = 100.0
+            daemon.last_health_t = 0.0
+            with (
+                mock.patch.object(MOD.time, "monotonic", return_value=100.0 + MOD.NM_TAKEOVER_TIMEOUT_S + 1.0),
+                mock.patch.object(MOD, "log") as m_log,
+            ):
+                daemon._periodic_health_check()
+                daemon.last_health_t = 0.0
+                daemon._periodic_health_check()
+            self.assertTrue(daemon.nm_takeover_error)
+            err_logs = [c.args[0] for c in m_log.call_args_list if "ERROR:" in c.args[0]]
+            self.assertEqual(len(err_logs), 1)
+
+            # AT*ENAP=1 refreshes empty DNS, flushes wwan0, clears alarm, sets *ENAP: 1.
+            self.assertTrue(daemon._handle_mbm_cmd(0, "AT*ENAP=1,1"))
+            self.assertTrue(daemon.mbm_enap_active)
+            self.assertTrue(daemon.nm_connected)
+            self.assertFalse(daemon.nm_takeover_error)
+            self.assertEqual(daemon.pdp_dns_v4, ["10.0.0.1", "10.0.0.2"])
+            self.assertIn(["route", "del", "default", "dev", "wwan0", "metric", "700"], cmds)
+            self.assertIn(["addr", "flush", "dev", "wwan0"], cmds)
+            self.assertIn(["link", "set", "wwan0", "mtu", "1400", "up"], cmds)
+            self.assertEqual(written[-1], (0, b"\r\nOK\r\n"))
+
+            self.assertTrue(daemon._handle_mbm_cmd(0, "AT*ENAP?"))
+            self.assertEqual(written[-1], (0, b"\r\n*ENAP: 1\r\n\r\nOK\r\n"))
+
+            self.assertTrue(daemon._handle_mbm_cmd(0, "AT*E2IPCFG?"))
+            self.assertEqual(
+                written[-1],
+                (0, b'\r\n*E2IPCFG: (1,"10.20.30.40"),(2,"10.20.30.40"),(3,"10.0.0.1"),(3,"10.0.0.2")\r\n\r\nOK\r\n'),
+            )
+
+            # _emit_e2nap_disconnected notifies MM and resets takeover window.
+            daemon.bridge_fds = [99]
+            with mock.patch.object(MOD.time, "monotonic", return_value=500.0):
+                daemon._emit_e2nap_disconnected()
+            self.assertFalse(daemon.mbm_enap_active)
+            self.assertFalse(daemon.nm_connected)
+            self.assertEqual(daemon._mm_exposed_at, 500.0)
+            self.assertEqual(written[-1], (0, b"\r\n*E2NAP: 0\r\n"))
+            daemon.bridge_fds = []
+
+            # AT*ENAP=0 after active session disables data while keeping PDP alive.
+            daemon.mbm_enap_active = True
+            with mock.patch.object(daemon, "_teardown_nm_connection") as m_td:
+                self.assertTrue(daemon._handle_mbm_cmd(0, "AT*ENAP=0"))
+                m_td.assert_called_once()
+            self.assertFalse(daemon.mbm_enap_active)
+            self.assertTrue(daemon.data_user_disabled)
+            self.assertTrue(daemon.pdp_active)
+            self.assertEqual(written[-1], (0, b"\r\nOK\r\n"))
+
+        # _activate_pdp_and_nm(apply_ip=False) prefers "IP" for IPV4V6 APNs,
+        # falls back to "IPV4V6" if rejected, and never applies legacy routes.
+        d2 = MOD.ModemDaemon()
+        tried_protos: list[str] = []
+
+        def fake_at_pdp(_dlci, cmd, _timeout=2.0):
+            if cmd.startswith("AT+EAPNACT=1,"):
+                proto = cmd.split(",")[2].strip('"')
+                tried_protos.append(proto)
+                return "ERROR\r\n" if proto == "IP" else "+EAPNACT: 1\r\nOK\r\n"
+            if cmd.startswith("AT+CGACT=1,1"):
+                return "ERROR\r\n"
+            if cmd.startswith("AT+EPDN="):
+                return '+EPDN: 1,"addr","10.20.30.40","10.0.0.1","10.0.0.2"\r\nOK\r\n'
+            if cmd.startswith("AT+CGPADDR="):
+                return '+CGPADDR: 1,"10.20.30.40"\r\nOK\r\n'
+            if cmd.startswith("AT+CGCONTRDP="):
+                return "OK\r\n"
+            return "OK\r\n"
+
+        with (
+            mock.patch.object(d2, "_refresh_reg_state", return_value=True),
+            mock.patch.object(d2, "_resolve_apn_in_ram", return_value=("net.test", "IPV4V6")),
+            mock.patch.object(d2, "_exec_at_sync", side_effect=fake_at_pdp),
+            mock.patch.object(d2, "_apply_nm_connection") as m_apply,
+            mock.patch.object(MOD, "run_cmd", side_effect=fake_run),
+            mock.patch.object(MOD.time, "sleep"),
+        ):
+            self.assertTrue(d2._activate_pdp_and_nm(apply_ip=False))
+            m_apply.assert_not_called()
+        self.assertEqual(tried_protos, ["IP", "IPV4V6"])
+        self.assertTrue(d2.pdp_active)
+        self.assertFalse(d2.nm_connected)
 
 
 if __name__ == "__main__":

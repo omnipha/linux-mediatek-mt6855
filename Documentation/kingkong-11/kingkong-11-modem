@@ -78,6 +78,7 @@ WWAN_IFACE = "wwan0"
 WWAN_MTU = 1400
 WWAN_ROUTE_METRIC = 700
 WWAN_DNS_PRIORITY = 120
+NM_TAKEOVER_TIMEOUT_S = 60.0
 DEFAULT_MOUNT_BASE = Path("/mnt/vendor")
 DEFAULT_AT_DEV = Path("/dev/wwan0at0")
 DEFAULT_BRIDGE_DEVS: tuple[Path, Path] = (
@@ -306,7 +307,7 @@ def classify_at_result(raw: str) -> str:
     return "OTHER"
 
 
-def should_intercept_mm_cmd(line: str, pdp_active: bool) -> bytes | None:
+def should_intercept_mm_cmd(line: str, pdp_active: bool, pdp_aid: int = 1) -> bytes | None:
     """Return local AT response bytes if a client command must be intercepted."""
     s = line.strip()
     u = s.upper()
@@ -320,9 +321,14 @@ def should_intercept_mm_cmd(line: str, pdp_active: bool) -> bytes | None:
         return b"\r\nERROR\r\n"
     if u in ("ATZ", "ATZ0", "AT&F", "AT&F0", "ATE0", "ATE1", "ATE0Q0V1"):
         return b"\r\nOK\r\n"
-    if pdp_active and (u.startswith("AT+CGDCONT=") or u.startswith("AT+CGACT=")):
-        if not u.startswith("AT+CGDCONT=?") and not u.startswith("AT+CGACT=?"):
+    if pdp_active and u.startswith("AT+CGDCONT=") and not u.startswith("AT+CGDCONT=?"):
+        # Protect only the active PDP CID; allow MM to define secondary CIDs
+        # (e.g. CID 2 with "IP") so profile validation never fails with NotFound.
+        m_cid = re.match(r"^AT\+CGDCONT=(\d+)(?:,|$)", u)
+        if m_cid is None or int(m_cid.group(1)) == pdp_aid:
             return b"\r\nOK\r\n"
+    if pdp_active and u.startswith("AT+CGACT=") and not u.startswith("AT+CGACT=?"):
+        return b"\r\nOK\r\n"
     if u == "AT*EMRDY?":
         return b"\r\n*EMRDY: 1\r\n\r\nOK\r\n"
     if u == "AT*EPIN?":
@@ -862,6 +868,7 @@ class ModemDaemon:
         apns_conf_path: Path | None = None,
         switch_major_sim: bool = False,
         no_data: bool = False,
+        legacy_fallback: bool = False,
     ) -> None:
         self.at_dev = at_dev
         self.bridge_devs = tuple(bridge_devs)
@@ -869,6 +876,7 @@ class ModemDaemon:
         self.apns_conf_path = apns_conf_path
         self.switch_major_sim = switch_major_sim
         self.no_data = no_data
+        self.legacy_fallback = legacy_fallback
 
         self.stop_requested = False
         self.fatal_error: str | None = None
@@ -915,6 +923,9 @@ class ModemDaemon:
         self.reconnect_needed = False
         self.data_user_disabled = False
         self.mbm_enap_active = False
+        self.nm_takeover_error = False
+        self._nm_takeover_warned = False
+        self._mm_exposed_at: float | None = None
         self.keepalive_failures = 0
         self.last_health_t = 0.0
         self.last_pdp_try_t = 0.0
@@ -1226,7 +1237,7 @@ class ModemDaemon:
             self.mm_cmd_count += 1
             if self._handle_mbm_cmd(idx, line):
                 continue
-            intercept = should_intercept_mm_cmd(line, self.pdp_active)
+            intercept = should_intercept_mm_cmd(line, self.pdp_active, self.pdp_aid)
             if intercept is not None:
                 self._write_bridge(idx, intercept)
                 continue
@@ -1399,6 +1410,7 @@ class ModemDaemon:
             loaded_bridge_now=loaded_now,
         )
         self._mm_ports_exposed = True
+        self._mm_exposed_at = time.monotonic()
         log(f"opened AT bridge pipes and exposed {len(ports)} ports via mm-ready for ModemManager")
 
     def _setup_ctl_socket(self) -> None:
@@ -1494,11 +1506,45 @@ class ModemDaemon:
         run_cmd([ip_bin, "link", "set", "dev", WWAN_IFACE, "down"], DEFAULT_CMD_TIMEOUT)
         self.nm_connected = False
 
+    def _refresh_pdp_dns(self) -> None:
+        """Refresh carrier IPv4 DNS from MD1 strictly in RAM when empty."""
+        dns_v4: list[str] = []
+        raw_addr = self._exec_at_sync(self.active_at_dlci, f'AT+EPDN={self.pdp_aid},"addr"', 2.0)
+        epdn = parse_epdn_addr(raw_addr)
+        del raw_addr
+        for d_ip in epdn["dns_v4"]:  # type: ignore[union-attr]
+            s = str(d_ip)
+            if s != self.pdp_ipv4 and s not in dns_v4:
+                dns_v4.append(s)
+        raw_rdp = self._exec_at_sync(self.active_at_dlci, f"AT+CGCONTRDP={self.pdp_aid}", 2.0)
+        rdp = parse_cgcontrdp(raw_rdp, self.pdp_ipv4)
+        del raw_rdp
+        for d_ip in rdp["dns_v4"]:  # type: ignore[union-attr]
+            s = str(d_ip)
+            if s != self.pdp_ipv4 and s not in dns_v4:
+                dns_v4.append(s)
+        if dns_v4:
+            self.pdp_dns_v4 = dns_v4
+
+    def _emit_e2nap_disconnected(self) -> None:
+        """Notify ModemManager ericsson-mbm that the active bearer dropped."""
+        self.mbm_enap_active = False
+        self.nm_connected = False
+        self._mm_exposed_at = time.monotonic()
+        self._nm_takeover_warned = False
+        for idx in range(len(self.bridge_fds)):
+            self._write_bridge(idx, b"\r\n*E2NAP: 0\r\n")
+
     def _handle_mbm_cmd(self, idx: int, line: str) -> bool:
         """Handle stock ModemManager ericsson-mbm bearer commands over DPMAIF."""
         u = line.strip().upper()
         if u == "AT*ENAP?":
-            active = self.pdp_active and self.pdp_ipv4 is not None and not self.data_user_disabled
+            active = (
+                self.mbm_enap_active
+                and self.pdp_active
+                and self.pdp_ipv4 is not None
+                and not self.data_user_disabled
+            )
             self._write_bridge(idx, f"\r\n*ENAP: {1 if active else 0}\r\n\r\nOK\r\n".encode("ascii"))
             return True
         if u == "AT*E2IPCFG?":
@@ -1518,6 +1564,8 @@ class ModemDaemon:
                 del raw_p
                 if p4 is not None:
                     self.pdp_ipv4 = p4
+                    if not self.pdp_dns_v4:
+                        self._refresh_pdp_dns()
                     ok = True
             if not ok:
                 ok = self._activate_pdp_and_nm(apply_ip=False)
@@ -1538,6 +1586,8 @@ class ModemDaemon:
                 run_cmd([ip_bin, "link", "set", WWAN_IFACE, "mtu", str(WWAN_MTU), "up"], DEFAULT_CMD_TIMEOUT)
                 self.mbm_enap_active = True
                 self.nm_connected = True
+                self.nm_takeover_error = False
+                self._nm_takeover_warned = False
                 log(f"bridge{idx} AT*ENAP=1 -> OK")
                 self._write_bridge(idx, b"\r\nOK\r\n")
             else:
@@ -1571,24 +1621,35 @@ class ModemDaemon:
         if apn_prof is None:
             log("APN resolution returned none; will retry")
             return False
-        apn_str, proto = apn_prof
+        apn_str, orig_proto = apn_prof
+        # NM/ericsson-mbm uses IPv4-only *E2IPCFG with ipv6.method=disabled;
+        # prefer "IP" on CID 1 so MM matches profile 1 directly, falling back
+        # to the XML protocol if the carrier rejects IPv4-only activation.
+        proto_candidates = ["IP", orig_proto] if (not self.legacy_fallback and orig_proto == "IPV4V6") else [orig_proto]
         try:
-            self._exec_at_sync(self.active_at_dlci, f'AT+CGDCONT=1,"{proto}","{apn_str}"', 2.0)
             ip_bin = resolve_tool("ip")
             r_up = run_cmd([ip_bin, "link", "set", WWAN_IFACE, "mtu", str(WWAN_MTU), "up"], DEFAULT_CMD_TIMEOUT)
             if r_up.returncode != 0:
                 log(f"ip link set {WWAN_IFACE} up failed rc={r_up.returncode}")
                 return False
 
-            raw_ea = self._exec_at_sync(self.active_at_dlci, f'AT+EAPNACT=1,"{apn_str}","{proto}",0', 8.0)
-            ea_res = classify_at_result(raw_ea)
-            aid = parse_eapnact_aid(raw_ea)
-            del raw_ea
-            activated = ea_res == "OK"
-            if not activated:
-                cg_res = classify_at_result(self._exec_at_sync(self.active_at_dlci, "AT+CGACT=1,1", 8.0))
-                activated = cg_res == "OK"
-                aid = 1
+            activated = False
+            aid = 1
+            ea_res = "UNKNOWN"
+            for proto in proto_candidates:
+                self._exec_at_sync(self.active_at_dlci, f'AT+CGDCONT=1,"{proto}","{apn_str}"', 2.0)
+                raw_ea = self._exec_at_sync(self.active_at_dlci, f'AT+EAPNACT=1,"{apn_str}","{proto}",0', 8.0)
+                ea_res = classify_at_result(raw_ea)
+                aid = parse_eapnact_aid(raw_ea)
+                del raw_ea
+                activated = ea_res == "OK"
+                if not activated:
+                    cg_res = classify_at_result(self._exec_at_sync(self.active_at_dlci, "AT+CGACT=1,1", 8.0))
+                    activated = cg_res == "OK"
+                    aid = 1
+                if activated:
+                    break
+                log(f"PDP activation with proto={proto} failed (eapnact={ea_res}); trying next")
             if not activated:
                 log(f"PDP activation failed eapnact={ea_res}")
                 return False
@@ -1622,6 +1683,8 @@ class ModemDaemon:
                 log(f"PDP active (aid={aid}, ifst={ifst_res}) but no IPv4 returned")
                 return False
 
+            prev_ipv4 = self.pdp_ipv4
+            was_mbm = self.mbm_enap_active
             self.pdp_active = True
             self.pdp_aid = aid
             self.pdp_ipv4 = str(ipv4)
@@ -1631,6 +1694,9 @@ class ModemDaemon:
                 f"PDP active aid={aid} ifst={ifst_res} has_ipv4=True has_dns={bool(dns_v4)} "
                 f"rat={self.current_act} creg={self.creg_stat} cgreg={self.cgreg_stat} cereg={self.cereg_stat}"
             )
+            if was_mbm and not apply_ip and prev_ipv4 is not None and self.pdp_ipv4 != prev_ipv4:
+                log("PDP IPv4 changed while NM-owned; notifying ModemManager to reconnect")
+                self._emit_e2nap_disconnected()
             if apply_ip:
                 return self._apply_nm_connection(str(ipv4), dns_v4)
             return True
@@ -1667,6 +1733,8 @@ class ModemDaemon:
             "nm_connected": self.nm_connected,
             "data_user_disabled": self.data_user_disabled,
             "mbm_enap_active": self.mbm_enap_active,
+            "nm_takeover_error": self.nm_takeover_error,
+            "legacy_fallback": self.legacy_fallback,
             "mm_cmd_count": self.mm_cmd_count,
             "wwan0_rx_packets": read_sys_net_int(stats_dir / "rx_packets") or 0,
             "wwan0_rx_bytes": read_sys_net_int(stats_dir / "rx_bytes") or 0,
@@ -1725,9 +1793,16 @@ class ModemDaemon:
         self.keepalive_failures = 0
 
         if not self.no_data and not self.data_user_disabled:
-            if not self.pdp_active or not self.nm_connected or self.reconnect_needed:
+            if (
+                not self.pdp_active
+                or self.reconnect_needed
+                or (self.legacy_fallback and not self.mbm_enap_active and not self.nm_connected)
+            ):
                 if now - self.last_pdp_try_t >= 10.0:
-                    self._activate_pdp_and_nm()
+                    ok = self._activate_pdp_and_nm(apply_ip=(self.legacy_fallback and not self.mbm_enap_active))
+                    if not ok and self.mbm_enap_active:
+                        log("PDP reactivation failed while NM-owned; notifying ModemManager")
+                        self._emit_e2nap_disconnected()
             else:
                 # Confirm PDP address still exists on modem.
                 raw_p = self._exec_at_sync(self.active_at_dlci, f"AT+CGPADDR={self.pdp_aid}", 2.0)
@@ -1737,6 +1812,20 @@ class ModemDaemon:
                     log("PDP address disappeared; scheduling reconnect")
                     self.pdp_active = False
                     self.reconnect_needed = True
+            if (
+                not self.legacy_fallback
+                and not self.mbm_enap_active
+                and self.pdp_active
+                and self._mm_exposed_at is not None
+                and (now - self._mm_exposed_at >= NM_TAKEOVER_TIMEOUT_S)
+            ):
+                self.nm_takeover_error = True
+                if not self._nm_takeover_warned:
+                    self._nm_takeover_warned = True
+                    log(
+                        f"ERROR: NetworkManager did not take over {WWAN_IFACE} within "
+                        f"{int(NM_TAKEOVER_TIMEOUT_S)}s of mm-ready"
+                    )
 
     def run(self) -> int:
         def _sig_handler(signum: int, _frame: object) -> None:
@@ -1769,9 +1858,10 @@ class ModemDaemon:
             self._open_bridges_and_notify_mm()
             self._setup_ctl_socket()
 
-            # Attempt initial PDP bring-up right away; retry in main loop until attached.
+            # Pre-warm PDP without writing fallback IP/route/DNS so NetworkManager
+            # owns wwan0 end to end unless --legacy-fallback is explicitly enabled.
             if not self.no_data:
-                self._activate_pdp_and_nm()
+                self._activate_pdp_and_nm(apply_ip=self.legacy_fallback)
             self.last_health_t = time.monotonic()
 
             while not self.stop_requested and not self.fatal_error:
@@ -1812,7 +1902,10 @@ class ModemDaemon:
                     and self.reconnect_needed
                     and (time.monotonic() - self.last_pdp_try_t >= 5.0)
                 ):
-                    self._activate_pdp_and_nm()
+                    ok = self._activate_pdp_and_nm(apply_ip=(self.legacy_fallback and not self.mbm_enap_active))
+                    if not ok and self.mbm_enap_active:
+                        log("PDP reactivation failed while NM-owned; notifying ModemManager")
+                        self._emit_e2nap_disconnected()
                 self._periodic_health_check()
 
             if self.fatal_error:
@@ -1875,6 +1968,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--check-only", action="store_true", help="Check prerequisites without loading modules")
     p.add_argument("--switch-major-sim", action="store_true", help="Attempt AT+ESIMMAP/AT+ES3G major-SIM switch to slot 2")
     p.add_argument("--no-data", action="store_true", help="Skip PDP activation and NetworkManager setup")
+    p.add_argument("--legacy-fallback", action="store_true", help="Apply direct iproute2 fallback route/DNS before NM takes over")
     p.add_argument("--apns-conf", type=Path, default=None, help="Optional apns-conf.xml path override")
     return p
 
@@ -1892,6 +1986,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         apns_conf_path=args.apns_conf,
         switch_major_sim=bool(args.switch_major_sim),
         no_data=bool(args.no_data),
+        legacy_fallback=bool(args.legacy_fallback),
     )
     return daemon.run()
 
