@@ -9,8 +9,10 @@ pvrsrvkm_mt6855.ko with a matching vermagic.
 """
 
 import gzip
+import gzip
 import io
 import os
+import struct
 import sys
 import tarfile
 import tempfile
@@ -192,6 +194,61 @@ class TestGpuModuleVerification(unittest.TestCase):
         vm = kk11.module_vermagic(data)
         self.assertTrue(vm.startswith("7.3.8-"), vm)
         self.assertIn("mod_unload", kk11.module_vermagic_full(data).split())
+
+    def test_fails_when_vermagic_flags_inconsistent(self):
+        """Mixed flags across modules for the same kernel release must fail (#98)."""
+        krel = "7.3.8-g0e1256c31112"
+        other = (
+            b"\x7fELF fake ko\nvermagic="
+            + krel.encode()
+            + b" SMP mod_unload aarch64\x00"
+        )
+        _make_tar(self.tar_path, {
+            f"lib/modules/{krel}/kernel/drivers/soc/mediatek/mt6855-mfg-pwr.ko": _fake_ko(krel),
+            f"lib/modules/{krel}/extra/pvrsrvkm_mt6855.ko": _fake_ko(krel),
+            f"lib/modules/{krel}/kernel/drivers/soc/mediatek/mtk-at-bridge.ko": other,
+        })
+        with self.assertRaises(RuntimeError) as ctx:
+            kk11.verify_gpu_modules(str(self.tar_path))
+        self.assertIn("inconsistent vermagic", str(ctx.exception))
+
+    def _make_boot_v4(self, path: Path, kernel_payload: bytes) -> Path:
+        hdr = kk11.BOOT_V4.pack(
+            kk11.BOOT_MAGIC,
+            len(kernel_payload),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            4,
+            b"",
+            0,
+        )
+        hdr = hdr.ljust(4096, b"\x00")
+        path.write_bytes(hdr + kernel_payload)
+        return path
+
+    def test_extract_boot_kernel_release_gzip_and_raw(self):
+        banner = b"junk Linux version 7.3.8-g5a940a57a (omnipha@mt6855) #1 SMP\x00"
+        boot_gz = self._make_boot_v4(self.root / "boot-gz.img", gzip.compress(banner))
+        self.assertEqual(kk11.extract_boot_kernel_release(str(boot_gz)), "7.3.8-g5a940a57a")
+        boot_raw = self._make_boot_v4(self.root / "boot-raw.img", banner)
+        self.assertEqual(kk11.extract_boot_kernel_release(str(boot_raw)), "7.3.8-g5a940a57a")
+
+    def test_extract_boot_kernel_release_missing_banner_fails(self):
+        boot = self._make_boot_v4(self.root / "boot-bad.img", gzip.compress(b"no banner"))
+        with self.assertRaises(ValueError) as ctx:
+            kk11.extract_boot_kernel_release(str(boot))
+        self.assertIn("Linux version", str(ctx.exception))
+
+    def test_verify_boot_matches_modules(self):
+        kk11.verify_boot_matches_modules("7.3.8-g5a940a57a", ["7.3.8-g5a940a57a"])
+        with self.assertRaises(RuntimeError) as ctx:
+            kk11.verify_boot_matches_modules("7.3.8-g4906f547ef70", ["7.3.8-g5a940a57a"])
+        self.assertIn("does not match", str(ctx.exception))
 
 
 if __name__ == "__main__":

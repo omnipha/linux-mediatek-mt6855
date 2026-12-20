@@ -12,6 +12,7 @@ touched.
 """
 
 import argparse
+import gzip
 import hashlib
 import os
 import re
@@ -55,7 +56,7 @@ def module_vermagic(data: bytes) -> str:
 def verify_gpu_modules(tar_path: str) -> list[str]:
     """Check that a modules tarball stages the GPU modules for every kernel
     release it carries, and that every .ko in the tarball has a matching
-    vermagic including the mod_unload flag.
+    vermagic including the mod_unload flag and identical full vermagic flags.
 
     Raises RuntimeError when a required module is missing or any module was
     built for a different kernel or from stale generated headers without
@@ -99,6 +100,7 @@ def verify_gpu_modules(tar_path: str) -> list[str]:
             if req not in mods:
                 problems.append(f"{krel}: {req} missing from modules tarball")
                 krel_problems += 1
+        seen_vermagics: set[str] = set()
         for base, vm_full in ko_list:
             tokens = vm_full.split()
             vm_rel = tokens[0] if tokens else ""
@@ -112,6 +114,14 @@ def verify_gpu_modules(tar_path: str) -> list[str]:
                     f"{krel}: {base} vermagic '{vm_full}' missing mod_unload (stale autoconf.h)"
                 )
                 krel_problems += 1
+            else:
+                seen_vermagics.add(vm_full)
+        if len(seen_vermagics) > 1:
+            problems.append(
+                f"{krel}: inconsistent vermagic strings across modules: "
+                + ", ".join(sorted(repr(v) for v in seen_vermagics))
+            )
+            krel_problems += 1
         if krel_problems == 0:
             print(f"GPU modules for {krel}: " + ", ".join(
                 f"{n} (vermagic '{mods[n]}')" for n in REQUIRED_MODULES if n in mods
@@ -121,6 +131,40 @@ def verify_gpu_modules(tar_path: str) -> list[str]:
             "GPU module verification failed: " + "; ".join(problems)
         )
     return sorted(all_mods)
+
+
+def extract_boot_kernel_release(path: str) -> str:
+    """Read back the embedded 'Linux version <release>' string from an Android
+    boot image v4 (gzipped Image.gz or uncompressed Image)."""
+    with open(path, "rb") as f:
+        raw_hdr = f.read(4096)
+        fields = BOOT_V4.unpack_from(raw_hdr, 0)
+        magic, ksz, hdr_ver = fields[0], fields[1], fields[9]
+        if magic != BOOT_MAGIC:
+            raise ValueError(f"{path}: bad ANDROID! magic")
+        if hdr_ver != 4:
+            raise ValueError(f"{path}: expected header_version 4, got {hdr_ver}")
+        if ksz == 0:
+            raise ValueError(f"{path}: empty kernel")
+        f.seek(4096)
+        kdata = f.read(ksz)
+    if len(kdata) != ksz:
+        raise ValueError(f"{path}: truncated kernel payload ({len(kdata)} != {ksz})")
+    if kdata[:2] == b"\x1f\x8b":
+        kdata = gzip.decompress(kdata)
+    m = re.search(rb"Linux version ([^\s\x00]+)", kdata)
+    if not m:
+        raise ValueError(f"{path}: embedded 'Linux version' banner not found")
+    return m.group(1).decode("ascii", errors="replace")
+
+
+def verify_boot_matches_modules(boot_krel: str, mod_krels: list[str]) -> None:
+    """Fail loudly if boot.img kernel release is absent from modules.tar.gz."""
+    if boot_krel not in mod_krels:
+        raise RuntimeError(
+            f"boot.img kernel release '{boot_krel}' does not match "
+            f"modules.tar.gz release(s): {', '.join(mod_krels)} (issue #98)"
+        )
 
 
 def active_slot() -> str:
@@ -348,7 +392,8 @@ def main() -> int:
         if "boot.img" in sums and sums["boot.img"] != boot_sha:
             raise RuntimeError(f"boot.img SHA-256 mismatch: {boot_sha} != {sums['boot.img']}")
         cmdline = validate_boot_v4_avb(boot_img, require_panic=not args.allow_no_panic)
-        print(f"Verified boot.img ({os.path.getsize(boot_img)} B, v4+AVB1) sha256={boot_sha}")
+        boot_krel = extract_boot_kernel_release(boot_img)
+        print(f"Verified boot.img ({os.path.getsize(boot_img)} B, v4+AVB1) release={boot_krel} sha256={boot_sha}")
         print(f"Cmdline: {cmdline}")
 
         mod_tar = ""
@@ -358,7 +403,8 @@ def main() -> int:
             if "modules.tar.gz" in sums and sums["modules.tar.gz"] != sha256_file(mod_tar):
                 raise RuntimeError("modules.tar.gz SHA-256 mismatch against SHA256SUMS")
             krels = verify_gpu_modules(mod_tar)
-            print(f"Verified GPU module staging for kernel release(s): {', '.join(krels)}")
+            verify_boot_matches_modules(boot_krel, krels)
+            print(f"Verified GPU/module staging matches boot.img release {boot_krel} (tarball: {', '.join(krels)})")
 
         if args.dry_run:
             wdt_state = read_watchdog_state()
@@ -403,7 +449,7 @@ def main() -> int:
                         tf.extract(m, "/", filter="fully_trusted")
                 for krel in sorted(krels) or [""]:
                     cmd = ["depmod", "-a"] + ([krel] if krel else [])
-                    subprocess.run(cmd, check=False)
+                    subprocess.run(cmd, check=True)
                 print(f"Installed kernel modules and updated depmod ({', '.join(sorted(krels)) or 'current'}).")
 
             flash_and_verify(boot_img, boot_dev, boot_sha)

@@ -41,9 +41,97 @@ BUILD_WLAN="${BUILD_WLAN:-1}"
 	exit 1
 }
 
+# Stale generated headers in the source tree shadow OUT_DIR/include/generated/
+# during out-of-tree M= builds (issue #98). Refuse to build unless clean.
+REPO_REAL="$(realpath "${REPO_ROOT}")"
+OUT_REAL="$(realpath "${OUT_DIR}")"
+if [ "${OUT_REAL}" != "${REPO_REAL}" ]; then
+	for stale in "${REPO_ROOT}/include/generated" "${REPO_ROOT}/include/config"; do
+		if [ -e "${stale}" ]; then
+			echo "ERROR: stale source-tree generated headers at ${stale}; remove them so OUT_DIR=${OUT_DIR} headers are not shadowed (issue #98)" >&2
+			exit 1
+		fi
+	done
+fi
+
+EXPECTED_VERMAGIC="$(python3 - "${OUT_DIR}" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+out = Path(sys.argv[1])
+cfg_path = out / ".config"
+hdr_path = out / "include" / "generated" / "autoconf.h"
+rel_path = out / "include" / "config" / "kernel.release"
+for p in (cfg_path, hdr_path, rel_path):
+    if not p.is_file():
+        sys.exit(f"ERROR: missing {p}; run kernel build / modules_prepare first")
+
+cfg = {}
+for line in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    m = re.match(r"^(CONFIG_[A-Z0-9_]+)=(y|m)$", line)
+    if m:
+        cfg[m.group(1)] = m.group(2)
+
+hdr_txt = hdr_path.read_text(encoding="utf-8", errors="replace")
+hdr_on = set(re.findall(r"^#define (CONFIG_[A-Z0-9_]+)(?:_MODULE)? 1$", hdr_txt, re.M))
+
+for sym in ("CONFIG_SMP", "CONFIG_PREEMPT_RT", "CONFIG_PREEMPT_BUILD", "CONFIG_MODULE_UNLOAD", "CONFIG_MODVERSIONS"):
+    cfg_y = cfg.get(sym) == "y"
+    hdr_y = sym in hdr_on
+    if cfg_y != hdr_y:
+        sys.exit(f"ERROR: stale {hdr_path}: {sym} is {cfg_y} in .config but {hdr_y} in autoconf.h (issue #98)")
+
+krel = rel_path.read_text(encoding="utf-8").strip()
+if not krel:
+    sys.exit(f"ERROR: empty {rel_path}")
+
+tokens = [krel]
+if cfg.get("CONFIG_SMP") == "y":
+    tokens.append("SMP")
+if cfg.get("CONFIG_PREEMPT_RT") == "y":
+    tokens.append("preempt_rt")
+elif cfg.get("CONFIG_PREEMPT_BUILD") == "y":
+    tokens.append("preempt")
+if cfg.get("CONFIG_MODULE_UNLOAD") == "y":
+    tokens.append("mod_unload")
+if cfg.get("CONFIG_MODVERSIONS") == "y":
+    tokens.append("modversions")
+tokens.append("aarch64")
+print(" ".join(tokens))
+PY
+)"
+[ -n "${EXPECTED_VERMAGIC}" ] || {
+	echo "ERROR: could not compute expected vermagic from ${OUT_DIR}" >&2
+	exit 1
+}
+
+verify_ko_vermagic() {
+	local ko="$1"
+	local actual
+	[ -f "${ko}" ] || {
+		echo "ERROR: module missing: ${ko} (issue #98)" >&2
+		exit 1
+	}
+	actual="$(python3 - "${ko}" <<'PY'
+import re
+import sys
+
+data = open(sys.argv[1], "rb").read()
+m = re.search(rb"vermagic=([^\x00\n]+)", data)
+print(m.group(1).decode(errors="replace").strip() if m else "")
+PY
+)"
+	if [ "${actual}" != "${EXPECTED_VERMAGIC}" ]; then
+		echo "ERROR: ${ko} vermagic '${actual}' != expected '${EXPECTED_VERMAGIC}' (issue #98)" >&2
+		exit 1
+	fi
+}
+
 echo "== Staging beryl MT6855 WiFi sources into ${SCRATCH} =="
 rm -rf "${SCRATCH}"
 mkdir -p "${SCRATCH}/wifi_port" "${SCRATCH}/out" "${OUT_MOD_DIR}"
+rm -f "${OUT_MOD_DIR}"/*.ko
 for d in btif_drv compat_inc mtk_wifi_shim wmt_drv wmt_chrdev_wifi wlan_gen4m; do
 	cp -R "${BERYL_DIR}/drivers/${d}" "${SCRATCH}/wifi_port/${d}"
 done
@@ -196,5 +284,8 @@ if [ "${BUILD_WLAN}" = "1" ]; then
 fi
 llvm-strip --strip-debug "${OUT_MOD_DIR}"/*.ko 2>/dev/null || true
 
-echo "== Built MT6855 WiFi modules in ${OUT_MOD_DIR} =="
+for ko in "${OUT_MOD_DIR}"/*.ko; do
+	verify_ko_vermagic "${ko}"
+done
+echo "== Built MT6855 WiFi modules in ${OUT_MOD_DIR} (vermagic ${EXPECTED_VERMAGIC}) =="
 ls -lh "${OUT_MOD_DIR}"/*.ko
