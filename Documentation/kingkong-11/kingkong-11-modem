@@ -322,7 +322,28 @@ def should_intercept_mm_cmd(line: str, pdp_active: bool) -> bytes | None:
     if pdp_active and (u.startswith("AT+CGDCONT=") or u.startswith("AT+CGACT=")):
         if not u.startswith("AT+CGDCONT=?") and not u.startswith("AT+CGACT=?"):
             return b"\r\nOK\r\n"
+    if u == "AT*EMRDY?":
+        return b"\r\n*EMRDY: 1\r\n\r\nOK\r\n"
+    if u == "AT*EPIN?":
+        return b"\r\n*EPIN: 3, 10, 3, 10\r\n\r\nOK\r\n"
+    if (
+        u.startswith("AT*ERINFO=")
+        or u.startswith("AT*E2NAP=")
+        or u.startswith("AT*EPEE=")
+        or u.startswith("AT*EIAD=")
+        or u.startswith("AT*EIAAUW=")
+    ):
+        return b"\r\nOK\r\n"
     return None
+
+
+def format_e2ipcfg(ipv4: str, dns_v4: Sequence[str]) -> bytes:
+    """Format Ericsson MBM *E2IPCFG response strictly in RAM (never log)."""
+    dns_list = list(dns_v4) if dns_v4 else ["1.1.1.1", "8.8.8.8"]
+    parts = [f'(1,"{ipv4}")', f'(2,"{ipv4}")']
+    for dns in dns_list[:2]:
+        parts.append(f'(3,"{dns}")')
+    return f"\r\n*E2IPCFG: {','.join(parts)}\r\n\r\nOK\r\n".encode("ascii")
 
 
 def is_sms_body_cmd(line: str) -> bool:
@@ -825,6 +846,8 @@ class ModemDaemon:
         self.pdp_dns_v4: list[str] = []
         self.nm_connected = False
         self.reconnect_needed = False
+        self.data_user_disabled = False
+        self.mbm_enap_active = False
         self.keepalive_failures = 0
         self.last_health_t = 0.0
         self.last_pdp_try_t = 0.0
@@ -892,9 +915,12 @@ class ModemDaemon:
             return
         txt = data.decode("latin1", errors="ignore")
         if "+CGEV:" in txt and ("DEACT" in txt or "DETACH" in txt):
-            log("received PDN/attach deactivation URC; scheduling reconnect")
             self.pdp_active = False
-            self.reconnect_needed = True
+            if self.data_user_disabled:
+                log("received PDN/attach deactivation URC while user disabled data")
+            else:
+                log("received PDN/attach deactivation URC; scheduling reconnect")
+                self.reconnect_needed = True
         for tag, attr in (
             ("CREG", "creg_stat"),
             ("CGREG", "cgreg_stat"),
@@ -1129,6 +1155,8 @@ class ModemDaemon:
             if not line:
                 continue
             self.mm_cmd_count += 1
+            if self._handle_mbm_cmd(idx, line):
+                continue
             intercept = should_intercept_mm_cmd(line, self.pdp_active)
             if intercept is not None:
                 self._write_bridge(idx, intercept)
@@ -1293,6 +1321,9 @@ class ModemDaemon:
             fd = os.open(str(path), os.O_RDWR | os.O_NONBLOCK)
             self.bridge_fds.append(fd)
         udevadm_bin = resolve_tool("udevadm")
+        wwan_sys = Path("/sys/class/net") / WWAN_IFACE
+        if wwan_sys.exists():
+            run_cmd([udevadm_bin, "trigger", "--action=change", str(wwan_sys)], DEFAULT_CMD_TIMEOUT)
         for tty in self.tty_devs:
             if tty.exists():
                 if not loaded_now:
@@ -1393,7 +1424,74 @@ class ModemDaemon:
         run_cmd([ip_bin, "link", "set", "dev", WWAN_IFACE, "down"], DEFAULT_CMD_TIMEOUT)
         self.nm_connected = False
 
-    def _activate_pdp_and_nm(self) -> bool:
+    def _handle_mbm_cmd(self, idx: int, line: str) -> bool:
+        """Handle stock ModemManager ericsson-mbm bearer commands over DPMAIF."""
+        u = line.strip().upper()
+        if u == "AT*ENAP?":
+            active = self.pdp_active and self.pdp_ipv4 is not None and not self.data_user_disabled
+            self._write_bridge(idx, f"\r\n*ENAP: {1 if active else 0}\r\n\r\nOK\r\n".encode("ascii"))
+            return True
+        if u == "AT*E2IPCFG?":
+            if self.pdp_active and self.pdp_ipv4 is not None and not self.data_user_disabled:
+                log(f"bridge{idx} AT*E2IPCFG? -> OK (has_ipv4=True, dns_count={len(self.pdp_dns_v4)})")
+                self._write_bridge(idx, format_e2ipcfg(self.pdp_ipv4, self.pdp_dns_v4))
+            else:
+                log(f"bridge{idx} AT*E2IPCFG? -> ERROR (no active PDP)")
+                self._write_bridge(idx, b"\r\nERROR\r\n")
+            return True
+        if u.startswith("AT*ENAP=1"):
+            self.data_user_disabled = False
+            ok = False
+            if self.pdp_active and self.pdp_ipv4 is not None:
+                raw_p = self._exec_at_sync(self.active_at_dlci, f"AT+CGPADDR={self.pdp_aid}", 2.0)
+                p4, _ = parse_cgpaddr(raw_p)
+                del raw_p
+                if p4 is not None:
+                    self.pdp_ipv4 = p4
+                    ok = True
+            if not ok:
+                ok = self._activate_pdp_and_nm(apply_ip=False)
+            if ok:
+                # Hand wwan0 IP/route/DNS ownership cleanly to NetworkManager
+                # (avoid duplicate boot-time /32 + NM /28 addresses/routes).
+                if DNS_LIST_PATH.exists():
+                    try:
+                        DNS_LIST_PATH.unlink()
+                    except OSError:
+                        pass
+                ip_bin = resolve_tool("ip")
+                run_cmd(
+                    [ip_bin, "route", "del", "default", "dev", WWAN_IFACE, "metric", str(WWAN_ROUTE_METRIC)],
+                    DEFAULT_CMD_TIMEOUT,
+                )
+                run_cmd([ip_bin, "addr", "flush", "dev", WWAN_IFACE], DEFAULT_CMD_TIMEOUT)
+                run_cmd([ip_bin, "link", "set", WWAN_IFACE, "mtu", str(WWAN_MTU), "up"], DEFAULT_CMD_TIMEOUT)
+                self.mbm_enap_active = True
+                self.nm_connected = True
+                log(f"bridge{idx} AT*ENAP=1 -> OK")
+                self._write_bridge(idx, b"\r\nOK\r\n")
+            else:
+                log(f"bridge{idx} AT*ENAP=1 -> ERROR")
+                self._write_bridge(idx, b"\r\nERROR\r\n")
+            return True
+        if u.startswith("AT*ENAP=0"):
+            was_enap = self.mbm_enap_active
+            was_pdp = self.pdp_active
+            self.mbm_enap_active = False
+            if was_enap:
+                # Keep the MD1 PDP context alive and tear down the Linux wwan0
+                # netdev, address, route, and DNS: AT+EAPNACT=0 -> AT+EAPNACT=1
+                # currently stalls MD1 DL forwarding until mtk_md1_boot reloads.
+                self.data_user_disabled = True
+                self._teardown_nm_connection()
+                log(f"bridge{idx} AT*ENAP=0 -> OK (wwan0 down, PDP kept; enap_was={was_enap}, pdp_was={was_pdp})")
+            else:
+                log(f"bridge{idx} AT*ENAP=0 -> OK (ignored; enap_was={was_enap}, pdp_was={was_pdp})")
+            self._write_bridge(idx, b"\r\nOK\r\n")
+            return True
+        return False
+
+    def _activate_pdp_and_nm(self, *, apply_ip: bool = True) -> bool:
         if self.no_data:
             return False
         self.last_pdp_try_t = time.monotonic()
@@ -1463,7 +1561,9 @@ class ModemDaemon:
                 f"PDP active aid={aid} ifst={ifst_res} has_ipv4=True has_dns={bool(dns_v4)} "
                 f"rat={self.current_act} creg={self.creg_stat} cgreg={self.cgreg_stat} cereg={self.cereg_stat}"
             )
-            return self._apply_nm_connection(str(ipv4), dns_v4)
+            if apply_ip:
+                return self._apply_nm_connection(str(ipv4), dns_v4)
+            return True
         finally:
             del apn_str, apn_prof
 
@@ -1495,6 +1595,8 @@ class ModemDaemon:
             "has_ipv4": self.pdp_ipv4 is not None,
             "dns_count": len(self.pdp_dns_v4),
             "nm_connected": self.nm_connected,
+            "data_user_disabled": self.data_user_disabled,
+            "mbm_enap_active": self.mbm_enap_active,
             "mm_cmd_count": self.mm_cmd_count,
             "wwan0_rx_packets": read_sys_net_int(stats_dir / "rx_packets") or 0,
             "wwan0_rx_bytes": read_sys_net_int(stats_dir / "rx_bytes") or 0,
@@ -1513,6 +1615,7 @@ class ModemDaemon:
             if cmd == "status":
                 resp = {"ok": True, "status": self._status_dict()}
             elif cmd == "reconnect":
+                self.data_user_disabled = False
                 self.reconnect_needed = True
                 resp = {"ok": True}
             elif cmd == "at":
@@ -1551,7 +1654,7 @@ class ModemDaemon:
             return
         self.keepalive_failures = 0
 
-        if not self.no_data:
+        if not self.no_data and not self.data_user_disabled:
             if not self.pdp_active or not self.nm_connected or self.reconnect_needed:
                 if now - self.last_pdp_try_t >= 10.0:
                     self._activate_pdp_and_nm()
@@ -1626,7 +1729,12 @@ class ModemDaemon:
                 self._check_inflight_timeout()
                 if self.inflight is None and self.cmd_queue:
                     self._dispatch_next_cmd()
-                if self.inflight is None and self.reconnect_needed and (time.monotonic() - self.last_pdp_try_t >= 5.0):
+                if (
+                    self.inflight is None
+                    and not self.data_user_disabled
+                    and self.reconnect_needed
+                    and (time.monotonic() - self.last_pdp_try_t >= 5.0)
+                ):
                     self._activate_pdp_and_nm()
                 self._periodic_health_check()
 

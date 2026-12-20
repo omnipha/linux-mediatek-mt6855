@@ -64,6 +64,21 @@ class TestModemDaemonHelpers(unittest.TestCase):
         self.assertEqual(MOD.should_intercept_mm_cmd("AT+CMUX=0,0,5,512", False), b"\r\nERROR\r\n")
         self.assertEqual(MOD.should_intercept_mm_cmd("ATD*99***1#", True), b"\r\nERROR\r\n")
         self.assertEqual(MOD.should_intercept_mm_cmd("AT+CGDCONT=1,\"IP\",\"x\"", True), b"\r\nOK\r\n")
+        self.assertEqual(MOD.should_intercept_mm_cmd("AT*EMRDY?", False), b"\r\n*EMRDY: 1\r\n\r\nOK\r\n")
+        self.assertEqual(MOD.should_intercept_mm_cmd("AT*EPIN?", False), b"\r\n*EPIN: 3, 10, 3, 10\r\n\r\nOK\r\n")
+        self.assertEqual(MOD.should_intercept_mm_cmd("AT*E2NAP=1", False), b"\r\nOK\r\n")
+        self.assertEqual(MOD.should_intercept_mm_cmd("AT*ERINFO=1", False), b"\r\nOK\r\n")
+        self.assertEqual(MOD.should_intercept_mm_cmd("AT*EPEE=0", False), b"\r\nOK\r\n")
+        self.assertEqual(MOD.should_intercept_mm_cmd("AT*EIAD=0", False), b"\r\nOK\r\n")
+        self.assertEqual(MOD.should_intercept_mm_cmd('AT*EIAAUW=1,1,"",""', False), b"\r\nOK\r\n")
+        self.assertEqual(
+            MOD.format_e2ipcfg("10.20.30.40", ["10.0.0.1", "10.0.0.2"]),
+            b'\r\n*E2IPCFG: (1,"10.20.30.40"),(2,"10.20.30.40"),(3,"10.0.0.1"),(3,"10.0.0.2")\r\n\r\nOK\r\n',
+        )
+        self.assertEqual(
+            MOD.format_e2ipcfg("10.20.30.40", []),
+            b'\r\n*E2IPCFG: (1,"10.20.30.40"),(2,"10.20.30.40"),(3,"1.1.1.1"),(3,"8.8.8.8")\r\n\r\nOK\r\n',
+        )
         self.assertIsNone(MOD.should_intercept_mm_cmd("AT+CGDCONT?", True))
         self.assertIsNone(MOD.should_intercept_mm_cmd("AT+CGDCONT=?", True))
         self.assertIsNone(MOD.should_intercept_mm_cmd("ATD+1000000;", True))
@@ -154,7 +169,8 @@ class TestModemDaemonHelpers(unittest.TestCase):
 
         udev = UDEV_PATH.read_text(encoding="utf-8")
         self.assertIn('KERNEL=="wwan0at0|wwan0mipc0", ENV{ID_MM_DEVICE_IGNORE}="1"', udev)
-        self.assertIn('KERNEL=="wwan0", ENV{ID_MM_DEVICE_IGNORE}="1"', udev)
+        self.assertIn('KERNEL=="wwan0", ENV{ID_MM_CANDIDATE}="1"', udev)
+        self.assertIn('ID_MM_ERICSSON_MBM}="1"', udev)
         self.assertIn('KERNEL=="ttyMTMD0"', udev)
         self.assertIn('ID_MM_PORT_TYPE_AT_PRIMARY}="1"', udev)
         self.assertIn('KERNEL=="ttyMTMD1"', udev)
