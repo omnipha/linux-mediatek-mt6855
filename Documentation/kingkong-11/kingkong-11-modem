@@ -1,0 +1,1709 @@
+#!/usr/bin/env python3
+"""Persistent cellular modem daemon for Cubot KingKong 11 (MT6855 / Gen97).
+
+Loads modem kernel modules in dependency order, mounts modem calibration/NVRAM
+partitions under /mnt/vendor/, brings up GSM 07.10 MUX + DSDS over
+/dev/wwan0at0, resolves the default APN strictly in RAM from stock
+apns-conf.xml, keeps the DPMAIF wwan0 data session managed by NetworkManager,
+and bridges AT/URC channels onto /dev/mtk-at-bridge{0,1} (/dev/ttyMTMD{0,1})
+for ModemManager (Calls and Chatty).
+
+Privacy invariant: never print, log, or persist IMEI, IMSI, ICCID, MSISDN,
+APN, PLMN, operator name, IP/DNS addresses, phone numbers, SMS payloads,
+partition contents, or checksums.
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from typing import Callable, Sequence
+
+REAL_ROOT_MOUNTS: tuple[tuple[str, str, str], ...] = (
+    ("nvdata", "nvdata", "nvdata"),
+    ("protect_f", "protect1", "protect_f"),
+    ("protect_s", "protect2", "protect_s"),
+    ("nvcfg", "nvcfg", "nvcfg"),
+)
+
+MODULE_LOAD_ORDER: tuple[tuple[str, str], ...] = (
+    ("wwan", "kernel/drivers/net/wwan/wwan.ko"),
+    ("mtk_ccci_hs", "kernel/drivers/soc/mediatek/mtk-ccci-hs.ko"),
+    ("mtk_dpmaif_desc", "kernel/drivers/soc/mediatek/mtk-dpmaif-desc.ko"),
+    ("mtk_dpmaif_plat", "kernel/drivers/soc/mediatek/mtk-dpmaif-plat.ko"),
+    ("mtk_dpmaif_net", "kernel/drivers/soc/mediatek/mtk-dpmaif-net.ko"),
+    ("mtk_dpmaif_data", "kernel/drivers/soc/mediatek/mtk-dpmaif-data.ko"),
+    ("mtk_md1_boot", "kernel/drivers/soc/mediatek/mtk-md1-boot.ko"),
+)
+BRIDGE_MODULE: tuple[str, str] = (
+    "mtk_at_bridge",
+    "kernel/drivers/soc/mediatek/mtk-at-bridge.ko",
+)
+
+MD1_BOOT_PARAMS: tuple[str, ...] = (
+    "allow_md1_release=1",
+    "allow_dpmaif_probe=1",
+    "fs_real_roots=1",
+)
+
+CMUX_SIM1_URC_DLCI = 2
+CMUX_SIM1_AT_DLCI = 3
+CMUX_SIM2_URC_DLCI = 7
+CMUX_SIM2_AT_DLCI = 8
+CMUX_NWURC_DLCI = 44
+CMUX_NWCMD_DLCI = 45
+CMUX_INIT_DLCIS: tuple[int, ...] = (0, 2, 3, 7, 8, 44, 45)
+CMUX_MAX_UIH_INFO = 500
+
+RUN_DIR = Path("/run/kingkong-11-modem")
+CTL_SOCK_PATH = RUN_DIR / "ctl.sock"
+DNS_LIST_PATH = RUN_DIR / "dns.list"
+NM_DISPATCHER_PATH = Path("/etc/NetworkManager/dispatcher.d/90-kingkong11-wwan0")
+WWAN_IFACE = "wwan0"
+WWAN_MTU = 1400
+WWAN_ROUTE_METRIC = 700
+WWAN_DNS_PRIORITY = 120
+DEFAULT_MOUNT_BASE = Path("/mnt/vendor")
+DEFAULT_AT_DEV = Path("/dev/wwan0at0")
+DEFAULT_BRIDGE_DEVS: tuple[Path, Path] = (
+    Path("/dev/mtk-at-bridge0"),
+    Path("/dev/mtk-at-bridge1"),
+)
+DEFAULT_TTY_DEVS: tuple[Path, Path] = (
+    Path("/dev/ttyMTMD0"),
+    Path("/dev/ttyMTMD1"),
+)
+DEFAULT_SUPER_DEV = Path("/dev/disk/by-partlabel/super")
+DEFAULT_CMD_TIMEOUT = 20.0
+DEFAULT_INSMOD_TIMEOUT = 45.0
+
+def _make_crc_tbl() -> tuple[int, ...]:
+    tbl: list[int] = []
+    for i in range(256):
+        crc = i
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ 0xE0
+            else:
+                crc >>= 1
+        tbl.append(crc)
+    return tuple(tbl)
+
+
+_CMUX_CRC_TBL = _make_crc_tbl()
+
+_AT_FINAL_RE = re.compile(
+    rb"(?:^|[\r\n])(?:OK|ERROR|\+CME ERROR:[^\r\n]*|\+CMS ERROR:[^\r\n]*|"
+    rb"NO CARRIER|BUSY|NO ANSWER|NO DIALTONE|CONNECT[^\r\n]*)(?:$|[\r\n])"
+)
+_AT_PROMPT_RE = re.compile(rb"(?:^|[\r\n])> ?$")
+
+
+def log(msg: str) -> None:
+    print(f"kingkong-11-modem: {msg}", flush=True)
+
+
+def resolve_tool(name: str) -> str:
+    found = shutil.which(name)
+    if found:
+        return found
+    for prefix in ("/usr/sbin", "/sbin", "/usr/bin", "/bin"):
+        cand = Path(prefix) / name
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return name
+
+
+def run_cmd(argv: Sequence[str], timeout: float = DEFAULT_CMD_TIMEOUT) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(argv),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def parse_bootmode(raw: bytes) -> int | None:
+    """Parse LK bootmode word from /proc/device-tree/chosen/atag,boot."""
+    if len(raw) < 12:
+        return None
+    words = struct.unpack("<3I", raw[:12])
+    if words[1] != 0x41000802:
+        return None
+    return words[2]
+
+
+def read_bootmode(path: Path = Path("/proc/device-tree/chosen/atag,boot")) -> int | None:
+    try:
+        return parse_bootmode(path.read_bytes())
+    except OSError:
+        return None
+
+
+def parse_mount_points(proc_mounts_text: str) -> set[str]:
+    out: set[str] = set()
+    for line in proc_mounts_text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            out.add(parts[1])
+    return out
+
+
+def parse_lsblk_partitions(text: str) -> dict[str, tuple[str, str]]:
+    out: dict[str, tuple[str, str]] = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            name, label, fstype = parts[0], parts[1], parts[2]
+            dev = name if name.startswith("/") else f"/dev/{name}"
+            out[label] = (dev, fstype)
+    return out
+
+
+def loaded_modules(proc_modules_path: Path = Path("/proc/modules")) -> set[str]:
+    try:
+        text = proc_modules_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return set()
+    return {line.split()[0] for line in text.splitlines() if line.strip()}
+
+
+def read_sys_net_int(path: Path) -> int | None:
+    try:
+        return int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def cmux_fcs8(data: bytes) -> int:
+    crc = 0xFF
+    for b in data:
+        crc = _CMUX_CRC_TBL[crc ^ b]
+    return 0xFF - crc
+
+
+def cmux_fcs8_ok(data: bytes, rx_fcs: int) -> bool:
+    crc = 0xFF
+    for b in data:
+        crc = _CMUX_CRC_TBL[crc ^ b]
+    crc = _CMUX_CRC_TBL[crc ^ rx_fcs]
+    return crc == 0xCF
+
+
+def cmux_build_frame(dlci: int, ctrl: int, info: bytes = b"", cr: int = 1) -> bytes:
+    addr = ((dlci & 0x3F) << 2) | ((cr & 1) << 1) | 1
+    n = len(info)
+    if n <= 127:
+        len_b = bytes([(n << 1) | 1])
+    else:
+        len_b = bytes([((n & 0x7F) << 1), ((n >> 7) & 0xFF)])
+    hdr = bytes([addr, ctrl]) + len_b
+    return b"\xF9" + hdr + info + bytes([cmux_fcs8(hdr)]) + b"\xF9"
+
+
+def cmux_parse_frames(buf: bytearray) -> list[tuple[int, int, int, bytes, bool]]:
+    out: list[tuple[int, int, int, bytes, bool]] = []
+    while True:
+        start = buf.find(b"\xF9")
+        if start < 0:
+            buf.clear()
+            break
+        if start > 0:
+            del buf[:start]
+        i = 0
+        while i < len(buf) and buf[i] == 0xF9:
+            i += 1
+        if i > 1:
+            del buf[: i - 1]
+        end = buf.find(b"\xF9", 1)
+        if end < 0:
+            break
+        raw = bytes(buf[1:end])
+        del buf[:end]
+        if len(raw) < 4:
+            continue
+        addr = raw[0]
+        ctrl = raw[1]
+        if raw[2] & 1:
+            length = raw[2] >> 1
+            hdr_len = 3
+        else:
+            if len(raw) < 5:
+                continue
+            length = (raw[2] >> 1) | (raw[3] << 7)
+            hdr_len = 4
+        if len(raw) < hdr_len + length + 1:
+            continue
+        hdr = raw[:hdr_len]
+        info = raw[hdr_len : hdr_len + length]
+        rx_fcs = raw[hdr_len + length]
+        out.append(((addr >> 2) & 0x3F, (addr >> 1) & 1, ctrl, info, cmux_fcs8_ok(hdr, rx_fcs)))
+    return out
+
+
+def chunk_uih_payloads(data: bytes, max_info: int = CMUX_MAX_UIH_INFO) -> list[bytes]:
+    if not data:
+        return []
+    return [data[i : i + max_info] for i in range(0, len(data), max_info)]
+
+
+def classify_at_verb(line: str) -> str:
+    """Return privacy-safe AT command verb without arguments or payload."""
+    s = line.strip()
+    if not s:
+        return "EMPTY"
+    if s.startswith("ATD"):
+        return "ATD"
+    m = re.match(r"^(AT[+&%^]?[A-Z0-9]*)", s, re.IGNORECASE)
+    if not m:
+        return "DATA"
+    verb = m.group(1).upper()
+    rest = s[len(m.group(1)) :]
+    if rest.startswith("=?"):
+        return verb + "=?"
+    if rest.startswith("?"):
+        return verb + "?"
+    if rest.startswith("="):
+        return verb + "="
+    return verb
+
+
+def classify_at_result(raw: str) -> str:
+    """Return privacy-safe AT response status class."""
+    txt = raw.replace("\r", "\n")
+    m_cme = re.search(r"\+CME ERROR:\s*(\d+)", txt)
+    if m_cme:
+        return f"CME:{m_cme.group(1)}"
+    m_cms = re.search(r"\+CMS ERROR:\s*(\d+)", txt)
+    if m_cms:
+        return f"CMS:{m_cms.group(1)}"
+    if re.search(r"(?:^|\n)OK(?:$|\n)", txt):
+        return "OK"
+    if re.search(r"(?:^|\n)ERROR(?:$|\n)", txt):
+        return "ERROR"
+    if re.search(r"(?:^|\n)NO CARRIER(?:$|\n)", txt):
+        return "NO_CARRIER"
+    if re.search(r"(?:^|\n)BUSY(?:$|\n)", txt):
+        return "BUSY"
+    if not txt.strip():
+        return "TIMEOUT"
+    return "OTHER"
+
+
+def should_intercept_mm_cmd(line: str, pdp_active: bool) -> bytes | None:
+    """Return local AT response bytes if a client command must be intercepted."""
+    s = line.strip()
+    u = s.upper()
+    if not s:
+        return b"\r\nOK\r\n"
+    if u in ("AT+CFUN=0", "AT+CFUN=4", "AT+CFUN=1", "AT+EFUN=0"):
+        return b"\r\nOK\r\n"
+    if u.startswith("AT+CMUX="):
+        return b"\r\nERROR\r\n"
+    if u.startswith("ATD*99") or u.startswith("AT+CGDATA"):
+        return b"\r\nERROR\r\n"
+    if u in ("ATZ", "ATZ0", "AT&F", "AT&F0", "ATE0", "ATE1", "ATE0Q0V1"):
+        return b"\r\nOK\r\n"
+    if pdp_active and (u.startswith("AT+CGDCONT=") or u.startswith("AT+CGACT=")):
+        if not u.startswith("AT+CGDCONT=?") and not u.startswith("AT+CGACT=?"):
+            return b"\r\nOK\r\n"
+    return None
+
+
+def is_sms_body_cmd(line: str) -> bool:
+    u = line.strip().upper()
+    return u.startswith("AT+CMGS=") or u.startswith("AT+CMGW=")
+
+
+_MTK_DROP_MM_PREFIXES = (
+    "+ECPI:",
+    "+ESPEECH:",
+    "+EAIC:",
+    "+EIND:",
+    "+EUSIM:",
+    "+ESIMS:",
+    "+ECCAUSE:",
+    "+EREJINFO:",
+    "+EREGINFO:",
+    "+ECSQ:",
+    "+EIMSCFG:",
+    "+EPDN:",
+    "+EAPNACT:",
+    "+CNVRM:",
+    "+EVMSG:",
+    "+EDMFAPP:",
+    "+EOPS:",
+)
+
+
+def normalize_reg_for_mm(data: bytes) -> bytes:
+    """Normalize MTK AT responses/URCs for ModemManager's strict 3GPP parsers.
+
+    - Strips MTK extended cause_type/reject_cause columns from +CREG/+CGREG/
+      +CEREG (plus optional quoted RAC on +CGREG), rewriting n=3 to n=2.
+    - Strips spaces after commas and vendor *_P storages from +CPMS/+CNMI/+CSCS
+      so ModemManager discovers SM/ME/MT SMS storages cleanly.
+    - Drops vendor-only URCs (+ECPI:, +ESPEECH:, +ECSQ:, ...) that break
+      ModemManager's generic ATD/call/command parsers.
+    """
+    if not any(
+        tok in data
+        for tok in (b"+CREG:", b"+CGREG:", b"+CEREG:", b"+CPMS:", b"+CNMI:", b"+CSCS:", b"+E")
+    ):
+        return data
+    txt = data.decode("latin1", errors="ignore")
+    out_lines: list[str] = []
+    for ln in txt.splitlines(keepends=True):
+        stripped = ln.lstrip()
+        if any(stripped.startswith(p) for p in _MTK_DROP_MM_PREFIXES):
+            continue
+        m_cpms = re.match(r"^(\s*\+CPMS:\s*)([^\r\n]*)([\r\n]*)$", ln)
+        if m_cpms:
+            prefix, body, eol = m_cpms.groups()
+            cleaned = re.sub(r",\s+", ",", body)
+            cleaned = re.sub(r',?"(?:SM_P|ME_P)"', "", cleaned)
+            cleaned = cleaned.replace("(,", "(").replace(",,", ",")
+            out_lines.append(f"{prefix}{cleaned}{eol}")
+            continue
+        m_sp = re.match(r"^(\s*\+(?:CNMI|CSCS):\s*)([^\r\n]*)([\r\n]*)$", ln)
+        if m_sp:
+            prefix, body, eol = m_sp.groups()
+            cleaned = re.sub(r",\s+", ",", body)
+            out_lines.append(f"{prefix}{cleaned}{eol}")
+            continue
+        m = re.match(r"^(\s*\+(CREG|CGREG|CEREG):\s*)([^\r\n]*)([\r\n]*)$", ln)
+        if not m:
+            out_lines.append(ln)
+            continue
+        prefix, tag, body, eol = m.groups()
+        toks = [t.strip() for t in body.split(",")]
+        if len(toks) >= 4 and toks[0] == "3" and toks[1].isdigit():
+            # Solicited +C*REG: 3,<stat>[,<lac>,<ci>,<act>[,<rac>]],<ct>,<rc>
+            if len(toks) == 4:
+                new_body = f"2,{toks[1]}"
+            elif tag == "CGREG" and len(toks) >= 8 and toks[5].startswith('"'):
+                new_body = f"2,{toks[1]},{toks[2]},{toks[3]},{toks[4]}"
+            elif len(toks) >= 7:
+                new_body = f"2,{toks[1]},{toks[2]},{toks[3]},{toks[4]}"
+            else:
+                new_body = f"2,{','.join(toks[1:-2])}"
+            out_lines.append(f"{prefix}{new_body}{eol}")
+        elif len(toks) >= 6 and toks[0].isdigit() and toks[1].startswith('"'):
+            # Unsolicited +C*REG: <stat>,<lac>,<ci>,<act>[,<rac>],<ct>,<rc>
+            new_body = f"{toks[0]},{toks[1]},{toks[2]},{toks[3]}"
+            out_lines.append(f"{prefix}{new_body}{eol}")
+        else:
+            out_lines.append(ln)
+    return "".join(out_lines).encode("latin1", errors="ignore")
+
+
+def parse_reg_stat(raw: str, tag: str) -> tuple[int | None, int | None]:
+    """Parse (stat, act) from +CREG/+CGREG/+CEREG/+C5GREG response."""
+    for ln in raw.replace("\r", "\n").splitlines():
+        m = re.match(rf"^\s*\+{tag}:\s*(.*)$", ln)
+        if not m:
+            continue
+        raw_toks = [t.strip() for t in m.group(1).split(",")]
+        unq_ints = [int(t) if (t.isdigit()) else None for t in raw_toks]
+        stat: int | None = None
+        act: int | None = None
+        if len(raw_toks) >= 2 and not raw_toks[1].startswith('"') and unq_ints[1] is not None:
+            stat = unq_ints[1]
+        elif len(raw_toks) >= 1 and not raw_toks[0].startswith('"') and unq_ints[0] is not None:
+            stat = unq_ints[0]
+        if len(raw_toks) >= 5 and not raw_toks[4].startswith('"') and unq_ints[4] is not None:
+            act = unq_ints[4]
+        elif len(raw_toks) >= 4 and not raw_toks[3].startswith('"') and unq_ints[3] is not None:
+            act = unq_ints[3]
+        return stat, act
+    return None, None
+
+
+def parse_cgatt(raw: str) -> int | None:
+    m = re.search(r"\+CGATT:\s*(\d+)", raw)
+    return int(m.group(1)) if m else None
+
+
+def parse_pin_ready(raw: str) -> bool:
+    return bool(re.search(r"\+CPIN:\s*READY\b", raw))
+
+
+def parse_es3g(raw: str) -> list[int]:
+    m = re.search(r"\+ES3G:\s*([0-9,\s]+)", raw)
+    if not m:
+        return []
+    return [int(x.strip()) for x in m.group(1).split(",") if x.strip().isdigit()]
+
+
+def parse_esimmap(raw: str) -> int | None:
+    m = re.search(r"\+ESIMMAP:\s*(\d+)", raw)
+    return int(m.group(1)) if m else None
+
+
+def parse_epsmap(raw: str) -> dict[int, int]:
+    """Parse +EPSMAP: <count>,<phys_for_ps1>,<phys_for_ps2>,... -> {ps: phys}."""
+    m = re.search(r"\+EPSMAP:\s*([0-9,\s]+)", raw)
+    if not m:
+        return {}
+    vals = [int(x.strip()) for x in m.group(1).split(",") if x.strip().isdigit()]
+    if not vals:
+        return {}
+    cnt = vals[0]
+    return {ps_idx: vals[ps_idx] for ps_idx in range(1, min(cnt, len(vals) - 1) + 1)}
+
+
+def parse_erat(raw: str) -> list[int]:
+    m = re.search(r"\+ERAT:\s*([0-9,\s]+)", raw)
+    if not m:
+        return []
+    return [int(x.strip()) for x in m.group(1).split(",") if x.strip().isdigit()]
+
+
+def parse_egmss(raw: str) -> list[int]:
+    m = re.search(r"\+EGMSS:\s*([0-9,\s]+)", raw)
+    if not m:
+        return []
+    return [int(x.strip()) for x in m.group(1).split(",") if x.strip().isdigit()]
+
+
+def parse_ip_or_8octet(tok: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    s = tok.strip().strip('"').split("/", 1)[0].strip()
+    if not s:
+        return None
+    parts = s.split(".")
+    if len(parts) == 8 and all(p.isdigit() for p in parts):
+        s = ".".join(parts[:4])
+    try:
+        ip = ipaddress.ip_address(s)
+    except ValueError:
+        return None
+    return None if ip.is_unspecified else ip
+
+
+def parse_epdn_addr(raw: str) -> dict[str, object]:
+    ipv4: str | None = None
+    ipv6: str | None = None
+    dns_v4: list[str] = []
+    for ln in raw.replace("\r", "\n").splitlines():
+        if "+EPDN:" not in ln:
+            continue
+        for tok in re.findall(r'"([^"]*)"', ln):
+            ip = parse_ip_or_8octet(tok)
+            if isinstance(ip, ipaddress.IPv4Address):
+                s = str(ip)
+                if ipv4 is None:
+                    ipv4 = s
+                elif s != ipv4 and not s.startswith("255.") and s not in dns_v4:
+                    dns_v4.append(s)
+            elif isinstance(ip, ipaddress.IPv6Address) and ipv6 is None:
+                ipv6 = str(ip)
+    return {"ipv4": ipv4, "ipv6": ipv6, "dns_v4": dns_v4}
+
+
+def parse_cgpaddr(raw: str) -> tuple[str | None, str | None]:
+    ipv4: str | None = None
+    ipv6: str | None = None
+    for ln in raw.replace("\r", "\n").splitlines():
+        if "+CGPADDR:" not in ln:
+            continue
+        for tok in re.findall(r'"([^"]*)"', ln):
+            ip = parse_ip_or_8octet(tok)
+            if isinstance(ip, ipaddress.IPv4Address) and ipv4 is None:
+                ipv4 = str(ip)
+            elif isinstance(ip, ipaddress.IPv6Address) and ipv6 is None:
+                ipv6 = str(ip)
+    return ipv4, ipv6
+
+
+def parse_cgcontrdp(raw: str, self_ipv4: str | None = None) -> dict[str, object]:
+    ipv4: str | None = None
+    ipv6: str | None = None
+    dns_v4: list[str] = []
+    for ln in raw.replace("\r", "\n").splitlines():
+        m = re.match(r"^\s*\+CGCONTRDP:\s*(.*)$", ln)
+        if not m:
+            continue
+        flds = [f.strip() for f in m.group(1).split(",")]
+        if len(flds) >= 4:
+            ip = parse_ip_or_8octet(flds[3])
+            if isinstance(ip, ipaddress.IPv4Address) and ipv4 is None:
+                ipv4 = str(ip)
+            elif isinstance(ip, ipaddress.IPv6Address) and ipv6 is None:
+                ipv6 = str(ip)
+        for idx in (5, 6):
+            if len(flds) > idx:
+                ip = parse_ip_or_8octet(flds[idx])
+                if isinstance(ip, ipaddress.IPv4Address):
+                    s = str(ip)
+                    if s != (self_ipv4 or ipv4) and s not in dns_v4 and not s.startswith("255."):
+                        dns_v4.append(s)
+    return {"ipv4": ipv4, "ipv6": ipv6, "dns_v4": dns_v4}
+
+
+def parse_eapnact_aid(raw: str) -> int:
+    m = re.search(r"\+EAPNACT:\s*(\d+)", raw)
+    return int(m.group(1)) if m else 1
+
+
+def select_default_apn_profile_from_xml(xml_text: str, mcc: str, mnc: str) -> dict[str, object] | None:
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+    best_non_mvno: dict[str, object] | None = None
+    fallback_any: dict[str, object] | None = None
+    for el in root:
+        if el.tag != "apn":
+            continue
+        attrib = el.attrib
+        if attrib.get("mcc") != mcc or attrib.get("mnc") != mnc:
+            continue
+        if attrib.get("carrier_enabled", "true").strip().lower() == "false":
+            continue
+        apn_val = attrib.get("apn", "").strip()
+        if not apn_val:
+            continue
+        types_raw = [t.strip().lower() for t in attrib.get("type", "").split(",") if t.strip()]
+        if "default" not in types_raw and "*" not in types_raw:
+            continue
+        proto_raw = attrib.get("protocol", "IPV4V6").strip().upper()
+        proto = proto_raw if proto_raw in ("IP", "IPV6", "IPV4V6") else "IPV4V6"
+        cand: dict[str, object] = {
+            "apn": apn_val,
+            "protocol": proto,
+        }
+        if not attrib.get("mvno_type", "").strip():
+            best_non_mvno = cand
+            break
+        if fallback_any is None:
+            fallback_any = cand
+    return best_non_mvno or fallback_any
+
+
+def find_super_system_a_extent(super_dev: Path) -> tuple[int, int] | None:
+    try:
+        with super_dev.open("rb") as fh:
+            fh.seek(12288)
+            hdr = fh.read(256)
+            if len(hdr) < 128:
+                return None
+            magic, _maj, _min, hdr_sz = struct.unpack("<IHHI", hdr[:12])
+            if magic != 0x414C5030 or hdr_sz < 128 or hdr_sz > 4096:
+                return None
+            fh.seek(12288 + hdr_sz)
+            tbuf = fh.read(65536)
+    except OSError:
+        return None
+
+    p_off, p_cnt, p_esz = struct.unpack("<III", hdr[80:92])
+    e_off, e_cnt, e_esz = struct.unpack("<III", hdr[92:104])
+    if p_esz < 52 or e_esz < 24:
+        return None
+    for i in range(p_cnt):
+        start = p_off + i * p_esz
+        if start + 52 > len(tbuf):
+            break
+        ent = tbuf[start : start + p_esz]
+        name = ent[:36].split(b"\x00", 1)[0].decode("ascii", "ignore")
+        if name not in ("system_a", "system"):
+            continue
+        _attrs, first_ext, num_exts, _grp = struct.unpack("<IIII", ent[36:52])
+        if num_exts != 1 or first_ext >= e_cnt:
+            continue
+        estart = e_off + first_ext * e_esz
+        if estart + 24 > len(tbuf):
+            continue
+        num_sec, ttype, target_sec, _src = struct.unpack("<QIIQ", tbuf[estart : estart + 24])
+        if ttype == 0 and num_sec > 0:
+            return target_sec * 512, num_sec * 512
+    return None
+
+
+def read_stock_apns_xml_from_super(
+    cmd_fn: Callable[[Sequence[str], float], subprocess.CompletedProcess[str]] = run_cmd,
+    super_dev: Path = DEFAULT_SUPER_DEV,
+) -> str | None:
+    extent = find_super_system_a_extent(super_dev)
+    if extent is None:
+        return None
+    off_b, sz_b = extent
+    losetup_bin = resolve_tool("losetup")
+    debugfs_bin = resolve_tool("debugfs")
+    loop_res = cmd_fn(
+        [losetup_bin, "--find", "--show", "--read-only", "-o", str(off_b), "--sizelimit", str(sz_b), str(super_dev)],
+        DEFAULT_CMD_TIMEOUT,
+    )
+    if loop_res.returncode != 0:
+        return None
+    loop_dev = loop_res.stdout.strip().splitlines()[-1].strip() if loop_res.stdout.strip() else ""
+    if not loop_dev:
+        return None
+    try:
+        cat_res = cmd_fn(
+            [debugfs_bin, "-R", "cat system/etc/apns-conf.xml", loop_dev],
+            DEFAULT_CMD_TIMEOUT,
+        )
+        if cat_res.returncode == 0 and "<apns" in cat_res.stdout:
+            return cat_res.stdout
+        return None
+    finally:
+        cmd_fn([losetup_bin, "-d", loop_dev], DEFAULT_CMD_TIMEOUT)
+
+
+def extract_plmn_from_cops(raw: str) -> tuple[str, str] | None:
+    m = re.search(r'"([0-9]{5,6})"', raw)
+    if not m:
+        return None
+    plmn = m.group(1)
+    return plmn[:3], plmn[3:]
+
+
+def ensure_real_root_mounts(
+    cmd_fn: Callable[[Sequence[str], float], subprocess.CompletedProcess[str]] = run_cmd,
+    mount_base: Path = DEFAULT_MOUNT_BASE,
+    proc_mounts_path: Path = Path("/proc/mounts"),
+) -> None:
+    mounted = parse_mount_points(proc_mounts_path.read_text(encoding="utf-8", errors="ignore"))
+    needed = [item for item in REAL_ROOT_MOUNTS if str(mount_base / item[2]) not in mounted]
+    if not needed:
+        log("all 4 /mnt/vendor modem root mounts already present")
+        return
+    lsblk_bin = resolve_tool("lsblk")
+    mount_bin = resolve_tool("mount")
+    lsblk_res = cmd_fn([lsblk_bin, "-nr", "-o", "NAME,PARTLABEL,FSTYPE"], DEFAULT_CMD_TIMEOUT)
+    if lsblk_res.returncode != 0:
+        raise RuntimeError(f"lsblk failed rc={lsblk_res.returncode}")
+    part_map = parse_lsblk_partitions(lsblk_res.stdout)
+    for label, partlabel, sub in needed:
+        if partlabel not in part_map:
+            raise RuntimeError(f"missing modem partition {partlabel} ({label})")
+        dev_node, fstype = part_map[partlabel]
+        target = mount_base / sub
+        target.mkdir(parents=True, exist_ok=True)
+        res = cmd_fn([mount_bin, "-t", fstype, "-o", "rw", dev_node, str(target)], DEFAULT_CMD_TIMEOUT)
+        if res.returncode != 0:
+            raise RuntimeError(f"mount {partlabel} failed rc={res.returncode}: {res.stderr.strip()}")
+    log(f"mounted {len(needed)} modem root partition(s) under {mount_base}")
+
+
+def load_single_module(
+    mod_name: str,
+    rel_path: str,
+    cmd_fn: Callable[[Sequence[str], float], subprocess.CompletedProcess[str]] = run_cmd,
+    kver: str | None = None,
+) -> bool:
+    if mod_name in loaded_modules():
+        return False
+    release = kver or os.uname().release
+    ko = Path("/lib/modules") / release / rel_path
+    if not ko.is_file():
+        raise RuntimeError(f"missing kernel module {ko}")
+    res = cmd_fn([resolve_tool("insmod"), str(ko)], DEFAULT_CMD_TIMEOUT)
+    if res.returncode != 0:
+        raise RuntimeError(f"insmod {ko.name} failed rc={res.returncode}: {res.stderr.strip()}")
+    log(f"loaded {mod_name}")
+    return True
+
+
+def load_modem_modules(
+    cmd_fn: Callable[[Sequence[str], float], subprocess.CompletedProcess[str]] = run_cmd,
+    kver: str | None = None,
+) -> list[str]:
+    release = kver or os.uname().release
+    mod_root = Path("/lib/modules") / release
+    present = loaded_modules()
+    insmod_bin = resolve_tool("insmod")
+    loaded_now: list[str] = []
+    for mod_name, rel_path in MODULE_LOAD_ORDER:
+        if mod_name in present:
+            continue
+        ko = mod_root / rel_path
+        if not ko.is_file():
+            raise RuntimeError(f"missing kernel module {ko}")
+        argv = [insmod_bin, str(ko)]
+        timeout = DEFAULT_CMD_TIMEOUT
+        if mod_name == "mtk_md1_boot":
+            argv.extend(MD1_BOOT_PARAMS)
+            timeout = DEFAULT_INSMOD_TIMEOUT
+        res = cmd_fn(argv, timeout)
+        if res.returncode != 0:
+            raise RuntimeError(f"insmod {ko.name} failed rc={res.returncode}: {res.stderr.strip()}")
+        loaded_now.append(mod_name)
+        log(f"loaded {mod_name}")
+    return loaded_now
+
+
+def unload_md1_boot(
+    cmd_fn: Callable[[Sequence[str], float], subprocess.CompletedProcess[str]] = run_cmd,
+) -> bool:
+    if "mtk_md1_boot" not in loaded_modules():
+        return True
+    rmmod_bin = resolve_tool("rmmod")
+    for _ in range(5):
+        res = cmd_fn([rmmod_bin, "mtk_md1_boot"], DEFAULT_CMD_TIMEOUT)
+        if res.returncode == 0:
+            log("unloaded mtk_md1_boot")
+            return True
+        time.sleep(0.5)
+    log("failed to unload mtk_md1_boot (still busy)")
+    return False
+
+
+class ModemDaemon:
+    def __init__(
+        self,
+        *,
+        at_dev: Path = DEFAULT_AT_DEV,
+        bridge_devs: Sequence[Path] = DEFAULT_BRIDGE_DEVS,
+        tty_devs: Sequence[Path] = DEFAULT_TTY_DEVS,
+        apns_conf_path: Path | None = None,
+        switch_major_sim: bool = False,
+        no_data: bool = False,
+    ) -> None:
+        self.at_dev = at_dev
+        self.bridge_devs = tuple(bridge_devs)
+        self.tty_devs = tuple(tty_devs)
+        self.apns_conf_path = apns_conf_path
+        self.switch_major_sim = switch_major_sim
+        self.no_data = no_data
+
+        self.stop_requested = False
+        self.fatal_error: str | None = None
+        self.modem_fd: int | None = None
+        self.bridge_fds: list[int] = []
+        self.bridge_rx_bufs: list[bytearray] = [bytearray(), bytearray()]
+        self.bridge_sms_mode: list[bool] = [False, False]
+        self.ctl_sock: socket.socket | None = None
+
+        self.mux_buf = bytearray()
+        self.dlci_rx: dict[int, bytearray] = {}
+        self.ua_seen: set[int] = set()
+        self.dm_seen: set[int] = set()
+        self.opened_dlcis: list[int] = []
+        self.frames_tx = 0
+        self.frames_rx = 0
+        self.frames_bad_fcs = 0
+        self.at_tx_bytes = 0
+        self.at_rx_bytes = 0
+
+        self.active_slot: int | None = None
+        self.active_at_dlci = CMUX_SIM2_AT_DLCI
+        self.active_urc_dlci = CMUX_SIM2_URC_DLCI
+        self.ctrl_dlci = CMUX_SIM1_AT_DLCI
+
+        self.creg_stat: int | None = None
+        self.cgreg_stat: int | None = None
+        self.cereg_stat: int | None = None
+        self.c5greg_stat: int | None = None
+        self.cgatt: int | None = None
+        self.current_act: int | None = None
+        self.es3g: list[int] = []
+        self.esimmap: int | None = None
+        self.epsmap: dict[int, int] = {}
+        self.erat: list[int] = []
+        self.egmss: list[int] = []
+
+        self.apns_xml: str | None = None
+        self.pdp_active = False
+        self.pdp_aid = 1
+        self.pdp_ipv4: str | None = None
+        self.pdp_dns_v4: list[str] = []
+        self.nm_connected = False
+        self.reconnect_needed = False
+        self.keepalive_failures = 0
+        self.last_health_t = 0.0
+        self.last_pdp_try_t = 0.0
+        self.mm_cmd_count = 0
+
+        # Serialized command queue for AT DLCI: entries are
+        # (source, payload_bytes, is_sms, timeout_s, reply_fn)
+        self.cmd_queue: list[tuple[str, bytes, bool, float, Callable[[bytes], None]]] = []
+        self.inflight: dict[str, object] | None = None
+
+    def _write_modem(self, data: bytes) -> bool:
+        if self.modem_fd is None:
+            return False
+        off = 0
+        end = time.monotonic() + 3.0
+        while off < len(data):
+            rem = end - time.monotonic()
+            if rem <= 0:
+                return False
+            _, wlist, _ = select.select([], [self.modem_fd], [], min(0.5, rem))
+            if not wlist:
+                continue
+            try:
+                n = os.write(self.modem_fd, data[off:])
+            except BlockingIOError:
+                continue
+            except OSError as exc:
+                self.fatal_error = f"modem write failed: errno={exc.errno}"
+                return False
+            if n <= 0:
+                self.fatal_error = "modem write returned 0"
+                return False
+            off += n
+            self.at_tx_bytes += n
+        return True
+
+    def _send_uih(self, dlci: int, info: bytes) -> bool:
+        for chunk in chunk_uih_payloads(info, CMUX_MAX_UIH_INFO):
+            if not self._write_modem(cmux_build_frame(dlci, 0xEF, chunk, cr=1)):
+                return False
+            self.frames_tx += 1
+        return True
+
+    def _write_bridge(self, idx: int, data: bytes) -> None:
+        if idx >= len(self.bridge_fds) or not data:
+            return
+        data = normalize_reg_for_mm(data)
+        fd = self.bridge_fds[idx]
+        off = 0
+        end = time.monotonic() + 0.5
+        while off < len(data) and time.monotonic() < end:
+            try:
+                n = os.write(fd, data[off:])
+            except BlockingIOError:
+                select.select([], [fd], [], 0.05)
+                continue
+            except OSError:
+                return
+            if n <= 0:
+                return
+            off += n
+
+    def _broadcast_urc(self, data: bytes) -> None:
+        if not data:
+            return
+        txt = data.decode("latin1", errors="ignore")
+        if "+CGEV:" in txt and ("DEACT" in txt or "DETACH" in txt):
+            log("received PDN/attach deactivation URC; scheduling reconnect")
+            self.pdp_active = False
+            self.reconnect_needed = True
+        for tag, attr in (
+            ("CREG", "creg_stat"),
+            ("CGREG", "cgreg_stat"),
+            ("CEREG", "cereg_stat"),
+            ("C5GREG", "c5greg_stat"),
+        ):
+            if f"+{tag}:" in txt:
+                st, act = parse_reg_stat(txt, tag)
+                if st is not None:
+                    setattr(self, attr, st)
+                if act is not None:
+                    self.current_act = act
+        if "+EE:" in txt or "MD_EX" in txt:
+            self.fatal_error = "modem reported exception URC"
+        for idx in range(len(self.bridge_fds)):
+            self._write_bridge(idx, data)
+
+    def _drain_modem_once(self) -> None:
+        if self.modem_fd is None:
+            return
+        try:
+            chunk = os.read(self.modem_fd, 4096)
+        except BlockingIOError:
+            return
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return
+            self.fatal_error = f"modem read failed: errno={exc.errno}"
+            return
+        if not chunk:
+            self.fatal_error = "modem device closed (EOF)"
+            return
+        self.at_rx_bytes += len(chunk)
+        self.mux_buf.extend(chunk)
+        for dlci, _cr, ctrl, info, ok in cmux_parse_frames(self.mux_buf):
+            self.frames_rx += 1
+            if not ok:
+                self.frames_bad_fcs += 1
+                continue
+            base = ctrl & ~0x10
+            if base == 0x63:
+                self.ua_seen.add(dlci)
+            elif base == 0x0F:
+                self.dm_seen.add(dlci)
+            elif base == 0xEF:
+                self._on_dlci_data(dlci, info)
+
+    def _on_dlci_data(self, dlci: int, info: bytes) -> None:
+        if not info:
+            return
+        if dlci == self.active_urc_dlci:
+            self._broadcast_urc(info)
+            return
+        if self.inflight is not None and self.inflight["dlci"] == dlci:
+            buf: bytearray = self.inflight["buf"]  # type: ignore[assignment]
+            buf.extend(info)
+            if self.inflight["await_prompt"] and _AT_PROMPT_RE.search(bytes(buf)):
+                self.inflight["await_prompt"] = False
+                self.inflight["in_sms_body"] = True
+                src = str(self.inflight["source"])
+                if src.startswith("bridge"):
+                    self._write_bridge(int(src[6:]), bytes(buf))
+                    self.bridge_sms_mode[int(src[6:])] = True
+                buf.clear()
+                return
+            if not self.inflight["in_sms_body"] and _AT_FINAL_RE.search(bytes(buf)):
+                resp = bytes(buf)
+                cb: Callable[[bytes], None] = self.inflight["cb"]  # type: ignore[assignment]
+                self.inflight = None
+                cb(resp)
+            return
+        if dlci == self.active_at_dlci:
+            self._broadcast_urc(info)
+            return
+        self.dlci_rx.setdefault(dlci, bytearray()).extend(info)
+
+    def _send_raw_pre_cmux(self, cmd: str, timeout_s: float = 1.5) -> str:
+        assert self.modem_fd is not None
+        payload = (cmd + "\r").encode("ascii")
+        if not self._write_modem(payload):
+            return ""
+        buf = bytearray()
+        end = time.monotonic() + timeout_s
+        while time.monotonic() < end and not self.stop_requested and not self.fatal_error:
+            rlist, _, _ = select.select([self.modem_fd], [], [], min(0.1, max(0.01, end - time.monotonic())))
+            if not rlist:
+                continue
+            try:
+                chunk = os.read(self.modem_fd, 4096)
+            except BlockingIOError:
+                continue
+            except OSError as exc:
+                self.fatal_error = f"pre-cmux read failed: errno={exc.errno}"
+                return ""
+            if not chunk:
+                self.fatal_error = "pre-cmux EOF"
+                return ""
+            self.at_rx_bytes += len(chunk)
+            buf.extend(chunk)
+            if cmd == "AT+CMUX=0,0,5,512":
+                if b"+CMUX: READY" in buf or _AT_FINAL_RE.search(bytes(buf)):
+                    return buf.decode("latin1", errors="ignore")
+            elif _AT_FINAL_RE.search(bytes(buf)):
+                return buf.decode("latin1", errors="ignore")
+        return buf.decode("latin1", errors="ignore")
+
+    def _open_dlci(self, dlci: int, timeout_s: float = 1.5) -> bool:
+        assert self.modem_fd is not None
+        self.ua_seen.discard(dlci)
+        self.dm_seen.discard(dlci)
+        if not self._write_modem(cmux_build_frame(dlci, 0x3F, b"", cr=1)):
+            return False
+        self.frames_tx += 1
+        end = time.monotonic() + timeout_s
+        while time.monotonic() < end and not self.fatal_error:
+            rlist, _, _ = select.select([self.modem_fd], [], [], min(0.08, max(0.01, end - time.monotonic())))
+            if rlist:
+                self._drain_modem_once()
+            if dlci in self.ua_seen:
+                return True
+            if dlci in self.dm_seen:
+                return False
+        return False
+
+    def _close_dlci(self, dlci: int) -> None:
+        if self.modem_fd is None:
+            return
+        self._write_modem(cmux_build_frame(dlci, 0x53, b"", cr=1))
+        self.frames_tx += 1
+
+    def _exec_at_sync(self, dlci: int, cmd: str, timeout_s: float = 2.0) -> str:
+        """Blocking AT exchange for startup/teardown/internal checks."""
+        if self.modem_fd is None:
+            return ""
+        self.dlci_rx.setdefault(dlci, bytearray()).clear()
+        done_buf: list[bytes] = []
+
+        def _done(resp: bytes) -> None:
+            done_buf.append(resp)
+
+        # Wait briefly if another command is already in flight on the main loop.
+        end = time.monotonic() + timeout_s + 2.0
+        while self.inflight is not None and time.monotonic() < end and not self.fatal_error:
+            rlist, _, _ = select.select([self.modem_fd], [], [], 0.05)
+            if rlist:
+                self._drain_modem_once()
+            self._check_inflight_timeout()
+        if self.inflight is not None:
+            return ""
+
+        self.inflight = {
+            "source": "internal",
+            "dlci": dlci,
+            "buf": bytearray(),
+            "await_prompt": False,
+            "in_sms_body": False,
+            "deadline": time.monotonic() + timeout_s,
+            "cb": _done,
+        }
+        if not self._send_uih(dlci, (cmd + "\r").encode("ascii")):
+            self.inflight = None
+            return ""
+        while self.inflight is not None and not done_buf and not self.fatal_error:
+            rem = float(self.inflight["deadline"]) - time.monotonic()
+            if rem <= 0:
+                partial = bytes(self.inflight["buf"])  # type: ignore[arg-type]
+                self.inflight = None
+                return partial.decode("latin1", errors="ignore")
+            rlist, _, _ = select.select([self.modem_fd], [], [], min(0.08, rem))
+            if rlist:
+                self._drain_modem_once()
+        return done_buf[0].decode("latin1", errors="ignore") if done_buf else ""
+
+    def _check_inflight_timeout(self) -> None:
+        if self.inflight is None:
+            return
+        if time.monotonic() < float(self.inflight["deadline"]):
+            return
+        buf = bytes(self.inflight["buf"])  # type: ignore[arg-type]
+        cb: Callable[[bytes], None] = self.inflight["cb"]  # type: ignore[assignment]
+        src = str(self.inflight["source"])
+        if src.startswith("bridge"):
+            self.bridge_sms_mode[int(src[6:])] = False
+        self.inflight = None
+        cb(buf or b"\r\nERROR\r\n")
+
+    def _dispatch_next_cmd(self) -> None:
+        if self.inflight is not None or not self.cmd_queue:
+            return
+        src, payload, is_sms, timeout_s, cb = self.cmd_queue.pop(0)
+        dlci = self.active_at_dlci
+        self.inflight = {
+            "source": src,
+            "dlci": dlci,
+            "buf": bytearray(),
+            "await_prompt": is_sms,
+            "in_sms_body": False,
+            "deadline": time.monotonic() + timeout_s,
+            "cb": cb,
+        }
+        if not self._send_uih(dlci, payload):
+            self.inflight = None
+            cb(b"\r\nERROR\r\n")
+
+    def _on_bridge_data(self, idx: int, data: bytes) -> None:
+        if self.bridge_sms_mode[idx]:
+            # Streaming SMS body until Ctrl-Z (0x1a) or ESC (0x1b).
+            if self.inflight is not None and self.inflight["source"] == f"bridge{idx}":
+                self._send_uih(int(self.inflight["dlci"]), data)
+                if b"\x1a" in data or b"\x1b" in data:
+                    self.inflight["in_sms_body"] = False
+                    self.inflight["deadline"] = time.monotonic() + 60.0
+                    self.bridge_sms_mode[idx] = False
+            else:
+                self.bridge_sms_mode[idx] = False
+            return
+
+        self.bridge_rx_bufs[idx].extend(data)
+        while True:
+            buf = self.bridge_rx_bufs[idx]
+            cr = buf.find(b"\r")
+            lf = buf.find(b"\n")
+            if cr < 0 and lf < 0:
+                break
+            pos = min(p for p in (cr, lf) if p >= 0)
+            raw_line = bytes(buf[:pos])
+            skip = pos + 1
+            if skip < len(buf) and buf[pos] == 0x0D and buf[skip] == 0x0A:
+                skip += 1
+            del buf[:skip]
+            line = raw_line.decode("latin1", errors="ignore").strip()
+            if not line:
+                continue
+            self.mm_cmd_count += 1
+            intercept = should_intercept_mm_cmd(line, self.pdp_active)
+            if intercept is not None:
+                self._write_bridge(idx, intercept)
+                continue
+            verb = classify_at_verb(line)
+            sms_cmd = is_sms_body_cmd(line)
+            timeout_s = 60.0 if (verb == "ATD" or sms_cmd or verb.startswith("AT+COPS")) else 15.0
+
+            def _make_cb(bidx: int, vname: str) -> Callable[[bytes], None]:
+                def _cb(resp: bytes) -> None:
+                    self._write_bridge(bidx, resp)
+                    if vname in ("ATD", "ATA", "ATH", "AT+CMGS=", "AT+CMGR=", "AT+CMGL=", "AT+CHLD="):
+                        log(f"bridge{bidx} {vname} -> {classify_at_result(resp.decode('latin1', errors='ignore'))}")
+                return _cb
+
+            self.cmd_queue.append(
+                (f"bridge{idx}", (line + "\r").encode("latin1"), sms_cmd, timeout_s, _make_cb(idx, verb))
+            )
+        self._dispatch_next_cmd()
+
+    def _load_apns_xml(self) -> None:
+        if self.apns_conf_path is not None and self.apns_conf_path.is_file():
+            try:
+                self.apns_xml = self.apns_conf_path.read_text(encoding="utf-8", errors="ignore")
+                return
+            except OSError:
+                self.apns_xml = None
+        self.apns_xml = read_stock_apns_xml_from_super()
+        log(f"apns_xml_loaded={self.apns_xml is not None}")
+
+    def _init_mux_and_sim(self) -> None:
+        wait_end = time.monotonic() + 45.0
+        while not self.at_dev.exists() and time.monotonic() < wait_end:
+            time.sleep(0.2)
+        if not self.at_dev.exists():
+            raise RuntimeError(f"missing {self.at_dev}")
+
+        self.modem_fd = os.open(str(self.at_dev), os.O_RDWR | os.O_NONBLOCK | os.O_NOCTTY)
+        time.sleep(0.5)
+        for cmd in (
+            "AT", "ATE0Q0V1", "AT+CMEE=1", "AT+EBOOT=0", "AT+CMER=1,0,0,2,0",
+            "AT+ESIMS=1", "AT+EPOC", "AT+ESLOTSINFO=1", "AT+ESADM=3",
+        ):
+            self._send_raw_pre_cmux(cmd, 1.5)
+        cmux_resp = self._send_raw_pre_cmux("AT+CMUX=0,0,5,512", 4.0)
+        if "+CMUX: READY" not in cmux_resp and classify_at_result(cmux_resp) != "OK":
+            raise RuntimeError(f"AT+CMUX failed: {classify_at_result(cmux_resp)}")
+        time.sleep(0.2)
+
+        for dlci in CMUX_INIT_DLCIS:
+            if self._open_dlci(dlci, 1.5):
+                self.opened_dlcis.append(dlci)
+        if CMUX_SIM1_AT_DLCI not in self.opened_dlcis and CMUX_SIM2_AT_DLCI not in self.opened_dlcis:
+            raise RuntimeError("failed to open SIM1/SIM2 AT DLCIs")
+        log(f"cmux READY dlcis_opened={len(self.opened_dlcis)}")
+
+        for dlci in (CMUX_SIM1_AT_DLCI, CMUX_SIM2_AT_DLCI):
+            if dlci in self.opened_dlcis:
+                for cmd in (
+                    "AT", "ATE0Q0V1", "AT+CMEE=1", "AT+ESIMS=1",
+                    "AT+CREG=2", "AT+CGREG=2", "AT+CEREG=2", "AT+C5GREG=2",
+                    "AT+ECCAUSE=1",
+                ):
+                    self._exec_at_sync(dlci, cmd, 1.5)
+
+        self.ctrl_dlci = CMUX_SIM1_AT_DLCI if CMUX_SIM1_AT_DLCI in self.opened_dlcis else CMUX_SIM2_AT_DLCI
+        self._exec_at_sync(self.ctrl_dlci, "AT+EFUN=3", 3.0)
+        for dlci in (CMUX_SIM1_AT_DLCI, CMUX_SIM2_AT_DLCI):
+            if dlci in self.opened_dlcis:
+                self._exec_at_sync(dlci, "AT+CFUN=1", 3.0)
+
+        t_end = time.monotonic() + 25.0
+        ps_idx: int | None = None
+        while time.monotonic() < t_end and not self.stop_requested:
+            for p_num, at_d, urc_d in (
+                (1, CMUX_SIM1_AT_DLCI, CMUX_SIM1_URC_DLCI),
+                (2, CMUX_SIM2_AT_DLCI, CMUX_SIM2_URC_DLCI),
+            ):
+                if at_d not in self.opened_dlcis:
+                    continue
+                if parse_pin_ready(self._exec_at_sync(at_d, "AT+CPIN?", 1.5)):
+                    ps_idx = p_num
+                    self.active_at_dlci = at_d
+                    self.active_urc_dlci = urc_d
+                    break
+            if ps_idx is not None:
+                break
+            time.sleep(1.0)
+        if ps_idx is None:
+            raise RuntimeError("no ready SIM detected on protocol 1 or 2")
+
+        self.es3g = parse_es3g(self._exec_at_sync(self.ctrl_dlci, "AT+ES3G?", 1.5))
+        self.esimmap = parse_esimmap(self._exec_at_sync(self.ctrl_dlci, "AT+ESIMMAP?", 1.5))
+        self.epsmap = parse_epsmap(self._exec_at_sync(self.ctrl_dlci, "AT+EPSMAP?", 1.5))
+        self.active_slot = self.epsmap.get(ps_idx, ps_idx)
+        self.erat = parse_erat(self._exec_at_sync(self.active_at_dlci, "AT+ERAT?", 1.5))
+        self.egmss = parse_egmss(self._exec_at_sync(self.active_at_dlci, "AT+EGMSS?", 1.5))
+        log(
+            f"active_ps={ps_idx} physical_slot={self.active_slot} at_dlci={self.active_at_dlci} "
+            f"urc_dlci={self.active_urc_dlci} es3g={self.es3g} esimmap={self.esimmap} "
+            f"epsmap={self.epsmap} erat={self.erat} egmss={self.egmss}"
+        )
+
+        if self.switch_major_sim and self.active_slot == 2 and (not self.es3g or self.es3g[0] != 2):
+            self._switch_major_capability_to_slot(2)
+            self.active_at_dlci = CMUX_SIM1_AT_DLCI
+            self.active_urc_dlci = CMUX_SIM1_URC_DLCI
+
+        for cmd in (
+            f"AT+EDATASIM={self.active_slot}",
+            "AT+EGTYPE=4",
+            "AT+ERAT=22,128",
+            "AT+EDEFROAM=0",
+            "AT+CNMI=2,1,0,0,0",
+            "AT+CLIP=1",
+            "AT+CRC=1",
+            "AT+COLP=0",
+        ):
+            self._exec_at_sync(self.active_at_dlci, cmd, 1.5)
+        self._exec_at_sync(self.ctrl_dlci, f"AT+EDATASIM={self.active_slot}", 1.5)
+        self.erat = parse_erat(self._exec_at_sync(self.active_at_dlci, "AT+ERAT?", 1.5))
+        log(f"configured active_ps={ps_idx} physical_slot={self.active_slot} erat={self.erat}")
+
+        # Wait for the MTK SMS subsystem (AT+CPMS=?) to initialize so
+        # ModemManager discovers SM/ME/MT storages on its very first probe.
+        cpms_end = time.monotonic() + 45.0
+        cpms_ready = False
+        while time.monotonic() < cpms_end and not self.stop_requested:
+            if classify_at_result(self._exec_at_sync(self.active_at_dlci, "AT+CPMS=?", 2.0)) == "OK":
+                self._exec_at_sync(self.active_at_dlci, 'AT+CPMS="ME","ME","ME"', 2.0)
+                cpms_ready = True
+                break
+            time.sleep(1.0)
+        log(f"sms_storage_ready={cpms_ready}")
+
+    def _switch_major_capability_to_slot(self, slot_num: int) -> None:
+        mask = 1 << (slot_num - 1)
+        r_map = classify_at_result(self._exec_at_sync(self.ctrl_dlci, f"AT+ESIMMAP={mask}", 3.0))
+        r_s3g = classify_at_result(self._exec_at_sync(self.ctrl_dlci, f"AT+ES3G={mask},3", 3.0))
+        log(f"capability switch slot={slot_num} mask={mask} esimmap={r_map} es3g={r_s3g}")
+        self._exec_at_sync(self.ctrl_dlci, "AT+EFUN=0", 3.0)
+        time.sleep(1.0)
+        self._exec_at_sync(self.ctrl_dlci, "AT+EFUN=3", 3.0)
+        for dlci in (CMUX_SIM1_AT_DLCI, CMUX_SIM2_AT_DLCI):
+            if dlci in self.opened_dlcis:
+                self._exec_at_sync(dlci, "AT+CFUN=1", 3.0)
+        time.sleep(1.0)
+        self.es3g = parse_es3g(self._exec_at_sync(self.ctrl_dlci, "AT+ES3G?", 1.5))
+        self.esimmap = parse_esimmap(self._exec_at_sync(self.ctrl_dlci, "AT+ESIMMAP?", 1.5))
+        self.erat = parse_erat(self._exec_at_sync(self.active_at_dlci, "AT+ERAT?", 1.5))
+        log(f"post-switch es3g={self.es3g} esimmap={self.esimmap} erat={self.erat}")
+
+    def _open_bridges_and_notify_mm(self) -> None:
+        loaded_now = load_single_module(BRIDGE_MODULE[0], BRIDGE_MODULE[1])
+        if loaded_now:
+            wait_end = time.monotonic() + 5.0
+            while not all(p.exists() for p in self.bridge_devs) and time.monotonic() < wait_end:
+                time.sleep(0.1)
+        for path in self.bridge_devs:
+            if not path.exists():
+                raise RuntimeError(f"missing bridge device {path}")
+            fd = os.open(str(path), os.O_RDWR | os.O_NONBLOCK)
+            self.bridge_fds.append(fd)
+        udevadm_bin = resolve_tool("udevadm")
+        for tty in self.tty_devs:
+            if tty.exists():
+                if not loaded_now:
+                    run_cmd([udevadm_bin, "trigger", "--action=remove", str(tty)], DEFAULT_CMD_TIMEOUT)
+                run_cmd([udevadm_bin, "trigger", "--action=add", str(tty)], DEFAULT_CMD_TIMEOUT)
+        log("opened AT bridge pipes and notified udev for ModemManager")
+
+    def _setup_ctl_socket(self) -> None:
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(RUN_DIR, 0o700)
+        if CTL_SOCK_PATH.exists():
+            CTL_SOCK_PATH.unlink()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(CTL_SOCK_PATH))
+        os.chmod(CTL_SOCK_PATH, 0o600)
+        srv.listen(4)
+        srv.setblocking(False)
+        self.ctl_sock = srv
+
+    def _refresh_reg_state(self) -> bool:
+        c_st, c_act = parse_reg_stat(self._exec_at_sync(self.active_at_dlci, "AT+CREG?", 1.5), "CREG")
+        g_st, g_act = parse_reg_stat(self._exec_at_sync(self.active_at_dlci, "AT+CGREG?", 1.5), "CGREG")
+        e_st, e_act = parse_reg_stat(self._exec_at_sync(self.active_at_dlci, "AT+CEREG?", 1.5), "CEREG")
+        n_st, n_act = parse_reg_stat(self._exec_at_sync(self.active_at_dlci, "AT+C5GREG?", 1.5), "C5GREG")
+        att = parse_cgatt(self._exec_at_sync(self.active_at_dlci, "AT+CGATT?", 1.5))
+        self.creg_stat = c_st
+        self.cgreg_stat = g_st
+        self.cereg_stat = e_st
+        self.c5greg_stat = n_st
+        self.cgatt = att
+        for act in (n_act, e_act, g_act, c_act):
+            if act is not None:
+                self.current_act = act
+                break
+        return bool(att == 1 or g_st in (1, 5) or e_st in (1, 5) or n_st in (1, 5))
+
+    def _resolve_apn_in_ram(self) -> tuple[str, str] | None:
+        if not self.apns_xml:
+            return None
+        self._exec_at_sync(self.active_at_dlci, "AT+COPS=3,2", 1.5)
+        raw_cops = self._exec_at_sync(self.active_at_dlci, "AT+COPS?", 1.5)
+        pair = extract_plmn_from_cops(raw_cops)
+        del raw_cops
+        if pair is None:
+            return None
+        prof = select_default_apn_profile_from_xml(self.apns_xml, pair[0], pair[1])
+        del pair
+        if prof is None:
+            return None
+        return str(prof["apn"]), str(prof["protocol"] or "IP").upper()
+
+    def _apply_nm_connection(self, ipv4: str, dns_v4: Sequence[str]) -> bool:
+        """Configure raw-IP wwan0 IPv4 + fallback default route (metric 700) + DNS.
+
+        NetworkManager's WWAN plugin hides DEVTYPE=wwan netdevs in favor of
+        NMDeviceModem, so apply the address and metric-700 default route via
+        iproute2 and expose carrier DNS in tmpfs for 90-kingkong11-wwan0.
+        """
+        ip_bin = resolve_tool("ip")
+        r_addr = run_cmd([ip_bin, "addr", "replace", f"{ipv4}/32", "dev", WWAN_IFACE], DEFAULT_CMD_TIMEOUT)
+        if r_addr.returncode != 0:
+            log(f"ip addr replace {WWAN_IFACE} failed rc={r_addr.returncode}")
+            return False
+        r_rt = run_cmd(
+            [ip_bin, "route", "replace", "default", "dev", WWAN_IFACE, "metric", str(WWAN_ROUTE_METRIC)],
+            DEFAULT_CMD_TIMEOUT,
+        )
+        if r_rt.returncode != 0:
+            log(f"ip route replace default dev {WWAN_IFACE} failed rc={r_rt.returncode}")
+            return False
+
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(RUN_DIR, 0o700)
+        dns_cands = list(dns_v4) if dns_v4 else ["1.1.1.1", "8.8.8.8"]
+        tmp = DNS_LIST_PATH.with_suffix(".tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, ("\n".join(str(d) for d in dns_cands) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(tmp, DNS_LIST_PATH)
+        if NM_DISPATCHER_PATH.is_file() and os.access(NM_DISPATCHER_PATH, os.X_OK):
+            run_cmd([str(NM_DISPATCHER_PATH), WWAN_IFACE, "up"], DEFAULT_CMD_TIMEOUT)
+
+        self.nm_connected = True
+        log(f"wwan0 configured (metric={WWAN_ROUTE_METRIC}, dns_count={len(dns_cands)})")
+        return True
+
+    def _teardown_nm_connection(self) -> None:
+        if DNS_LIST_PATH.exists():
+            try:
+                DNS_LIST_PATH.unlink()
+            except OSError:
+                pass
+        ip_bin = resolve_tool("ip")
+        run_cmd([ip_bin, "route", "del", "default", "dev", WWAN_IFACE, "metric", str(WWAN_ROUTE_METRIC)], DEFAULT_CMD_TIMEOUT)
+        run_cmd([ip_bin, "addr", "flush", "dev", WWAN_IFACE], DEFAULT_CMD_TIMEOUT)
+        run_cmd([ip_bin, "link", "set", "dev", WWAN_IFACE, "down"], DEFAULT_CMD_TIMEOUT)
+        self.nm_connected = False
+
+    def _activate_pdp_and_nm(self) -> bool:
+        if self.no_data:
+            return False
+        self.last_pdp_try_t = time.monotonic()
+        if not self._refresh_reg_state():
+            return False
+        apn_prof = self._resolve_apn_in_ram()
+        if apn_prof is None:
+            log("APN resolution returned none; will retry")
+            return False
+        apn_str, proto = apn_prof
+        try:
+            self._exec_at_sync(self.active_at_dlci, f'AT+CGDCONT=1,"{proto}","{apn_str}"', 2.0)
+            ip_bin = resolve_tool("ip")
+            r_up = run_cmd([ip_bin, "link", "set", WWAN_IFACE, "mtu", str(WWAN_MTU), "up"], DEFAULT_CMD_TIMEOUT)
+            if r_up.returncode != 0:
+                log(f"ip link set {WWAN_IFACE} up failed rc={r_up.returncode}")
+                return False
+
+            raw_ea = self._exec_at_sync(self.active_at_dlci, f'AT+EAPNACT=1,"{apn_str}","{proto}",0', 8.0)
+            ea_res = classify_at_result(raw_ea)
+            aid = parse_eapnact_aid(raw_ea)
+            del raw_ea
+            activated = ea_res == "OK"
+            if not activated:
+                cg_res = classify_at_result(self._exec_at_sync(self.active_at_dlci, "AT+CGACT=1,1", 8.0))
+                activated = cg_res == "OK"
+                aid = 1
+            if not activated:
+                log(f"PDP activation failed eapnact={ea_res}")
+                return False
+
+            ifst_res = classify_at_result(
+                self._exec_at_sync(self.active_at_dlci, f'AT+EPDN={aid},"ifst",16', 1.5)
+            )
+            time.sleep(0.8)
+            raw_addr = self._exec_at_sync(self.active_at_dlci, f'AT+EPDN={aid},"addr"', 2.0)
+            epdn = parse_epdn_addr(raw_addr)
+            del raw_addr
+            ipv4 = epdn["ipv4"]
+            dns_v4 = list(epdn["dns_v4"])  # type: ignore[arg-type]
+
+            raw_paddr = self._exec_at_sync(self.active_at_dlci, f"AT+CGPADDR={aid}", 2.0)
+            p4, _p6 = parse_cgpaddr(raw_paddr)
+            del raw_paddr
+            if ipv4 is None and p4 is not None:
+                ipv4 = p4
+
+            raw_rdp = self._exec_at_sync(self.active_at_dlci, f"AT+CGCONTRDP={aid}", 2.0)
+            rdp = parse_cgcontrdp(raw_rdp, str(ipv4) if ipv4 else None)
+            del raw_rdp
+            if ipv4 is None and rdp["ipv4"] is not None:
+                ipv4 = rdp["ipv4"]
+            for d_ip in rdp["dns_v4"]:  # type: ignore[union-attr]
+                if d_ip != ipv4 and d_ip not in dns_v4:
+                    dns_v4.append(str(d_ip))
+
+            if not ipv4:
+                log(f"PDP active (aid={aid}, ifst={ifst_res}) but no IPv4 returned")
+                return False
+
+            self.pdp_active = True
+            self.pdp_aid = aid
+            self.pdp_ipv4 = str(ipv4)
+            self.pdp_dns_v4 = dns_v4
+            self.reconnect_needed = False
+            log(
+                f"PDP active aid={aid} ifst={ifst_res} has_ipv4=True has_dns={bool(dns_v4)} "
+                f"rat={self.current_act} creg={self.creg_stat} cgreg={self.cgreg_stat} cereg={self.cereg_stat}"
+            )
+            return self._apply_nm_connection(str(ipv4), dns_v4)
+        finally:
+            del apn_str, apn_prof
+
+    def _status_dict(self) -> dict[str, object]:
+        stats_dir = Path(f"/sys/class/net/{WWAN_IFACE}/statistics")
+        return {
+            "active_slot": self.active_slot,
+            "at_dlci": self.active_at_dlci,
+            "urc_dlci": self.active_urc_dlci,
+            "dlcis_opened": len(self.opened_dlcis),
+            "frames_tx": self.frames_tx,
+            "frames_rx": self.frames_rx,
+            "frames_bad_fcs": self.frames_bad_fcs,
+            "at_tx_bytes": self.at_tx_bytes,
+            "at_rx_bytes": self.at_rx_bytes,
+            "creg": self.creg_stat,
+            "cgreg": self.cgreg_stat,
+            "cereg": self.cereg_stat,
+            "c5greg": self.c5greg_stat,
+            "cgatt": self.cgatt,
+            "act": self.current_act,
+            "es3g": self.es3g,
+            "esimmap": self.esimmap,
+            "epsmap": self.epsmap,
+            "erat": self.erat,
+            "egmss": self.egmss,
+            "pdp_active": self.pdp_active,
+            "pdp_aid": self.pdp_aid,
+            "has_ipv4": self.pdp_ipv4 is not None,
+            "dns_count": len(self.pdp_dns_v4),
+            "nm_connected": self.nm_connected,
+            "mm_cmd_count": self.mm_cmd_count,
+            "wwan0_rx_packets": read_sys_net_int(stats_dir / "rx_packets") or 0,
+            "wwan0_rx_bytes": read_sys_net_int(stats_dir / "rx_bytes") or 0,
+            "wwan0_tx_packets": read_sys_net_int(stats_dir / "tx_packets") or 0,
+            "wwan0_tx_bytes": read_sys_net_int(stats_dir / "tx_bytes") or 0,
+        }
+
+    def _handle_ctl_client(self, conn: socket.socket) -> None:
+        try:
+            conn.settimeout(2.0)
+            raw = conn.recv(4096)
+            if not raw:
+                return
+            req = json.loads(raw.decode("utf-8"))
+            cmd = req.get("cmd")
+            if cmd == "status":
+                resp = {"ok": True, "status": self._status_dict()}
+            elif cmd == "reconnect":
+                self.reconnect_needed = True
+                resp = {"ok": True}
+            elif cmd == "at":
+                dlci = int(req.get("dlci", self.active_at_dlci))
+                line = str(req.get("line", "")).strip()
+                timeout_s = float(req.get("timeout", 4.0))
+                if not line:
+                    resp = {"ok": False, "error": "empty line"}
+                else:
+                    out = self._exec_at_sync(dlci, line, min(timeout_s, 30.0))
+                    resp = {"ok": True, "response": out}
+            else:
+                resp = {"ok": False, "error": "unknown cmd"}
+            conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+        except Exception as exc:
+            try:
+                conn.sendall((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode("utf-8"))
+            except OSError:
+                pass
+        finally:
+            conn.close()
+
+    def _periodic_health_check(self) -> None:
+        now = time.monotonic()
+        if now - self.last_health_t < 20.0:
+            return
+        self.last_health_t = now
+        if self.inflight is not None:
+            return
+        ping = self._exec_at_sync(self.active_at_dlci, "AT", 2.0)
+        if classify_at_result(ping) != "OK":
+            self.keepalive_failures += 1
+            log(f"AT keepalive failed ({self.keepalive_failures}/3)")
+            if self.keepalive_failures >= 3:
+                self.fatal_error = "modem AT keepalive failed 3 consecutive times"
+            return
+        self.keepalive_failures = 0
+
+        if not self.no_data:
+            if not self.pdp_active or not self.nm_connected or self.reconnect_needed:
+                if now - self.last_pdp_try_t >= 10.0:
+                    self._activate_pdp_and_nm()
+            else:
+                # Confirm PDP address still exists on modem.
+                raw_p = self._exec_at_sync(self.active_at_dlci, f"AT+CGPADDR={self.pdp_aid}", 2.0)
+                p4, _ = parse_cgpaddr(raw_p)
+                del raw_p
+                if p4 is None:
+                    log("PDP address disappeared; scheduling reconnect")
+                    self.pdp_active = False
+                    self.reconnect_needed = True
+
+    def run(self) -> int:
+        def _sig_handler(signum: int, _frame: object) -> None:
+            log(f"received signal {signum}; shutting down")
+            self.stop_requested = True
+
+        signal.signal(signal.SIGTERM, _sig_handler)
+        signal.signal(signal.SIGINT, _sig_handler)
+
+        exit_code = 0
+        try:
+            bm = read_bootmode()
+            if bm is None:
+                raise RuntimeError("cannot read /proc/device-tree/chosen/atag,boot")
+            if bm != 0:
+                raise RuntimeError(f"refusing modem boot under non-zero LK bootmode={bm:#x}")
+            log("bootmode=0x0 OK")
+
+            ensure_real_root_mounts()
+            load_modem_modules()
+            self._load_apns_xml()
+            self._init_mux_and_sim()
+            self._open_bridges_and_notify_mm()
+            self._setup_ctl_socket()
+
+            # Attempt initial PDP bring-up right away; retry in main loop until attached.
+            if not self.no_data:
+                self._activate_pdp_and_nm()
+            self.last_health_t = time.monotonic()
+
+            while not self.stop_requested and not self.fatal_error:
+                rfds: list[int] = []
+                if self.modem_fd is not None:
+                    rfds.append(self.modem_fd)
+                rfds.extend(self.bridge_fds)
+                if self.ctl_sock is not None:
+                    rfds.append(self.ctl_sock.fileno())
+                try:
+                    rlist, _, _ = select.select(rfds, [], [], 0.25)
+                except InterruptedError:
+                    continue
+                if self.modem_fd is not None and self.modem_fd in rlist:
+                    self._drain_modem_once()
+                for idx, bfd in enumerate(self.bridge_fds):
+                    if bfd in rlist:
+                        try:
+                            chunk = os.read(bfd, 4096)
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            continue
+                        if chunk:
+                            self._on_bridge_data(idx, chunk)
+                if self.ctl_sock is not None and self.ctl_sock.fileno() in rlist:
+                    try:
+                        conn, _ = self.ctl_sock.accept()
+                        self._handle_ctl_client(conn)
+                    except OSError:
+                        pass
+                self._check_inflight_timeout()
+                if self.inflight is None and self.cmd_queue:
+                    self._dispatch_next_cmd()
+                if self.inflight is None and self.reconnect_needed and (time.monotonic() - self.last_pdp_try_t >= 5.0):
+                    self._activate_pdp_and_nm()
+                self._periodic_health_check()
+
+            if self.fatal_error:
+                log(f"FATAL: {self.fatal_error}")
+                exit_code = 1
+        except Exception as exc:
+            log(f"FATAL: {exc}")
+            exit_code = 1
+        finally:
+            self.shutdown()
+        return exit_code
+
+    def shutdown(self) -> None:
+        self._teardown_nm_connection()
+        if self.ctl_sock is not None:
+            try:
+                self.ctl_sock.close()
+            except OSError:
+                pass
+            self.ctl_sock = None
+        if CTL_SOCK_PATH.exists():
+            try:
+                CTL_SOCK_PATH.unlink()
+            except OSError:
+                pass
+        for fd in self.bridge_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.bridge_fds.clear()
+        if self.modem_fd is not None:
+            try:
+                if self.pdp_active:
+                    self._exec_at_sync(self.active_at_dlci, f"AT+EAPNACT=0,{self.pdp_aid},0", 2.0)
+                    self._exec_at_sync(self.active_at_dlci, f"AT+CGACT=0,{self.pdp_aid}", 2.0)
+                if self.opened_dlcis:
+                    self._exec_at_sync(self.ctrl_dlci, "AT+EFUN=0", 2.0)
+                    for dlci in reversed(self.opened_dlcis):
+                        self._close_dlci(dlci)
+            except Exception:
+                pass
+            try:
+                os.close(self.modem_fd)
+            except OSError:
+                pass
+            self.modem_fd = None
+        time.sleep(0.5)
+        unload_md1_boot()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Cubot KingKong 11 persistent modem daemon")
+    p.add_argument("--check-only", action="store_true", help="Check prerequisites without loading modules")
+    p.add_argument("--switch-major-sim", action="store_true", help="Attempt AT+ESIMMAP/AT+ES3G major-SIM switch to slot 2")
+    p.add_argument("--no-data", action="store_true", help="Skip PDP activation and NetworkManager setup")
+    p.add_argument("--apns-conf", type=Path, default=None, help="Optional apns-conf.xml path override")
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.check_only:
+        bm = read_bootmode()
+        kver = os.uname().release
+        mod_root = Path("/lib/modules") / kver
+        missing = [rel for _name, rel in MODULE_LOAD_ORDER + (BRIDGE_MODULE,) if not (mod_root / rel).is_file()]
+        log(f"check-only bootmode={hex(bm) if bm is not None else 'UNKNOWN'} missing_modules={missing}")
+        return 0 if (bm == 0 and not missing) else 1
+    daemon = ModemDaemon(
+        apns_conf_path=args.apns_conf,
+        switch_major_sim=bool(args.switch_major_sim),
+        no_data=bool(args.no_data),
+    )
+    return daemon.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

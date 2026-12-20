@@ -222,4 +222,14 @@ config MTK_DPMAIF_DATA
 	  DRB framing, doorbell submission, TX completion release, and clean
 	  teardown. Remains inert unless guarded DPMAIF probe succeeds.
 
+config MTK_AT_BRIDGE
+	tristate "MediaTek MT6855 virtual AT TTY-to-misc bridge"
+	depends on ARCH_MEDIATEK && ARM64 && TTY
+	default n
+	help
+	  Exposes two udev-backed virtual TTY devices (/dev/ttyMTMD0 and
+	  /dev/ttyMTMD1) paired with root-only raw byte pipes
+	  (/dev/mtk-at-bridge0 and /dev/mtk-at-bridge1) so a userspace
+	  GSM 07.10 MUX daemon can expose AT voice/SMS ports to ModemManager.
+
 endmenu

@@ -1,0 +1,171 @@
+"""Host unit tests for kingkong-11-modem daemon helpers and templates."""
+
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+import struct
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+DAEMON_PATH = REPO_ROOT / "Documentation" / "kingkong-11" / "kingkong-11-modem"
+UNIT_PATH = REPO_ROOT / "Documentation" / "kingkong-11" / "kingkong-11-modem.service"
+UDEV_PATH = REPO_ROOT / "Documentation" / "kingkong-11" / "77-mm-kingkong11-modem.rules"
+BRIDGE_C_PATH = REPO_ROOT / "drivers" / "soc" / "mediatek" / "mtk-at-bridge.c"
+
+
+def _load_daemon():
+    loader = SourceFileLoader("kingkong_11_modem", str(DAEMON_PATH))
+    spec = spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+MOD = _load_daemon()
+
+
+class TestModemDaemonHelpers(unittest.TestCase):
+    def test_parse_bootmode_normal_and_kpoc(self):
+        self.assertEqual(MOD.parse_bootmode(struct.pack("<4I", 16, 0x41000802, 0, 2)), 0)
+        self.assertEqual(MOD.parse_bootmode(struct.pack("<4I", 16, 0x41000802, 8, 2)), 8)
+        self.assertIsNone(MOD.parse_bootmode(struct.pack("<4I", 16, 0xDEADBEEF, 0, 2)))
+        self.assertIsNone(MOD.parse_bootmode(b"\x00" * 4))
+
+    def test_cmux_roundtrip_short_and_long(self):
+        short_info = b"AT+CPIN?\r"
+        long_info = b"A" * 260
+        raw = MOD.cmux_build_frame(8, 0xEF, short_info) + MOD.cmux_build_frame(3, 0xEF, long_info)
+        buf = bytearray(raw)
+        frames = MOD.cmux_parse_frames(buf)
+        self.assertEqual(len(frames), 2)
+        self.assertEqual((frames[0][0], frames[0][2], frames[0][3], frames[0][4]), (8, 0xEF, short_info, True))
+        self.assertEqual((frames[1][0], frames[1][2], frames[1][3], frames[1][4]), (3, 0xEF, long_info, True))
+        self.assertEqual(bytes(buf), b"\xF9")
+
+    def test_chunk_uih_payloads(self):
+        self.assertEqual(MOD.chunk_uih_payloads(b""), [])
+        chunks = MOD.chunk_uih_payloads(b"X" * 1050, max_info=500)
+        self.assertEqual([len(c) for c in chunks], [500, 500, 50])
+
+    def test_classify_at_verb_and_result_privacy(self):
+        self.assertEqual(MOD.classify_at_verb("ATD+49123456789;"), "ATD")
+        self.assertEqual(MOD.classify_at_verb('AT+CMGS="12345"'), "AT+CMGS=")
+        self.assertEqual(MOD.classify_at_verb("AT+CGDCONT?"), "AT+CGDCONT?")
+        self.assertEqual(MOD.classify_at_verb("AT+CGDCONT=?"), "AT+CGDCONT=?")
+        self.assertEqual(MOD.classify_at_result("\r\nOK\r\n"), "OK")
+        self.assertEqual(MOD.classify_at_result("\r\n+CME ERROR: 10\r\n"), "CME:10")
+        self.assertEqual(MOD.classify_at_result("\r\n+CMS ERROR: 500\r\n"), "CMS:500")
+        self.assertEqual(MOD.classify_at_result(""), "TIMEOUT")
+
+    def test_should_intercept_mm_cmd(self):
+        self.assertEqual(MOD.should_intercept_mm_cmd("AT+CFUN=0", True), b"\r\nOK\r\n")
+        self.assertEqual(MOD.should_intercept_mm_cmd("AT+CFUN=4", False), b"\r\nOK\r\n")
+        self.assertEqual(MOD.should_intercept_mm_cmd("AT+CMUX=0,0,5,512", False), b"\r\nERROR\r\n")
+        self.assertEqual(MOD.should_intercept_mm_cmd("ATD*99***1#", True), b"\r\nERROR\r\n")
+        self.assertEqual(MOD.should_intercept_mm_cmd("AT+CGDCONT=1,\"IP\",\"x\"", True), b"\r\nOK\r\n")
+        self.assertIsNone(MOD.should_intercept_mm_cmd("AT+CGDCONT?", True))
+        self.assertIsNone(MOD.should_intercept_mm_cmd("AT+CGDCONT=?", True))
+        self.assertIsNone(MOD.should_intercept_mm_cmd("ATD+1000000;", True))
+        self.assertIsNone(MOD.should_intercept_mm_cmd("AT+CMGS=24", True))
+        self.assertTrue(MOD.is_sms_body_cmd("AT+CMGS=24"))
+        self.assertFalse(MOD.is_sms_body_cmd("AT+CMGR=1"))
+
+    def test_parse_reg_and_capability_responses(self):
+        self.assertEqual(MOD.parse_reg_stat('+CREG: 2,1,"0001","0002",0', "CREG"), (1, 0))
+        self.assertEqual(MOD.parse_reg_stat('+CEREG: 3,1,"0001","0002",7', "CEREG"), (1, 7))
+        self.assertEqual(MOD.parse_reg_stat('+CEREG: 5,"0001","0002",7', "CEREG"), (5, 7))
+        self.assertEqual(MOD.parse_reg_stat("+CREG: 1", "CREG"), (1, None))
+        self.assertEqual(MOD.parse_cgatt("+CGATT: 1"), 1)
+        self.assertTrue(MOD.parse_pin_ready("+CPIN: READY\r\nOK"))
+        self.assertFalse(MOD.parse_pin_ready("+CPIN: SIM PIN\r\nOK"))
+        self.assertEqual(MOD.parse_es3g("+ES3G: 1"), [1])
+        self.assertEqual(MOD.parse_esimmap("+ESIMMAP: 2"), 2)
+        self.assertEqual(MOD.parse_epsmap("+EPSMAP: 2,2,1"), {1: 2, 2: 1})
+        self.assertEqual(MOD.parse_erat("+ERAT: 14, 0, 1"), [14, 0, 1])
+
+    def test_parse_pdp_addresses_excluding_self(self):
+        epdn = MOD.parse_epdn_addr('+EPDN: 1,"addr","10.20.30.40","10.0.0.1","10.0.0.2"')
+        self.assertEqual(epdn["ipv4"], "10.20.30.40")
+        self.assertEqual(epdn["dns_v4"], ["10.0.0.1", "10.0.0.2"])
+        p4, p6 = MOD.parse_cgpaddr('+CGPADDR: 1,"10.20.30.40.255.255.255.0"')
+        self.assertEqual(p4, "10.20.30.40")
+        self.assertIsNone(p6)
+        rdp = MOD.parse_cgcontrdp('+CGCONTRDP: 1,5,"x","10.20.30.40.255.255.255.0",,10.0.0.1,10.20.30.40', "10.20.30.40")
+        self.assertEqual(rdp["ipv4"], "10.20.30.40")
+        self.assertEqual(rdp["dns_v4"], ["10.0.0.1"])
+
+    def test_select_default_apn_from_xml(self):
+        xml = (
+            '<apns version="8">'
+            '<apn carrier="Test" mcc="999" mnc="01" apn="mvno.test" type="default" mvno_type="spn" protocol="IP"/>'
+            '<apn carrier="Main" mcc="999" mnc="01" apn="net.test" type="default,supl" protocol="IPV4V6"/>'
+            "</apns>"
+        )
+        prof = MOD.select_default_apn_profile_from_xml(xml, "999", "01")
+        self.assertEqual(prof, {"apn": "net.test", "protocol": "IPV4V6"})
+
+    def test_normalize_reg_for_mm(self):
+        raw = (
+            b'\r\n+CEREG: 3,1,"0001","00000002",7,0,0\r\n'
+            b'+CGREG: 3,1,"0001","00000002",3,"01",0,0\r\n'
+            b'+CREG: 3,2,0,0\r\n'
+            b'+CEREG: 1,"0001","00000002",7,0,0\r\n'
+            b"OK\r\n"
+        )
+        out = MOD.normalize_reg_for_mm(raw)
+        self.assertEqual(
+            out,
+            (
+                b'\r\n+CEREG: 2,1,"0001","00000002",7\r\n'
+                b'+CGREG: 2,1,"0001","00000002",3\r\n'
+                b"+CREG: 2,2\r\n"
+                b'+CEREG: 1,"0001","00000002",7\r\n'
+                b"OK\r\n"
+            ),
+        )
+        cpms_raw = b'+CPMS: ("SM", "ME", "SM_P", "ME_P", "MT"), ("SM", "ME", "MT"), ("SM", "ME", "MT")\r\n'
+        self.assertEqual(
+            MOD.normalize_reg_for_mm(cpms_raw),
+            b'+CPMS: ("SM","ME","MT"),("SM","ME","MT"),("SM","ME","MT")\r\n',
+        )
+        cpms_cur = b'+CPMS: "ME", 0, 50, "ME", 0, 50, "ME", 0, 50\r\n'
+        self.assertEqual(
+            MOD.normalize_reg_for_mm(cpms_cur),
+            b'+CPMS: "ME",0,50,"ME",0,50,"ME",0,50\r\n',
+        )
+        cnmi_cur = b"+CNMI: 1, 2, 2, 1, 0\r\n"
+        self.assertEqual(MOD.normalize_reg_for_mm(cnmi_cur), b"+CNMI: 1,2,2,1,0\r\n")
+        ecpi_raw = b'\r\n+ECPI: 1,130,0,0,0,0,"10000000",129,""\r\n+ESPEECH: 1,0\r\nOK\r\n'
+        self.assertEqual(MOD.normalize_reg_for_mm(ecpi_raw), b"\r\nOK\r\n")
+
+    def test_dispatcher_hook_template(self):
+        disp = (REPO_ROOT / "Documentation" / "kingkong-11" / "90-kingkong11-wwan0").read_text(encoding="utf-8")
+        self.assertIn("/run/kingkong-11-modem/dns.list", disp)
+        self.assertIn("dev wwan0", disp)
+        self.assertIn("/etc/resolv.conf", disp)
+        self.assertNotIn("apn", disp.lower())
+
+    def test_unit_udev_and_bridge_templates(self):
+        unit = UNIT_PATH.read_text(encoding="utf-8")
+        self.assertIn("ExecStart=/usr/local/sbin/kingkong-11-modem", unit)
+        self.assertIn("Restart=on-failure", unit)
+        self.assertIn("WantedBy=multi-user.target", unit)
+
+        udev = UDEV_PATH.read_text(encoding="utf-8")
+        self.assertIn('KERNEL=="wwan0at0|wwan0mipc0", ENV{ID_MM_DEVICE_IGNORE}="1"', udev)
+        self.assertIn('KERNEL=="wwan0", ENV{ID_MM_DEVICE_IGNORE}="1"', udev)
+        self.assertIn('KERNEL=="ttyMTMD0"', udev)
+        self.assertIn('ID_MM_PORT_TYPE_AT_PRIMARY}="1"', udev)
+        self.assertIn('KERNEL=="ttyMTMD1"', udev)
+        self.assertIn('ID_MM_PORT_TYPE_AT_SECONDARY}="1"', udev)
+
+        bridge = BRIDGE_C_PATH.read_text(encoding="utf-8")
+        self.assertIn("platform_device_register_simple", bridge)
+        self.assertIn("tty_port_register_device", bridge)
+        self.assertIn("misc_register", bridge)
+        self.assertIn("0600", bridge)
+
+
+if __name__ == "__main__":
+    unittest.main()

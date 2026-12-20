@@ -1,0 +1,13 @@
+# Cubot KingKong 11 (MT6855): ModemManager port assignment for Gen97 modem.
+ACTION!="add|change|move|bind", GOTO="mm_kk11_end"
+
+# Raw CCCI WWAN ports belong exclusively to kingkong-11-modem (GSM 07.10 MUX).
+# DPMAIF wwan0 netdev is managed directly by NetworkManager.
+SUBSYSTEM=="wwan", KERNEL=="wwan0at0|wwan0mipc0", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="net", KERNEL=="wwan0", ENV{ID_MM_DEVICE_IGNORE}="1"
+
+# Virtual AT ports backed by kingkong-11-modem over GSM 07.10 MUX DLCIs.
+SUBSYSTEM=="tty", KERNEL=="ttyMTMD0", ENV{ID_MM_CANDIDATE}="1", ENV{ID_MM_DEVICE_PROCESS}="1", ENV{ID_MM_PHYSDEV_UID}="mt6855-md1", ENV{ID_MM_PORT_TYPE_AT_PRIMARY}="1", ENV{ID_MM_TTY_BAUDRATE}="115200", ENV{ID_MM_TTY_FLOW_CONTROL}="none"
+SUBSYSTEM=="tty", KERNEL=="ttyMTMD1", ENV{ID_MM_CANDIDATE}="1", ENV{ID_MM_DEVICE_PROCESS}="1", ENV{ID_MM_PHYSDEV_UID}="mt6855-md1", ENV{ID_MM_PORT_TYPE_AT_SECONDARY}="1", ENV{ID_MM_TTY_BAUDRATE}="115200", ENV{ID_MM_TTY_FLOW_CONTROL}="none"
+
+LABEL="mm_kk11_end"
