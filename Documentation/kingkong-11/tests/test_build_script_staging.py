@@ -142,7 +142,7 @@ class TestBuildScriptStaging(unittest.TestCase):
         if not ko.is_file():
             self.skipTest("out/gpu-modules/pvrsrvkm_mt6855.ko not built")
         vm = self._run_module_vermagic(ko.read_bytes())
-        self.assertRegex(vm, r"^7\.3\.8-g[0-9a-f]+")
+        self.assertRegex(vm, r"^7\.3\.8-(?:\d+-)?g[0-9a-f]+")
 
     def test_module_vermagic_empty_on_garbage(self):
         self.assertEqual(self._run_module_vermagic(b"not a module"), "")

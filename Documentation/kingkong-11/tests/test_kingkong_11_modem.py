@@ -188,6 +188,317 @@ class TestModemDaemonHelpers(unittest.TestCase):
         ecpi_raw = b'\r\n+ECPI: 1,130,0,0,0,0,"10000000",129,""\r\n+ESPEECH: 1,0\r\nOK\r\n'
         self.assertEqual(MOD.normalize_reg_for_mm(ecpi_raw), b"\r\nOK\r\n")
 
+    def test_classify_sms_urc_is_type_only(self):
+        # Synthetic inbound URCs: only the fixed tag may ever be returned.
+        self.assertEqual(MOD.classify_sms_urc(b'\r\n+CMTI: "ME",1\r\n'), "CMTI")
+        self.assertEqual(MOD.classify_sms_urc(b'\r\n+CMTI: "SM",42\r\n'), "CMTI")
+        self.assertEqual(MOD.classify_sms_urc(b'\r\n+CMT: "+10000000000",,"260101120000"\r\n'), "CMT")
+        self.assertEqual(MOD.classify_sms_urc(b"\r\n+CDS: 1,2,3\r\n"), "CDS")
+        self.assertEqual(MOD.classify_sms_urc(b"\r\n+CBM: 1\r\n"), "CBM")
+        self.assertIsNone(MOD.classify_sms_urc(b""))
+        self.assertIsNone(MOD.classify_sms_urc(b"\r\n+CREG: 1\r\nOK\r\n"))
+        self.assertIsNone(MOD.classify_sms_urc(b"\r\nOK\r\n"))
+        # A solicited +CMGR/+CMGL response must not be mistaken for a URC.
+        self.assertIsNone(MOD.classify_sms_urc(b"\r\n+CMGL: 0,1,,145\r\n"))
+        self.assertIsNone(MOD.classify_sms_urc(b"\r\n+CMGR: 0,,25\r\n"))
+        # No payload field may leak through the returned value.
+        tag = MOD.classify_sms_urc(b'\r\n+CMT: "+10000000000",,"260101120000"\r\n')
+        self.assertNotIn("10000000000", tag or "")
+        self.assertNotIn("260101120000", tag or "")
+
+    def test_parse_cnmi_mode(self):
+        self.assertEqual(MOD.parse_cnmi_mode("\r\n+CNMI: 2, 1, 2, 1, 0\r\n\r\nOK\r\n"), 2)
+        self.assertEqual(MOD.parse_cnmi_mode("\r\n+CNMI: 1,2,0,0,0\r\nOK\r\n"), 1)
+        self.assertIsNone(MOD.parse_cnmi_mode("\r\nERROR\r\n"))
+        self.assertEqual(MOD.SMS_CNMI_INBOUND_MODE, 2)
+        self.assertTrue(MOD.SMS_CNMI_INBOUND.startswith("AT+CNMI=2,"))
+
+    def test_normalize_preserves_inbound_sms_urcs(self):
+        cmti = b'\r\n+CMTI: "ME",1\r\n'
+        self.assertEqual(MOD.normalize_reg_for_mm(cmti), cmti)
+        cmt = b'\r\n+CMT: "+10000000000",,"260101120000"\r\n'
+        self.assertEqual(MOD.normalize_reg_for_mm(cmt), cmt)
+        mixed = b'\r\n+ECPI: 1,130,0,0,0,0,"10000000",129,""\r\n+CMTI: "ME",1\r\nOK\r\n'
+        self.assertEqual(MOD.normalize_reg_for_mm(mixed), b'\r\n+CMTI: "ME",1\r\nOK\r\n')
+
+    def test_broadcast_urc_logs_sms_type_without_payload(self):
+        daemon = MOD.ModemDaemon()
+        daemon.bridge_fds = [7, 8]
+        written: list[tuple[int, bytes]] = []
+
+        with (
+            mock.patch.object(daemon, "_write_bridge", side_effect=lambda i, d: written.append((i, d))),
+            mock.patch.object(MOD, "log") as m_log,
+        ):
+            daemon._broadcast_urc(b'\r\n+CMTI: "ME",1\r\n')
+            daemon._broadcast_urc(b'\r\n+CMT: "+10000000000",,"260101120000"\r\n')
+
+        self.assertEqual(daemon.sms_urc_count, 2)
+        self.assertEqual([i for i, _ in written], [0, 1, 0, 1])
+        self.assertEqual(written[0][1], b'\r\n+CMTI: "ME",1\r\n')
+        self.assertEqual(written[2][1], b'\r\n+CMT: "+10000000000",,"260101120000"\r\n')
+
+        logs = [c.args[0] for c in m_log.call_args_list]
+        self.assertEqual(len(logs), 2)
+        self.assertIn("+CMTI", logs[0])
+        self.assertIn("+CMT", logs[1])
+        for line in logs:
+            self.assertNotIn("10000000000", line)
+            self.assertNotIn("260101120000", line)
+            self.assertNotIn('"ME"', line)
+            self.assertNotIn("1\r\n", line)
+
+        # Non-SMS URCs are broadcast but never counted or logged as SMS.
+        written.clear()
+        with (
+            mock.patch.object(daemon, "_write_bridge", side_effect=lambda i, d: written.append((i, d))),
+            mock.patch.object(MOD, "log") as m_log2,
+        ):
+            daemon._broadcast_urc(b"\r\n+CREG: 1\r\n")
+        self.assertEqual(daemon.sms_urc_count, 2)
+        self.assertEqual([i for i, _ in written], [0, 1])
+        self.assertEqual(m_log2.call_args_list, [])
+
+    def test_on_dlci_data_forwards_sms_urc_during_inflight(self):
+        daemon = MOD.ModemDaemon()
+        daemon.bridge_fds = [7, 8]
+        daemon.active_at_dlci = MOD.CMUX_SIM1_AT_DLCI
+        daemon.active_urc_dlci = MOD.CMUX_SIM1_URC_DLCI
+        seen: list[bytes] = []
+        daemon.inflight = {
+            "source": "bridge0",
+            "dlci": daemon.active_at_dlci,
+            "buf": bytearray(b"\r\nOK\r\n"),
+            "await_prompt": False,
+            "in_sms_body": False,
+            "deadline": 1e9,
+            "cb": seen.append,
+        }
+        written: list[tuple[int, bytes]] = []
+
+        with (
+            mock.patch.object(daemon, "_write_bridge", side_effect=lambda i, d: written.append((i, d))),
+            mock.patch.object(MOD, "log"),
+        ):
+            # URC arriving on the AT DLCI while a command is in flight.
+            daemon._on_dlci_data(daemon.active_at_dlci, b'\r\n+CMTI: "ME",1\r\n')
+
+        self.assertEqual([i for i, _ in written], [0, 1])
+        self.assertEqual(written[0][1], b'\r\n+CMTI: "ME",1\r\n')
+        self.assertEqual(daemon.sms_urc_count, 1)
+        # The in-flight response buffer and callback are untouched.
+        self.assertIsNotNone(daemon.inflight)
+        self.assertEqual(bytes(daemon.inflight["buf"]), b"\r\nOK\r\n")
+        self.assertEqual(seen, [])
+
+        # URC on the dedicated URC DLCI still broadcasts to both bridge fds.
+        written.clear()
+        with (
+            mock.patch.object(daemon, "_write_bridge", side_effect=lambda i, d: written.append((i, d))),
+            mock.patch.object(MOD, "log"),
+        ):
+            daemon._on_dlci_data(daemon.active_urc_dlci, b'\r\n+CMT: "+10000000000",,"260101120000"\r\n')
+        self.assertEqual([i for i, _ in written], [0, 1])
+        self.assertEqual(daemon.sms_urc_count, 2)
+
+    def test_should_intercept_cnmi_write_only(self):
+        # ModemManager must not be able to disable the inbound +CMTI indication.
+        self.assertEqual(MOD.should_intercept_mm_cmd("AT+CNMI=1,2,0,0,0", True), b"\r\nOK\r\n")
+        self.assertEqual(MOD.should_intercept_mm_cmd("AT+CNMI=0,0,0,0,0", False), b"\r\nOK\r\n")
+        self.assertEqual(MOD.should_intercept_mm_cmd("at+cnmi=3,0,0,0,0", True), b"\r\nOK\r\n")
+        # Reads still reach the modem so ModemManager can parse capabilities.
+        self.assertIsNone(MOD.should_intercept_mm_cmd("AT+CNMI?", True))
+        self.assertIsNone(MOD.should_intercept_mm_cmd("AT+CNMI=?", True))
+
+    def test_sms_helpers_normalize_and_privacy(self):
+        self.assertEqual(MOD.parse_cnmi_params("\r\n+CNMI: 2, 1, 2, 1, 0\r\nOK\r\n"), (2, 1, 2, 1, 0))
+        self.assertIsNone(MOD.parse_cnmi_params("\r\nERROR\r\n"))
+        self.assertEqual(MOD.parse_csms_service("\r\n+CSMS: 1, 1, 1, 1\r\nOK\r\n"), 1)
+        self.assertEqual(MOD.parse_csms_service("\r\n+CSMS: 0, 1, 1, 0\r\nOK\r\n"), 0)
+        self.assertEqual(MOD.parse_cmti_location(b'\r\n+CMTI: "ME",3\r\n'), ("ME", 3))
+        self.assertEqual(MOD.parse_cmti_location(b'\r\n+CMTI: "SM_P", 7\r\n'), ("SM", 7))
+        self.assertIsNone(MOD.parse_cmti_location(b"\r\n+CREG: 1\r\n"))
+        self.assertEqual(MOD.parse_cmgr_or_cmgl_index("AT+CMGR=4"), 4)
+        self.assertIsNone(MOD.parse_cmgr_or_cmgl_index("AT+CMGL=4"))
+
+        # Vendor *_P storage names are normalized on +CMTI for ModemManager.
+        self.assertEqual(
+            MOD.normalize_reg_for_mm(b'\r\n+CMTI: "ME_P", 5\r\n'),
+            b'\r\n+CMTI: "ME",5\r\n',
+        )
+        self.assertEqual(
+            MOD.normalize_reg_for_mm(b'\r\n+CMTI: "SM_P",2\r\n'),
+            b'\r\n+CMTI: "SM",2\r\n',
+        )
+
+        # Count/length extractor never returns message content or numbers.
+        cmgr_resp = "\r\n+CMGR: 0,,24\r\n07910000000000F0040B911000000000F0\r\n\r\nOK\r\n"
+        self.assertEqual(MOD.count_sms_list_entries(cmgr_resp, "CMGR"), (1, 34, None))
+        cmgl_resp = "\r\n+CMGL: 2,0,,24\r\n0791ABCDEF\r\n+CMGL: 5,1,,24\r\n0791123456\r\nOK\r\n"
+        self.assertEqual(MOD.count_sms_list_entries(cmgl_resp, "CMGL"), (2, 20, 2))
+        self.assertEqual(MOD.count_sms_list_entries("\r\nOK\r\n", "CMGL"), (0, 0, None))
+
+    def test_split_sms_urc_mixed_and_multiline_cmt(self):
+        # Mixed +CMTI + OK in one UIH frame during an in-flight command.
+        events, rest, pending = MOD.split_sms_urc_data(b'\r\n+CMTI: "ME",1\r\n\r\nOK\r\n')
+        self.assertEqual(events, [("CMTI", b'\r\n+CMTI: "ME",1\r\n', True)])
+        self.assertEqual(rest, b"\r\nOK\r\n")
+        self.assertIsNone(pending)
+
+        # Complete +CMT header + PDU in one frame.
+        cmt_full = b'\r\n+CMT: "",24\r\n07910000000000F0\r\n\r\nOK\r\n'
+        events, rest, pending = MOD.split_sms_urc_data(cmt_full)
+        self.assertEqual(events, [("CMT", b'\r\n+CMT: "",24\r\n07910000000000F0\r\n', True)])
+        self.assertEqual(rest, b"\r\nOK\r\n")
+        self.assertIsNone(pending)
+
+        # Split +CMT header followed by PDU + OK in the next frame.
+        events1, rest1, pending1 = MOD.split_sms_urc_data(b'\r\n+CMT: "",24\r\n')
+        self.assertEqual(events1, [("CMT", b'\r\n+CMT: "",24\r\n', True)])
+        self.assertEqual(rest1, b"")
+        self.assertEqual(pending1, "CMT")
+
+        events2, rest2, pending2 = MOD.split_sms_urc_data(b"07910000000000F0\r\nOK\r\n", pending1)
+        self.assertEqual(events2, [("CMT", b"07910000000000F0\r\n", False)])
+        self.assertEqual(rest2, b"OK\r\n")
+        self.assertIsNone(pending2)
+
+        # Solicited +CMGR/+CMGL responses stay untouched in non_urc bytes.
+        cmgr = b"\r\n+CMGR: 0,,24\r\n07910000000000F0\r\nOK\r\n"
+        events3, rest3, pending3 = MOD.split_sms_urc_data(cmgr)
+        self.assertEqual(events3, [])
+        self.assertEqual(rest3, cmgr)
+        self.assertIsNone(pending3)
+
+        # Truncated +CMT does not swallow a terminal OK response.
+        events4, rest4, pending4 = MOD.split_sms_urc_data(b"OK\r\n", "CMT")
+        self.assertEqual(events4, [])
+        self.assertEqual(rest4, b"OK\r\n")
+        self.assertIsNone(pending4)
+
+    def test_on_dlci_data_mixed_cmti_and_split_cmt_ack(self):
+        daemon = MOD.ModemDaemon()
+        daemon.bridge_fds = [7, 8]
+        daemon.modem_fd = 9
+        daemon.active_at_dlci = MOD.CMUX_SIM1_AT_DLCI
+        daemon.active_urc_dlci = MOD.CMUX_SIM1_URC_DLCI
+        daemon.sms_csms_service = 1
+        seen: list[bytes] = []
+        sent_at: list[tuple[int, bytes]] = []
+        written: list[tuple[int, bytes]] = []
+        logs: list[str] = []
+        daemon.inflight = {
+            "source": "bridge0",
+            "dlci": daemon.active_at_dlci,
+            "buf": bytearray(),
+            "await_prompt": False,
+            "in_sms_body": False,
+            "deadline": 1e9,
+            "cb": seen.append,
+        }
+
+        with (
+            mock.patch.object(daemon, "_write_bridge", side_effect=lambda i, d: written.append((i, d))),
+            mock.patch.object(daemon, "_send_uih", side_effect=lambda dl, p: (sent_at.append((dl, p)), True)[1]),
+            mock.patch.object(MOD, "log", side_effect=logs.append),
+        ):
+            # Mixed +CMTI + OK completes the in-flight command AND forwards +CMTI.
+            daemon._on_dlci_data(daemon.active_at_dlci, b'\r\n+CMTI: "ME",2\r\n\r\nOK\r\n')
+            self.assertIsNone(daemon.inflight)
+            self.assertEqual(seen, [b"\r\nOK\r\n"])
+            self.assertEqual([i for i, _ in written], [0, 1])
+            self.assertEqual(written[0][1], b'\r\n+CMTI: "ME",2\r\n')
+            self.assertEqual(daemon.sms_cmti_count, 1)
+            # +CMTI does not trigger AT+CNMA (already stored/acked by MT).
+            daemon._process_pending_sms()
+            self.assertEqual(sent_at, [])
+
+            # Direct-delivery split +CMT forwards both frames, counts once, and sends AT+CNMA.
+            written.clear()
+            daemon.inflight = {
+                "source": "bridge0",
+                "dlci": daemon.active_at_dlci,
+                "buf": bytearray(),
+                "await_prompt": False,
+                "in_sms_body": False,
+                "deadline": 1e9,
+                "cb": seen.append,
+            }
+            daemon._on_dlci_data(daemon.active_at_dlci, b'\r\n+CMT: "",24\r\n')
+            self.assertEqual(daemon._sms_pending_pdu_tag.get(daemon.active_at_dlci), "CMT")
+            self.assertEqual(daemon.sms_cmt_count, 1)
+            self.assertEqual(daemon._sms_pending_ack_count, 0)
+            daemon._on_dlci_data(daemon.active_at_dlci, b"07910000000000F0\r\n")
+            self.assertNotIn(daemon.active_at_dlci, daemon._sms_pending_pdu_tag)
+            self.assertEqual(daemon.sms_cmt_count, 1)
+            self.assertEqual(daemon.sms_urc_count, 2)
+            self.assertEqual(daemon._sms_pending_ack_count, 1)
+            self.assertEqual(len(written), 4)
+            # Finish in-flight so _process_pending_sms can issue AT+CNMA.
+            daemon._on_dlci_data(daemon.active_at_dlci, b"OK\r\n")
+            self.assertIsNone(daemon.inflight)
+            daemon._process_pending_sms()
+            self.assertEqual(sent_at, [(daemon.active_at_dlci, b"AT+CNMA\r")])
+            daemon._on_dlci_data(daemon.active_at_dlci, b"\r\nOK\r\n")
+            self.assertEqual(daemon.sms_ack_count, 1)
+
+        # Privacy check: no PDU, storage name or index appears in logs.
+        for line in logs:
+            self.assertNotIn("07910000000000F0", line)
+            self.assertNotIn('"ME"', line)
+            self.assertNotIn(",2", line)
+
+    def test_cmti_mm_fetch_cancels_fallback_and_fallback_retrieves_cmgr_cmgl(self):
+        daemon = MOD.ModemDaemon()
+        daemon.bridge_fds = [7, 8]
+        daemon.modem_fd = 9
+        daemon.active_at_dlci = MOD.CMUX_SIM1_AT_DLCI
+        sent_at: list[bytes] = []
+        written: list[tuple[int, bytes]] = []
+        logs: list[str] = []
+
+        # Case 1: MM sends AT+CMGR=3 promptly -> fallback cancelled, no duplicate AT+CMGR.
+        with (
+            mock.patch.object(daemon, "_write_bridge", side_effect=lambda i, d: written.append((i, d))),
+            mock.patch.object(daemon, "_send_uih", side_effect=lambda _dl, p: (sent_at.append(p), True)[1]),
+            mock.patch.object(MOD, "log", side_effect=logs.append),
+        ):
+            daemon._broadcast_urc(b'\r\n+CMTI: "ME",3\r\n')
+            self.assertEqual(len(daemon._sms_pending_cmti), 1)
+            daemon._mark_mm_sms_fetch("AT+CMGR=3")
+            self.assertEqual(daemon._sms_pending_cmti, [])
+            self.assertEqual(daemon.sms_mm_fetch_count, 1)
+            daemon._process_pending_sms()
+            self.assertEqual(sent_at, [])
+
+            # Case 2: MM misses +CMTI on SM -> switch CPMS, CMGR fails, CMGL finds msg, resurfaces, restores ME.
+            written.clear()
+            with mock.patch.object(MOD.time, "monotonic", return_value=10.0):
+                daemon._broadcast_urc(b'\r\n+CMTI: "SM_P",4\r\n')
+            with mock.patch.object(MOD.time, "monotonic", return_value=10.0 + MOD.SMS_MM_FETCH_GRACE_S + 0.1):
+                daemon._process_pending_sms()
+                self.assertEqual(sent_at[-1], b'AT+CPMS="SM"\r')
+                daemon._on_dlci_data(daemon.active_at_dlci, b'\r\n+CPMS: 1,10\r\nOK\r\n')
+                self.assertEqual(sent_at[-1], b"AT+CMGR=4\r")
+                daemon._on_dlci_data(daemon.active_at_dlci, b"\r\n+CMS ERROR: 321\r\n")
+                self.assertEqual(sent_at[-1], b"AT+CMGL=4\r")
+                daemon._on_dlci_data(daemon.active_at_dlci, b"\r\n+CMGL: 9,0,,24\r\n0791DEADBEEF\r\nOK\r\n")
+                self.assertEqual(sent_at[-1], b'AT+CPMS="ME"\r')
+                daemon._on_dlci_data(daemon.active_at_dlci, b'\r\n+CPMS: 0,50\r\nOK\r\n')
+
+            self.assertEqual(daemon.sms_cmgr_count, 1)
+            self.assertEqual(daemon.sms_cmgl_count, 1)
+            # Re-surfaced with normalized storage and real index from CMGL to both bridges.
+            self.assertIn((0, b'\r\n+CMTI: "SM",9\r\n'), written)
+            self.assertIn((1, b'\r\n+CMTI: "SM",9\r\n'), written)
+            # Privacy check: PDU, storage name and indices never hit logs.
+            for line in logs:
+                self.assertNotIn("0791DEADBEEF", line)
+                self.assertNotIn('"SM"', line)
+                self.assertNotIn("SM_P", line)
+                self.assertNotIn("=9", line)
+                self.assertNotIn("=4", line)
+
     def test_dispatcher_hook_template(self):
         disp = (REPO_ROOT / "Documentation" / "kingkong-11" / "90-kingkong11-wwan0").read_text(encoding="utf-8")
         self.assertIn("/run/kingkong-11-modem/dns.list", disp)

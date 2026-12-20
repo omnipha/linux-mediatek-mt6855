@@ -375,6 +375,11 @@ def should_intercept_mm_cmd(line: str, pdp_active: bool, pdp_aid: int = 1) -> by
         return b"\r\n*EMRDY: 1\r\n\r\nOK\r\n"
     if u == "AT*EPIN?":
         return b"\r\n*EPIN: 3, 10, 3, 10\r\n\r\nOK\r\n"
+    if u.startswith("AT+CNMI=") and not u.startswith("AT+CNMI=?"):
+        # ModemManager's ericsson-mbm plugin resets CNMI to <mode>=1, which
+        # disables the +CMTI storage indication this daemon relies on. Answer
+        # locally with the persisted inbound setting and never touch the modem.
+        return b"\r\nOK\r\n"
     if (
         u.startswith("AT*ERINFO=")
         or u.startswith("AT*E2NAP=")
@@ -398,6 +403,218 @@ def format_e2ipcfg(ipv4: str, dns_v4: Sequence[str]) -> bytes:
 def is_sms_body_cmd(line: str) -> bool:
     u = line.strip().upper()
     return u.startswith("AT+CMGS=") or u.startswith("AT+CMGW=")
+
+
+_SMS_URC_TAGS: tuple[str, ...] = ("CMTI", "CMT", "CDS", "CBM")
+_SMS_MULTILINE_URC_TAGS: tuple[str, ...] = ("CMT", "CDS", "CBM")
+_SMS_ACK_URC_TAGS: tuple[str, ...] = ("CMT", "CDS")
+_SMS_VALID_STORAGES: tuple[str, ...] = ("SM", "ME", "MT")
+
+SMS_CNMI_INBOUND = "AT+CNMI=2,1,2,1,0"
+SMS_CNMI_INBOUND_MODE = 2
+SMS_CNMI_INBOUND_MT = 1
+SMS_MM_FETCH_GRACE_S = 2.0
+SMS_ACK_PDU_WAIT_S = 1.0
+
+
+def parse_cnmi_params(raw: str) -> tuple[int, ...] | None:
+    """Return integer fields from an AT+CNMI? response, or None."""
+    m = re.search(r"\+CNMI:\s*([0-9,\s]+)", raw)
+    if not m:
+        return None
+    vals = [int(tok.strip()) for tok in m.group(1).split(",") if tok.strip().isdigit()]
+    return tuple(vals) if vals else None
+
+
+def parse_cnmi_mode(raw: str) -> int | None:
+    """Return the CNMI <mode> (first field) from an AT+CNMI? response."""
+    params = parse_cnmi_params(raw)
+    return params[0] if params else None
+
+
+def parse_csms_service(raw: str) -> int | None:
+    """Return the CSMS <service> field (0 or 1) from an AT+CSMS? response."""
+    m = re.search(r"\+CSMS:\s*(\d+)", raw)
+    return int(m.group(1)) if m else None
+
+
+def _normalize_sms_storage(raw_mem: str) -> str:
+    mem = raw_mem.strip().strip('"').upper()
+    if mem in ("ME_P", "SM_P"):
+        return mem[:-2]
+    return mem
+
+
+def parse_cmti_location(data: bytes) -> tuple[str, int] | None:
+    """Parse (normalized_storage, index) from +CMTI strictly in RAM.
+
+    Privacy invariant: callers must never log or expose the returned storage
+    name or slot index.
+    """
+    if not data:
+        return None
+    txt = data.decode("latin1", errors="ignore")
+    m = re.search(r'\+CMTI:\s*"([^"]+)"\s*,\s*(\d+)', txt)
+    if not m:
+        return None
+    return _normalize_sms_storage(m.group(1)), int(m.group(2))
+
+
+def parse_cmgr_or_cmgl_index(line: str) -> int | None:
+    """Extract numeric message index from AT+CMGR=<idx> strictly in RAM."""
+    m = re.match(r"^\s*AT\+CMGR=\s*(\d+)\s*$", line, re.IGNORECASE)
+    return int(m.group(1)) if m else None
+
+
+def count_sms_list_entries(raw: str, tag: str) -> tuple[int, int, int | None]:
+    """Return (entry_count, total_pdu_len, first_index) from +CMGR/+CMGL text.
+
+    Privacy invariant: returns only counts, payload length and optional RAM-only
+    slot index for +CMTI re-surfacing — never numbers, timestamps or text.
+    """
+    count = 0
+    total_len = 0
+    first_idx: int | None = None
+    expect_pdu = False
+    prefix = f"+{tag.upper()}:"
+    for ln in raw.replace("\r", "\n").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if expect_pdu:
+            expect_pdu = False
+            if s in ("OK", "ERROR") or s.startswith(("+CME ERROR:", "+CMS ERROR:")):
+                # Unexpected terminator; fall through to inspect line normally.
+                pass
+            else:
+                total_len += len(s)
+                continue
+        if s.upper().startswith(prefix):
+            count += 1
+            expect_pdu = True
+            if tag.upper() == "CMGL" and first_idx is None:
+                m_idx = re.match(r"^\+CMGL:\s*(\d+)\b", s, re.IGNORECASE)
+                if m_idx:
+                    first_idx = int(m_idx.group(1))
+    return count, total_len, first_idx
+
+
+def _line_sms_urc_tag(line: str) -> str | None:
+    s = line.strip()
+    if not s.startswith("+") or ":" not in s:
+        return None
+    head = s[1:].split(":", 1)[0].strip().upper()
+    return head if head in _SMS_URC_TAGS else None
+
+
+def _ensure_urc_crlf(chunk: bytes) -> bytes:
+    if not chunk:
+        return chunk
+    if not chunk.startswith(b"\r\n"):
+        if chunk.startswith((b"\r", b"\n")):
+            chunk = b"\r\n" + chunk.lstrip(b"\r\n")
+        else:
+            chunk = b"\r\n" + chunk
+    if not chunk.endswith(b"\r\n"):
+        chunk = chunk.rstrip(b"\r\n") + b"\r\n"
+    return chunk
+
+
+def split_sms_urc_data(
+    data: bytes,
+    pending_pdu_tag: str | None = None,
+) -> tuple[list[tuple[str, bytes, bool]], bytes, str | None]:
+    """Separate inbound SMS URCs from concurrent AT response bytes.
+
+    Returns (urc_events, non_urc_bytes, next_pending_pdu_tag), where each
+    event is (tag, framed_bytes, is_new_urc). Continuation PDU lines for a
+    multi-line +CMT/+CDS/+CBM split across UIH frames carry is_new_urc=False
+    so counters and logs record one entry per indication.
+    """
+    if not data:
+        return [], b"", pending_pdu_tag
+    txt = data.decode("latin1", errors="ignore")
+    lines = txt.splitlines(keepends=True)
+    urc_events: list[tuple[str, bytes, bool]] = []
+    non_urc: list[str] = []
+    pending_blank = ""
+    i = 0
+    cur_pending = pending_pdu_tag
+
+    while i < len(lines):
+        ln = lines[i]
+        stripped = ln.strip()
+        if cur_pending is not None:
+            if not stripped:
+                i += 1
+                continue
+            if stripped in ("OK", "ERROR") or stripped.startswith(("+CME ERROR:", "+CMS ERROR:")):
+                # Do not swallow a final response if a direct-delivery URC was truncated.
+                cur_pending = None
+                continue
+            urc_events.append((cur_pending, ln.encode("latin1", errors="ignore"), False))
+            cur_pending = None
+            i += 1
+            continue
+
+        if not stripped:
+            pending_blank += ln
+            i += 1
+            continue
+
+        tag = _line_sms_urc_tag(ln)
+        if tag is None:
+            if pending_blank:
+                non_urc.append(pending_blank)
+                pending_blank = ""
+            non_urc.append(ln)
+            i += 1
+            continue
+
+        chunk = pending_blank + ln
+        pending_blank = ""
+        i += 1
+        if tag in _SMS_MULTILINE_URC_TAGS:
+            j = i
+            sep = ""
+            while j < len(lines) and not lines[j].strip():
+                sep += lines[j]
+                j += 1
+            if j < len(lines):
+                cand = lines[j].strip()
+                if not (cand in ("OK", "ERROR") or cand.startswith(("+CME ERROR:", "+CMS ERROR:"))):
+                    chunk += sep + lines[j]
+                    i = j + 1
+                else:
+                    cur_pending = None
+            else:
+                cur_pending = tag
+                i = j
+        urc_events.append((tag, _ensure_urc_crlf(chunk.encode("latin1", errors="ignore")), True))
+
+    if pending_blank:
+        non_urc.append(pending_blank)
+    return urc_events, "".join(non_urc).encode("latin1", errors="ignore"), cur_pending
+
+
+def classify_sms_urc(data: bytes) -> str | None:
+    """Return the SMS URC type name present in data, or None.
+
+    Privacy invariant: returns only a fixed tag from _SMS_URC_TAGS. The URC
+    body (storage name, index, originating number, message text, timestamp)
+    is never parsed or returned.
+    """
+    if not data:
+        return None
+    txt = data.decode("latin1", errors="ignore")
+    for ln in txt.replace("\r", "\n").split("\n"):
+        s = ln.strip()
+        if not s.startswith("+"):
+            continue
+        head = s[1:].split(":", 1)[0].split(",", 1)[0].strip().upper()
+        if head in _SMS_URC_TAGS:
+            return head
+    return None
 
 
 _MTK_DROP_MM_PREFIXES = (
@@ -433,7 +650,7 @@ def normalize_reg_for_mm(data: bytes) -> bytes:
     """
     if not any(
         tok in data
-        for tok in (b"+CREG:", b"+CGREG:", b"+CEREG:", b"+CPMS:", b"+CNMI:", b"+CSCS:", b"+E")
+        for tok in (b"+CREG:", b"+CGREG:", b"+CEREG:", b"+CPMS:", b"+CNMI:", b"+CSCS:", b"+CMTI:", b"+E")
     ):
         return data
     txt = data.decode("latin1", errors="ignore")
@@ -441,6 +658,12 @@ def normalize_reg_for_mm(data: bytes) -> bytes:
     for ln in txt.splitlines(keepends=True):
         stripped = ln.lstrip()
         if any(stripped.startswith(p) for p in _MTK_DROP_MM_PREFIXES):
+            continue
+        m_cmti = re.match(r'^(\s*\+CMTI:\s*)"([^"]+)"\s*,\s*(\d+)([\r\n]*)$', ln)
+        if m_cmti:
+            prefix, raw_mem, idx_s, eol = m_cmti.groups()
+            mem = _normalize_sms_storage(raw_mem)
+            out_lines.append(f'{prefix}"{mem}",{idx_s}{eol}')
             continue
         m_cpms = re.match(r"^(\s*\+CPMS:\s*)([^\r\n]*)([\r\n]*)$", ln)
         if m_cpms:
@@ -1032,6 +1255,20 @@ class ModemDaemon:
         self.last_health_t = 0.0
         self.last_pdp_try_t = 0.0
         self.mm_cmd_count = 0
+        self.sms_urc_count = 0
+        self.sms_cmti_count = 0
+        self.sms_cmt_count = 0
+        self.sms_cds_count = 0
+        self.sms_cbm_count = 0
+        self.sms_cmgr_count = 0
+        self.sms_cmgl_count = 0
+        self.sms_ack_count = 0
+        self.sms_mm_fetch_count = 0
+        self.sms_csms_service: int | None = None
+        self._sms_pending_pdu_tag: dict[int, str] = {}
+        self._sms_pending_ack_deadline: dict[int, float] = {}
+        self._sms_pending_ack_count = 0
+        self._sms_pending_cmti: list[dict[str, object]] = []
         self._had_stale_mm_ready = False
         self._mm_ports_exposed = False
 
@@ -1105,10 +1342,163 @@ class ModemDaemon:
                 return
             off += n
 
-    def _broadcast_urc(self, data: bytes) -> None:
+    def _queue_internal_at(
+        self,
+        cmd: str,
+        timeout_s: float,
+        cb: Callable[[bytes], None],
+        *,
+        front: bool = False,
+    ) -> None:
+        entry = ("internal", (cmd + "\r").encode("ascii"), False, timeout_s, cb)
+        if front:
+            self.cmd_queue.insert(0, entry)
+        else:
+            self.cmd_queue.append(entry)
+        self._dispatch_next_cmd()
+
+    def _record_sms_urc(self, sms_tag: str, data: bytes, *, log_sms: bool = True) -> None:
+        self.sms_urc_count += 1
+        if sms_tag == "CMTI":
+            self.sms_cmti_count += 1
+            loc = parse_cmti_location(data)
+            storage = loc[0] if loc is not None else "ME"
+            idx = loc[1] if loc is not None else None
+            self._sms_pending_cmti.append(
+                {
+                    "storage": storage,
+                    "index": idx,
+                    "deadline": time.monotonic() + SMS_MM_FETCH_GRACE_S,
+                    "resurfaced": False,
+                }
+            )
+        elif sms_tag == "CMT":
+            self.sms_cmt_count += 1
+        elif sms_tag == "CDS":
+            self.sms_cds_count += 1
+        elif sms_tag == "CBM":
+            self.sms_cbm_count += 1
+        if log_sms:
+            log(
+                f"inbound SMS URC +{sms_tag} (count={self.sms_urc_count}, "
+                f"len={len(data)}, bridges={len(self.bridge_fds)})"
+            )
+
+    def _mark_mm_sms_fetch(self, line: str) -> None:
+        if not self._sms_pending_cmti:
+            return
+        u = line.strip().upper()
+        if u.startswith("AT+CMGL="):
+            cleared = len(self._sms_pending_cmti)
+            self._sms_pending_cmti.clear()
+            self.sms_mm_fetch_count += cleared
+            return
+        if u.startswith("AT+CMGR="):
+            req_idx = parse_cmgr_or_cmgl_index(line)
+            for i, entry in enumerate(self._sms_pending_cmti):
+                if entry["index"] is None or req_idx is None or entry["index"] == req_idx:
+                    self._sms_pending_cmti.pop(i)
+                    self.sms_mm_fetch_count += 1
+                    return
+
+    def _surface_cmti_to_bridges(self, storage: str, idx: int) -> None:
+        if storage not in _SMS_VALID_STORAGES:
+            return
+        frame = f'\r\n+CMTI: "{storage}",{idx}\r\n'.encode("ascii")
+        log(f"inbound SMS resurface +CMTI (bridges={len(self.bridge_fds)})")
+        for bidx in range(len(self.bridge_fds)):
+            self._write_bridge(bidx, frame)
+
+    def _process_pending_sms(self) -> None:
+        if self.modem_fd is None or self.inflight is not None or self.cmd_queue:
+            return
+        now = time.monotonic()
+        # Flush any direct-delivery ACK whose companion PDU never arrived.
+        for dlci, deadline in list(self._sms_pending_ack_deadline.items()):
+            if now >= deadline:
+                self._sms_pending_ack_deadline.pop(dlci, None)
+                self._sms_pending_pdu_tag.pop(dlci, None)
+                self._sms_pending_ack_count += 1
+
+        if self._sms_pending_ack_count > 0:
+            self._sms_pending_ack_count -= 1
+
+            def _ack_cb(resp: bytes) -> None:
+                res = classify_at_result(resp.decode("latin1", errors="ignore"))
+                if res == "OK":
+                    self.sms_ack_count += 1
+                log(f"inbound SMS ack +CNMA -> {res} (count={self.sms_ack_count})")
+
+            self._queue_internal_at("AT+CNMA", 5.0, _ack_cb)
+            return
+
+        if not self._sms_pending_cmti:
+            return
+        for i, entry in enumerate(self._sms_pending_cmti):
+            if now < float(entry["deadline"]):
+                continue
+            self._sms_pending_cmti.pop(i)
+            storage = str(entry["storage"])
+            idx = entry["index"]
+            resurfaced = bool(entry["resurfaced"])
+            switch_store = storage in _SMS_VALID_STORAGES and storage != "ME"
+
+            def _restore_me() -> None:
+                if switch_store:
+                    self._queue_internal_at('AT+CPMS="ME"', 4.0, lambda _r: None, front=True)
+
+            def _run_cmgl_fallback() -> None:
+                def _cmgl_cb(resp: bytes) -> None:
+                    txt = resp.decode("latin1", errors="ignore")
+                    res = classify_at_result(txt)
+                    cnt, total_len, first_idx = count_sms_list_entries(txt, "CMGL")
+                    self.sms_cmgl_count += 1
+                    log(f"inbound SMS retrieve via=CMGL res={res} entries={cnt} len={total_len}")
+                    if res == "OK" and cnt > 0 and first_idx is not None and not resurfaced:
+                        self._surface_cmti_to_bridges(storage, first_idx)
+                    _restore_me()
+
+                self._queue_internal_at("AT+CMGL=4", 8.0, _cmgl_cb, front=switch_store)
+
+            def _run_fetch() -> None:
+                if isinstance(idx, int):
+                    def _cmgr_cb(resp: bytes) -> None:
+                        txt = resp.decode("latin1", errors="ignore")
+                        res = classify_at_result(txt)
+                        cnt, total_len, _ = count_sms_list_entries(txt, "CMGR")
+                        self.sms_cmgr_count += 1
+                        log(f"inbound SMS retrieve via=CMGR res={res} entries={cnt} len={total_len}")
+                        if res == "OK" and cnt > 0:
+                            if not resurfaced:
+                                self._surface_cmti_to_bridges(storage, idx)
+                            _restore_me()
+                        else:
+                            _run_cmgl_fallback()
+
+                    self._queue_internal_at(f"AT+CMGR={idx}", 6.0, _cmgr_cb, front=switch_store)
+                else:
+                    _run_cmgl_fallback()
+
+            if switch_store:
+                self._queue_internal_at(f'AT+CPMS="{storage}"', 4.0, lambda _r: _run_fetch())
+            else:
+                _run_fetch()
+            return
+
+    def _broadcast_urc(
+        self,
+        data: bytes,
+        *,
+        count_sms: bool = True,
+        log_sms: bool = True,
+    ) -> None:
         if not data:
             return
         txt = data.decode("latin1", errors="ignore")
+        if count_sms:
+            sms_tag = classify_sms_urc(data)
+            if sms_tag is not None:
+                self._record_sms_urc(sms_tag, data, log_sms=log_sms)
         if "+CGEV:" in txt and ("DEACT" in txt or "DETACH" in txt):
             self.pdp_active = False
             if self.data_user_disabled:
@@ -1163,9 +1553,45 @@ class ModemDaemon:
             elif base == 0xEF:
                 self._on_dlci_data(dlci, info)
 
+    def _schedule_sms_ack_if_needed(self, dlci: int, tag: str, awaiting_pdu: bool) -> None:
+        if tag not in _SMS_ACK_URC_TAGS:
+            return
+        if self.sms_csms_service == 0:
+            return
+        if awaiting_pdu:
+            self._sms_pending_ack_deadline[dlci] = time.monotonic() + SMS_ACK_PDU_WAIT_S
+            return
+        self._sms_pending_ack_deadline.pop(dlci, None)
+        self._sms_pending_ack_count += 1
+
+    def _forward_sms_events(self, dlci: int, events: list[tuple[str, bytes, bool]], next_tag: str | None) -> None:
+        prev_tag = self._sms_pending_pdu_tag.get(dlci)
+        if next_tag is not None:
+            self._sms_pending_pdu_tag[dlci] = next_tag
+        else:
+            self._sms_pending_pdu_tag.pop(dlci, None)
+        for idx_ev, (tag, chunk, is_new) in enumerate(events):
+            self._broadcast_urc(chunk, count_sms=is_new, log_sms=is_new)
+            if is_new:
+                is_last = idx_ev == len(events) - 1
+                still_waiting = is_last and next_tag == tag and tag in _SMS_MULTILINE_URC_TAGS
+                self._schedule_sms_ack_if_needed(dlci, tag, awaiting_pdu=still_waiting)
+            elif prev_tag == tag:
+                self._schedule_sms_ack_if_needed(dlci, tag, awaiting_pdu=False)
+
     def _on_dlci_data(self, dlci: int, info: bytes) -> None:
         if not info:
             return
+        prev_pending = self._sms_pending_pdu_tag.get(dlci)
+        if prev_pending is not None or classify_sms_urc(info) is not None:
+            # Separate inbound SMS URCs (including split +CMT/+CDS/+CBM PDUs)
+            # from concurrent AT response bytes so neither swallows the other.
+            sms_events, non_urc, next_pending = split_sms_urc_data(info, prev_pending)
+            if sms_events or next_pending != prev_pending:
+                self._forward_sms_events(dlci, sms_events, next_pending)
+            if not non_urc:
+                return
+            info = non_urc
         if dlci == self.active_urc_dlci:
             self._broadcast_urc(info)
             return
@@ -1357,6 +1783,8 @@ class ModemDaemon:
                 self._write_bridge(idx, intercept)
                 continue
             verb = classify_at_verb(line)
+            if verb in ("AT+CMGR=", "AT+CMGL="):
+                self._mark_mm_sms_fetch(line)
             sms_cmd = is_sms_body_cmd(line)
             timeout_s = 60.0 if (verb == "ATD" or sms_cmd or verb.startswith("AT+COPS")) else 15.0
 
@@ -1465,7 +1893,7 @@ class ModemDaemon:
             "AT+EGTYPE=4",
             "AT+ERAT=22,128",
             "AT+EDEFROAM=0",
-            "AT+CNMI=2,1,0,0,0",
+            SMS_CNMI_INBOUND,
             "AT+CLIP=1",
             "AT+CRC=1",
             "AT+COLP=0",
@@ -1485,7 +1913,29 @@ class ModemDaemon:
                 cpms_ready = True
                 break
             time.sleep(1.0)
-        log(f"sms_storage_ready={cpms_ready}")
+        # Re-assert inbound SMS notification after the storage switch and
+        # verify it stuck; ModemManager rewrites CNMI during its own setup.
+        cnmi_ok = False
+        cnmi_mode: int | None = None
+        for _ in range(3):
+            self._exec_at_sync(self.active_at_dlci, SMS_CNMI_INBOUND, 2.0)
+            cur = self._exec_at_sync(self.active_at_dlci, "AT+CNMI?", 2.0)
+            params = parse_cnmi_params(cur)
+            cnmi_mode = params[0] if params else None
+            cnmi_ok = (
+                params is not None
+                and len(params) >= 2
+                and params[0] == SMS_CNMI_INBOUND_MODE
+                and params[1] == SMS_CNMI_INBOUND_MT
+            )
+            if cnmi_ok:
+                break
+            time.sleep(1.0)
+        self.sms_csms_service = parse_csms_service(self._exec_at_sync(self.active_at_dlci, "AT+CSMS?", 2.0))
+        log(
+            f"sms_storage_ready={cpms_ready} cnmi_mode={cnmi_mode} "
+            f"cnmi_persisted={cnmi_ok} csms_service={self.sms_csms_service}"
+        )
 
     def _switch_major_capability_to_slot(self, slot_num: int) -> None:
         mask = 1 << (slot_num - 1)
@@ -1861,6 +2311,16 @@ class ModemDaemon:
             "nm_takeover_error": self.nm_takeover_error,
             "legacy_fallback": self.legacy_fallback,
             "mm_cmd_count": self.mm_cmd_count,
+            "sms_urc_count": self.sms_urc_count,
+            "sms_cmti_count": self.sms_cmti_count,
+            "sms_cmt_count": self.sms_cmt_count,
+            "sms_cds_count": self.sms_cds_count,
+            "sms_cbm_count": self.sms_cbm_count,
+            "sms_cmgr_count": self.sms_cmgr_count,
+            "sms_cmgl_count": self.sms_cmgl_count,
+            "sms_ack_count": self.sms_ack_count,
+            "sms_mm_fetch_count": self.sms_mm_fetch_count,
+            "sms_csms_service": self.sms_csms_service,
             "wwan0_rx_packets": read_sys_net_int(stats_dir / "rx_packets") or 0,
             "wwan0_rx_bytes": read_sys_net_int(stats_dir / "rx_bytes") or 0,
             "wwan0_tx_packets": read_sys_net_int(stats_dir / "tx_packets") or 0,
@@ -2124,6 +2584,7 @@ class ModemDaemon:
                 self._check_inflight_timeout()
                 if self.inflight is None and self.cmd_queue:
                     self._dispatch_next_cmd()
+                self._process_pending_sms()
                 if (
                     self.inflight is None
                     and not self.data_user_disabled
