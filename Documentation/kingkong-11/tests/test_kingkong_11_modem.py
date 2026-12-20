@@ -14,8 +14,34 @@ from unittest import mock
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DAEMON_PATH = REPO_ROOT / "Documentation" / "kingkong-11" / "kingkong-11-modem"
 UNIT_PATH = REPO_ROOT / "Documentation" / "kingkong-11" / "kingkong-11-modem.service"
+SPEECH_UNIT_PATH = REPO_ROOT / "Documentation" / "kingkong-11" / "kingkong-11-speech.service"
 UDEV_PATH = REPO_ROOT / "Documentation" / "kingkong-11" / "77-mm-kingkong11-modem.rules"
 BRIDGE_C_PATH = REPO_ROOT / "drivers" / "soc" / "mediatek" / "mtk-at-bridge.c"
+
+
+def _parse_systemd_unit(path: Path) -> dict[str, dict[str, list[str]]]:
+    sections: dict[str, dict[str, list[str]]] = {}
+    current: str | None = None
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1].strip()
+            sections.setdefault(current, {})
+            continue
+        if current is None or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        sections[current].setdefault(key.strip(), []).append(value.strip())
+    return sections
+
+
+def _unit_tokens(parsed: dict[str, dict[str, list[str]]], section: str, key: str) -> list[str]:
+    out: list[str] = []
+    for val in parsed.get(section, {}).get(key, []):
+        out.extend(val.split())
+    return out
 
 
 def _load_daemon():
@@ -170,20 +196,31 @@ class TestModemDaemonHelpers(unittest.TestCase):
         self.assertNotIn("apn", disp.lower())
 
     def test_unit_udev_and_bridge_templates(self):
-        unit = UNIT_PATH.read_text(encoding="utf-8")
-        self.assertIn(
-            "After=local-fs.target systemd-udevd.service NetworkManager.service ModemManager.service",
-            unit,
+        parsed = _parse_systemd_unit(UNIT_PATH)
+        self.assertEqual(
+            _unit_tokens(parsed, "Unit", "After"),
+            ["local-fs.target", "systemd-udevd.service", "NetworkManager.service", "ModemManager.service"],
         )
-        self.assertIn("Wants=NetworkManager.service ModemManager.service", unit)
-        self.assertIn("ExecStart=/usr/local/sbin/kingkong-11-modem", unit)
-        self.assertIn("Restart=on-failure", unit)
-        self.assertIn("RestartSec=30", unit)
-        self.assertIn("RestartSteps=3", unit)
-        self.assertIn("RestartMaxDelaySec=120", unit)
-        self.assertIn("StartLimitIntervalSec=300", unit)
-        self.assertIn("StartLimitBurst=3", unit)
-        self.assertIn("WantedBy=multi-user.target", unit)
+        self.assertEqual(
+            _unit_tokens(parsed, "Unit", "Wants"),
+            ["NetworkManager.service", "ModemManager.service", "kingkong-11-speech.service"],
+        )
+        self.assertNotIn("kingkong-11-speech.service", _unit_tokens(parsed, "Unit", "After"))
+        self.assertEqual(parsed["Unit"]["StartLimitIntervalSec"], ["300"])
+        self.assertEqual(parsed["Unit"]["StartLimitBurst"], ["3"])
+        self.assertEqual(parsed["Service"]["ExecStart"], ["/usr/local/sbin/kingkong-11-modem"])
+        self.assertEqual(parsed["Service"]["Restart"], ["on-failure"])
+        self.assertEqual(parsed["Service"]["RestartSec"], ["30"])
+        self.assertEqual(parsed["Service"]["RestartSteps"], ["3"])
+        self.assertEqual(parsed["Service"]["RestartMaxDelaySec"], ["120"])
+        self.assertEqual(parsed["Service"]["TimeoutStopSec"], ["30"])
+        self.assertEqual(parsed["Install"]["WantedBy"], ["multi-user.target"])
+
+        speech = _parse_systemd_unit(SPEECH_UNIT_PATH)
+        self.assertIn("kingkong-11-modem.service", _unit_tokens(speech, "Unit", "BindsTo"))
+        self.assertIn("kingkong-11-modem.service", _unit_tokens(speech, "Unit", "PartOf"))
+        self.assertIn("kingkong-11-modem.service", _unit_tokens(speech, "Unit", "After"))
+        self.assertNotIn("kingkong-11-modem.service", _unit_tokens(speech, "Unit", "Before"))
 
         udev = UDEV_PATH.read_text(encoding="utf-8")
         self.assertIn('KERNEL=="wwan0at0|wwan0mipc0", ENV{ID_MM_DEVICE_IGNORE}="1"', udev)
@@ -747,6 +784,88 @@ class TestModemDaemonHelpers(unittest.TestCase):
                 self.assertEqual(MOD.main(["--check-only", "--atag-boot", str(atag_ok)]), 1)
                 self.assertEqual(MOD.main(["--check-only", "--atag-boot", str(atag_kpoc)]), 1)
             self.assertTrue(all("state=missing_modules" in ln for ln in logs))
+
+    def test_module_refcount_and_unload_md1_boot_retries_without_force(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_mods = Path(tmp) / "modules"
+            proc_mods.write_text(
+                "mtk_md1_boot 106496 2 - Live 0x0000000000000000\n"
+                "wwan 24576 4 mtk_md1_boot,mtk_dpmaif_net, Live 0x0000000000000000\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(MOD.module_refcount("mtk_md1_boot", proc_mods), 2)
+            self.assertEqual(MOD.module_refcount("wwan", proc_mods), 4)
+            self.assertIsNone(MOD.module_refcount("absent", proc_mods))
+            self.assertIsNone(MOD.module_refcount("mtk_md1_boot", Path(tmp) / "missing"))
+
+        # Already unloaded: never invokes rmmod.
+        calls: list[list[str]] = []
+
+        def fake_cmd_ok(argv, _timeout):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(list(argv), 0, "", "")
+
+        with mock.patch.object(MOD, "loaded_modules", return_value=set()):
+            self.assertTrue(MOD.unload_md1_boot(cmd_fn=fake_cmd_ok))
+        self.assertEqual(calls, [])
+
+        # Transient busy clears on attempt 3; no -f flag ever passed.
+        attempts_seen = [0]
+        sleeps: list[float] = []
+        logs: list[str] = []
+
+        def fake_cmd_flaky(argv, _timeout):
+            calls.append(list(argv))
+            attempts_seen[0] += 1
+            if attempts_seen[0] < 3:
+                return subprocess.CompletedProcess(list(argv), 1, "", "rmmod: ERROR: Module mtk_md1_boot is in use")
+            return subprocess.CompletedProcess(list(argv), 0, "", "")
+
+        with (
+            mock.patch.object(MOD, "loaded_modules", return_value={"mtk_md1_boot"}),
+            mock.patch.object(MOD, "module_refcount", side_effect=[2, 1]),
+            mock.patch.object(MOD.time, "sleep", side_effect=sleeps.append),
+            mock.patch.object(MOD, "log", side_effect=logs.append),
+        ):
+            self.assertTrue(MOD.unload_md1_boot(cmd_fn=fake_cmd_flaky, attempts=5, retry_delay_s=0.25))
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all("-f" not in c and "--force" not in c for c in calls))
+        self.assertEqual(sleeps, [0.25, 0.25])
+        self.assertTrue(any("attempt 1/5 failed" in ln and "refcount=2" in ln for ln in logs))
+        self.assertTrue(any("unloaded mtk_md1_boot (attempt 3/5)" in ln for ln in logs))
+
+        # Persistent busy exhausts bounded attempts, does not sleep after last, logs clearly.
+        calls.clear()
+        sleeps.clear()
+        logs.clear()
+
+        def fake_cmd_busy(argv, _timeout):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(list(argv), 1, "", "rmmod: ERROR: Module mtk_md1_boot is in use")
+
+        with (
+            mock.patch.object(MOD, "loaded_modules", return_value={"mtk_md1_boot"}),
+            mock.patch.object(MOD, "module_refcount", return_value=2),
+            mock.patch.object(MOD.time, "sleep", side_effect=sleeps.append),
+            mock.patch.object(MOD, "log", side_effect=logs.append),
+        ):
+            self.assertFalse(MOD.unload_md1_boot(cmd_fn=fake_cmd_busy, attempts=4, retry_delay_s=0.5))
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(all("-f" not in c and "--force" not in c for c in calls))
+        self.assertEqual(sleeps, [0.5, 0.5, 0.5])
+        self.assertTrue(
+            any("still busy after 4 attempts" in ln and "rc=1" in ln and "refcount=2" in ln for ln in logs)
+        )
+
+        # Disappears externally between failed rmmod and /proc/modules re-check.
+        calls.clear()
+        logs.clear()
+        with (
+            mock.patch.object(MOD, "loaded_modules", side_effect=[{"mtk_md1_boot"}, set()]),
+            mock.patch.object(MOD, "log", side_effect=logs.append),
+        ):
+            self.assertTrue(MOD.unload_md1_boot(cmd_fn=fake_cmd_busy, attempts=3, retry_delay_s=0.5))
+        self.assertTrue(any("already unloaded after attempt 1/3" in ln for ln in logs))
 
 
 if __name__ == "__main__":

@@ -10,6 +10,32 @@ SPEECH_DIR = REPO_ROOT / "Documentation" / "kingkong-11"
 HEADER_PATH = SPEECH_DIR / "kingkong-11-speech.h"
 SRC_PATH = SPEECH_DIR / "kingkong-11-speech.c"
 UNIT_PATH = SPEECH_DIR / "kingkong-11-speech.service"
+MODEM_UNIT_PATH = SPEECH_DIR / "kingkong-11-modem.service"
+
+
+def _parse_systemd_unit(path: Path) -> dict[str, dict[str, list[str]]]:
+    sections: dict[str, dict[str, list[str]]] = {}
+    current: str | None = None
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1].strip()
+            sections.setdefault(current, {})
+            continue
+        if current is None or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        sections[current].setdefault(key.strip(), []).append(value.strip())
+    return sections
+
+
+def _unit_tokens(parsed: dict[str, dict[str, list[str]]], section: str, key: str) -> list[str]:
+    out: list[str] = []
+    for val in parsed.get(section, {}).get(key, []):
+        out.extend(val.split())
+    return out
 
 UNIT_HARNESS_C = r"""
 #include <assert.h>
@@ -265,12 +291,25 @@ class TestKingKong11Speech(unittest.TestCase):
             self.assertIn("--auto-sph-on", res.stderr)
 
     def test_systemd_unit_orders_after_modem(self):
-        text = UNIT_PATH.read_text(encoding="utf-8")
-        self.assertIn("After=kingkong-11-modem.service", text)
-        self.assertIn("ExecStart=/usr/local/sbin/kingkong-11-speech", text)
-        self.assertIn("RuntimeDirectory=kingkong-11-speech", text)
-        self.assertIn("RuntimeDirectoryMode=0700", text)
-        self.assertNotIn("ttyMTMD", text)
+        parsed = _parse_systemd_unit(UNIT_PATH)
+        self.assertIn("kingkong-11-modem.service", _unit_tokens(parsed, "Unit", "BindsTo"))
+        self.assertIn("kingkong-11-modem.service", _unit_tokens(parsed, "Unit", "PartOf"))
+        self.assertEqual(
+            _unit_tokens(parsed, "Unit", "After"),
+            ["kingkong-11-modem.service", "sound.target"],
+        )
+        self.assertNotIn("kingkong-11-modem.service", _unit_tokens(parsed, "Unit", "Wants"))
+        self.assertNotIn("kingkong-11-modem.service", _unit_tokens(parsed, "Unit", "Before"))
+        self.assertEqual(parsed["Service"]["ExecStart"], ["/usr/local/sbin/kingkong-11-speech"])
+        self.assertEqual(parsed["Service"]["RuntimeDirectory"], ["kingkong-11-speech"])
+        self.assertEqual(parsed["Service"]["RuntimeDirectoryMode"], ["0700"])
+        self.assertEqual(parsed["Service"]["TimeoutStopSec"], ["15"])
+        self.assertEqual(parsed["Install"]["WantedBy"], ["multi-user.target"])
+        self.assertNotIn("ttyMTMD", UNIT_PATH.read_text(encoding="utf-8"))
+
+        modem_parsed = _parse_systemd_unit(MODEM_UNIT_PATH)
+        self.assertIn("kingkong-11-speech.service", _unit_tokens(modem_parsed, "Unit", "Wants"))
+        self.assertNotIn("kingkong-11-speech.service", _unit_tokens(modem_parsed, "Unit", "After"))
 
     def test_daemon_does_not_touch_dlci3_or_at_bridge(self):
         src = SRC_PATH.read_text(encoding="utf-8") + HEADER_PATH.read_text(encoding="utf-8")

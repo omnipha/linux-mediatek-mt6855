@@ -818,19 +818,59 @@ def load_modem_modules(
     return loaded_now
 
 
+def module_refcount(
+    mod_name: str,
+    proc_modules_path: Path = Path("/proc/modules"),
+) -> int | None:
+    try:
+        text = proc_modules_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0] == mod_name:
+            try:
+                return int(parts[2])
+            except ValueError:
+                return None
+    return None
+
+
 def unload_md1_boot(
     cmd_fn: Callable[[Sequence[str], float], subprocess.CompletedProcess[str]] = run_cmd,
+    *,
+    attempts: int = 10,
+    retry_delay_s: float = 0.5,
 ) -> bool:
     if "mtk_md1_boot" not in loaded_modules():
         return True
+    attempts = max(1, int(attempts))
     rmmod_bin = resolve_tool("rmmod")
-    for _ in range(5):
+    last_rc = 0
+    last_err = ""
+    last_ref: int | None = None
+    for attempt in range(1, attempts + 1):
         res = cmd_fn([rmmod_bin, "mtk_md1_boot"], DEFAULT_CMD_TIMEOUT)
         if res.returncode == 0:
-            log("unloaded mtk_md1_boot")
+            log(f"unloaded mtk_md1_boot (attempt {attempt}/{attempts})")
             return True
-        time.sleep(0.5)
-    log("failed to unload mtk_md1_boot (still busy)")
+        if "mtk_md1_boot" not in loaded_modules():
+            log(f"mtk_md1_boot already unloaded after attempt {attempt}/{attempts}")
+            return True
+        last_rc = res.returncode
+        last_err = (res.stderr or res.stdout or "").strip().replace("\n", " ")
+        last_ref = module_refcount("mtk_md1_boot")
+        if attempt < attempts:
+            log(
+                f"rmmod mtk_md1_boot attempt {attempt}/{attempts} failed "
+                f"(rc={last_rc}, refcount={last_ref}, err={last_err or 'none'}); "
+                f"retrying in {retry_delay_s:.1f}s"
+            )
+            time.sleep(retry_delay_s)
+    log(
+        f"failed to unload mtk_md1_boot (still busy after {attempts} attempts, "
+        f"rc={last_rc}, refcount={last_ref}, err={last_err or 'none'})"
+    )
     return False
 
 
