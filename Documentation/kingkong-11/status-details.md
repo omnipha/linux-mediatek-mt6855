@@ -3057,3 +3057,26 @@ Measured on `KINGKONG_11`, kernel `7.3.8-00056-g845a69a53e29`, boot `a3c55e85-09
   - Full-vermagic check (`/sbin/modinfo -F vermagic` + `modules.tar.gz` binary inspection): **`113/113`** staged `.ko` modules (including `pvrsrvkm_mt6855.ko`, `mt6855-mfg-pwr.ko`, and 6 MT6631 Wi-Fi/BT modules) exactly match `'7.3.8-00074-g49413585c8ec SMP preempt mod_unload aarch64'` (includes `mod_unload`).
   - **NOT flashed:** running kernel remains `7.3.8-00056-g845a69a53e29`; no write to any boot partition, calibration partition, or rollback image.
 - **Open (supervisor-owned):** Flash `out/dist/boot.img` + `modules.tar.gz` (`7.3.8-00074-g49413585c8ec`), verify `O_DIRECT` readback, perform single verification boot (confirm `uname -r == 7.3.8-00074-g49413585c8ec` and no panic), then complete `#111` / `#88` live OTG peripheral verification.
+
+### 2026-12-20 — Issue `#112`: `7.3.8-00074-g49413585c8ec` single flash & pre-reboot `O_DIRECT` verification (reboot pending)
+
+- **Pre-flight (read-only, boot `d4a3c106-5e4e-4a2c-b25c-7cb6dadcd4a1`, `uptime -s 2026-12-20 22:27:05`):**
+  - `uname -r`: `7.3.8-00056-g845a69a53e29`; prior `boot_a` (`/dev/sdc30`) embedded release verified `7.3.8-00056-g845a69a53e29` via `BLKFLSBUF+O_DIRECT`.
+  - `/usr/local/sbin/kingkong-11-kernel-update` byte-identical to `Documentation/kingkong-11/kingkong-11-kernel-update` (`5e1cd355e`).
+  - `out/dist/SHA256SUMS` check OK; `out/dist/boot.img` (`67108864 B`, v4+AVB1), `out/dist/modules.tar.gz` (`113/113` `.ko` full vermagic `'7.3.8-00074-g49413585c8ec SMP preempt mod_unload aarch64'`, `wwan.ko` present).
+  - Dry run (`--dry-run --boot out/dist/boot.img --modules out/dist/modules.tar.gz --expected-release 7.3.8-00074-g49413585c8ec`): `DRY-RUN OK`.
+  - Rollback files verified present and readable (untouched): `/root/boot_a-rollback-7.3.8-00056-g845a69a53e29.img`, `/root/boot_a-rollback-pre-111-reflash-7.3.8-00056-g845a69a53e29.img`, `/root/boot_a.prev.img` (each `67108864 B`).
+  - Baseline `/var/lib/systemd/pstore/` entries: `4` (`console-ramoops-0`, `dmesg-ramoops-0`, `dmesg-ramoops-1`, `pmsg-ramoops-0` from earlier boots).
+  - Type-C `/sys/class/typec/port0`: `data_role=host [device]`, `power_role=source [sink]`, `port_type=[dual] source sink` (partner in sink/device role; no USB-C host peripheral attached).
+- **Single flash (no `--reboot`):**
+  - Ran `kingkong-11-kernel-update --boot out/dist/boot.img --modules out/dist/modules.tar.gz --sha256sums out/dist/SHA256SUMS --expected-release 7.3.8-00074-g49413585c8ec` (`rc=0`).
+  - Prior `boot_a` backed up and verified to `/var/backups/kingkong11-ota/boot_a.prev.img` (`67108864 B`).
+  - Watchdog disarmed (`inactive`) before write and re-armed (`active`) after write.
+  - Modules extracted and `depmod -a 7.3.8-00074-g49413585c8ec` completed.
+  - Tool readback gate: `BLKFLSBUF+O_DIRECT`, byte-identical `67108864 B`, embedded release `7.3.8-00074-g49413585c8ec`.
+- **Independent pre-reboot persistence check:**
+  - Re-read `/dev/sdc30` via `verify_readback()` (`BLKFLSBUF+O_DIRECT`): byte-identical `67108864 B`, embedded release `7.3.8-00074-g49413585c8ec`.
+  - Installed module tree `/lib/modules/7.3.8-00074-g49413585c8ec/`: `113/113` `.ko` carry full vermagic `'7.3.8-00074-g49413585c8ec SMP preempt mod_unload aarch64'`, `wwan.ko` present.
+  - All 3 `/root/` rollback/prev images unchanged (identical byte sizes and mtimes).
+  - Re-enabled `kingkong-11-reboot-verify.service` (`enabled`, runs on next boot after `kingkong-11-modem.service`); all 8 runtime services (`kingkong-11-watchdog`, `kingkong-11-modem`, `kingkong-11-speech`, `kingkong11-gpu-init`, `deck`, `upower`, `NetworkManager`, `ModemManager`) remain `active`.
+- **Pending (supervisor-owned single boot):** The single verification reboot cannot be executed from inside the on-device `agy` session (matches [phase-c-107-handoff.md](phase-c-107-handoff.md) and [phase-c-111-handoff.md](phase-c-111-handoff.md)); `#112` remains OPEN pending post-boot verification (`uname -r == 7.3.8-00074-g49413585c8ec`, panic/pstore check, installed module vermagic check, `kingkong-11-reboot-verify` result, live `wwan0` mobile-data probe, `deck` + cellular indicator check, and one evidence comment on `#112`).
