@@ -7,6 +7,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DAEMON_PATH = REPO_ROOT / "Documentation" / "kingkong-11" / "kingkong-11-modem"
@@ -165,6 +166,11 @@ class TestModemDaemonHelpers(unittest.TestCase):
 
     def test_unit_udev_and_bridge_templates(self):
         unit = UNIT_PATH.read_text(encoding="utf-8")
+        self.assertIn(
+            "After=local-fs.target systemd-udevd.service NetworkManager.service ModemManager.service",
+            unit,
+        )
+        self.assertIn("Wants=NetworkManager.service ModemManager.service", unit)
         self.assertIn("ExecStart=/usr/local/sbin/kingkong-11-modem", unit)
         self.assertIn("Restart=on-failure", unit)
         self.assertIn("WantedBy=multi-user.target", unit)
@@ -268,6 +274,28 @@ class TestModemDaemonHelpers(unittest.TestCase):
                 ],
             )
 
+            # Stale mm-ready marker forces remove+settle even when bridge loaded now.
+            events.clear()
+            ready.write_bytes(b"1\n")
+            MOD.notify_udev_mm_ports(
+                wwan_sys=wwan_sys,
+                tty_sys_paths=[tty0_sys, tty1_sys],
+                ready_path=ready,
+                had_stale_ready=True,
+                loaded_bridge_now=True,
+                cmd_fn=fake_cmd,
+            )
+            self.assertEqual(
+                events,
+                [
+                    (["settle", "--timeout=5"], True),
+                    (["trigger", "--action=remove", *expected_ports], True),
+                    (["settle", "--timeout=5"], True),
+                    (["trigger", "--action=add", *expected_ports], True),
+                    (["settle", "--timeout=5"], True),
+                ],
+            )
+
             def fail_add(argv, _timeout):
                 rc = 1 if "--action=add" in argv else 0
                 return subprocess.CompletedProcess(list(argv), rc, "", "boom")
@@ -294,6 +322,97 @@ class TestModemDaemonHelpers(unittest.TestCase):
             )
             self.assertFalse(ready.exists())
             self.assertEqual(events, [])
+
+    def test_open_bridges_requires_all_ports_and_shutdown_withdraws(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_dir = root / "dev"
+            net_dir = root / "sys" / "class" / "net"
+            tty_dir = root / "sys" / "class" / "tty"
+            for d in (dev_dir, net_dir, tty_dir):
+                d.mkdir(parents=True)
+            bridge0 = dev_dir / "mtk-at-bridge0"
+            bridge1 = dev_dir / "mtk-at-bridge1"
+            tty0 = dev_dir / "ttyMTMD0"
+            tty1 = dev_dir / "ttyMTMD1"
+            for p in (bridge0, bridge1, tty0, tty1):
+                p.touch()
+            (tty_dir / "ttyMTMD0").mkdir()
+            (tty_dir / "ttyMTMD1").mkdir()
+
+            def fake_path(arg):
+                if arg == "/sys/class/net":
+                    return net_dir
+                if arg == "/sys/class/tty":
+                    return tty_dir
+                return Path(arg)
+
+            daemon = MOD.ModemDaemon(bridge_devs=(bridge0, bridge1), tty_devs=(tty0, tty1))
+            daemon._had_stale_mm_ready = True
+            clock = [0.0]
+
+            def fake_monotonic():
+                return clock[0]
+
+            def fake_sleep(dt):
+                clock[0] += dt + 5.0
+
+            # Missing wwan0: fail loudly before opening bridge fds or notifying MM.
+            with (
+                mock.patch.object(MOD, "Path", side_effect=fake_path),
+                mock.patch.object(MOD, "load_single_module", return_value=True),
+                mock.patch.object(MOD.time, "monotonic", side_effect=fake_monotonic),
+                mock.patch.object(MOD.time, "sleep", side_effect=fake_sleep),
+                mock.patch.object(MOD.os, "open") as m_open,
+                mock.patch.object(MOD, "notify_udev_mm_ports") as m_notify,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "wwan0"):
+                    daemon._open_bridges_and_notify_mm()
+                m_open.assert_not_called()
+                m_notify.assert_not_called()
+                self.assertFalse(daemon._mm_ports_exposed)
+
+            # Once all 3 ports exist: open bridge fds FIRST, then notify udev with all 3.
+            (net_dir / "wwan0").mkdir()
+            order: list[str] = []
+
+            def fake_open(path, _flags):
+                order.append(f"open:{Path(path).name}")
+                return 100 + len(order)
+
+            def fake_notify(**kwargs):
+                order.append("notify")
+                self.assertEqual(kwargs["wwan_sys"], net_dir / "wwan0")
+                self.assertEqual(kwargs["tty_sys_paths"], [tty_dir / "ttyMTMD0", tty_dir / "ttyMTMD1"])
+                self.assertTrue(kwargs["had_stale_ready"])
+                self.assertFalse(kwargs["loaded_bridge_now"])
+                return [str(tty_dir / "ttyMTMD0"), str(tty_dir / "ttyMTMD1"), str(net_dir / "wwan0")]
+
+            with (
+                mock.patch.object(MOD, "Path", side_effect=fake_path),
+                mock.patch.object(MOD, "load_single_module", return_value=False),
+                mock.patch.object(MOD.os, "open", side_effect=fake_open),
+                mock.patch.object(MOD, "notify_udev_mm_ports", side_effect=fake_notify),
+            ):
+                daemon._open_bridges_and_notify_mm()
+
+            self.assertEqual(order, ["open:mtk-at-bridge0", "open:mtk-at-bridge1", "notify"])
+            self.assertTrue(daemon._mm_ports_exposed)
+
+            # Shutdown withdraws MM ports BEFORE closing bridge fds or unloading MD1.
+            sd_order: list[str] = []
+            with (
+                mock.patch.object(MOD, "Path", side_effect=fake_path),
+                mock.patch.object(daemon, "_teardown_nm_connection", side_effect=lambda: sd_order.append("teardown")),
+                mock.patch.object(MOD, "withdraw_udev_mm_ports", side_effect=lambda **kw: sd_order.append("withdraw")),
+                mock.patch.object(MOD.os, "close", side_effect=lambda fd: sd_order.append(f"close:{fd}")),
+                mock.patch.object(MOD.time, "sleep"),
+                mock.patch.object(MOD, "unload_md1_boot", side_effect=lambda: sd_order.append("unload")),
+            ):
+                daemon.shutdown()
+
+            self.assertEqual(sd_order, ["teardown", "withdraw", "close:101", "close:102", "unload"])
+            self.assertFalse(daemon._mm_ports_exposed)
 
 
 if __name__ == "__main__":
