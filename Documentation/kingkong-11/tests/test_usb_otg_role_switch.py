@@ -13,6 +13,7 @@ NOTE: Host-side verification only; physical OTG enumeration and VBUS boost
 must be measured on KingKong 11 silicon.
 """
 
+import re
 import shutil
 import subprocess
 import sys
@@ -34,6 +35,12 @@ def _extract_c_block(src: str, start_marker: str, end_marker: str) -> str:
     start = src.index(start_marker)
     end = src.index(end_marker, start)
     return src[start:end]
+
+
+def _strip_c_comments(code: str) -> str:
+    code = re.sub(r"/\*.*?\*/", "", code, flags=re.S)
+    code = re.sub(r"//.*", "", code)
+    return code
 
 
 class TestUsbOtgRoleSwitch(unittest.TestCase):
@@ -63,6 +70,7 @@ typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 
+#define EAGAIN 11
 #define EINVAL 22
 #define CONFIG_USB_INVENTRA_DMA 1
 
@@ -114,6 +122,7 @@ struct musb {
 	int lock_depth;
 	bool is_host;
 	bool is_active;
+	bool is_initialized;
 	enum usb_otg_state state;
 	u16 epmask;
 	u16 intrtxe;
@@ -153,14 +162,14 @@ static int find_ev(enum event_kind k) {
 }
 static void reset_events(void) { ev_cnt = 0; }
 
-static u8 musb_readb(void *base, unsigned off) { return ((uint8_t *)base)[off]; }
-static u16 musb_readw(void *base, unsigned off) {
+static u8 impl_musb_readb(void *base, unsigned off) { return ((uint8_t *)base)[off]; }
+static u16 impl_musb_readw(void *base, unsigned off) {
 	u16 v; memcpy(&v, (uint8_t *)base + off, 2); return v;
 }
 static u32 musb_readl(void *base, unsigned off) {
 	u32 v; memcpy(&v, (uint8_t *)base + off, 4); return v;
 }
-static void musb_writeb(void *base, unsigned off, u8 v) {
+static void impl_musb_writeb(void *base, unsigned off, u8 v) {
 	u8 prev = ((uint8_t *)base)[off];
 	if (off == MUSB_DEVCTL)
 		v = (v & ~MUSB_DEVCTL_VBUS) | hw_devctl_vbus_bits;
@@ -177,13 +186,29 @@ static void musb_writeb(void *base, unsigned off, u8 v) {
 			log_ev(EV_SOFTCONN_OFF);
 	}
 }
-static void musb_writew(void *base, unsigned off, u16 v) { memcpy((uint8_t *)base + off, &v, 2); }
+static void impl_musb_writew(void *base, unsigned off, u16 v) { memcpy((uint8_t *)base + off, &v, 2); }
 static void musb_writel(void *base, unsigned off, u32 v) { memcpy((uint8_t *)base + off, &v, 4); }
-static u8 musb_clearb(void *base, unsigned off) {
-	u8 v = musb_readb(base, off); musb_writeb(base, off, v); return v;
+static u8 impl_musb_clearb(void *base, unsigned off) {
+	u8 v = impl_musb_readb(base, off); impl_musb_writeb(base, off, v); return v;
 }
-static u16 musb_clearw(void *base, unsigned off) {
-	u16 v = musb_readw(base, off); musb_writew(base, off, v); return v;
+static u16 impl_musb_clearw(void *base, unsigned off) {
+	u16 v = impl_musb_readw(base, off); impl_musb_writew(base, off, v); return v;
+}
+
+static u8 (*musb_readb)(void *base, unsigned off);
+static void (*musb_writeb)(void *base, unsigned off, u8 v);
+static u8 (*musb_clearb)(void *base, unsigned off);
+static u16 (*musb_readw)(void *base, unsigned off);
+static void (*musb_writew)(void *base, unsigned off, u16 v);
+static u16 (*musb_clearw)(void *base, unsigned off);
+
+static void set_all_musb_io(void) {
+	musb_readb = impl_musb_readb;
+	musb_writeb = impl_musb_writeb;
+	musb_clearb = impl_musb_clearb;
+	musb_readw = impl_musb_readw;
+	musb_writew = impl_musb_writew;
+	musb_clearw = impl_musb_clearw;
 }
 
 #define MUSB_HST_MODE(m) ((m)->is_host = true)
@@ -201,6 +226,7 @@ static void udelay(unsigned us) { (void)us; log_ev(EV_UDELAY); }
 #define spin_lock_irqsave(l, f) do { (void)(f); (void)(l); log_ev(EV_LOCK); } while (0)
 #define spin_unlock_irqrestore(l, f) do { (void)(f); (void)(l); } while (0)
 #define dev_err(d, fmt, ...) do { (void)(d); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+#define dev_warn(d, fmt, ...) do { (void)(d); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define dev_info(d, fmt, ...) do { (void)(d); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define readb_poll_timeout(addr, val, cond, delay_us, timeout_us) ({ \
 	log_ev(EV_POLL_SLEEP); \
@@ -224,12 +250,65 @@ int main(void) {
 	struct mtk_glue glue;
 	int dummy_gadget = 1;
 
+	/* 0. #112 regression: probe-time state (is_initialized=0, hcd=NULL, gadget=NULL, clearb/clearw=NULL) */
+	memset(&musb, 0, sizeof(musb));
+	musb.mregs = musb.regs;
+	musb.config = &cfg;
+	musb_readb = impl_musb_readb;
+	musb_writeb = impl_musb_writeb;
+	musb_readw = impl_musb_readw;
+	musb_writew = impl_musb_writew;
+	musb_clearb = NULL;
+	musb_clearw = NULL;
+	glue = (struct mtk_glue){ .dev = &dev, .musb = &musb, .phy = &phy, .phy_mode = PHY_MODE_USB_OTG, .role = USB_ROLE_NONE };
+
+	reset_events();
+	assert(mtk_otg_switch_set(&glue, USB_ROLE_DEVICE) == -EAGAIN);
+	assert(glue.role == USB_ROLE_NONE && glue.phy_mode == PHY_MODE_USB_OTG);
+	assert(ev_cnt == 0);
+	assert(mtk_otg_switch_set(&glue, USB_ROLE_HOST) == -EAGAIN);
+	assert(mtk_otg_switch_apply_role(&glue, USB_ROLE_DEVICE, true) == -EAGAIN);
+	assert(ev_cnt == 0);
+
+	/* 0b. NULL musb pointer */
+	glue.musb = NULL;
+	assert(mtk_otg_switch_set(&glue, USB_ROLE_DEVICE) == -EAGAIN);
+	assert(ev_cnt == 0);
+	glue.musb = &musb;
+
+	/* 0c. is_initialized=1 with any individual IO function pointer NULL */
+	musb.is_initialized = true;
+	set_all_musb_io(); musb_clearb = NULL;
+	assert(mtk_otg_switch_set(&glue, USB_ROLE_DEVICE) == -EAGAIN);
+	set_all_musb_io(); musb_clearw = NULL;
+	assert(mtk_otg_switch_set(&glue, USB_ROLE_DEVICE) == -EAGAIN);
+	set_all_musb_io(); musb_readb = NULL;
+	assert(mtk_otg_switch_set(&glue, USB_ROLE_DEVICE) == -EAGAIN);
+	set_all_musb_io(); musb_writeb = NULL;
+	assert(mtk_otg_switch_set(&glue, USB_ROLE_DEVICE) == -EAGAIN);
+	set_all_musb_io(); musb_readw = NULL;
+	assert(mtk_otg_switch_set(&glue, USB_ROLE_DEVICE) == -EAGAIN);
+	set_all_musb_io(); musb_writew = NULL;
+	assert(mtk_otg_switch_set(&glue, USB_ROLE_DEVICE) == -EAGAIN);
+	assert(ev_cnt == 0);
+
+	/* 0d. is_initialized=1 with unbound hcd/gadget transitions cleanly without NULL calls */
+	set_all_musb_io();
+	musb.epmask = 0x00ff;
+	reset_events();
+	assert(mtk_otg_switch_set(&glue, USB_ROLE_DEVICE) == 0);
+	assert(mtk_otg_switch_set(&glue, USB_ROLE_HOST) == 0);
+	assert(mtk_otg_switch_set(&glue, USB_ROLE_DEVICE) == 0);
+	assert(mtk_otg_switch_set(&glue, USB_ROLE_NONE) == 0);
+	assert(find_ev(EV_ROOT_DISC) < 0 && find_ev(EV_G_DISC) < 0);
+
 	/* 1. DEVICE (gadget bound + softconnect=1) -> HOST */
 	memset(&musb, 0, sizeof(musb));
 	musb.mregs = musb.regs;
 	musb.config = &cfg;
 	musb.hcd = &hcd;
 	musb.epmask = 0x00ff;
+	musb.is_initialized = true;
 	musb.gadget_driver = &dummy_gadget;
 	musb.softconnect = 1;
 	musb_writeb(musb.mregs, MUSB_POWER, MUSB_POWER_ISOUPDATE | MUSB_POWER_SOFTCONN | MUSB_POWER_HSENAB);
@@ -332,6 +411,59 @@ int main(void) {
         )
         self.assertEqual(run.returncode, 0, f"runner failed:\n{run.stderr}")
         self.assertEqual(run.stdout.strip(), "OK")
+
+    def test_probe_role_switch_ordering(self):
+        src = MEDIATEK_C.read_text(encoding="utf-8")
+
+        init_fn = _strip_c_comments(
+            _extract_c_block(
+                src,
+                "static int mtk_musb_init(",
+                "static u16 mtk_musb_get_toggle(",
+            )
+        )
+        for forbidden in (
+            "mtk_otg_switch_init(",
+            "usb_role_switch_set_role(",
+            "mtk_otg_switch_apply_role(",
+            "musb_clearb(",
+            "musb_clearw(",
+        ):
+            self.assertNotIn(forbidden, init_fn)
+
+        exit_fn = _extract_c_block(
+            src,
+            "static int mtk_musb_exit(",
+            "static const struct musb_platform_ops mtk_musb_ops",
+        )
+        self.assertIn("glue->musb = NULL;", exit_fn)
+
+        sw_exit_fn = _extract_c_block(
+            src,
+            "static void mtk_otg_switch_exit(",
+            "static irqreturn_t generic_interrupt(",
+        )
+        self.assertIn("glue->role_sw = NULL;", sw_exit_fn)
+
+        probe_fn = _extract_c_block(
+            src,
+            "static int mtk_musb_probe(",
+            "static void mtk_musb_remove(",
+        )
+        reg_pos = probe_fn.index("platform_device_register_full(&pinfo)")
+        sw_init_pos = probe_fn.index("mtk_otg_switch_init(glue)")
+        self.assertGreater(sw_init_pos, reg_pos)
+        self.assertIn("glue->musb && glue->musb->is_initialized", probe_fn)
+
+        remove_fn = _extract_c_block(
+            src,
+            "static void mtk_musb_remove(",
+            "#ifdef CONFIG_OF",
+        )
+        self.assertLess(
+            remove_fn.index("mtk_otg_switch_exit(glue)"),
+            remove_fn.index("platform_device_unregister(glue->musb_pdev)"),
+        )
 
     def test_companion_driver_guards(self):
         gadget = MUSB_GADGET_C.read_text(encoding="utf-8")

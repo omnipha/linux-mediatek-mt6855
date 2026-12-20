@@ -141,6 +141,20 @@ static int mtk_otg_switch_apply_role(struct mtk_glue *glue, enum usb_role role,
 		return -EINVAL;
 	}
 
+	/*
+	 * musb_core only assigns musb_clearb/musb_clearw after
+	 * musb_platform_init() returns and marks is_initialized once
+	 * epmask, host, and gadget setup have completed.
+	 */
+	if (!musb || !musb->is_initialized ||
+	    !musb_readb || !musb_writeb || !musb_clearb ||
+	    !musb_readw || !musb_writew || !musb_clearw) {
+		dev_warn(glue->dev,
+			 "deferring role %d: musb controller not initialized\n",
+			 role);
+		return -EAGAIN;
+	}
+
 	if (!lock_held)
 		spin_lock_irqsave(&musb->lock, flags);
 
@@ -307,7 +321,8 @@ static int mtk_otg_switch_init(struct mtk_glue *glue)
 
 static void mtk_otg_switch_exit(struct mtk_glue *glue)
 {
-	return usb_role_switch_unregister(glue->role_sw);
+	usb_role_switch_unregister(glue->role_sw);
+	glue->role_sw = NULL;
 }
 
 static irqreturn_t generic_interrupt(int irq, void *__hci)
@@ -442,38 +457,28 @@ static int mtk_musb_init(struct musb *musb)
 	musb_writew(musb->mregs, MUSB_TXTOGEN, MTK_TOGGLE_EN);
 	musb_writew(musb->mregs, MUSB_RXTOGEN, MTK_TOGGLE_EN);
 
-	if (musb->port_mode == MUSB_OTG) {
-		ret = mtk_otg_switch_init(glue);
-		if (ret)
-			return ret;
-	}
-
 	ret = phy_init(glue->phy);
 	if (ret)
-		goto err_phy_init;
+		return ret;
 
 	ret = phy_power_on(glue->phy);
 	if (ret)
 		goto err_phy_power_on;
 
-	phy_set_mode(glue->phy, glue->phy_mode);
-
 	/*
 	 * Honour role-switch-default-mode so dr_mode = "otg" boots into
 	 * device mode cleanly (preserving CDC-ECM/CDC-ACM gadget SSH) until
 	 * the Type-C port controller or userspace switches to host mode.
+	 * Registering the role switch and running mtk_otg_switch_apply_role()
+	 * wait until musb_init_controller() finishes setting musb_clearb/w,
+	 * epmask, host, and gadget state.
 	 */
 	if (musb->port_mode == MUSB_OTG &&
 	    glue->default_role == USB_ROLE_DEVICE) {
-		if (glue->role_sw) {
-			usb_role_switch_set_role(glue->role_sw,
-						 USB_ROLE_DEVICE);
-		} else {
-			glue->role = USB_ROLE_DEVICE;
-			glue->phy_mode = PHY_MODE_USB_DEVICE;
-			phy_set_mode(glue->phy, glue->phy_mode);
-		}
+		glue->role = USB_ROLE_DEVICE;
+		glue->phy_mode = PHY_MODE_USB_DEVICE;
 	}
+	phy_set_mode(glue->phy, glue->phy_mode);
 
 #if defined(CONFIG_USB_INVENTRA_DMA)
 	musb_writel(musb->mregs, MUSB_HSDMA_INTR,
@@ -485,9 +490,6 @@ static int mtk_musb_init(struct musb *musb)
 
 err_phy_power_on:
 	phy_exit(glue->phy);
-err_phy_init:
-	if (musb->port_mode == MUSB_OTG)
-		mtk_otg_switch_exit(glue);
 	return ret;
 }
 
@@ -528,6 +530,7 @@ static int mtk_musb_exit(struct musb *musb)
 	struct mtk_glue *glue = dev_get_drvdata(dev->parent);
 
 	mtk_otg_switch_exit(glue);
+	glue->musb = NULL;
 	phy_power_off(glue->phy);
 	phy_exit(glue->phy);
 	clk_bulk_disable_unprepare(glue->num_clks, glue->clks);
@@ -725,8 +728,22 @@ static int mtk_musb_probe(struct platform_device *pdev)
 		goto err_device_register;
 	}
 
+	if (pdata->mode == USB_DR_MODE_OTG) {
+		if (glue->musb && glue->musb->is_initialized) {
+			ret = mtk_otg_switch_init(glue);
+			if (ret)
+				goto err_otg_switch_init;
+		} else {
+			dev_warn(dev,
+				 "musb not initialized yet; skipping role switch registration\n");
+		}
+	}
+
 	return 0;
 
+err_otg_switch_init:
+	platform_device_unregister(glue->musb_pdev);
+	goto err_unregister_usb_phy;
 err_device_register:
 	clk_bulk_disable_unprepare(glue->num_clks, glue->clks);
 err_enable_clk:
@@ -742,6 +759,7 @@ static void mtk_musb_remove(struct platform_device *pdev)
 	struct mtk_glue *glue = platform_get_drvdata(pdev);
 	struct platform_device *usb_phy = glue->usb_phy;
 
+	mtk_otg_switch_exit(glue);
 	platform_device_unregister(glue->musb_pdev);
 	usb_phy_generic_unregister(usb_phy);
 }
