@@ -2968,3 +2968,23 @@ Measured on `KINGKONG_11`, kernel `7.3.8-00056-g845a69a53e29`, boot `a3c55e85-09
   - Restart 1 (`refcount 2 -> unload attempt 1/10 -> ready in 50.0s`, `speech` stopped `20:11:42.811` before `modem` `20:11:42.824`, `0xafa0 -> 0x2fa0`, `Result=success`, `NRestarts=0`, `reboot-verify rc=0 pass=true`).
   - Restart 2 (`refcount 2 -> unload attempt 1/10 -> ready in 49.9s`, `speech` stopped `20:12:55.950` before `modem` `20:12:55.959`, `0xafa0 -> 0x2fa0`, `Result=success`, `NRestarts=0`, `reboot-verify rc=0 pass=true`, `rx_bytes=172`, `http_codes=" 204"`).
   - Post-restart mobile data: `mmcli` `state: connected`, `access: ['edge']`, `reg: home`, `signal: 80`; `wwan0` `HTTP 204` (`rx_bytes 224->575`, `rx_pkts 3->7`).
+
+### 2026-12-20 — Issue `#111` / `#88`: USB-C OTG forced-host root cause & `7.3.8-00071-g9d5b2db374d1` staged (reboot pending)
+
+- **Measured on `7.3.8-00056-g845a69a53e29` (boot `230fbb80-4dbc-4c08-8bc3-d14fd4d6e81f`, 1.5 A source attached on CC2 — OTG boost NOT forced):**
+  - Prior boot `-1` (`e4692ccf`) journal confirmed `mt6375-tcpc` (`5-004e`, IRQ 22) delivers live plug/unplug events (`CHG_AICR tcpm-sync/tcpm-offline` at `19:06:21`, `19:41:16`, `19:42:05`, `19:42:32`, `20:15:22`, `20:19:28`).
+  - Live `hl1280` (`i2c3 @ 0x42`) registers `0x04=0x98`, `0x05=0x18`, `0x06=0x05` confirm D+/D- routed to USB.
+  - Controlled `UDC=""` -> `role=host` -> restore (without touching TCPC/VBUS boost):
+    - Baseline: `Power=0xe0`, `IntrRxE=0x00fe`, `IntrTxE=0x00ff`, `IntrUsbE=0xf7`, `DevCtl=0x99`, `U2PHYDTM0=0x02000000`, `U2PHYDTM1=0x00003f2e`, `udc=musb-hdrc.2.auto`, `state=not attached`.
+    - After `UDC=""`: `Power=0xa0`, `IntrRxE=0x0000`, `IntrTxE=0x0000`, `IntrUsbE=0x00`, `DevCtl=0x98` (`musb_gadget_stop()` -> `musb_stop()` disables all MUSB interrupts).
+    - After `role=host`: `U2PHYDTM1=0x00003f2c` (`RG_IDDIG=0`), `DevCtl=0x19` (`t=0.1 s`) -> `0x5d` (`t=0.6 s`, `HM=1 | FSDEV=1 | VBUS=11 | SESSION=1`), `L1INTS=0x00000780`, `L1INTM=0x0000000f`, `Power=0xe0`, while `IntrRxE=0x0000`, `IntrTxE=0x0000`, `IntrUsbE=0x00` stayed masked — `MUSB_INTR_CONNECT` could never fire.
+    - Restored `device` + `UDC`: `Power=0xf0`, `IntrRxE=0x00fe`, `IntrTxE=0x00ff`, `IntrUsbE=0xf7`, `DevCtl=0x98`, `U2PHYDTM1=0x00003f2e`, `debugfs/softconnect=0` (stuck host OTG state), `irq 173` incremented `1 -> 2`.
+  - False charging UI root cause: `mt6375-battery.c` checked only `vbus_mv > 4000`, so self-sourced OTG boost (`~5.018 V`) reported `mt6375-usb/online=1`, `battery/online=1`, `battery/status=Not charging`; `tcpm-source-psy-5-004e` (`tcpm_psy_get_online()`) already reports offline when `vbus_charge=false`.
+- **Kernel fix commit `9d5b2db37` (clean non-dirty build `7.3.8-00071-g9d5b2db374d1`, `5m38s`, `LLVM=1 W=1` 0 warnings on all 4 modified objects):**
+  - `drivers/usb/musb/mediatek.c`, `drivers/usb/musb/musb_gadget.c`, `drivers/usb/typec/tcpm/tcpci_mt6375.c`, `drivers/power/supply/mt6375-battery.c`, `drivers/power/supply/mt6375-battery-test.c`.
+  - Host tests: `test_mt6375_battery_kunit.py` (`10/10` KUnit cases, `130` assertions, `0` failures), `test_usb_otg_role_switch.py` (`2/2 OK`); full suite `281` tests (`278` passed, `3` known pre-existing `test_modem_live_probe.py` failures, `55.756 s`).
+  - `70a0e9485` (`#107` DPMAIF fix) verified ancestor of `9d5b2db37`.
+  - Vermagic gate: `113/113` `.ko` modules in `out/dist/modules.tar.gz` match `'7.3.8-00071-g9d5b2db374d1 SMP preempt mod_unload aarch64'`.
+  - Backed up live `boot_a` (`7.3.8-00056-g845a69a53e29`, `67108864 B`) to `/root/boot_a-rollback-7.3.8-00056-g845a69a53e29.img` (`cmp -s` verified; note `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` was already absent pre-run). Installed `/lib/modules/7.3.8-00071-g9d5b2db374d1/` (`113` `.ko` + `depmod -a`) and flashed `boot_a` via `kingkong-11-kernel-update` (without `--reboot`, watchdog safely disarmed during write and re-armed `active` after; `boot_a == out/dist/boot.img`, readback release `7.3.8-00071-g9d5b2db374d1`).
+  - Pre-reboot non-regression on `7.3.8-00056-g845a69a53e29`: all 7 services `active`, `mmcli` `connected`/`edge`, `kingkong-11-reboot-verify` `rc=0` `pass=true` (`HTTP 204`, `wwan0` `rx_bytes 224 -> 396`, `delta=172`).
+- **Pending (supervisor reboot + owner peripheral):** Reboot into `7.3.8-00071-g9d5b2db374d1` cannot run from inside the on-device `agy` session (see [phase-c-111-handoff.md](phase-c-111-handoff.md)); `#111` and `#88` stay OPEN pending post-reboot checks and real USB-C OTG peripheral attach/enumeration/read/unplug verification.
