@@ -795,6 +795,10 @@ static int mt6855_afe_pcm_dev_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	ret = mt6855_dai_pcm_register(afe);
+	if (ret)
+		return ret;
+
 	ret = mtk_afe_combine_sub_dai(afe);
 	if (ret)
 		return dev_err_probe(dev, ret, "mtk_afe_combine_sub_dai failed\n");
@@ -824,7 +828,7 @@ static int mt6855_afe_pcm_dev_probe(struct platform_device *pdev)
 
 static void mt6855_afe_pcm_dev_remove(struct platform_device *pdev)
 {
-	pm_runtime_disable(&pdev->dev);
+	/* devm_pm_runtime_enable() handles pm_runtime_disable() on unwind. */
 	if (!pm_runtime_status_suspended(&pdev->dev))
 		mt6855_afe_runtime_suspend(&pdev->dev);
 }
@@ -850,7 +854,30 @@ static struct platform_driver mt6855_afe_pcm_driver = {
 	.remove = mt6855_afe_pcm_dev_remove,
 };
 
-module_platform_driver(mt6855_afe_pcm_driver);
+static int __init mt6855_afe_pcm_init(void)
+{
+	int ret;
+
+	ret = mt6855_hostless_driver_register();
+	if (ret)
+		return ret;
+
+	ret = platform_driver_register(&mt6855_afe_pcm_driver);
+	if (ret) {
+		mt6855_hostless_driver_unregister();
+		return ret;
+	}
+
+	return 0;
+}
+module_init(mt6855_afe_pcm_init);
+
+static void __exit mt6855_afe_pcm_exit(void)
+{
+	platform_driver_unregister(&mt6855_afe_pcm_driver);
+	mt6855_hostless_driver_unregister();
+}
+module_exit(mt6855_afe_pcm_exit);
 
 MODULE_DESCRIPTION("MediaTek MT6855 ALSA SoC AFE platform driver");
 MODULE_LICENSE("GPL");
