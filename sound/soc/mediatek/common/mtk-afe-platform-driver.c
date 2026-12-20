@@ -71,8 +71,14 @@ int mtk_afe_add_sub_dai_control(struct snd_soc_component *component)
 						dai->num_dapm_routes);
 	}
 
-	snd_soc_dapm_new_widgets(component->card);
-
+	/*
+	 * Do not call snd_soc_dapm_new_widgets(component->card) here:
+	 * it marks AFE mixer widgets w->new = 1 before later-probing
+	 * components (such as mt6855-hostless-pcm) add cross-component
+	 * DAPM routes, causing snd_soc_bind_card()'s own
+	 * snd_soc_dapm_new_widgets(card) pass to skip creating their
+	 * mixer kcontrols (#100).
+	 */
 	return 0;
 
 }
