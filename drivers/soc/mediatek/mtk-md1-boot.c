@@ -8487,6 +8487,16 @@ static void mtk_md1_dpmaif_schedule_rx_refill(void *priv)
 	spin_unlock_irqrestore(&ctx->lock, flags);
 }
 
+static void mtk_md1_dpmaif_pit_seq_err(void *priv, u32 pit_idx, u8 obs_seq,
+				       u8 expect_seq, u64 timeouts, u32 consec)
+{
+	struct mtk_md1_boot *ctx = priv;
+
+	dev_err_ratelimited(ctx->dev,
+			    "DPMAIF RX pit_seq mismatch idx=%u obs=%u exp=%u tmo=%llu consec=%u\n",
+			    pit_idx, obs_seq, expect_seq, timeouts, consec);
+}
+
 static void mtk_md1_dpmaif_rx_refill_work_fn(struct work_struct *work)
 {
 	struct mtk_md1_boot *ctx =
@@ -8570,7 +8580,7 @@ static void mtk_md1_teardown_dpmaif_data(struct mtk_md1_boot *ctx)
 							       &hw_bat_r);
 		}
 		dev_info(ctx->dev,
-			 "DPMAIF RX stats: pkts=%llu bytes=%llu drop=%llu err=%llu pit_tmo=%llu refill=%llu pit=(r=%u w=%u hw_w=%u) bat=(r=%u w=%u hw_r=%u) ul=(0x%08x/0x%08x) dl=(0x%08x/0x%08x)\n",
+			 "DPMAIF RX stats: pkts=%llu bytes=%llu drop=%llu err=%llu pit_tmo=%llu refill=%llu pit=(r=%u w=%u hw_w=%u) bat=(r=%u w=%u hw_r=%u) ul=(0x%08x/0x%08x) dl=(0x%08x/0x%08x) pit_mm=%llu\n",
 			 ctx->dpmaif_data.rx.rx_packets,
 			 ctx->dpmaif_data.rx.rx_bytes,
 			 ctx->dpmaif_data.rx.rx_dropped,
@@ -8582,7 +8592,8 @@ static void mtk_md1_teardown_dpmaif_data(struct mtk_md1_boot *ctx)
 			 ctx->dpmaif_data.rx.bat.ring.rd_idx,
 			 ctx->dpmaif_data.rx.bat.ring.wr_idx, hw_bat_r,
 			 ctx->dpmaif.ul_l2_isr, ctx->dpmaif.ul_l2_mask,
-			 ctx->dpmaif.dl_l2_isr, ctx->dpmaif.dl_l2_mask);
+			 ctx->dpmaif.dl_l2_isr, ctx->dpmaif.dl_l2_mask,
+			 ctx->dpmaif_data.rx.pit_seq_mismatches);
 		for (q = 0U; q < MTK_DPMAIF_V3_TXQ_NUM; q++) {
 			struct mtk_dpmaif_txq_data *txq = &ctx->dpmaif_data.txq[q];
 
@@ -8651,6 +8662,7 @@ static int mtk_md1_setup_dpmaif_data(struct mtk_md1_boot *ctx)
 		.tx_dma_unmap_seg = mtk_md1_dpmaif_tx_dma_unmap_seg,
 		.udelay = mtk_md1_dpmaif_udelay,
 		.schedule_rx_refill = mtk_md1_dpmaif_schedule_rx_refill,
+		.pit_seq_err = mtk_md1_dpmaif_pit_seq_err,
 	};
 	struct mtk_dpmaif_data_ops ctx_ops;
 	u32 q;
@@ -8803,7 +8815,7 @@ static int mtk_md1_setup_dpmaif(struct mtk_md1_boot *ctx)
 	}
 
 	dev_info(ctx->dev,
-		 "DPMAIF v%u probe setup OK: cap=0x%x rst_ver=%u coda=0x%08x infra=0x%08x irq=(%d,%d) bat=%u pit=%u sta=(0x%x,0x%x,0x%x) l2=(0x%x/0x%x,0x%x/0x%x)\n",
+		 "DPMAIF v%u probe setup OK: cap=0x%x rst_ver=%u coda=0x%08x infra=0x%08x irq=(%d,%d) bat=%u pit=%u sta=(0x%x,0x%x,0x%x) l2=(0x%x/0x%x,0x%x/0x%x) pit_seq_end=(0x%08x->0x%08x)\n",
 		 cfg.dpmaif_ver, cfg.dpmaif_cap, cfg.hw_reset_ver,
 		 ctx->dpmaif.coda_ver, ctx->dpmaif.infra_ctrl_reg,
 		 ctx->dpmaif_irq, ctx->dpmaif_irq_aux,
@@ -8811,7 +8823,8 @@ static int mtk_md1_setup_dpmaif(struct mtk_md1_boot *ctx)
 		 ctx->dpmaif.bat_sta2, ctx->dpmaif.frg_sta2,
 		 ctx->dpmaif.pit_sta3,
 		 ctx->dpmaif.ul_l2_isr, ctx->dpmaif.ul_l2_mask,
-		 ctx->dpmaif.dl_l2_isr, ctx->dpmaif.dl_l2_mask);
+		 ctx->dpmaif.dl_l2_isr, ctx->dpmaif.dl_l2_mask,
+		 ctx->dpmaif.pit_seq_end_rst, ctx->dpmaif.pit_seq_end_val);
 	return 0;
 
 err_put:

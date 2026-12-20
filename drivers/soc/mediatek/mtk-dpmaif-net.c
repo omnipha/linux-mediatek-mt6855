@@ -472,7 +472,7 @@ static int mtk_dpmaif_net_napi_poll(struct napi_struct *napi, int budget)
 	struct mtk_dpmaif_net_rxq_state *rxq =
 		container_of(napi, struct mtk_dpmaif_net_rxq_state, napi);
 	struct mtk_dpmaif_net_state *net = rxq->net;
-	int eff_budget, work_done = 0;
+	int eff_budget, work_done = 0, rx_err = 0;
 	bool started, more = false;
 	unsigned long flags;
 
@@ -505,6 +505,8 @@ static int mtk_dpmaif_net_napi_poll(struct napi_struct *napi, int budget)
 
 		if (rc > 0)
 			work_done = (rc > eff_budget) ? eff_budget : rc;
+		else if (rc < 0)
+			rx_err = rc;
 	}
 
 	if (work_done > 0) {
@@ -515,15 +517,19 @@ static int mtk_dpmaif_net_napi_poll(struct napi_struct *napi, int budget)
 
 	if (!more && work_done < eff_budget) {
 		napi_complete_done(napi, work_done);
-		if (net->ops && net->ops->rx_unmask)
+		/*
+		 * Leave DL RX IRQ masked on permanent pit_seq mismatch (-EIO)
+		 * so level-triggered HW cannot re-enter an IRQ/NAPI spin.
+		 */
+		if (rx_err != -EIO && net->ops && net->ops->rx_unmask)
 			net->ops->rx_unmask(net->ops->priv, rxq->index);
 		return work_done;
 	}
 
 	/*
-	 * When more work remains (e.g. pit_seq timeout with work_done < budget),
-	 * return budget so net_rx_action() reschedules NAPI instead of leaving
-	 * NAPI_STATE_SCHED wedged with the RX IRQ masked (t7xx_hif_dpmaif_rx.c:878).
+	 * When more work remains (e.g. bounded transient pit_seq retry with
+	 * work_done < budget), return budget so net_rx_action() reschedules
+	 * NAPI instead of leaving NAPI_STATE_SCHED wedged (t7xx_hif_dpmaif_rx.c:878).
 	 */
 	if (more && work_done < eff_budget)
 		return budget;

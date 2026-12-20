@@ -459,6 +459,19 @@ static int dpmaif_rx_hw_init(struct mtk_dpmaif_plat_state *st)
 		     MTK_DPMAIF_PIT_BURST_EN_BIT |
 		     (st->cfg.enable_rx_csum ? MTK_DPMAIF_CHKSUM_ON_MSK : 0U));
 
+	/*
+	 * Program DL PIT sequence wrap end to match expect_pit_seq modulo
+	 * MTK_DPMAIF_DL_PIT_SEQ_VALUE (t7xx_dpmaif.c:697-704). Record reset
+	 * and readback values so probe logs verify Gen97 silicon behavior.
+	 */
+	st->pit_seq_end_rst = dpmaif_rd32(st, MTK_DPMAIF_WIN_PD_UL,
+					  MTK_DPMAIF_AO_DL_PIT_SEQ_END);
+	dpmaif_wr32(st, MTK_DPMAIF_WIN_PD_UL, MTK_DPMAIF_AO_DL_PIT_SEQ_END,
+		    (st->pit_seq_end_rst & ~MTK_DPMAIF_DL_PIT_SEQ_MSK) |
+		    (MTK_DPMAIF_DL_PIT_SEQ_VALUE & MTK_DPMAIF_DL_PIT_SEQ_MSK));
+	st->pit_seq_end_val = dpmaif_rd32(st, MTK_DPMAIF_WIN_PD_UL,
+					  MTK_DPMAIF_AO_DL_PIT_SEQ_END);
+
 	/* BAT cache enable (drv3_dpmaif_dl_set_performance:757-759) */
 	dpmaif_rmw32(st, MTK_DPMAIF_WIN_PD_UL, MTK_DPMAIF_PD_DL_BAT_INIT_CON1,
 		     0U, MTK_DPMAIF_BAT_CACHE_EN_BIT);

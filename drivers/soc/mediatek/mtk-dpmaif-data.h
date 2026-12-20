@@ -33,6 +33,7 @@
 #define MTK_DPMAIF_DATA_PIT_REL_THRES	60U	/* DPMAIF_PIT_CNT_THRESHOLD */
 #define MTK_DPMAIF_DATA_PIT_NOTIFY_CNT	128U	/* DPMAIF_NOTIFY_RELEASE_COUNT */
 #define MTK_DPMAIF_DATA_PIT_SEQ_POLLS	100U	/* 2000 us / 20 us */
+#define MTK_DPMAIF_DATA_PIT_SEQ_MAX_RETRY	8U
 #define MTK_DPMAIF_DATA_TX_PRIO_MARK	0x80000000U
 #define MTK_DPMAIF_DATA_TX_PRIO_CNTL	0x1000U
 
@@ -93,6 +94,8 @@ struct mtk_dpmaif_data_ops {
 
 	void (*udelay)(void *priv, unsigned int usecs);
 	void (*schedule_rx_refill)(void *priv);
+	void (*pit_seq_err)(void *priv, u32 pit_idx, u8 obs_seq, u8 expect_seq,
+			    u64 timeouts, u32 consec);
 };
 
 struct mtk_dpmaif_bat_slot {
@@ -142,6 +145,12 @@ struct mtk_dpmaif_rx_data {
 	u64 rx_dropped;
 	u64 rx_errors;
 	u64 pit_seq_timeouts;
+	u64 pit_seq_mismatches;
+	u32 pit_seq_consec_tmo;
+	u32 last_pit_seq_idx;
+	u8 last_pit_seq_obs;
+	u8 last_pit_seq_exp;
+	bool pit_seq_stalled;
 	u64 refill_calls;
 };
 

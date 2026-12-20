@@ -501,6 +501,12 @@ struct sim_ctx {
 	int netdev_reg_cnt;
 	int netdev_unreg_cnt;
 	int refill_sched_cnt;
+	int udelay_calls;
+	int pit_seq_err_calls;
+	u32 last_err_pit_idx;
+	u8 last_err_obs_seq;
+	u8 last_err_exp_seq;
+	u32 last_err_consec;
 
 	int fail_rx_skb_on_call;
 	int fail_rx_frag_on_call;
@@ -551,6 +557,9 @@ static void sim_reset(void)
 		0xffffffffU;
 	g_sim.regs[MTK_DPMAIF_WIN_INFRACFG_AO][MTK_IFRAO_DPMAIF_CTRL_REG / 4U] =
 		MTK_IFRAO_DPMAIF_MD_WAKE_BIT;
+	/* Simulate non-251 HW reset value so unprogrammed SEQ_END fails at 251 */
+	g_sim.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_DL_PIT_SEQ_END / 4U] =
+		0xa50000ffU;
 }
 
 static void assert_zero_leaks(void)
@@ -901,7 +910,14 @@ static void plat_write32(void *p, enum mtk_dpmaif_mmio_win win, u32 off, u32 val
 	g_sim.regs[win][off / 4U] = val;
 	SIM_UNLOCK();
 }
-static void plat_udelay(void *p, unsigned int us) { (void)p; (void)us; }
+static void plat_udelay(void *p, unsigned int us)
+{
+	(void)p;
+	(void)us;
+	SIM_LOCK();
+	g_sim.udelay_calls++;
+	SIM_UNLOCK();
+}
 
 static struct mtk_dpmaif_plat_ops make_plat_ops(void)
 {
@@ -1194,6 +1210,19 @@ static void data_sched_refill(void *p)
 	g_sim.refill_sched_cnt++;
 	SIM_UNLOCK();
 }
+static void data_pit_seq_err(void *p, u32 pit_idx, u8 obs_seq, u8 expect_seq,
+			     u64 timeouts, u32 consec)
+{
+	(void)p;
+	(void)timeouts;
+	SIM_LOCK();
+	g_sim.pit_seq_err_calls++;
+	g_sim.last_err_pit_idx = pit_idx;
+	g_sim.last_err_obs_seq = obs_seq;
+	g_sim.last_err_exp_seq = expect_seq;
+	g_sim.last_err_consec = consec;
+	SIM_UNLOCK();
+}
 
 static struct mtk_dpmaif_data_ops make_data_ops(bool async_refill)
 {
@@ -1217,6 +1246,7 @@ static struct mtk_dpmaif_data_ops make_data_ops(bool async_refill)
 		.tx_dma_unmap_seg = data_tx_dma_unmap_seg,
 		.udelay = plat_udelay,
 		.schedule_rx_refill = async_refill ? data_sched_refill : NULL,
+		.pit_seq_err = data_pit_seq_err,
 	};
 	return ops;
 }
@@ -1305,13 +1335,21 @@ static void emit_pit(struct mtk_dpmaif_plat_state *plat, u32 *pit_widx,
 	struct mtk_dpmaif_pit_desc pit = *pit_in;
 	u8 *slot = (u8 *)plat->pit_buf.va +
 		   (size_t)(*pit_widx) * MTK_DPMAIF_DL_PIT_SIZE;
+	u32 seq_end;
 
 	if (pit.packet_type == MTK_DPMAIF_PIT_PT_MSG)
 		pit.msg.pit_seq = g_sim.next_pit_seq;
 	else
 		pit.pd.pit_seq = g_sim.next_pit_seq;
-	g_sim.next_pit_seq = (u8)((g_sim.next_pit_seq + 1U) %
-				  MTK_DPMAIF_DL_PIT_SEQ_VALUE);
+	/* Wrap mock HW only at the programmed AO_DL_PIT_SEQ_END value */
+	SIM_LOCK();
+	seq_end = g_sim.regs[MTK_DPMAIF_WIN_PD_UL]
+			    [MTK_DPMAIF_AO_DL_PIT_SEQ_END / 4U] &
+		  MTK_DPMAIF_DL_PIT_SEQ_MSK;
+	g_sim.next_pit_seq = (seq_end > 0U) ?
+		(u8)((g_sim.next_pit_seq + 1U) % seq_end) :
+		(u8)(g_sim.next_pit_seq + 1U);
+	SIM_UNLOCK();
 	assert(mtk_dpmaif_pack_pit(&pit, slot, MTK_DPMAIF_DL_PIT_SIZE) == 0);
 	*pit_widx = (*pit_widx + 1U) % plat->cfg.dl_pit_entry_size;
 	SIM_LOCK();
@@ -2051,6 +2089,12 @@ static void test_rx_ring_wrap_pit_seq_wrap_and_overflow_guards(void)
 	pcfg.ul_drb_entry_size = 16U;
 	pcfg.poll_max_iters = 8U;
 	assert(mtk_dpmaif_plat_probe_setup(&plat, &pcfg, &pops) == 0);
+	assert(plat.pit_seq_end_rst == 0xa50000ffU);
+	assert(plat.pit_seq_end_val ==
+	       (0xa5000000U | MTK_DPMAIF_DL_PIT_SEQ_VALUE));
+	assert(g_sim.regs[MTK_DPMAIF_WIN_PD_UL]
+			 [MTK_DPMAIF_AO_DL_PIT_SEQ_END / 4U] ==
+	       (0xa5000000U | MTK_DPMAIF_DL_PIT_SEQ_VALUE));
 
 	mtk_dpmaif_net_cfg_init_defaults(&ncfg, &plat.cfg);
 	ncfg.allow_tx = true;
@@ -2070,8 +2114,8 @@ static void test_rx_ring_wrap_pit_seq_wrap_and_overflow_guards(void)
 		MTK_DPMAIF_BAT_EN_MSK) != 0U);
 	assert(g_sim.links[0]->netdev_ops->ndo_open(g_sim.links[0]) == 0);
 
-	/* Run 150 packets (300 PITs -> wraps pit_seq 250->0 AND pit_ring & bat_ring) */
-	for (round = 0; round < 150; round++) {
+	/* Run 1200 packets (2400 PITs -> 9+ pit_seq wraps at 251 + ring wraps) */
+	for (round = 0; round < 1200; round++) {
 		u16 bid = (u16)(bat_ridx % 16U);
 
 		emit_valid_single_pd(&plat, &data, &pit_widx, bid, 80U);
@@ -2093,7 +2137,9 @@ static void test_rx_ring_wrap_pit_seq_wrap_and_overflow_guards(void)
 			assert(mtk_dpmaif_data_refill_rx(&data) == 0);
 		}
 	}
-	assert(data.rx.rx_packets == 150U && data.rx.rx_errors == 0U);
+	assert(data.rx.rx_packets == 1200U && data.rx.rx_errors == 0U);
+	assert(data.rx.pit_seq_timeouts == 0U &&
+	       data.rx.pit_seq_mismatches == 0U);
 	assert(data.rx.pit_remain_rel < data.rx.pit_ring.size);
 
 	/* Test partial RX packet split across two rx_poll() calls */
@@ -2154,12 +2200,49 @@ static void test_rx_ring_wrap_pit_seq_wrap_and_overflow_guards(void)
 	assert(g_sim.refill_sched_cnt == 1); /* still triggered via free_slots! */
 	assert(mtk_dpmaif_data_refill_rx(&data) == 0);
 
-	/* NAPI pit_seq timeout returns budget so NAPI stays scheduled */
-	g_sim.next_pit_seq = (u8)((g_sim.next_pit_seq + 1U) %
-				  MTK_DPMAIF_DL_PIT_SEQ_VALUE);
-	emit_valid_single_pd(&plat, &data, &pit_widx, (u16)bat_ridx, 64U);
-	assert(net.rxq[0].napi.poll(&net.rxq[0].napi, 16) == 16);
-	assert(data.rx.pit_seq_timeouts == 1U);
+	/* NAPI transient pit_seq retry returns budget, permanent stops spinning */
+	{
+		u8 exp_seq = data.rx.expect_pit_seq;
+		u8 bad_seq = (u8)((exp_seq + 1U) % MTK_DPMAIF_DL_PIT_SEQ_VALUE);
+		u32 saved_pit_idx = data.rx.pit_ring.rd_idx;
+		int saved_udelay, dl_mask_before;
+
+		g_sim.pit_seq_err_calls = 0;
+		g_sim.next_pit_seq = bad_seq;
+		emit_valid_single_pd(&plat, &data, &pit_widx, (u16)bat_ridx, 64U);
+		assert(net.rxq[0].napi.poll(&net.rxq[0].napi, 16) == 16);
+		assert(data.rx.pit_seq_timeouts == 1U);
+		assert(data.rx.pit_seq_mismatches == 0U);
+		assert(!data.rx.pit_seq_stalled);
+		assert(g_sim.pit_seq_err_calls == 1);
+		assert(g_sim.last_err_pit_idx == saved_pit_idx);
+		assert(g_sim.last_err_obs_seq == bad_seq);
+		assert(g_sim.last_err_exp_seq == exp_seq);
+		assert(g_sim.last_err_consec == 1U);
+
+		for (u32 k = 2U; k < MTK_DPMAIF_DATA_PIT_SEQ_MAX_RETRY; k++)
+			assert(net.rxq[0].napi.poll(&net.rxq[0].napi, 16) == 16);
+		/* Retry cap: returns 0 (no budget spin), logs once more, masks IRQ */
+		assert(mtk_dpmaif_plat_mask_dl_rx(&plat) == 0);
+		dl_mask_before = (int)g_sim.regs[MTK_DPMAIF_WIN_AO_UL]
+						[MTK_DPMAIF_AO_UL_APDL_L2TIMR0 / 4U];
+		assert(net.rxq[0].napi.poll(&net.rxq[0].napi, 16) == 0);
+		assert(data.rx.pit_seq_stalled);
+		assert(data.rx.pit_seq_mismatches == 1U);
+		assert(data.rx.rx_errors == 1U);
+		assert(g_sim.pit_seq_err_calls == 2);
+		assert(g_sim.last_err_consec == MTK_DPMAIF_DATA_PIT_SEQ_MAX_RETRY);
+		assert((int)g_sim.regs[MTK_DPMAIF_WIN_AO_UL]
+				      [MTK_DPMAIF_AO_UL_APDL_L2TIMR0 / 4U] ==
+		       dl_mask_before);
+
+		/* Subsequent poll while stalled skips busy-wait and log spam */
+		saved_udelay = g_sim.udelay_calls;
+		assert(net.rxq[0].napi.poll(&net.rxq[0].napi, 16) == 0);
+		assert(g_sim.udelay_calls == saved_udelay);
+		assert(g_sim.pit_seq_err_calls == 2);
+		assert(data.rx.pit_seq_mismatches == 1U);
+	}
 
 	/* Bogus hw_pit_widx overlapping pit_remain_rel returns -ERANGE */
 	if (data.rx.pit_remain_rel > 0U) {
@@ -2422,6 +2505,78 @@ static void test_concurrent_tx_stop_wake_and_rx_refill_races(void)
 }
 #endif
 
+static void test_unprogrammed_pit_seq_end_stalls_safely_and_recovers(void)
+{
+	struct mtk_dpmaif_plat_state plat;
+	struct mtk_dpmaif_net_state net;
+	struct mtk_dpmaif_data_state data;
+	u32 pit_widx = 0U, bat_ridx = 0U;
+	int round, saved_udelay, rc;
+	bool more = false;
+	u8 *slot;
+	struct mtk_dpmaif_pit_desc pit;
+
+	sim_reset();
+	setup_stack(&plat, &net, &data, 32U, 32U, true, false);
+
+	/* Simulate HW ignoring SEQ_END write (stays at reset 0xff) */
+	g_sim.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_DL_PIT_SEQ_END / 4U] =
+		0x000000ffU;
+
+	/* First 125 packets (PIT 0..249) succeed */
+	for (round = 0; round < 125; round++) {
+		u16 bid = (u16)(bat_ridx % 32U);
+
+		emit_valid_single_pd(&plat, &data, &pit_widx, bid, 80U);
+		bat_ridx = (bat_ridx + 1U) % 32U;
+		g_sim.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_DL_BAT_STA2 / 4U] =
+			bat_ridx;
+		rc = mtk_dpmaif_data_rx_poll(&data, 0U, 16, &more);
+		assert(rc == 1 && !more);
+		for (u32 k = 0U; k < g_sim.gro_cnt; k++)
+			dev_kfree_skb_any(g_sim.gro_skbs[k]);
+		g_sim.gro_cnt = 0U;
+		(void)mtk_dpmaif_data_refill_rx(&data);
+	}
+	assert(data.rx.rx_packets == 125U && data.rx.pit_seq_mismatches == 0U);
+	assert(data.rx.expect_pit_seq == 250U);
+
+	/* Packet #126: MSG has seq=250 (matches), PD has seq=251 != expect=0 */
+	emit_valid_single_pd(&plat, &data, &pit_widx, (u16)(bat_ridx % 32U), 80U);
+	bat_ridx = (bat_ridx + 1U) % 32U;
+	g_sim.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_DL_BAT_STA2 / 4U] =
+		bat_ridx;
+
+	g_sim.pit_seq_err_calls = 0;
+	for (u32 k = 1U; k < MTK_DPMAIF_DATA_PIT_SEQ_MAX_RETRY; k++)
+		assert(net.rxq[0].napi.poll(&net.rxq[0].napi, 16) == 16);
+	assert(net.rxq[0].napi.poll(&net.rxq[0].napi, 16) == 0);
+	assert(data.rx.rx_packets == 125U);
+	assert(data.rx.pit_seq_stalled && data.rx.pit_seq_mismatches == 1U);
+	assert(data.rx.last_pit_seq_obs == 251U && data.rx.last_pit_seq_exp == 0U);
+	assert(g_sim.last_err_obs_seq == 251U && g_sim.last_err_exp_seq == 0U);
+	assert(g_sim.pit_seq_err_calls == 2);
+
+	saved_udelay = g_sim.udelay_calls;
+	assert(net.rxq[0].napi.poll(&net.rxq[0].napi, 16) == 0);
+	assert(g_sim.udelay_calls == saved_udelay);
+
+	/* If the entry at rd_idx later arrives with seq=0, RX recovers cleanly */
+	slot = (u8 *)plat.pit_buf.va +
+	       (size_t)data.rx.pit_ring.rd_idx * MTK_DPMAIF_DL_PIT_SIZE;
+	assert(mtk_dpmaif_parse_pit(slot, MTK_DPMAIF_DL_PIT_SIZE, &pit) == 0);
+	assert(pit.packet_type == MTK_DPMAIF_PIT_PT_PD);
+	pit.pd.pit_seq = 0U;
+	assert(mtk_dpmaif_pack_pit(&pit, slot, MTK_DPMAIF_DL_PIT_SIZE) == 0);
+	rc = mtk_dpmaif_data_rx_poll(&data, 0U, 16, &more);
+	assert(rc == 1 && !more);
+	assert(data.rx.rx_packets == 126U && !data.rx.pit_seq_stalled);
+	assert(data.rx.pit_seq_consec_tmo == 0U);
+
+	teardown_stack(&plat, &net, &data);
+	assert_zero_leaks();
+}
+
 int main(void)
 {
 	test_guards_inert_and_cfg_bounds();
@@ -2430,6 +2585,7 @@ int main(void)
 	test_error_unwinding_and_rollback();
 	test_malformed_rx_reclaims_slots_and_no_stall();
 	test_rx_ring_wrap_pit_seq_wrap_and_overflow_guards();
+	test_unprogrammed_pit_seq_end_stalls_safely_and_recovers();
 	test_tx_wrap_split_completion_and_multi_txq();
 #ifdef SIM_PTHREAD
 	test_concurrent_tx_stop_wake_and_rx_refill_races();
