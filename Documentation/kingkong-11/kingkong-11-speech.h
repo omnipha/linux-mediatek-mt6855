@@ -560,10 +560,145 @@ struct sph_sm {
 	uint32_t rx_count;
 	uint32_t tx_count;
 	uint32_t ack_count;
+	uint32_t rx_parse_errs;
 	uint32_t dl_req_count;
 	uint32_t ul_notify_count;
+	uint32_t net_codec_count;
+	uint32_t rat_info_count;
+	uint16_t last_net_codec_p16;
+	uint16_t last_rat_info_p16;
 	uint32_t reopens;
 };
+
+struct sph_gap_stats {
+	uint64_t last_ms;
+	uint32_t count;
+	uint32_t max_gap_ms;
+	uint32_t late_count;
+};
+
+static inline void sph_gap_stats_reset(struct sph_gap_stats *gs)
+{
+	if (gs)
+		memset(gs, 0, sizeof(*gs));
+}
+
+static inline void sph_gap_stats_record(struct sph_gap_stats *gs,
+					uint64_t now_ms, uint32_t threshold_ms)
+{
+	if (!gs)
+		return;
+	if (gs->count > 0 && now_ms >= gs->last_ms) {
+		uint64_t gap = now_ms - gs->last_ms;
+		uint32_t gap32 = gap > UINT32_MAX ? UINT32_MAX : (uint32_t)gap;
+
+		if (gap32 > gs->max_gap_ms)
+			gs->max_gap_ms = gap32;
+		if (threshold_ms > 0 && gap32 > threshold_ms)
+			gs->late_count++;
+	}
+	gs->last_ms = now_ms;
+	gs->count++;
+}
+
+/* ModemManager1 call states (MMCallState) */
+#define SPH_MM_CALL_STATE_UNKNOWN	0
+#define SPH_MM_CALL_STATE_DIALING	1
+#define SPH_MM_CALL_STATE_RINGING_OUT	2
+#define SPH_MM_CALL_STATE_RINGING_IN	3
+#define SPH_MM_CALL_STATE_ACTIVE	4
+#define SPH_MM_CALL_STATE_HELD		5
+#define SPH_MM_CALL_STATE_WAITING	6
+#define SPH_MM_CALL_STATE_TERMINATED	7
+
+#define SPH_MM_MAX_CALLS		8u
+#define SPH_MM_PATH_MAX			96u
+
+struct sph_mm_call_slot {
+	bool used;
+	char path[SPH_MM_PATH_MAX];
+	int state;
+};
+
+struct sph_call_tracker {
+	struct sph_mm_call_slot slots[SPH_MM_MAX_CALLS];
+	uint32_t events;
+};
+
+static inline bool sph_mm_state_needs_speech(int state)
+{
+	return state == SPH_MM_CALL_STATE_DIALING ||
+	       state == SPH_MM_CALL_STATE_RINGING_OUT ||
+	       state == SPH_MM_CALL_STATE_ACTIVE ||
+	       state == SPH_MM_CALL_STATE_HELD;
+}
+
+static inline void sph_call_tracker_clear(struct sph_call_tracker *ct)
+{
+	if (ct)
+		memset(ct->slots, 0, sizeof(ct->slots));
+}
+
+static inline int sph_call_tracker_active_count(const struct sph_call_tracker *ct)
+{
+	size_t i;
+	int n = 0;
+
+	if (!ct)
+		return 0;
+	for (i = 0; i < SPH_MM_MAX_CALLS; i++) {
+		if (ct->slots[i].used && sph_mm_state_needs_speech(ct->slots[i].state))
+			n++;
+	}
+	return n;
+}
+
+static inline int sph_call_tracker_remove(struct sph_call_tracker *ct,
+					  const char *path)
+{
+	size_t i;
+
+	if (!ct || !path || !path[0])
+		return -1;
+	for (i = 0; i < SPH_MM_MAX_CALLS; i++) {
+		if (ct->slots[i].used && strcmp(ct->slots[i].path, path) == 0) {
+			memset(&ct->slots[i], 0, sizeof(ct->slots[i]));
+			ct->events++;
+			return 0;
+		}
+	}
+	return -1;
+}
+
+static inline int sph_call_tracker_update(struct sph_call_tracker *ct,
+					  const char *path, int state)
+{
+	size_t i, free_idx = SPH_MM_MAX_CALLS;
+
+	if (!ct || !path || !path[0] || strlen(path) >= SPH_MM_PATH_MAX)
+		return -1;
+	if (state == SPH_MM_CALL_STATE_TERMINATED) {
+		(void)sph_call_tracker_remove(ct, path);
+		return 0;
+	}
+	for (i = 0; i < SPH_MM_MAX_CALLS; i++) {
+		if (ct->slots[i].used && strcmp(ct->slots[i].path, path) == 0) {
+			ct->slots[i].state = state;
+			ct->events++;
+			return 0;
+		}
+		if (!ct->slots[i].used && free_idx == SPH_MM_MAX_CALLS)
+			free_idx = i;
+	}
+	if (free_idx == SPH_MM_MAX_CALLS)
+		return -2;
+	ct->slots[free_idx].used = true;
+	strncpy(ct->slots[free_idx].path, path, SPH_MM_PATH_MAX - 1u);
+	ct->slots[free_idx].path[SPH_MM_PATH_MAX - 1u] = '\0';
+	ct->slots[free_idx].state = state;
+	ct->events++;
+	return 0;
+}
 
 enum sph_rx_action {
 	SPH_ACT_NONE = 0,
@@ -624,7 +759,13 @@ static inline enum sph_rx_action sph_sm_on_rx(struct sph_sm *sm,
 		sm->state = SPH_ST_WAIT_ALIVE;
 		return SPH_ACT_ACK_EPOF;
 	case MSG_M2A_NET_CODEC_INFO:
+		sm->net_codec_count++;
+		sm->last_net_codec_p16 = msg->param16;
 		return SPH_ACT_ACK_NET_CODEC;
+	case MSG_M2A_RAT_INFO:
+		sm->rat_info_count++;
+		sm->last_rat_info_p16 = msg->param16;
+		return SPH_ACT_NONE;
 	case MSG_M2A_SPH_ON_ACK:
 		if (sm->state == SPH_ST_WAIT_ALIVE || sm->state == SPH_ST_READY)
 			sm->state = SPH_ST_ON;

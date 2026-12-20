@@ -7,10 +7,11 @@
  * kingkong-11-modem's AT/CMUX DLCI 3 path.
  *
  * Drives the MT6855 AFE crossbar, MT6369 earpiece (RCV Mux / Handset Volume),
- * and Hostless_Speech (pcmC0D5p/D5c) directly via <sound/asound.h> ioctls.
+ * and Hostless_Speech (pcmC0D5p/D5c) directly via <sound/asound.h> ioctls,
+ * and monitors ModemManager1 Voice call state over system sd-bus.
  *
  * Build:
- *   gcc -O2 -Wall -Wextra -Werror -o kingkong-11-speech kingkong-11-speech.c -lm
+ *   gcc -O2 -Wall -Wextra -Werror -o kingkong-11-speech kingkong-11-speech.c -lm -lsystemd
  */
 
 #define _GNU_SOURCE
@@ -35,6 +36,7 @@
 #include <unistd.h>
 
 #include <sound/asound.h>
+#include <systemd/sd-bus.h>
 
 #include "kingkong-11-speech.h"
 
@@ -47,6 +49,12 @@
 #define DEFAULT_HANDSET_VOL	12
 #define DEFAULT_UL_GAIN		23
 #define CTL_MAX_LINE		2048
+#define P2W_LATE_GAP_MS		35u
+#define MM_BUS_NAME		"org.freedesktop.ModemManager1"
+#define MM_ROOT_PATH		"/org/freedesktop/ModemManager1"
+#define MM_VOICE_IFACE		"org.freedesktop.ModemManager1.Modem.Voice"
+#define MM_CALL_IFACE		"org.freedesktop.ModemManager1.Call"
+#define MTK_CCCI_IOC_GET_MD_STATE _IOR('C', 1, unsigned int)
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -100,6 +108,7 @@ struct speech_ctx {
 	int card;
 	int hostless_dev;
 	bool no_alsa;
+	bool no_mm;
 	bool auto_sph_on;
 	bool verbose;
 
@@ -110,6 +119,12 @@ struct speech_ctx {
 	int ctl_fd;
 	int pcm_pb_fd;
 	int pcm_cp_fd;
+	sd_bus *bus;
+	bool mm_connected;
+	bool mm_auto_speech;
+	bool mm_sync_needed;
+	uint64_t next_bus_retry_ms;
+	struct sph_call_tracker calls;
 
 	uint32_t rate;
 	uint8_t app;
@@ -137,9 +152,15 @@ struct speech_ctx {
 	struct sph_pcm_stats last_md_stats;
 	uint64_t md_rx_frames;
 	uint64_t ap_tx_frames;
+	uint32_t ap_tx_underruns;
+	uint32_t md_rx_drops;
+	uint32_t pcm_pb_xruns;
+	uint32_t pcm_cp_xruns;
+	struct sph_gap_stats dl_gap;
+	struct sph_gap_stats ul_gap;
 
 	struct sph_sm sm;
-	struct saved_ctl saved[8];
+	struct saved_ctl saved[16];
 };
 
 static const char *route_name(enum route_mode r)
@@ -404,6 +425,165 @@ static void alsa_close_hostless(struct speech_ctx *ctx)
 	alsa_restore_saved_ctls(ctx);
 }
 
+static int alsa_ctl_read_bool(int ctl_fd, const char *name, bool *out)
+{
+	struct snd_ctl_elem_info info;
+	struct snd_ctl_elem_value val;
+	int rc;
+
+	rc = alsa_ctl_get_info(ctl_fd, name, &info);
+	if (rc < 0)
+		return rc;
+	memset(&val, 0, sizeof(val));
+	val.id = info.id;
+	if (ioctl(ctl_fd, SNDRV_CTL_IOCTL_ELEM_READ, &val) < 0)
+		return -errno;
+	*out = val.value.integer.value[0] != 0;
+	return 0;
+}
+
+static int alsa_ctl_write_value(int ctl_fd, const char *name, long int_val,
+				const char *enum_label)
+{
+	struct snd_ctl_elem_info info;
+	struct snd_ctl_elem_value val;
+	int rc;
+
+	rc = alsa_ctl_get_info(ctl_fd, name, &info);
+	if (rc < 0)
+		return rc;
+
+	memset(&val, 0, sizeof(val));
+	val.id = info.id;
+	if (info.type == SNDRV_CTL_ELEM_TYPE_ENUMERATED) {
+		unsigned int idx = 0;
+
+		if (!enum_label)
+			return -EINVAL;
+		rc = alsa_ctl_find_enum_item(ctl_fd, &info, enum_label, &idx);
+		if (rc < 0)
+			return rc;
+		val.value.enumerated.item[0] = idx;
+	} else if (info.type == SNDRV_CTL_ELEM_TYPE_BOOLEAN) {
+		val.value.integer.value[0] = int_val ? 1 : 0;
+	} else {
+		if (int_val < info.value.integer.min)
+			int_val = info.value.integer.min;
+		if (int_val > info.value.integer.max)
+			int_val = info.value.integer.max;
+		val.value.integer.value[0] = int_val;
+	}
+
+	if (ioctl(ctl_fd, SNDRV_CTL_IOCTL_ELEM_WRITE, &val) < 0)
+		return -errno;
+	return 0;
+}
+
+static int alsa_apply_route_live(struct speech_ctx *ctx, enum route_mode route)
+{
+	int ctl_fd, rc = 0;
+
+	ctx->route = route;
+	if (ctx->no_alsa)
+		return 0;
+
+	ctl_fd = alsa_ctl_open(ctx->card);
+	if (ctl_fd < 0)
+		return -errno;
+
+	if (route == ROUTE_RCV) {
+		rc = alsa_ctl_write_value(ctl_fd, "I2S3_CH1 PCM_2_CAP_CH1", 0, NULL);
+		if (rc == 0)
+			rc = alsa_ctl_write_value(ctl_fd, "I2S3_CH2 PCM_2_CAP_CH1", 0, NULL);
+		if (rc == 0)
+			rc = alsa_ctl_write_value(ctl_fd, "ADDA_DL_CH1 PCM_2_CAP_CH1", 1, NULL);
+		if (rc == 0)
+			rc = alsa_ctl_write_value(ctl_fd, "ADDA_DL_CH2 PCM_2_CAP_CH1", 1, NULL);
+		if (rc == 0)
+			rc = alsa_ctl_write_value(ctl_fd, "RCV Mux", 0, "Voice Playback");
+		if (rc == 0)
+			rc = alsa_ctl_write_value(ctl_fd, "Handset Volume", ctx->handset_vol, NULL);
+		ctx->earpiece_enabled = (rc == 0);
+	} else if (route == ROUTE_SPK) {
+		rc = alsa_ctl_write_value(ctl_fd, "RCV Mux", 0, "Open");
+		if (rc == 0)
+			rc = alsa_ctl_write_value(ctl_fd, "Handset Volume", 0, NULL);
+		if (rc == 0)
+			rc = alsa_ctl_write_value(ctl_fd, "ADDA_DL_CH1 PCM_2_CAP_CH1", 0, NULL);
+		if (rc == 0)
+			rc = alsa_ctl_write_value(ctl_fd, "ADDA_DL_CH2 PCM_2_CAP_CH1", 0, NULL);
+		if (rc == 0)
+			rc = alsa_ctl_write_value(ctl_fd, "I2S3_CH1 PCM_2_CAP_CH1", 1, NULL);
+		if (rc == 0)
+			rc = alsa_ctl_write_value(ctl_fd, "I2S3_CH2 PCM_2_CAP_CH1", 1, NULL);
+		ctx->earpiece_enabled = false;
+	} else {
+		rc = alsa_ctl_write_value(ctl_fd, "RCV Mux", 0, "Open");
+		if (rc == 0)
+			rc = alsa_ctl_write_value(ctl_fd, "Handset Volume", 0, NULL);
+		if (rc == 0)
+			rc = alsa_ctl_write_value(ctl_fd, "ADDA_DL_CH1 PCM_2_CAP_CH1", 0, NULL);
+		if (rc == 0)
+			rc = alsa_ctl_write_value(ctl_fd, "ADDA_DL_CH2 PCM_2_CAP_CH1", 0, NULL);
+		if (rc == 0)
+			rc = alsa_ctl_write_value(ctl_fd, "I2S3_CH1 PCM_2_CAP_CH1", 0, NULL);
+		if (rc == 0)
+			rc = alsa_ctl_write_value(ctl_fd, "I2S3_CH2 PCM_2_CAP_CH1", 0, NULL);
+		ctx->earpiece_enabled = false;
+	}
+	close(ctl_fd);
+	return rc;
+}
+
+static void alsa_query_pcm_status(int fd, const char **state_out,
+				  unsigned long long *hw_ptr_out,
+				  uint32_t *xruns_io)
+{
+	struct snd_pcm_status st;
+
+	*state_out = "closed";
+	*hw_ptr_out = 0;
+	if (fd < 0)
+		return;
+	memset(&st, 0, sizeof(st));
+	if (ioctl(fd, SNDRV_PCM_IOCTL_STATUS, &st) < 0) {
+		*state_out = "err";
+		return;
+	}
+	*hw_ptr_out = (unsigned long long)st.hw_ptr;
+	switch (st.state) {
+	case SNDRV_PCM_STATE_OPEN:
+		*state_out = "open";
+		break;
+	case SNDRV_PCM_STATE_SETUP:
+		*state_out = "setup";
+		break;
+	case SNDRV_PCM_STATE_PREPARED:
+		*state_out = "prepared";
+		break;
+	case SNDRV_PCM_STATE_RUNNING:
+		*state_out = "running";
+		break;
+	case SNDRV_PCM_STATE_XRUN:
+		*state_out = "xrun";
+		if (xruns_io)
+			(*xruns_io)++;
+		break;
+	case SNDRV_PCM_STATE_DRAINING:
+		*state_out = "draining";
+		break;
+	case SNDRV_PCM_STATE_PAUSED:
+		*state_out = "paused";
+		break;
+	case SNDRV_PCM_STATE_SUSPENDED:
+		*state_out = "suspended";
+		break;
+	default:
+		*state_out = "other";
+		break;
+	}
+}
+
 static int alsa_start_hostless(struct speech_ctx *ctx)
 {
 	int ctl_fd, rc;
@@ -420,32 +600,50 @@ static int alsa_start_hostless(struct speech_ctx *ctx)
 	if (ctl_fd < 0)
 		return -errno;
 
+	/* Save and apply sane MT6855/MT6369 uplink & DAC defaults */
 	rc = alsa_ctl_save_and_set(ctx, ctl_fd, slot++,
-				   "PCM_2_PB_CH1 ADDA_UL_CH1", 1, NULL);
+				   "MTKAIF_DMIC Switch", 0, NULL);
 	if (rc == 0)
 		rc = alsa_ctl_save_and_set(ctx, ctl_fd, slot++,
-					   "ADDA_DL_CH1 PCM_2_CAP_CH1", 1, NULL);
+					   "UL_SRC_MUX", 0, "AMIC");
 	if (rc == 0)
 		rc = alsa_ctl_save_and_set(ctx, ctl_fd, slot++,
-					   "ADDA_DL_CH2 PCM_2_CAP_CH1", 1, NULL);
+					   "PGA_L_Mux", 0, "AIN0");
+	if (rc == 0)
+		rc = alsa_ctl_save_and_set(ctx, ctl_fd, slot++,
+					   "ADC_L_Mux", 0, "Left Preamplifier");
+	if (rc == 0)
+		rc = alsa_ctl_save_and_set(ctx, ctl_fd, slot++,
+					   "DAC In Mux", 0, "Normal Path");
+	if (rc == 0)
+		rc = alsa_ctl_save_and_set(ctx, ctl_fd, slot++,
+					   "PCM_2_PB_CH1 ADDA_UL_CH1", 1, NULL);
 
-	if (rc == 0 && ctx->route == ROUTE_RCV) {
+	/* Save all route controls so live route switches restore cleanly */
+	if (rc == 0)
 		rc = alsa_ctl_save_and_set(ctx, ctl_fd, slot++,
-					   "RCV Mux", 0, "Voice Playback");
-		if (rc == 0)
-			rc = alsa_ctl_save_and_set(ctx, ctl_fd, slot++,
-						   "Handset Volume",
-						   ctx->handset_vol, NULL);
-		if (rc == 0)
-			ctx->earpiece_enabled = true;
-	} else if (rc == 0 && ctx->route == ROUTE_SPK) {
+					   "ADDA_DL_CH1 PCM_2_CAP_CH1",
+					   ctx->route == ROUTE_RCV ? 1 : 0, NULL);
+	if (rc == 0)
 		rc = alsa_ctl_save_and_set(ctx, ctl_fd, slot++,
-					   "I2S3_CH1 PCM_2_CAP_CH1", 1, NULL);
-		if (rc == 0)
-			rc = alsa_ctl_save_and_set(ctx, ctl_fd, slot++,
-						   "I2S3_CH2 PCM_2_CAP_CH1",
-						   1, NULL);
-	}
+					   "ADDA_DL_CH2 PCM_2_CAP_CH1",
+					   ctx->route == ROUTE_RCV ? 1 : 0, NULL);
+	if (rc == 0)
+		rc = alsa_ctl_save_and_set(ctx, ctl_fd, slot++,
+					   "RCV Mux", 0,
+					   ctx->route == ROUTE_RCV ? "Voice Playback" : "Open");
+	if (rc == 0)
+		rc = alsa_ctl_save_and_set(ctx, ctl_fd, slot++,
+					   "Handset Volume",
+					   ctx->route == ROUTE_RCV ? ctx->handset_vol : 0, NULL);
+	if (rc == 0)
+		rc = alsa_ctl_save_and_set(ctx, ctl_fd, slot++,
+					   "I2S3_CH1 PCM_2_CAP_CH1",
+					   ctx->route == ROUTE_SPK ? 1 : 0, NULL);
+	if (rc == 0)
+		rc = alsa_ctl_save_and_set(ctx, ctl_fd, slot++,
+					   "I2S3_CH2 PCM_2_CAP_CH1",
+					   ctx->route == ROUTE_SPK ? 1 : 0, NULL);
 	close(ctl_fd);
 	if (rc < 0) {
 		fprintf(stderr, "[speech] mixer setup failed: %s\n",
@@ -453,6 +651,7 @@ static int alsa_start_hostless(struct speech_ctx *ctx)
 		alsa_restore_saved_ctls(ctx);
 		return rc;
 	}
+	ctx->earpiece_enabled = (ctx->route == ROUTE_RCV);
 
 	ctx->pcm_pb_fd = alsa_open_hostless_dir(ctx->card, ctx->hostless_dev,
 						false, ctx->rate);
@@ -566,6 +765,7 @@ static int handle_rx_packet(struct speech_ctx *ctx, const uint8_t *buf,
 
 	rc = sph_parse_rx(buf, len, &msg);
 	if (rc < 0) {
+		ctx->sm.rx_parse_errs++;
 		fprintf(stderr, "[speech] RX parse err=%d len=%zu\n", rc, len);
 		return 0;
 	}
@@ -587,6 +787,7 @@ static int handle_rx_packet(struct speech_ctx *ctx, const uint8_t *buf,
 	case SPH_ACT_ACK_NET_CODEC:
 		return tx_mbx(ctx, MSG_A2M_NET_CODEC_ACK, 0, 0, false);
 	case SPH_ACT_P2W_DL_REQ:
+		sph_gap_stats_record(&ctx->dl_gap, now_ms(), P2W_LATE_GAP_MS);
 		if (ctx->shm) {
 			uint16_t req = msg.param16;
 			uint8_t frame[1920];
@@ -604,15 +805,19 @@ static int handle_rx_packet(struct speech_ctx *ctx, const uint8_t *buf,
 				return tx_mbx(ctx, MSG_A2M_P2W_DL_DATA_NOTIFY,
 					      wlen, widx, false);
 			}
+			ctx->ap_tx_underruns++;
 		}
 		return 0;
 	case SPH_ACT_P2W_UL_NOTIFY:
+		sph_gap_stats_record(&ctx->ul_gap, now_ms(), P2W_LATE_GAP_MS);
 		if (ctx->shm) {
 			struct sph_pcm_stats st;
 
 			if (sph_shm_md_drain(ctx->shm, &st) >= 0) {
 				ctx->last_md_stats = st;
 				ctx->md_rx_frames += st.packets;
+			} else {
+				ctx->md_rx_drops++;
 			}
 			return tx_mbx(ctx, MSG_A2M_P2W_UL_DATA_ACK, 0, 0, false);
 		}
@@ -710,6 +915,22 @@ static int open_md_fds(struct speech_ctx *ctx)
 	}
 
 	sph_sm_on_open(&ctx->sm);
+	/*
+	 * On a speech-only restart after MD1 already sent MD_ALIVE (0xafa0),
+	 * shm is reused with md_flag=1 and GET_MD_STATE reports 2 (ready).
+	 * Allow SPH_ON immediately instead of wedging in wait_alive.
+	 */
+	if (!ctx->shm_formatted_once &&
+	    (sph_get_le32(ctx->shm + SPH_SHM_MD_FLAG_OFF) & 1u)) {
+		unsigned int md_state = 0;
+
+		if (ioctl(ctx->aud_fd, MTK_CCCI_IOC_GET_MD_STATE, &md_state) == 0 &&
+		    md_state == 2u) {
+			ctx->sm.state = SPH_ST_READY;
+			fprintf(stderr,
+				"[speech] md already ready (GET_MD_STATE=2, shm reused)\n");
+		}
+	}
 	ctx->open_ms = now_ms();
 	ctx->auto_started = false;
 	return 0;
@@ -761,6 +982,8 @@ static int cmd_p2w_set(struct speech_ctx *ctx, bool on, bool wb)
 	if (on) {
 		uint16_t flag = wb ? SPH_P2W_FLAG_WB : SPH_P2W_FLAG_NB;
 
+		sph_gap_stats_reset(&ctx->dl_gap);
+		sph_gap_stats_reset(&ctx->ul_gap);
 		rc = tx_mbx(ctx, MSG_A2M_PCM2WAY_ON, flag, 0, true);
 		if (rc < 0)
 			return rc;
@@ -788,6 +1011,9 @@ static int cmd_sph_off(struct speech_ctx *ctx)
 	}
 	ctx->sm.loopback = false;
 	ctx->tone_hz = 0;
+	ctx->mm_auto_speech = false;
+	sph_gap_stats_reset(&ctx->dl_gap);
+	sph_gap_stats_reset(&ctx->ul_gap);
 	alsa_close_hostless(ctx);
 	return rc;
 }
@@ -951,14 +1177,18 @@ static void ctl_reply(int fd, const char *line)
 	(void)write(fd, "\n", 1);
 }
 
-static void format_status(const struct speech_ctx *ctx, char *buf, size_t cap)
+static void format_status(struct speech_ctx *ctx, char *buf, size_t cap)
 {
 	struct sph_ring_desc ap = { 0 }, md = { 0 };
+	const char *pb_st, *cp_st;
+	unsigned long long pb_hw, cp_hw;
 
 	if (ctx->shm) {
 		sph_shm_read_desc(ctx->shm, SPH_SHM_AP_DESC_OFF, &ap);
 		sph_shm_read_desc(ctx->shm, SPH_SHM_MD_DESC_OFF, &md);
 	}
+	alsa_query_pcm_status(ctx->pcm_pb_fd, &pb_st, &pb_hw, &ctx->pcm_pb_xruns);
+	alsa_query_pcm_status(ctx->pcm_cp_fd, &cp_st, &cp_hw, &ctx->pcm_cp_xruns);
 	snprintf(buf, cap,
 		 "{\"ok\":true,\"state\":\"%s\",\"md_alive_seen\":%s,"
 		 "\"md_alive_acked\":%s,\"epof_seen\":%s,\"loopback\":%s,"
@@ -969,10 +1199,19 @@ static void format_status(const struct speech_ctx *ctx, char *buf, size_t cap)
 		 "\"tone_hz\":%u,\"tone_amp\":%u,"
 		 "\"last_rx\":\"0x%04x\",\"last_tx\":\"0x%04x\","
 		 "\"rx_count\":%u,\"tx_count\":%u,\"ack_count\":%u,"
+		 "\"rx_parse_errs\":%u,\"net_codec_count\":%u,\"rat_info_count\":%u,"
+		 "\"last_net_codec_p16\":\"0x%04x\",\"last_rat_info_p16\":\"0x%04x\","
 		 "\"dl_req_count\":%u,\"ul_notify_count\":%u,"
 		 "\"ap_tx_frames\":%llu,\"md_rx_frames\":%llu,"
+		 "\"ap_tx_underruns\":%u,\"md_rx_drops\":%u,"
+		 "\"dl_req_max_gap_ms\":%u,\"dl_req_late_count\":%u,"
+		 "\"ul_notify_max_gap_ms\":%u,\"ul_notify_late_count\":%u,"
+		 "\"pcm_pb_state\":\"%s\",\"pcm_pb_hw_ptr\":%llu,\"pcm_pb_xruns\":%u,"
+		 "\"pcm_cp_state\":\"%s\",\"pcm_cp_hw_ptr\":%llu,\"pcm_cp_xruns\":%u,"
 		 "\"md_rx_rms\":%.1f,\"md_rx_peak\":%u,\"md_rx_nz\":%u,"
 		 "\"ap_r\":%u,\"ap_w\":%u,\"md_r\":%u,\"md_w\":%u,"
+		 "\"mm_connected\":%s,\"mm_active_calls\":%d,"
+		 "\"mm_auto_speech\":%s,\"mm_call_events\":%u,"
 		 "\"reopens\":%u}",
 		 sph_state_name(ctx->sm.state),
 		 ctx->sm.md_alive_seen ? "true" : "false",
@@ -988,12 +1227,24 @@ static void format_status(const struct speech_ctx *ctx, char *buf, size_t cap)
 		 ctx->tone_hz, ctx->tone_amp,
 		 ctx->sm.last_rx_id, ctx->sm.last_tx_id,
 		 ctx->sm.rx_count, ctx->sm.tx_count, ctx->sm.ack_count,
+		 ctx->sm.rx_parse_errs, ctx->sm.net_codec_count,
+		 ctx->sm.rat_info_count, ctx->sm.last_net_codec_p16,
+		 ctx->sm.last_rat_info_p16,
 		 ctx->sm.dl_req_count, ctx->sm.ul_notify_count,
 		 (unsigned long long)ctx->ap_tx_frames,
 		 (unsigned long long)ctx->md_rx_frames,
+		 ctx->ap_tx_underruns, ctx->md_rx_drops,
+		 ctx->dl_gap.max_gap_ms, ctx->dl_gap.late_count,
+		 ctx->ul_gap.max_gap_ms, ctx->ul_gap.late_count,
+		 pb_st, pb_hw, ctx->pcm_pb_xruns,
+		 cp_st, cp_hw, ctx->pcm_cp_xruns,
 		 ctx->last_md_stats.rms, ctx->last_md_stats.peak,
 		 ctx->last_md_stats.nonzero,
 		 ap.read_idx, ap.write_idx, md.read_idx, md.write_idx,
+		 ctx->mm_connected ? "true" : "false",
+		 sph_call_tracker_active_count(&ctx->calls),
+		 ctx->mm_auto_speech ? "true" : "false",
+		 ctx->calls.events,
 		 ctx->sm.reopens);
 }
 
@@ -1001,7 +1252,7 @@ static void handle_ctl_line(struct speech_ctx *ctx, int fd, const char *line)
 {
 	char cmd[64];
 	char str[64];
-	char resp[1024];
+	char resp[2048];
 	long iv;
 	bool bv;
 	int rc;
@@ -1123,6 +1374,28 @@ static void handle_ctl_line(struct speech_ctx *ctx, int fd, const char *line)
 			 (long)ctx->dl_gain, (long)ctx->enh1_gain,
 			 (long)ctx->ul_gain);
 		ctl_reply(fd, resp);
+	} else if (strcmp(cmd, "route") == 0) {
+		enum route_mode next_route = ctx->route;
+
+		if (!json_get_str(line, "route", str, sizeof(str)) ||
+		    parse_route_str(str, &next_route) < 0) {
+			ctl_reply(fd, "{\"ok\":false,\"error\":\"bad route\"}");
+			return;
+		}
+		if (json_get_int(line, "handset_vol", &iv))
+			ctx->handset_vol = (int)iv;
+		if (ctx->hostless_active)
+			rc = alsa_apply_route_live(ctx, next_route);
+		else {
+			ctx->route = next_route;
+			rc = 0;
+		}
+		snprintf(resp, sizeof(resp),
+			 "{\"ok\":%s,\"rc\":%d,\"route\":\"%s\",\"earpiece_enabled\":%s}",
+			 rc == 0 ? "true" : "false", rc,
+			 route_name(ctx->route),
+			 ctx->earpiece_enabled ? "true" : "false");
+		ctl_reply(fd, resp);
 	} else if (strcmp(cmd, "mute") == 0) {
 		bool ulm = ctx->ul_mute;
 		bool dlm = ctx->dl_mute;
@@ -1187,6 +1460,264 @@ static int open_ctl_socket(const char *path)
 	return fd;
 }
 
+/* ---- System D-Bus ModemManager1 Voice call lifecycle watcher ---- */
+
+static enum route_mode detect_initial_mm_route(struct speech_ctx *ctx)
+{
+	int ctl_fd;
+	bool spk_on = false;
+
+	if (ctx->no_alsa)
+		return ctx->route;
+	ctl_fd = alsa_ctl_open(ctx->card);
+	if (ctl_fd < 0)
+		return ctx->route;
+	if (alsa_ctl_read_bool(ctl_fd, "I2S3_CH1 PCM_2_CAP_CH1", &spk_on) == 0 &&
+	    spk_on) {
+		close(ctl_fd);
+		return ROUTE_SPK;
+	}
+	close(ctl_fd);
+	return ROUTE_RCV;
+}
+
+static void mm_sync_speech_state(struct speech_ctx *ctx)
+{
+	int active = sph_call_tracker_active_count(&ctx->calls);
+
+	if (active > 0) {
+		if (ctx->aud_fd >= 0 && ctx->sm.state == SPH_ST_READY) {
+			ctx->route = detect_initial_mm_route(ctx);
+			fprintf(stderr,
+				"[speech] mm_call active=%d -> sph_on route=%s\n",
+				active, route_name(ctx->route));
+			if (cmd_sph_on(ctx, false) == 0)
+				ctx->mm_auto_speech = true;
+		}
+	} else if (ctx->mm_auto_speech) {
+		fprintf(stderr, "[speech] mm_call active=0 -> sph_off\n");
+		(void)cmd_sph_off(ctx);
+		ctx->mm_auto_speech = false;
+	}
+}
+
+static void mm_query_call_state(struct speech_ctx *ctx, const char *path)
+{
+	sd_bus_message *reply = NULL;
+	sd_bus_error err = SD_BUS_ERROR_NULL;
+	int32_t st = SPH_MM_CALL_STATE_UNKNOWN;
+	int rc;
+
+	if (!ctx->bus || !path)
+		return;
+	rc = sd_bus_call_method(ctx->bus, MM_BUS_NAME, path,
+				"org.freedesktop.DBus.Properties", "Get",
+				&err, &reply, "ss", MM_CALL_IFACE, "State");
+	if (rc >= 0 &&
+	    sd_bus_message_enter_container(reply, 'v', "i") >= 0 &&
+	    sd_bus_message_read_basic(reply, 'i', &st) >= 0) {
+		(void)sph_call_tracker_update(&ctx->calls, path, st);
+		fprintf(stderr, "[speech] mm_call query state=%d active=%d\n",
+			st, sph_call_tracker_active_count(&ctx->calls));
+		mm_sync_speech_state(ctx);
+	}
+	sd_bus_error_free(&err);
+	sd_bus_message_unref(reply);
+}
+
+static void mm_resync_existing_calls(struct speech_ctx *ctx)
+{
+	sd_bus_message *reply = NULL;
+	sd_bus_error err = SD_BUS_ERROR_NULL;
+	int rc;
+
+	if (!ctx->bus)
+		return;
+	sph_call_tracker_clear(&ctx->calls);
+	rc = sd_bus_call_method(ctx->bus, MM_BUS_NAME, MM_ROOT_PATH,
+				"org.freedesktop.DBus.ObjectManager",
+				"GetManagedObjects", &err, &reply, NULL);
+	if (rc < 0) {
+		sd_bus_error_free(&err);
+		return;
+	}
+	if (sd_bus_message_enter_container(reply, 'a', "{oa{sa{sv}}}") >= 0) {
+		while (sd_bus_message_enter_container(reply, 'e', "oa{sa{sv}}") > 0) {
+			const char *obj_path = NULL;
+
+			if (sd_bus_message_read(reply, "o", &obj_path) >= 0 &&
+			    sd_bus_message_enter_container(reply, 'a', "{sa{sv}}") >= 0) {
+				while (sd_bus_message_enter_container(reply, 'e', "sa{sv}") > 0) {
+					const char *iface = NULL;
+
+					if (sd_bus_message_read(reply, "s", &iface) >= 0 &&
+					    iface && strcmp(iface, MM_CALL_IFACE) == 0 &&
+					    sd_bus_message_enter_container(reply, 'a', "{sv}") >= 0) {
+						while (sd_bus_message_enter_container(reply, 'e', "sv") > 0) {
+							const char *prop = NULL;
+
+							if (sd_bus_message_read(reply, "s", &prop) >= 0 &&
+							    prop && strcmp(prop, "State") == 0 &&
+							    sd_bus_message_enter_container(reply, 'v', "i") >= 0) {
+								int32_t st = 0;
+
+								if (sd_bus_message_read(reply, "i", &st) >= 0 && obj_path)
+									(void)sph_call_tracker_update(&ctx->calls, obj_path, st);
+								sd_bus_message_exit_container(reply);
+							} else {
+								(void)sd_bus_message_skip(reply, "v");
+							}
+							sd_bus_message_exit_container(reply);
+						}
+						sd_bus_message_exit_container(reply);
+					} else {
+						(void)sd_bus_message_skip(reply, "a{sv}");
+					}
+					sd_bus_message_exit_container(reply);
+				}
+				sd_bus_message_exit_container(reply);
+			}
+			sd_bus_message_exit_container(reply);
+		}
+		sd_bus_message_exit_container(reply);
+	}
+	sd_bus_error_free(&err);
+	sd_bus_message_unref(reply);
+	ctx->mm_sync_needed = false;
+	fprintf(stderr, "[speech] mm_call sync active=%d\n",
+		sph_call_tracker_active_count(&ctx->calls));
+	mm_sync_speech_state(ctx);
+}
+
+static int on_mm_name_owner_changed(sd_bus_message *m, void *userdata,
+				    sd_bus_error *ret_error)
+{
+	struct speech_ctx *ctx = userdata;
+	const char *name = NULL, *old_owner = NULL, *new_owner = NULL;
+
+	(void)ret_error;
+	if (sd_bus_message_read(m, "sss", &name, &old_owner, &new_owner) < 0)
+		return 0;
+	if (!name || strcmp(name, MM_BUS_NAME) != 0)
+		return 0;
+	if (!new_owner || !new_owner[0]) {
+		sph_call_tracker_clear(&ctx->calls);
+		fprintf(stderr, "[speech] mm_owner lost\n");
+		mm_sync_speech_state(ctx);
+	} else {
+		fprintf(stderr, "[speech] mm_owner ready\n");
+		ctx->mm_sync_needed = true;
+	}
+	return 0;
+}
+
+static int on_mm_call_added(sd_bus_message *m, void *userdata,
+			    sd_bus_error *ret_error)
+{
+	struct speech_ctx *ctx = userdata;
+	const char *path = NULL;
+
+	(void)ret_error;
+	if (sd_bus_message_read(m, "o", &path) < 0 || !path)
+		return 0;
+	mm_query_call_state(ctx, path);
+	return 0;
+}
+
+static int on_mm_call_deleted(sd_bus_message *m, void *userdata,
+			      sd_bus_error *ret_error)
+{
+	struct speech_ctx *ctx = userdata;
+	const char *path = NULL;
+
+	(void)ret_error;
+	if (sd_bus_message_read(m, "o", &path) < 0 || !path)
+		return 0;
+	(void)sph_call_tracker_remove(&ctx->calls, path);
+	fprintf(stderr, "[speech] mm_call deleted active=%d\n",
+		sph_call_tracker_active_count(&ctx->calls));
+	mm_sync_speech_state(ctx);
+	return 0;
+}
+
+static int on_mm_call_state_changed(sd_bus_message *m, void *userdata,
+				    sd_bus_error *ret_error)
+{
+	struct speech_ctx *ctx = userdata;
+	const char *path = sd_bus_message_get_path(m);
+	int32_t old_st = 0, new_st = 0;
+	uint32_t reason = 0;
+
+	(void)ret_error;
+	if (!path || sd_bus_message_read(m, "iiu", &old_st, &new_st, &reason) < 0)
+		return 0;
+	(void)sph_call_tracker_update(&ctx->calls, path, new_st);
+	fprintf(stderr,
+		"[speech] mm_call state %d->%d reason=%u active=%d\n",
+		old_st, new_st, reason,
+		sph_call_tracker_active_count(&ctx->calls));
+	mm_sync_speech_state(ctx);
+	return 0;
+}
+
+static int open_mm_bus(struct speech_ctx *ctx)
+{
+	int rc;
+
+	if (ctx->no_mm || ctx->bus)
+		return 0;
+	rc = sd_bus_open_system(&ctx->bus);
+	if (rc < 0) {
+		ctx->bus = NULL;
+		ctx->mm_connected = false;
+		return rc;
+	}
+	rc = sd_bus_add_match(ctx->bus, NULL,
+			      "type='signal',sender='org.freedesktop.DBus',"
+			      "interface='org.freedesktop.DBus',"
+			      "member='NameOwnerChanged',"
+			      "arg0='" MM_BUS_NAME "'",
+			      on_mm_name_owner_changed, ctx);
+	if (rc >= 0)
+		rc = sd_bus_add_match(ctx->bus, NULL,
+				      "type='signal',sender='" MM_BUS_NAME "',"
+				      "interface='" MM_VOICE_IFACE "',"
+				      "member='CallAdded'",
+				      on_mm_call_added, ctx);
+	if (rc >= 0)
+		rc = sd_bus_add_match(ctx->bus, NULL,
+				      "type='signal',sender='" MM_BUS_NAME "',"
+				      "interface='" MM_VOICE_IFACE "',"
+				      "member='CallDeleted'",
+				      on_mm_call_deleted, ctx);
+	if (rc >= 0)
+		rc = sd_bus_add_match(ctx->bus, NULL,
+				      "type='signal',sender='" MM_BUS_NAME "',"
+				      "interface='" MM_CALL_IFACE "',"
+				      "member='StateChanged'",
+				      on_mm_call_state_changed, ctx);
+	if (rc < 0) {
+		sd_bus_unref(ctx->bus);
+		ctx->bus = NULL;
+		ctx->mm_connected = false;
+		return rc;
+	}
+	ctx->mm_connected = true;
+	ctx->mm_sync_needed = true;
+	fprintf(stderr, "[speech] connected to system D-Bus for ModemManager Voice\n");
+	return 0;
+}
+
+static void close_mm_bus(struct speech_ctx *ctx)
+{
+	if (ctx->bus) {
+		sd_bus_unref(ctx->bus);
+		ctx->bus = NULL;
+	}
+	ctx->mm_connected = false;
+	ctx->mm_sync_needed = false;
+}
+
 static void usage(const char *argv0)
 {
 	fprintf(stderr,
@@ -1200,6 +1731,7 @@ static void usage(const char *argv0)
 		"  --route rcv|spk|none  Audio DL route (default rcv)\n"
 		"  --handset-vol N     MT6369 Handset Volume (default %d)\n"
 		"  --auto-sph-on       Send SPH_ON automatically after MD_ALIVE\n"
+		"  --no-mm             Disable ModemManager1 Voice call watcher\n"
 		"  --no-alsa           Protocol-only mode (do not open ALSA)\n"
 		"  --verbose           Log every RX/TX message including 20ms data\n",
 		argv0, DEFAULT_AUD_DEV, DEFAULT_RAW_DEV, DEFAULT_CTL_SOCK,
@@ -1219,6 +1751,7 @@ int main(int argc, char **argv)
 		{ "route", required_argument, NULL, 'o' },
 		{ "handset-vol", required_argument, NULL, 'v' },
 		{ "auto-sph-on", no_argument, NULL, 'A' },
+		{ "no-mm", no_argument, NULL, 'M' },
 		{ "no-alsa", no_argument, NULL, 'N' },
 		{ "verbose", no_argument, NULL, 'V' },
 		{ "help", no_argument, NULL, 'h' },
@@ -1287,6 +1820,9 @@ int main(int argc, char **argv)
 		case 'A':
 			ctx.auto_sph_on = true;
 			break;
+		case 'M':
+			ctx.no_mm = true;
+			break;
 		case 'N':
 			ctx.no_alsa = true;
 			break;
@@ -1320,11 +1856,28 @@ int main(int argc, char **argv)
 		route_name(ctx.route), ctx.rate);
 
 	while (!g_stop) {
-		struct pollfd pfds[3];
+		struct pollfd pfds[4];
 		int nfds = 0;
-		int idx_aud = -1, idx_listen = -1, idx_ctl = -1;
+		int idx_aud = -1, idx_listen = -1, idx_ctl = -1, idx_bus = -1;
 		uint64_t now = now_ms();
-		int prc;
+		int prc, timeout_ms = 250;
+
+		if (!ctx.no_mm && !ctx.bus && now >= ctx.next_bus_retry_ms) {
+			int brc = open_mm_bus(&ctx);
+
+			if (brc < 0) {
+				fprintf(stderr,
+					"[speech] mm sd-bus open failed: %s (retry in 3s)\n",
+					strerror(-brc));
+				ctx.next_bus_retry_ms = now + 3000u;
+			}
+		}
+		if (ctx.bus && ctx.mm_sync_needed)
+			mm_resync_existing_calls(&ctx);
+		if (ctx.bus) {
+			while (sd_bus_process(ctx.bus, NULL) > 0)
+				;
+		}
 
 		if (ctx.aud_fd < 0 && now >= next_open_ms) {
 			int rc = open_md_fds(&ctx);
@@ -1347,6 +1900,10 @@ int main(int argc, char **argv)
 			ctx.auto_started = true;
 			(void)cmd_sph_on(&ctx, false);
 		}
+		if (!ctx.no_mm && ctx.aud_fd >= 0 && ctx.sm.state == SPH_ST_READY &&
+		    sph_call_tracker_active_count(&ctx.calls) > 0) {
+			mm_sync_speech_state(&ctx);
+		}
 
 		if (ctx.aud_fd >= 0) {
 			idx_aud = nfds;
@@ -1364,8 +1921,24 @@ int main(int argc, char **argv)
 			pfds[nfds].events = POLLIN;
 			nfds++;
 		}
+		if (ctx.bus) {
+			int bfd = sd_bus_get_fd(ctx.bus);
+			int bev = sd_bus_get_events(ctx.bus);
+			uint64_t busec = 0;
 
-		prc = poll(pfds, nfds, 250);
+			if (bfd >= 0) {
+				idx_bus = nfds;
+				pfds[nfds].fd = bfd;
+				pfds[nfds].events = (short)bev;
+				nfds++;
+			}
+			if (sd_bus_get_timeout(ctx.bus, &busec) > 0 && busec != UINT64_MAX) {
+				if (timeout_ms > 50)
+					timeout_ms = 50;
+			}
+		}
+
+		prc = poll(pfds, nfds, timeout_ms);
 		if (prc < 0) {
 			if (errno == EINTR)
 				continue;
@@ -1375,6 +1948,17 @@ int main(int argc, char **argv)
 		}
 		if (prc == 0)
 			continue;
+
+		if (idx_bus >= 0 && pfds[idx_bus].revents) {
+			if (pfds[idx_bus].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+				fprintf(stderr, "[speech] mm sd-bus disconnected, retrying\n");
+				close_mm_bus(&ctx);
+				ctx.next_bus_retry_ms = now_ms() + 3000u;
+			} else {
+				while (sd_bus_process(ctx.bus, NULL) > 0)
+					;
+			}
+		}
 
 		if (idx_aud >= 0 && pfds[idx_aud].revents) {
 			if (pfds[idx_aud].revents & (POLLHUP | POLLERR | POLLNVAL)) {
@@ -1412,9 +1996,7 @@ int main(int argc, char **argv)
 				ctx.ctl_fd = nfd;
 				ctl_len = 0;
 			}
-		}
-
-		if (idx_ctl >= 0 && pfds[idx_ctl].revents) {
+		} else if (idx_ctl >= 0 && pfds[idx_ctl].revents) {
 			if (pfds[idx_ctl].revents & (POLLHUP | POLLERR | POLLNVAL)) {
 				close(ctx.ctl_fd);
 				ctx.ctl_fd = -1;
@@ -1458,6 +2040,7 @@ int main(int argc, char **argv)
 
 	fprintf(stderr, "[speech] shutting down\n");
 	(void)cmd_sph_off(&ctx);
+	close_mm_bus(&ctx);
 	close_md_fds(&ctx);
 	if (ctx.ctl_fd >= 0)
 		close(ctx.ctl_fd);

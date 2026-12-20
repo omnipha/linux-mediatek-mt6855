@@ -1,5 +1,6 @@
 """Host unit tests for kingkong-11-speech Gen97 protocol helpers and service."""
 
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -11,6 +12,7 @@ HEADER_PATH = SPEECH_DIR / "kingkong-11-speech.h"
 SRC_PATH = SPEECH_DIR / "kingkong-11-speech.c"
 UNIT_PATH = SPEECH_DIR / "kingkong-11-speech.service"
 MODEM_UNIT_PATH = SPEECH_DIR / "kingkong-11-modem.service"
+UCM_DIR = SPEECH_DIR / "ucm2" / "mt6855-mt6369"
 
 
 def _parse_systemd_unit(path: Path) -> dict[str, dict[str, list[str]]]:
@@ -244,6 +246,72 @@ static void test_state_machine(void)
 	/* Disconnect increments reopen counter */
 	sph_sm_on_disconnect(&sm);
 	assert(sm.state == SPH_ST_DISCONNECTED && sm.reopens == 1);
+
+	/* NET_CODEC_INFO and RAT_INFO counters & tags */
+	m.msg_id = MSG_M2A_NET_CODEC_INFO;
+	m.param16 = 0x0016u;
+	assert(sph_sm_on_rx(&sm, &m) == SPH_ACT_ACK_NET_CODEC);
+	assert(sm.net_codec_count == 1 && sm.last_net_codec_p16 == 0x0016u);
+	m.msg_id = MSG_M2A_RAT_INFO;
+	m.param16 = 0x0002u;
+	assert(sph_sm_on_rx(&sm, &m) == SPH_ACT_NONE);
+	assert(sm.rat_info_count == 1 && sm.last_rat_info_p16 == 0x0002u);
+}
+
+static void test_gap_stats_and_call_tracker(void)
+{
+	struct sph_gap_stats gs;
+	struct sph_call_tracker ct;
+	char pbuf[32];
+	int i;
+
+	sph_gap_stats_reset(&gs);
+	sph_gap_stats_record(&gs, 1000u, 35u);
+	assert(gs.count == 1 && gs.max_gap_ms == 0 && gs.late_count == 0);
+	sph_gap_stats_record(&gs, 1020u, 35u);
+	assert(gs.count == 2 && gs.max_gap_ms == 20 && gs.late_count == 0);
+	sph_gap_stats_record(&gs, 1070u, 35u);
+	assert(gs.count == 3 && gs.max_gap_ms == 50 && gs.late_count == 1);
+	/* Backwards timestamp must not underflow */
+	sph_gap_stats_record(&gs, 1060u, 35u);
+	assert(gs.count == 4 && gs.max_gap_ms == 50 && gs.late_count == 1);
+
+	memset(&ct, 0, sizeof(ct));
+	assert(!sph_mm_state_needs_speech(SPH_MM_CALL_STATE_UNKNOWN));
+	assert(!sph_mm_state_needs_speech(SPH_MM_CALL_STATE_RINGING_IN));
+	assert(!sph_mm_state_needs_speech(SPH_MM_CALL_STATE_WAITING));
+	assert(!sph_mm_state_needs_speech(SPH_MM_CALL_STATE_TERMINATED));
+	assert(sph_mm_state_needs_speech(SPH_MM_CALL_STATE_DIALING));
+	assert(sph_mm_state_needs_speech(SPH_MM_CALL_STATE_RINGING_OUT));
+	assert(sph_mm_state_needs_speech(SPH_MM_CALL_STATE_ACTIVE));
+	assert(sph_mm_state_needs_speech(SPH_MM_CALL_STATE_HELD));
+
+	/* MT ringing-in stays inactive until answered */
+	assert(sph_call_tracker_update(&ct, "/org/freedesktop/ModemManager1/Call/1",
+				       SPH_MM_CALL_STATE_RINGING_IN) == 0);
+	assert(sph_call_tracker_active_count(&ct) == 0);
+	assert(sph_call_tracker_update(&ct, "/org/freedesktop/ModemManager1/Call/1",
+				       SPH_MM_CALL_STATE_ACTIVE) == 0);
+	assert(sph_call_tracker_active_count(&ct) == 1);
+
+	/* Second MO dialing call keeps active count == 2; hanging up 1 leaves 1 */
+	assert(sph_call_tracker_update(&ct, "/org/freedesktop/ModemManager1/Call/2",
+				       SPH_MM_CALL_STATE_DIALING) == 0);
+	assert(sph_call_tracker_active_count(&ct) == 2);
+	assert(sph_call_tracker_update(&ct, "/org/freedesktop/ModemManager1/Call/1",
+				       SPH_MM_CALL_STATE_TERMINATED) == 0);
+	assert(sph_call_tracker_active_count(&ct) == 1);
+	assert(sph_call_tracker_remove(&ct, "/org/freedesktop/ModemManager1/Call/2") == 0);
+	assert(sph_call_tracker_active_count(&ct) == 0);
+
+	/* Slot cap and MM restart clear */
+	for (i = 0; i < (int)SPH_MM_MAX_CALLS; i++) {
+		snprintf(pbuf, sizeof(pbuf), "/Call/%d", i);
+		assert(sph_call_tracker_update(&ct, pbuf, SPH_MM_CALL_STATE_ACTIVE) == 0);
+	}
+	assert(sph_call_tracker_update(&ct, "/Call/overflow", SPH_MM_CALL_STATE_ACTIVE) == -2);
+	sph_call_tracker_clear(&ct);
+	assert(sph_call_tracker_active_count(&ct) == 0);
 }
 
 int main(void)
@@ -252,6 +320,7 @@ int main(void)
 	test_ack_pairing_and_gain_clamps();
 	test_shm_format_and_ring_wrap();
 	test_state_machine();
+	test_gap_stats_and_call_tracker();
 	puts("OK");
 	return 0;
 }
@@ -280,7 +349,7 @@ class TestKingKong11Speech(unittest.TestCase):
             subprocess.run(
                 [
                     "gcc", "-O2", "-Wall", "-Wextra", "-Werror",
-                    str(SRC_PATH), "-o", str(bin_file), "-lm",
+                    str(SRC_PATH), "-o", str(bin_file), "-lm", "-lsystemd",
                 ],
                 check=True,
             )
@@ -289,6 +358,7 @@ class TestKingKong11Speech(unittest.TestCase):
             self.assertIn("--aud-dev", res.stderr)
             self.assertIn("--raw-dev", res.stderr)
             self.assertIn("--auto-sph-on", res.stderr)
+            self.assertIn("--no-mm", res.stderr)
 
     def test_systemd_unit_orders_after_modem(self):
         parsed = _parse_systemd_unit(UNIT_PATH)
@@ -315,6 +385,59 @@ class TestKingKong11Speech(unittest.TestCase):
         src = SRC_PATH.read_text(encoding="utf-8") + HEADER_PATH.read_text(encoding="utf-8")
         for forbidden in ("ttyMTMD", "AT+E", "/run/kingkong-11-modem"):
             self.assertNotIn(forbidden, src)
+
+    def test_ucm2_profiles_cover_hifi_and_voice_call_without_stealing_hostless(self):
+        master = (UCM_DIR / "mt6855-mt6369.conf").read_text(encoding="utf-8")
+        hifi = (UCM_DIR / "HiFi.conf").read_text(encoding="utf-8")
+        voice = (UCM_DIR / "VoiceCall.conf").read_text(encoding="utf-8")
+
+        self.assertIn('SectionUseCase."HiFi"', master)
+        self.assertIn('SectionUseCase."Voice Call"', master)
+        self.assertIn('SectionDevice."Speaker"', hifi)
+        self.assertIn('SectionDevice."Headphones"', hifi)
+        self.assertIn('JackControl "Headset Jack"', hifi)
+        self.assertIn('SectionDevice."Mic"', hifi)
+        self.assertIn('CapturePCM "hw:${CardId},3"', hifi)
+
+        self.assertIn('SectionDevice."Earpiece"', voice)
+        self.assertIn('SectionDevice."Speaker"', voice)
+        self.assertIn('SectionDevice."Mic"', voice)
+        self.assertIn('PlaybackPCM "hw:${CardId},0"', voice)
+        self.assertIn('CapturePCM "hw:${CardId},3"', voice)
+        # Must not steal hw:0,5 (Hostless_Speech), owned by kingkong-11-speech.
+        for name, txt in (("HiFi.conf", hifi), ("VoiceCall.conf", voice)):
+            self.assertNotRegex(txt, r'(Playback|Capture)PCM\s+"hw:\$\{CardId\},5"', name)
+
+        known_ctls = {
+            "MTKAIF_DMIC Switch",
+            "UL_SRC_MUX",
+            "DAC In Mux",
+            "I2S3_HD_Mux",
+            "I2S3_CH1 DL1_CH1",
+            "I2S3_CH2 DL1_CH2",
+            "I2S3_CH1 PCM_2_CAP_CH1",
+            "I2S3_CH2 PCM_2_CAP_CH1",
+            "ADDA_DL_CH1 DL1_CH1",
+            "ADDA_DL_CH2 DL1_CH2",
+            "ADDA_DL_CH1 PCM_2_CAP_CH1",
+            "ADDA_DL_CH2 PCM_2_CAP_CH1",
+            "PCM_2_PB_CH1 ADDA_UL_CH1",
+            "UL1_CH1 ADDA_UL_CH1",
+            "UL1_CH2 ADDA_UL_CH2",
+            "RCV Mux",
+            "Handset Volume",
+            "HPL Mux",
+            "HPR Mux",
+            "PGA_L_Mux",
+            "PGA_R_Mux",
+            "ADC_L_Mux",
+            "ADC_R_Mux",
+            "PGA1 Volume",
+            "PGA2 Volume",
+        }
+        for name, txt in (("HiFi.conf", hifi), ("VoiceCall.conf", voice)):
+            for m in re.finditer(r'cset\s+"name=\'([^\']+)\'', txt):
+                self.assertIn(m.group(1), known_ctls, f"{name}: unknown ctl {m.group(1)}")
 
 
 if __name__ == "__main__":
