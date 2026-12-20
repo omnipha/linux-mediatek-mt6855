@@ -523,6 +523,58 @@ static void mt6375_test_critical_voltage_bypass(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, b.cap_pct, 10);
 }
 
+static void mt6375_test_otg_boost_not_online_or_charging(struct kunit *test)
+{
+	const unsigned long hold = msecs_to_jiffies(MT6375_CAP_UNPLUG_HOLD_MS);
+	const unsigned long t0 = 1000 * HZ;
+	const unsigned long t1 = t0 + 10 * HZ;
+	struct mt6375_battery b;
+
+	/* Sourcing 5 V OTG boost must never report charger online */
+	KUNIT_EXPECT_FALSE(test,
+			   mt6375_is_charger_online(5018, true, MT6375_IC_STAT_OTG));
+	KUNIT_EXPECT_FALSE(test,
+			   mt6375_is_charger_online(5018, false, MT6375_IC_STAT_OTG));
+	KUNIT_EXPECT_FALSE(test,
+			   mt6375_is_charger_online(5018, true, MT6375_IC_STAT_FAST));
+	KUNIT_EXPECT_TRUE(test,
+			  mt6375_is_charger_online(5018, false, MT6375_IC_STAT_FAST));
+	KUNIT_EXPECT_FALSE(test,
+			   mt6375_is_charger_online(3900, false, MT6375_IC_STAT_SLEEP));
+
+	/* Full charger -> OTG boost transitions to offline/Discharging and arms hold */
+	mt6375_test_init_bat(&b);
+	b.vbus_mv = 5000;
+	b.chg_en = 1;
+	b.ic_stat = MT6375_IC_STAT_CHG_DONE;
+	b.ibat_ma = 2;
+	b.vbat_mv = 4451;
+	mt6375_update_capacity_at(&b, t0);
+	KUNIT_EXPECT_TRUE(test, b.was_online);
+	KUNIT_EXPECT_EQ(test, b.cap_pct, 100);
+
+	b.vbus_mv = 5018;
+	b.otg_active = true;
+	b.ic_stat = MT6375_IC_STAT_OTG;
+	b.vbat_mv = 4345;
+	mt6375_update_capacity_at(&b, t1);
+	KUNIT_EXPECT_FALSE(test, b.was_online);
+	KUNIT_EXPECT_EQ(test,
+			mt6375_bat_status_from_state(b.was_online, b.chg_en,
+						     b.ic_stat, b.ibat_ma),
+			POWER_SUPPLY_STATUS_DISCHARGING);
+	KUNIT_EXPECT_EQ(test, b.cap_pct, 100);
+	KUNIT_EXPECT_EQ(test, b.cap_hold_until, t1 + hold);
+
+	/* Exiting OTG boost with no charger stays offline without re-arming hold */
+	b.vbus_mv = 0;
+	b.otg_active = false;
+	b.ic_stat = MT6375_IC_STAT_SLEEP;
+	mt6375_update_capacity_at(&b, t1 + 5 * HZ);
+	KUNIT_EXPECT_FALSE(test, b.was_online);
+	KUNIT_EXPECT_EQ(test, b.cap_hold_until, t1 + hold);
+}
+
 static struct kunit_case mt6375_battery_test_cases[] = {
 	KUNIT_CASE(mt6375_test_initial_state),
 	KUNIT_CASE(mt6375_test_full_and_charging_clamp),
@@ -533,6 +585,7 @@ static struct kunit_case mt6375_battery_test_cases[] = {
 	KUNIT_CASE(mt6375_test_timer_expiry_and_jiffies_wrap),
 	KUNIT_CASE(mt6375_test_negative_unavailable_vbat),
 	KUNIT_CASE(mt6375_test_critical_voltage_bypass),
+	KUNIT_CASE(mt6375_test_otg_boost_not_online_or_charging),
 	{}
 };
 

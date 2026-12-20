@@ -19,6 +19,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/pm_wakeirq.h>
+#include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/string.h>
 #include <linux/usb/tcpci.h>
@@ -455,13 +456,25 @@ static int mt6375_otg_enable(struct mt6375_tcpc *priv)
 				      MT6375_MSK_OTG_EN, MT6375_MSK_OTG_EN);
 }
 
+static void mt6375_notify_usb_psy(struct mt6375_tcpc *priv)
+{
+	struct power_supply *psy;
+
+	psy = power_supply_get_by_name("mt6375-usb");
+	if (!psy)
+		return;
+
+	power_supply_changed(psy);
+	power_supply_put(psy);
+}
+
 static int mt6375_otg_disable(struct mt6375_tcpc *priv)
 {
 	int ret, ret2;
 
-	ret = mt6375_otg_set_boost(priv, false);
-	ret2 = mt6375_pmu_update_bits(priv, MT6375_PMU_REG_CHG_TOP1,
-				      MT6375_MSK_OTG_EN, 0);
+	ret = mt6375_pmu_update_bits(priv, MT6375_PMU_REG_CHG_TOP1,
+				     MT6375_MSK_OTG_EN, 0);
+	ret2 = mt6375_otg_set_boost(priv, false);
 	return ret ? ret : ret2;
 }
 
@@ -480,6 +493,7 @@ static int mt6375_set_vbus(struct tcpci *tcpci, struct tcpci_data *data,
 		return ret;
 
 	priv->otg_enabled = source;
+	mt6375_notify_usb_psy(priv);
 	return 1;
 }
 
@@ -526,6 +540,7 @@ static void mt6375_tcpc_unregister(void *data)
 	if (priv->otg_enabled) {
 		mt6375_otg_disable(priv);
 		priv->otg_enabled = false;
+		mt6375_notify_usb_psy(priv);
 	}
 
 	tcpci_unregister_port(priv->tcpci);

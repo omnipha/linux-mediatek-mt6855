@@ -94,7 +94,11 @@ class TestMt6375BatteryKunitHost(unittest.TestCase):
 
     def test_all_nine_in_tree_kunit_cases_pass(self):
         expected_cases = _expected_kunit_cases()
-        self.assertEqual(len(expected_cases), 9)
+        self.assertEqual(len(expected_cases), 10)
+        self.assertIn(
+            "mt6375_test_otg_boost_not_online_or_charging",
+            expected_cases,
+        )
 
         _, run = self._compile_and_run(
             [DRIVER_C, RUNNER_C],
@@ -107,7 +111,7 @@ class TestMt6375BatteryKunitHost(unittest.TestCase):
 
         passed_cases = re.findall(r"^\s+ok \d+ - ([A-Za-z0-9_]+)\b", run.stdout, re.M)
         self.assertEqual(passed_cases, expected_cases)
-        self.assertIn("# Totals: suites=1 cases=9 assertions=117 failures=0", run.stdout)
+        self.assertIn("# Totals: suites=1 cases=10 assertions=130 failures=0", run.stdout)
 
     def test_harness_fails_nonzero_on_kunit_expectation_failure(self):
         failing_c = self.tmp_path / "failing_case.c"

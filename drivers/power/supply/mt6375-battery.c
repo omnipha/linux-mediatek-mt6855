@@ -39,6 +39,7 @@
 
 #define MT6375_PMU_CHG_TOP1		0x20
 #define MT6375_CHG_TOP1_EN		BIT(0)
+#define MT6375_CHG_TOP1_OTG_EN		BIT(2)
 
 #define MT6375_PMU_CHG_AICR		0x22
 #define MT6375_CHG_IAICR_MASK		GENMASK(6, 0)
@@ -175,6 +176,7 @@ struct mt6375_battery {
 	bool cv_ready;
 	bool aicr_ready;
 	bool tcpm_online;
+	bool otg_active;
 	bool cap_valid;
 	bool was_online;
 };
@@ -584,6 +586,11 @@ static int mt6375_apply_aicr_locked(struct mt6375_battery *b,
 	return 0;
 }
 
+static bool mt6375_is_charger_online(int vbus_mv, bool otg_active, int ic_stat)
+{
+	return vbus_mv > 4000 && !otg_active && ic_stat != MT6375_IC_STAT_OTG;
+}
+
 static int mt6375_charge_enabled_locked(struct mt6375_battery *b)
 {
 	u8 v = 0;
@@ -594,6 +601,25 @@ static int mt6375_charge_enabled_locked(struct mt6375_battery *b)
 		return ret;
 
 	return !!(v & MT6375_CHG_TOP1_EN);
+}
+
+static void mt6375_read_otg_state_locked(struct mt6375_battery *b)
+{
+	u8 top1 = 0, stat0 = 0;
+	bool otg = false;
+
+	if (!mt6375_read8(b, MT6375_PMU_CHG_TOP1, &top1)) {
+		b->chg_en = !!(top1 & MT6375_CHG_TOP1_EN);
+		otg = !!(top1 & MT6375_CHG_TOP1_OTG_EN);
+	}
+
+	if (!mt6375_read8(b, MT6375_PMU_CHG_STAT0, &stat0)) {
+		b->ic_stat = stat0 & MT6375_CHG_IC_STAT_MASK;
+		if (b->ic_stat == MT6375_IC_STAT_OTG)
+			otg = true;
+	}
+
+	b->otg_active = otg;
 }
 
 static const char *mt6375_jeita_zone_name(enum mt6375_jeita_zone zone)
@@ -652,8 +678,8 @@ static void mt6375_apply_jeita_locked(struct mt6375_battery *b)
 	zone = mt6375_eval_jeita_zone(b);
 	b->jeita_zone = zone;
 
-	/* Wait until board CV max is parsed and never write while CHG_EN=0 */
-	if (!b->cv_ready || b->chg_en <= 0)
+	/* Wait until board CV max is parsed and never write while CHG_EN=0 or OTG boost is active */
+	if (!b->cv_ready || b->otg_active || b->chg_en <= 0)
 		return;
 
 	max_allowed_mv = clamp(b->cv_max_mv, MT6375_CHG_CV_MIN_MV,
@@ -775,7 +801,8 @@ static int mt6375_bat_status_from_state(int online, int chg_en, int ic_stat,
 static void mt6375_update_capacity_at(struct mt6375_battery *b,
 				      unsigned long now)
 {
-	bool online = b->vbus_mv > 4000;
+	bool online = mt6375_is_charger_online(b->vbus_mv, b->otg_active,
+					       b->ic_stat);
 	int status = mt6375_bat_status_from_state(online, b->chg_en,
 						  b->ic_stat, b->ibat_ma);
 	int raw_cap = mt6375_ocv_capacity(b);
@@ -904,12 +931,7 @@ static void mt6375_sample_locked(struct mt6375_battery *b, bool force)
 	else
 		b->temp_dc = b->temp_die_c * 10;
 
-	v = mt6375_charge_enabled_locked(b);
-	if (v >= 0)
-		b->chg_en = v;
-
-	if (!mt6375_read8(b, MT6375_PMU_CHG_STAT0, &reg))
-		b->ic_stat = reg & MT6375_CHG_IC_STAT_MASK;
+	mt6375_read_otg_state_locked(b);
 
 	if (!mt6375_read8(b, MT6375_PMU_CHG_ICHG, &reg)) {
 		unsigned int sel = reg & MT6375_CHG_ICHG_MASK;
@@ -949,6 +971,7 @@ static void mt6375_sync_tcpm_source(struct mt6375_battery *b, bool resample)
 	bool src_changed;
 	int src_ma = 0, new_aicr_ma;
 	int prev_aicr, new_aicr;
+	bool prev_online, new_online;
 	int prev_status, new_status, prev_cap, new_cap;
 
 	tcpm_psy = power_supply_get_by_name(b->tcpm_psy_name);
@@ -976,7 +999,9 @@ static void mt6375_sync_tcpm_source(struct mt6375_battery *b, bool resample)
 	b->src_aicr_ma = new_aicr_ma;
 
 	prev_aicr = b->aicr_ma;
-	prev_status = mt6375_bat_status_from_state(b->vbus_mv > 4000,
+	prev_online = mt6375_is_charger_online(b->vbus_mv, b->otg_active,
+					       b->ic_stat);
+	prev_status = mt6375_bat_status_from_state(prev_online,
 						   b->chg_en, b->ic_stat,
 						   b->ibat_ma);
 	prev_cap = b->cap_pct;
@@ -986,16 +1011,20 @@ static void mt6375_sync_tcpm_source(struct mt6375_battery *b, bool resample)
 		mt6375_sample_locked(b, true);
 
 	new_aicr = b->aicr_ma;
-	new_status = mt6375_bat_status_from_state(b->vbus_mv > 4000,
+	new_online = mt6375_is_charger_online(b->vbus_mv, b->otg_active,
+					      b->ic_stat);
+	new_status = mt6375_bat_status_from_state(new_online,
 						  b->chg_en, b->ic_stat,
 						  b->ibat_ma);
 	new_cap = b->cap_pct;
 	mutex_unlock(&b->lock);
 
-	if (b->usb_psy && (new_aicr != prev_aicr || src_changed))
+	if (b->usb_psy && (new_aicr != prev_aicr || new_online != prev_online ||
+			   src_changed))
 		power_supply_changed(b->usb_psy);
 	if (b->bat_psy && resample &&
-	    (new_status != prev_status || new_cap != prev_cap || src_changed))
+	    (new_status != prev_status || new_online != prev_online ||
+	     new_cap != prev_cap || src_changed))
 		power_supply_changed(b->bat_psy);
 }
 
@@ -1036,12 +1065,15 @@ static void mt6375_monitor_work(struct work_struct *work)
 {
 	struct mt6375_battery *b =
 		container_of(work, struct mt6375_battery, monitor_work.work);
+	bool prev_online, new_online;
 	int prev_status, new_status, prev_cv, new_cv, prev_cap, new_cap;
 
 	mt6375_sync_tcpm_source(b, false);
 
 	mutex_lock(&b->lock);
-	prev_status = mt6375_bat_status_from_state(b->vbus_mv > 4000,
+	prev_online = mt6375_is_charger_online(b->vbus_mv, b->otg_active,
+					       b->ic_stat);
+	prev_status = mt6375_bat_status_from_state(prev_online,
 						   b->chg_en, b->ic_stat,
 						   b->ibat_ma);
 	prev_cv = b->cv_mv;
@@ -1049,15 +1081,19 @@ static void mt6375_monitor_work(struct work_struct *work)
 
 	mt6375_sample_locked(b, true);
 
-	new_status = mt6375_bat_status_from_state(b->vbus_mv > 4000,
+	new_online = mt6375_is_charger_online(b->vbus_mv, b->otg_active,
+					      b->ic_stat);
+	new_status = mt6375_bat_status_from_state(new_online,
 						  b->chg_en, b->ic_stat,
 						  b->ibat_ma);
 	new_cv = b->cv_mv;
 	new_cap = b->cap_pct;
 	mutex_unlock(&b->lock);
 
-	if (new_status != prev_status || new_cv != prev_cv ||
-	    new_cap != prev_cap)
+	if (b->usb_psy && new_online != prev_online)
+		power_supply_changed(b->usb_psy);
+	if (new_status != prev_status || new_online != prev_online ||
+	    new_cv != prev_cv || new_cap != prev_cap)
 		power_supply_changed(b->bat_psy);
 
 	schedule_delayed_work(&b->monitor_work,
@@ -1084,7 +1120,8 @@ static int mt6375_bat_get_property(struct power_supply *psy,
 
 	mutex_lock(&b->lock);
 	mt6375_sample_locked(b, false);
-	online = b->vbus_mv > 4000;
+	online = mt6375_is_charger_online(b->vbus_mv, b->otg_active,
+					  b->ic_stat);
 	chg_en = b->chg_en;
 	ic_stat = b->ic_stat;
 	vbat_mv = b->vbat_mv;
@@ -1242,18 +1279,30 @@ static int mt6375_usb_get_property(struct power_supply *psy,
 				   union power_supply_propval *val)
 {
 	struct mt6375_battery *b = power_supply_get_drvdata(psy);
-	int vbus_mv, ibus_ma, aicr_ma;
+	int vbus_mv, ibus_ma, aicr_ma, ic_stat;
+	bool otg_active, prev_otg, otg_changed = false;
 
 	mutex_lock(&b->lock);
+	prev_otg = b->otg_active;
 	mt6375_sample_locked(b, false);
+	if (psp == POWER_SUPPLY_PROP_ONLINE) {
+		mt6375_read_otg_state_locked(b);
+		otg_changed = (b->otg_active != prev_otg);
+	}
 	vbus_mv = b->vbus_mv;
 	ibus_ma = b->ibus_ma;
 	aicr_ma = b->aicr_ma;
+	ic_stat = b->ic_stat;
+	otg_active = b->otg_active;
 	mutex_unlock(&b->lock);
+
+	if (otg_changed)
+		schedule_work(&b->aicr_work);
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
-		val->intval = vbus_mv > 4000;
+		val->intval = mt6375_is_charger_online(vbus_mv, otg_active,
+						       ic_stat);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		val->intval = vbus_mv * 1000;
