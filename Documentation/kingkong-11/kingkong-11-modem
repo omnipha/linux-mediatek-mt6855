@@ -72,6 +72,7 @@ CMUX_MAX_UIH_INFO = 500
 RUN_DIR = Path("/run/kingkong-11-modem")
 CTL_SOCK_PATH = RUN_DIR / "ctl.sock"
 DNS_LIST_PATH = RUN_DIR / "dns.list"
+MM_READY_PATH = RUN_DIR / "mm-ready"
 NM_DISPATCHER_PATH = Path("/etc/NetworkManager/dispatcher.d/90-kingkong11-wwan0")
 WWAN_IFACE = "wwan0"
 WWAN_MTU = 1400
@@ -785,6 +786,72 @@ def unload_md1_boot(
     return False
 
 
+def set_mm_ready(ready: bool, ready_path: Path = MM_READY_PATH) -> None:
+    """Create or remove the tmpfs gate read by 77-mm-kingkong11-modem.rules."""
+    if ready:
+        ready_path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(ready_path.parent, 0o700)
+        tmp = ready_path.with_suffix(".tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, b"1\n")
+        finally:
+            os.close(fd)
+        os.replace(tmp, ready_path)
+    else:
+        try:
+            ready_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def withdraw_udev_mm_ports(
+    *,
+    wwan_sys: Path,
+    tty_sys_paths: Sequence[Path],
+    ready_path: Path = MM_READY_PATH,
+    cmd_fn: Callable[[Sequence[str], float], subprocess.CompletedProcess[str]] = run_cmd,
+) -> list[str]:
+    """Clear mm-ready and emit remove for any existing MM-paired ports."""
+    set_mm_ready(False, ready_path)
+    udevadm_bin = resolve_tool("udevadm")
+    port_paths = [str(p) for p in (*tty_sys_paths, wwan_sys) if p.exists()]
+    if port_paths:
+        res = cmd_fn([udevadm_bin, "trigger", "--action=remove", *port_paths], DEFAULT_CMD_TIMEOUT)
+        if res.returncode != 0:
+            log(f"udevadm remove trigger failed rc={res.returncode}")
+        cmd_fn([udevadm_bin, "settle", "--timeout=5"], DEFAULT_CMD_TIMEOUT)
+    return port_paths
+
+
+def notify_udev_mm_ports(
+    *,
+    wwan_sys: Path,
+    tty_sys_paths: Sequence[Path],
+    ready_path: Path = MM_READY_PATH,
+    had_stale_ready: bool = False,
+    loaded_bridge_now: bool = True,
+    cmd_fn: Callable[[Sequence[str], float], subprocess.CompletedProcess[str]] = run_cmd,
+) -> list[str]:
+    """Expose ttyMTMD{0,1} and wwan0 to ModemManager together as one add burst."""
+    udevadm_bin = resolve_tool("udevadm")
+    # Drain kernel add uevents evaluated while mm-ready was absent (tagged
+    # ID_MM_DEVICE_IGNORE=1) before exposing all ports together.
+    cmd_fn([udevadm_bin, "settle", "--timeout=5"], DEFAULT_CMD_TIMEOUT)
+    port_paths = [str(p) for p in (*tty_sys_paths, wwan_sys)]
+    if had_stale_ready or not loaded_bridge_now:
+        res_rm = cmd_fn([udevadm_bin, "trigger", "--action=remove", *port_paths], DEFAULT_CMD_TIMEOUT)
+        if res_rm.returncode != 0:
+            log(f"udevadm remove trigger failed rc={res_rm.returncode}")
+        cmd_fn([udevadm_bin, "settle", "--timeout=5"], DEFAULT_CMD_TIMEOUT)
+    set_mm_ready(True, ready_path)
+    res_add = cmd_fn([udevadm_bin, "trigger", "--action=add", *port_paths], DEFAULT_CMD_TIMEOUT)
+    if res_add.returncode != 0:
+        raise RuntimeError(f"udevadm add trigger failed rc={res_add.returncode}")
+    cmd_fn([udevadm_bin, "settle", "--timeout=5"], DEFAULT_CMD_TIMEOUT)
+    return port_paths
+
+
 class ModemDaemon:
     def __init__(
         self,
@@ -852,6 +919,8 @@ class ModemDaemon:
         self.last_health_t = 0.0
         self.last_pdp_try_t = 0.0
         self.mm_cmd_count = 0
+        self._had_stale_mm_ready = False
+        self._mm_ports_exposed = False
 
         # Serialized command queue for AT DLCI: entries are
         # (source, payload_bytes, is_sms, timeout_s, reply_fn)
@@ -1311,25 +1380,26 @@ class ModemDaemon:
 
     def _open_bridges_and_notify_mm(self) -> None:
         loaded_now = load_single_module(BRIDGE_MODULE[0], BRIDGE_MODULE[1])
-        if loaded_now:
-            wait_end = time.monotonic() + 5.0
-            while not all(p.exists() for p in self.bridge_devs) and time.monotonic() < wait_end:
-                time.sleep(0.1)
+        wwan_sys = Path("/sys/class/net") / WWAN_IFACE
+        tty_sys_paths = [Path("/sys/class/tty") / p.name for p in self.tty_devs]
+        wait_end = time.monotonic() + 10.0
+        required = (*self.bridge_devs, *tty_sys_paths, wwan_sys)
+        while not all(p.exists() for p in required) and time.monotonic() < wait_end:
+            time.sleep(0.1)
+        missing = [str(p) for p in required if not p.exists()]
+        if missing:
+            raise RuntimeError(f"missing modem port(s) before MM exposure: {','.join(missing)}")
         for path in self.bridge_devs:
-            if not path.exists():
-                raise RuntimeError(f"missing bridge device {path}")
             fd = os.open(str(path), os.O_RDWR | os.O_NONBLOCK)
             self.bridge_fds.append(fd)
-        udevadm_bin = resolve_tool("udevadm")
-        wwan_sys = Path("/sys/class/net") / WWAN_IFACE
-        if wwan_sys.exists():
-            run_cmd([udevadm_bin, "trigger", "--action=change", str(wwan_sys)], DEFAULT_CMD_TIMEOUT)
-        for tty in self.tty_devs:
-            if tty.exists():
-                if not loaded_now:
-                    run_cmd([udevadm_bin, "trigger", "--action=remove", str(tty)], DEFAULT_CMD_TIMEOUT)
-                run_cmd([udevadm_bin, "trigger", "--action=add", str(tty)], DEFAULT_CMD_TIMEOUT)
-        log("opened AT bridge pipes and notified udev for ModemManager")
+        ports = notify_udev_mm_ports(
+            wwan_sys=wwan_sys,
+            tty_sys_paths=tty_sys_paths,
+            had_stale_ready=self._had_stale_mm_ready,
+            loaded_bridge_now=loaded_now,
+        )
+        self._mm_ports_exposed = True
+        log(f"opened AT bridge pipes and exposed {len(ports)} ports via mm-ready for ModemManager")
 
     def _setup_ctl_socket(self) -> None:
         RUN_DIR.mkdir(parents=True, exist_ok=True)
@@ -1685,6 +1755,13 @@ class ModemDaemon:
                 raise RuntimeError(f"refusing modem boot under non-zero LK bootmode={bm:#x}")
             log("bootmode=0x0 OK")
 
+            self._had_stale_mm_ready = MM_READY_PATH.exists()
+            if self._had_stale_mm_ready:
+                log("clearing stale mm-ready marker before modem bring-up")
+                withdraw_udev_mm_ports(
+                    wwan_sys=Path("/sys/class/net") / WWAN_IFACE,
+                    tty_sys_paths=[Path("/sys/class/tty") / p.name for p in self.tty_devs],
+                )
             ensure_real_root_mounts()
             load_modem_modules()
             self._load_apns_xml()
@@ -1750,6 +1827,12 @@ class ModemDaemon:
 
     def shutdown(self) -> None:
         self._teardown_nm_connection()
+        if self._mm_ports_exposed or MM_READY_PATH.exists():
+            withdraw_udev_mm_ports(
+                wwan_sys=Path("/sys/class/net") / WWAN_IFACE,
+                tty_sys_paths=[Path("/sys/class/tty") / p.name for p in self.tty_devs],
+            )
+            self._mm_ports_exposed = False
         if self.ctl_sock is not None:
             try:
                 self.ctl_sock.close()

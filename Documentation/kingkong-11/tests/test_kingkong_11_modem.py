@@ -4,6 +4,8 @@ from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 import struct
+import subprocess
+import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -169,6 +171,15 @@ class TestModemDaemonHelpers(unittest.TestCase):
 
         udev = UDEV_PATH.read_text(encoding="utf-8")
         self.assertIn('KERNEL=="wwan0at0|wwan0mipc0", ENV{ID_MM_DEVICE_IGNORE}="1"', udev)
+        self.assertIn('SUBSYSTEM=="net", KERNEL=="wwan0", GOTO="mm_kk11_port"', udev)
+        self.assertIn('SUBSYSTEM=="tty", KERNEL=="ttyMTMD0|ttyMTMD1", GOTO="mm_kk11_port"', udev)
+        self.assertIn('LABEL="mm_kk11_port"', udev)
+        self.assertIn(
+            'TEST!="/run/kingkong-11-modem/mm-ready", ENV{ID_MM_DEVICE_IGNORE}="1", GOTO="mm_kk11_end"',
+            udev,
+        )
+        self.assertIn('ENV{ID_MM_DEVICE_IGNORE}=""', udev)
+        self.assertLess(udev.index('TEST!="/run/kingkong-11-modem/mm-ready"'), udev.index('ID_MM_ERICSSON_MBM}="1"'))
         self.assertIn('KERNEL=="wwan0", ENV{ID_MM_CANDIDATE}="1"', udev)
         self.assertIn('ID_MM_ERICSSON_MBM}="1"', udev)
         self.assertIn('KERNEL=="ttyMTMD0"', udev)
@@ -181,6 +192,108 @@ class TestModemDaemonHelpers(unittest.TestCase):
         self.assertIn("tty_port_register_device", bridge)
         self.assertIn("misc_register", bridge)
         self.assertIn("0600", bridge)
+
+    def test_mm_ready_gate_and_udev_ordering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ready = root / "run" / "mm-ready"
+            wwan_sys = root / "wwan0"
+            tty0_sys = root / "ttyMTMD0"
+            tty1_sys = root / "ttyMTMD1"
+            for p in (wwan_sys, tty0_sys, tty1_sys):
+                p.mkdir()
+
+            events: list[tuple[list[str], bool]] = []
+
+            def fake_cmd(argv, _timeout):
+                events.append((list(argv[1:]), ready.exists()))
+                return subprocess.CompletedProcess(list(argv), 0, "", "")
+
+            # Cold boot: settle first while mm-ready absent, then create mm-ready,
+            # then single add burst covering all 3 ports, then settle.
+            ports = MOD.notify_udev_mm_ports(
+                wwan_sys=wwan_sys,
+                tty_sys_paths=[tty0_sys, tty1_sys],
+                ready_path=ready,
+                had_stale_ready=False,
+                loaded_bridge_now=True,
+                cmd_fn=fake_cmd,
+            )
+            expected_ports = [str(tty0_sys), str(tty1_sys), str(wwan_sys)]
+            self.assertEqual(ports, expected_ports)
+            self.assertTrue(ready.exists())
+            self.assertEqual(
+                events,
+                [
+                    (["settle", "--timeout=5"], False),
+                    (["trigger", "--action=add", *expected_ports], True),
+                    (["settle", "--timeout=5"], True),
+                ],
+            )
+
+            # Restart / stale marker: remove all 3 + settle before flipping mm-ready + add.
+            events.clear()
+            MOD.withdraw_udev_mm_ports(
+                wwan_sys=wwan_sys,
+                tty_sys_paths=[tty0_sys, tty1_sys],
+                ready_path=ready,
+                cmd_fn=fake_cmd,
+            )
+            self.assertFalse(ready.exists())
+            self.assertEqual(
+                events,
+                [
+                    (["trigger", "--action=remove", *expected_ports], False),
+                    (["settle", "--timeout=5"], False),
+                ],
+            )
+
+            events.clear()
+            MOD.notify_udev_mm_ports(
+                wwan_sys=wwan_sys,
+                tty_sys_paths=[tty0_sys, tty1_sys],
+                ready_path=ready,
+                had_stale_ready=False,
+                loaded_bridge_now=False,
+                cmd_fn=fake_cmd,
+            )
+            self.assertEqual(
+                events,
+                [
+                    (["settle", "--timeout=5"], False),
+                    (["trigger", "--action=remove", *expected_ports], False),
+                    (["settle", "--timeout=5"], False),
+                    (["trigger", "--action=add", *expected_ports], True),
+                    (["settle", "--timeout=5"], True),
+                ],
+            )
+
+            def fail_add(argv, _timeout):
+                rc = 1 if "--action=add" in argv else 0
+                return subprocess.CompletedProcess(list(argv), rc, "", "boom")
+
+            with self.assertRaises(RuntimeError):
+                MOD.notify_udev_mm_ports(
+                    wwan_sys=wwan_sys,
+                    tty_sys_paths=[tty0_sys, tty1_sys],
+                    ready_path=ready,
+                    cmd_fn=fail_add,
+                )
+
+            # Withdraw with no existing ports clears mm-ready without invoking udevadm.
+            events.clear()
+            missing = root / "missing"
+            self.assertEqual(
+                MOD.withdraw_udev_mm_ports(
+                    wwan_sys=missing,
+                    tty_sys_paths=[missing],
+                    ready_path=ready,
+                    cmd_fn=fake_cmd,
+                ),
+                [],
+            )
+            self.assertFalse(ready.exists())
+            self.assertEqual(events, [])
 
 
 if __name__ == "__main__":
