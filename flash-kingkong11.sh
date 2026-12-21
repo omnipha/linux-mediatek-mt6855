@@ -17,6 +17,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DIST_DIR="${DIST_DIR:-${SCRIPT_DIR}/out/dist}"
 BOOT_IMG="${BOOT_IMG:-${DIST_DIR}/boot.img}"
+MODULES_TAR="${MODULES_TAR:-}"
+EXPECTED_RELEASE="${EXPECTED_RELEASE:-}"
+SKIP_MODULES_CHECK=0
+PRINT_VERMAGICS=0
 ANTUMBRA="${ANTUMBRA:-/home/gregor/github_repos/penumbra/target/release/antumbra}"
 DA_FILE="${DA_FILE:-/home/gregor/firmware/cubot-kingkong-11/extract/download_agent/DA_BR.bin}"
 PL_FILE="${PL_FILE:-/home/gregor/firmware/cubot-kingkong-11/extract/preloader_g3331vmq_v1_ga_cq_f041_v.bin}"
@@ -34,6 +38,10 @@ Usage: $(basename "$0") [OPTIONS]
 Options:
   --slot a|b          Target boot slot (default: a -> boot_a)
   --boot-img PATH     Boot image to flash (default: ${BOOT_IMG})
+  --modules PATH      modules.tar.gz to verify against boot.img (default: DIST_DIR/modules.tar.gz)
+  --expected-release R Required kernel release string (default: DIST_DIR/kernel-release)
+  --print-vermagics   Print boot.img release and every staged .ko vermagic
+  --skip-modules-check Skip release/vermagic gate (emergency raw rescue only)
   --serial SERIAL     Authorized fastbootd serial (required for fastbootd path)
   --timeout SEC       Timeout for antumbra download (default: ${FLASH_TIMEOUT})
   --dry-run           Verify image, tools, and USB state without flashing
@@ -45,6 +53,10 @@ while [ "$#" -gt 0 ]; do
 	case "$1" in
 		--slot) SLOT="$2"; shift 2 ;;
 		--boot-img) BOOT_IMG="$2"; shift 2 ;;
+		--modules) MODULES_TAR="$2"; shift 2 ;;
+		--expected-release) EXPECTED_RELEASE="$2"; shift 2 ;;
+		--print-vermagics) PRINT_VERMAGICS=1; shift ;;
+		--skip-modules-check) SKIP_MODULES_CHECK=1; shift ;;
 		--serial) FB_SERIAL="$2"; shift 2 ;;
 		--timeout) FLASH_TIMEOUT="$2"; shift 2 ;;
 		--dry-run) DRY_RUN=1; shift ;;
@@ -64,6 +76,30 @@ if [ -f "${DIST_DIR}/SHA256SUMS" ] && [ "${BOOT_IMG}" = "${DIST_DIR}/boot.img" ]
 fi
 BOOT_SHA="$(sha256sum "${BOOT_IMG}" | awk '{print $1}')"
 echo "Verified ${BOOT_IMG} (sha256 ${BOOT_SHA}) -> target ${PART}"
+
+if [ "${SKIP_MODULES_CHECK}" = "1" ]; then
+	echo "WARNING: --skip-modules-check set; skipping boot.img release vs .ko vermagic gate" >&2
+else
+	boot_dir="$(dirname "${BOOT_IMG}")"
+	if [ -z "${MODULES_TAR}" ] && [ -f "${boot_dir}/modules.tar.gz" ]; then
+		MODULES_TAR="${boot_dir}/modules.tar.gz"
+	fi
+	if [ -z "${EXPECTED_RELEASE}" ] && [ -f "${boot_dir}/kernel-release" ]; then
+		EXPECTED_RELEASE="$(cat "${boot_dir}/kernel-release")"
+	fi
+	[ -n "${MODULES_TAR}" ] && [ -f "${MODULES_TAR}" ] || {
+		echo "ERROR: modules.tar.gz required for pre-flash release/vermagic gate (pass --modules PATH or --skip-modules-check)" >&2
+		exit 1
+	}
+	gate_args=(--verify-only --boot "${BOOT_IMG}" --modules "${MODULES_TAR}")
+	if [ -n "${EXPECTED_RELEASE}" ]; then
+		gate_args+=(--expected-release "${EXPECTED_RELEASE}")
+	fi
+	if [ "${PRINT_VERMAGICS}" = "1" ]; then
+		gate_args+=(--print-vermagics)
+	fi
+	python3 "${SCRIPT_DIR}/Documentation/kingkong-11/kingkong-11-kernel-update" "${gate_args[@]}"
+fi
 
 # Warn if a background reader is competing for /dev/ttyACM0 on MediaTek Preloader.
 if pgrep -f 'mt6855-console-cap\.sh' >/dev/null 2>&1; then

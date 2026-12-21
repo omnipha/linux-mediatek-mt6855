@@ -28,6 +28,7 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
+import zlib
 
 BOOT_MAGIC = b"ANDROID!"
 AVB_FOOTER_MAGIC = b"AVBf"
@@ -58,16 +59,8 @@ def module_vermagic(data: bytes) -> str:
     return full.split()[0] if full else ""
 
 
-def verify_gpu_modules(tar_path: str) -> list[str]:
-    """Check that a modules tarball stages the GPU modules for every kernel
-    release it carries, and that every .ko in the tarball has a matching
-    vermagic including the mod_unload flag and identical full vermagic flags.
-
-    Raises RuntimeError when a required module is missing or any module was
-    built for a different kernel or from stale generated headers without
-    CONFIG_MODULE_UNLOAD (issue #98).
-    """
-    found: dict[str, dict[str, str]] = {}
+def collect_tar_modules(tar_path: str) -> dict[str, list[tuple[str, str]]]:
+    """Return {krel: [(relpath, vermagic_full), ...]} for every .ko in tar_path."""
     all_mods: dict[str, list[tuple[str, str]]] = {}
     with tarfile.open(tar_path, "r:gz") as tf:
         for m in tf.getmembers():
@@ -86,11 +79,88 @@ def verify_gpu_modules(tar_path: str) -> list[str]:
             handle = tf.extractfile(m)
             if handle is None:
                 continue
+            relpath = "/".join(parts[idx + 2 :])
             vm_full = module_vermagic_full(handle.read())
-            all_mods.setdefault(krel, []).append((base, vm_full))
-            if base in REQUIRED_MODULES:
-                found.setdefault(krel, {})[base] = vm_full
+            all_mods.setdefault(krel, []).append((relpath, vm_full))
+    return all_mods
 
+
+def collect_dir_modules(modules_root: str, krel: str) -> list[tuple[str, str]]:
+    """Return [(relpath, vermagic_full), ...] for every .ko under modules_root/krel."""
+    kdir = os.path.join(modules_root, krel)
+    if not os.path.isdir(kdir):
+        raise RuntimeError(
+            f"staged module directory missing: {kdir} (refusing to pair boot.img "
+            f"'{krel}' with missing modules)"
+        )
+    entries: list[tuple[str, str]] = []
+    for root, dirs, files in os.walk(kdir):
+        dirs.sort()
+        for name in sorted(files):
+            if not name.endswith(".ko"):
+                continue
+            full = os.path.join(root, name)
+            relpath = os.path.relpath(full, kdir)
+            with open(full, "rb") as f:
+                vm_full = module_vermagic_full(f.read())
+            entries.append((relpath, vm_full))
+    return entries
+
+
+def _check_module_entries(
+    krel: str,
+    ko_list: list[tuple[str, str]],
+    source_label: str,
+) -> tuple[list[str], str]:
+    """Validate required GPU modules, full vermagic, and mod_unload for krel."""
+    problems: list[str] = []
+    if not ko_list:
+        return [f"{krel}: no .ko files found in {source_label}"], ""
+
+    by_base = {os.path.basename(rel): vm for rel, vm in ko_list}
+    for req in REQUIRED_MODULES:
+        if req not in by_base:
+            problems.append(f"{krel}: {req} missing from {source_label}")
+
+    seen_vermagics: set[str] = set()
+    for rel, vm_full in ko_list:
+        tokens = vm_full.split()
+        vm_rel = tokens[0] if tokens else ""
+        if not vm_full:
+            problems.append(
+                f"{krel}: {rel} has empty/unreadable vermagic (expected '{krel}')"
+            )
+        elif vm_rel != krel:
+            problems.append(
+                f"{krel}: {rel} vermagic '{vm_full}' != kernel release '{krel}'"
+            )
+        elif "mod_unload" not in tokens:
+            problems.append(
+                f"{krel}: {rel} vermagic '{vm_full}' missing mod_unload (stale autoconf.h)"
+            )
+        else:
+            seen_vermagics.add(vm_full)
+
+    if len(seen_vermagics) > 1:
+        problems.append(
+            f"{krel}: inconsistent vermagic strings across modules: "
+            + ", ".join(sorted(repr(v) for v in seen_vermagics))
+        )
+
+    vm_unanimous = next(iter(seen_vermagics)) if len(seen_vermagics) == 1 else ""
+    return problems, vm_unanimous
+
+
+def verify_gpu_modules(tar_path: str) -> list[str]:
+    """Check that a modules tarball stages the GPU modules for every kernel
+    release it carries, and that every .ko in the tarball has a matching
+    vermagic including the mod_unload flag and identical full vermagic flags.
+
+    Raises RuntimeError when a required module is missing or any module was
+    built for a different kernel or from stale generated headers without
+    CONFIG_MODULE_UNLOAD (issue #98).
+    """
+    all_mods = collect_tar_modules(tar_path)
     if not all_mods:
         raise RuntimeError(
             f"{tar_path}: no kernel module tree found; the tarball must contain "
@@ -99,43 +169,112 @@ def verify_gpu_modules(tar_path: str) -> list[str]:
 
     problems: list[str] = []
     for krel, ko_list in sorted(all_mods.items()):
-        mods = found.get(krel, {})
-        krel_problems = 0
-        for req in REQUIRED_MODULES:
-            if req not in mods:
-                problems.append(f"{krel}: {req} missing from modules tarball")
-                krel_problems += 1
-        seen_vermagics: set[str] = set()
-        for base, vm_full in ko_list:
-            tokens = vm_full.split()
-            vm_rel = tokens[0] if tokens else ""
-            if vm_rel != krel:
-                problems.append(
-                    f"{krel}: {base} vermagic '{vm_full}' != kernel release '{krel}'"
-                )
-                krel_problems += 1
-            elif "mod_unload" not in tokens:
-                problems.append(
-                    f"{krel}: {base} vermagic '{vm_full}' missing mod_unload (stale autoconf.h)"
-                )
-                krel_problems += 1
-            else:
-                seen_vermagics.add(vm_full)
-        if len(seen_vermagics) > 1:
-            problems.append(
-                f"{krel}: inconsistent vermagic strings across modules: "
-                + ", ".join(sorted(repr(v) for v in seen_vermagics))
-            )
-            krel_problems += 1
-        if krel_problems == 0:
+        krel_problems, _ = _check_module_entries(krel, ko_list, "modules tarball")
+        if krel_problems:
+            problems.extend(krel_problems)
+        else:
+            by_base = {os.path.basename(rel): vm for rel, vm in ko_list}
             print(f"GPU modules for {krel}: " + ", ".join(
-                f"{n} (vermagic '{mods[n]}')" for n in REQUIRED_MODULES if n in mods
+                f"{n} (vermagic '{by_base[n]}')" for n in REQUIRED_MODULES if n in by_base
             ))
     if problems:
         raise RuntimeError(
             "GPU module verification failed: " + "; ".join(problems)
         )
     return sorted(all_mods)
+
+
+def verify_boot_and_staged_modules(
+    boot_img: str,
+    expected_rel: str = "",
+    expected_rel_src: str = "",
+    mod_tar: str = "",
+    modules_root: str = "/lib/modules",
+    print_vermagics: bool = False,
+) -> tuple[str, str, list[tuple[str, str]]]:
+    """Pre-flash gate: decompress boot.img's kernel payload, read its release,
+    compare with --expected-release (if provided) and with 100% of staged .ko
+    vermagics (requiring mod_unload and unanimous full vermagic strings).
+
+    When mod_tar is given, every .ko in the tarball is checked. Otherwise, the
+    on-device staged directory <modules_root>/<release>/ is checked.
+    Returns (boot_krel, unanimous_vermagic, [(label, vm_full), ...]).
+    """
+    boot_krel = extract_boot_kernel_release(boot_img)
+    if expected_rel and boot_krel != expected_rel:
+        raise RuntimeError(
+            f"source boot.img kernel release '{boot_krel}' != expected "
+            f"'{expected_rel}' (from {expected_rel_src or '--expected-release'})"
+        )
+    target_krel = expected_rel or boot_krel
+
+    if mod_tar:
+        krels = verify_gpu_modules(mod_tar)
+        verify_boot_matches_modules(target_krel, krels)
+        all_mods = collect_tar_modules(mod_tar)
+        extra_krels = [k for k in sorted(all_mods) if k != boot_krel]
+        if extra_krels:
+            raise RuntimeError(
+                f"modules tarball carries unexpected release(s) {extra_krels} "
+                f"!= boot.img kernel release '{boot_krel}'"
+            )
+        ko_entries = [
+            (f"lib/modules/{k}/{rel}", vm)
+            for k in sorted(all_mods)
+            for rel, vm in all_mods[k]
+        ]
+        source_desc = mod_tar
+    else:
+        raw_entries = collect_dir_modules(modules_root, target_krel)
+        problems, _ = _check_module_entries(
+            target_krel, raw_entries, os.path.join(modules_root, target_krel)
+        )
+        if problems:
+            raise RuntimeError(
+                "Staged module verification failed: " + "; ".join(problems)
+            )
+        ko_entries = [(rel, vm) for rel, vm in raw_entries]
+        source_desc = os.path.join(modules_root, target_krel)
+
+    problems = []
+    seen: set[str] = set()
+    for label, vm_full in ko_entries:
+        tokens = vm_full.split()
+        vm_rel = tokens[0] if tokens else ""
+        if vm_rel != boot_krel:
+            problems.append(
+                f"{label}: vermagic '{vm_full}' != boot.img release '{boot_krel}'"
+            )
+        elif expected_rel and vm_rel != expected_rel:
+            problems.append(
+                f"{label}: vermagic '{vm_full}' != expected release '{expected_rel}'"
+            )
+        elif "mod_unload" not in tokens:
+            problems.append(f"{label}: vermagic '{vm_full}' missing mod_unload")
+        else:
+            seen.add(vm_full)
+    if len(seen) > 1:
+        problems.append(
+            "inconsistent vermagic strings across staged modules: "
+            + ", ".join(sorted(repr(v) for v in seen))
+        )
+    if problems:
+        raise RuntimeError(
+            "Pre-flash release/vermagic gate failed: " + "; ".join(problems)
+        )
+
+    vm_unanimous = next(iter(seen))
+    if print_vermagics:
+        print(f"boot.img kernel release: {boot_krel}")
+        for label, vm_full in ko_entries:
+            print(f"  {label}: {vm_full}")
+    print(
+        f"Verified {len(ko_entries)}/{len(ko_entries)} staged .ko modules from "
+        f"{source_desc} match boot.img release '{boot_krel}'"
+        + (f" and expected '{expected_rel}'" if expected_rel else "")
+        + f" (vermagic '{vm_unanimous}', mod_unload present)"
+    )
+    return boot_krel, vm_unanimous, ko_entries
 
 
 def extract_boot_kernel_release_bytes(raw_hdr: bytes, kdata: bytes, label: str) -> str:
@@ -154,7 +293,10 @@ def extract_boot_kernel_release_bytes(raw_hdr: bytes, kdata: bytes, label: str) 
     if len(kdata) != ksz:
         raise ValueError(f"{label}: truncated kernel payload ({len(kdata)} != {ksz})")
     if kdata[:2] == b"\x1f\x8b":
-        kdata = gzip.decompress(kdata)
+        try:
+            kdata = gzip.decompress(kdata)
+        except (OSError, EOFError, zlib.error) as exc:
+            raise ValueError(f"{label}: corrupt gzip kernel payload: {exc}") from exc
     m = re.search(rb"Linux version ([^\s\x00]+)", kdata)
     if not m:
         raise ValueError(f"{label}: embedded 'Linux version' banner not found")
@@ -599,6 +741,11 @@ def main() -> int:
         help="Allow boot.img without panic= cmdline",
     )
     ap.add_argument(
+        "--require-root",
+        action="store_true",
+        help="Fail if boot.img cmdline has no root= parameter",
+    )
+    ap.add_argument(
         "--allow-armed-watchdog",
         action="store_true",
         help="Override flash-path guard and allow writing boot_a while watchdog0 is active",
@@ -606,6 +753,26 @@ def main() -> int:
     ap.add_argument(
         "--expected-release",
         help="Required kernel release string (defaults to sibling kernel-release next to local --boot if present)",
+    )
+    ap.add_argument(
+        "--modules-root",
+        default="/lib/modules",
+        help="Root directory of installed modules checked when --modules is omitted (default: /lib/modules)",
+    )
+    ap.add_argument(
+        "--skip-modules-check",
+        action="store_true",
+        help="Skip verifying staged module vermagics (emergency rollback only)",
+    )
+    ap.add_argument(
+        "--print-vermagics",
+        action="store_true",
+        help="Print boot.img release and full vermagic for every staged .ko",
+    )
+    ap.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="Run pre-flash boot.img release and module vermagic gate without requiring a target block device",
     )
     ap.add_argument(
         "--dry-run",
@@ -618,7 +785,7 @@ def main() -> int:
     write_started = False
     backup_path = ""
     try:
-        boot_dev = find_part_dev(f"boot_{args.slot}")
+        boot_dev = "" if args.verify_only else find_part_dev(f"boot_{args.slot}")
         expected_rel, expected_rel_src = resolve_expected_release(
             args.boot, args.expected_release
         )
@@ -638,6 +805,11 @@ def main() -> int:
             if "boot.img" in sums and sums["boot.img"] != boot_sha:
                 raise RuntimeError(f"boot.img SHA-256 mismatch: {boot_sha} != {sums['boot.img']}")
             cmdline = validate_boot_v4_avb(boot_img, require_panic=not args.allow_no_panic)
+            if not re.search(r"(?:^|\s)root=", cmdline):
+                msg = "boot.img cmdline has no root= parameter (device will stay in initramfs rescue shell)"
+                if args.require_root:
+                    raise RuntimeError(msg)
+                print(f"WARNING: {msg}", file=sys.stderr)
             boot_krel = extract_boot_kernel_release(boot_img)
             target_krel = expected_rel or boot_krel
             if expected_rel and boot_krel != expected_rel:
@@ -655,9 +827,25 @@ def main() -> int:
                 fetch_to_file(args.modules, mod_tar)
                 if "modules.tar.gz" in sums and sums["modules.tar.gz"] != sha256_file(mod_tar):
                     raise RuntimeError("modules.tar.gz SHA-256 mismatch against SHA256SUMS")
-                krels = verify_gpu_modules(mod_tar)
-                verify_boot_matches_modules(target_krel, krels)
-                print(f"Verified GPU/module staging matches kernel release {target_krel} (tarball: {', '.join(krels)})")
+
+            if args.skip_modules_check:
+                print("WARNING: --skip-modules-check set; skipping staged .ko vermagic verification", file=sys.stderr)
+            else:
+                verify_boot_and_staged_modules(
+                    boot_img=boot_img,
+                    expected_rel=expected_rel,
+                    expected_rel_src=expected_rel_src,
+                    mod_tar=mod_tar,
+                    modules_root=args.modules_root,
+                    print_vermagics=args.print_vermagics,
+                )
+
+            if args.verify_only:
+                print(
+                    f"VERIFY-ONLY OK: boot.img release '{boot_krel}' matches expected "
+                    f"and all staged .ko modules"
+                )
+                return 0
 
             if args.dry_run:
                 wdt_state = read_watchdog_state()
@@ -729,7 +917,7 @@ def main() -> int:
         if args.reboot:
             subprocess.run(["systemctl", "reboot"], check=False)
         return 0
-    except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as exc:
+    except (RuntimeError, ValueError, OSError, tarfile.TarError, subprocess.CalledProcessError) as exc:
         print_failure_banner(exc, write_started=write_started, backup_path=backup_path)
         return 1
 

@@ -109,9 +109,66 @@ class TestBuildScriptStaging(unittest.TestCase):
         text = KERNEL_UPDATE.read_text(encoding="utf-8")
         self.assertIn("REQUIRED_MODULES", text)
         self.assertIn("verify_gpu_modules", text)
+        self.assertIn("verify_boot_and_staged_modules", text)
         self.assertIn("extract_boot_kernel_release", text)
         self.assertIn("verify_boot_matches_modules", text)
+        self.assertIn("--verify-only", text)
         self.assertIn("subprocess.run(cmd, check=True)", text)
+
+    def test_build_and_flash_scripts_enforce_single_release_gate(self):
+        """#112: build and flash scripts share deterministic release and gate."""
+        build_text = BUILD_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("determine_kernel_release", build_text)
+        self.assertIn('KERNELRELEASE="${TARGET_KERNEL_RELEASE}"', build_text)
+        self.assertIn("--verify-only", build_text)
+        flash_text = (REPO_ROOT / "flash-kingkong11.sh").read_text(encoding="utf-8")
+        self.assertIn("--verify-only", flash_text)
+        self.assertIn("--expected-release", flash_text)
+        self.assertIn("modules.tar.gz", flash_text)
+
+    def test_determine_kernel_release_ignores_local_tags(self):
+        """#112: release string must match across clones with or without local tags."""
+        text = BUILD_SCRIPT.read_text(encoding="utf-8")
+        m = re.search(r"^determine_kernel_release\(\) \{.*?^\}", text, re.M | re.S)
+        self.assertIsNotNone(m)
+        repo_a = self.root / "repo-with-tag"
+        repo_b = self.root / "repo-no-tag"
+        for d in (repo_a, repo_b):
+            d.mkdir()
+            (d / "Makefile").write_text(
+                "VERSION = 7\nPATCHLEVEL = 3\nSUBLEVEL = 8\nEXTRAVERSION =\n"
+                "kernelversion:\n\t@echo $(VERSION).$(PATCHLEVEL).$(SUBLEVEL)$(EXTRAVERSION)\n",
+                encoding="utf-8",
+            )
+            (d / "f.txt").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=d, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.invalid"], cwd=d, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=d, check=True)
+            subprocess.run(["git", "add", "."], cwd=d, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=d, check=True)
+            (d / "f.txt").write_text("next\n", encoding="utf-8")
+            subprocess.run(["git", "commit", "-qa", "-m", "next"], cwd=d, check=True)
+        subprocess.run(
+            ["git", "tag", "-a", "v7.3.8", "-m", "local marker", "HEAD~1"],
+            cwd=repo_a,
+            check=True,
+        )
+        harness = self.root / "krel.sh"
+        harness.write_text(
+            "#!/bin/sh\nSKIP_KERNEL=0\nOUT_DIR=\"$1\"\nREPO_ROOT=\"$1\"\n"
+            + m.group(0)
+            + "\ndetermine_kernel_release\n",
+            encoding="utf-8",
+        )
+        os.chmod(harness, 0o755)
+        res_a = subprocess.run(["sh", str(harness), str(repo_a)], capture_output=True, text=True, check=True)
+        res_b = subprocess.run(["sh", str(harness), str(repo_b)], capture_output=True, text=True, check=True)
+        self.assertRegex(res_a.stdout.strip(), r"^7\.3\.8-g[0-9a-f]{12}$")
+        self.assertRegex(res_b.stdout.strip(), r"^7\.3\.8-g[0-9a-f]{12}$")
+        self.assertNotIn("-00001-", res_a.stdout)
+        # Same commit contents differ in hash only because timestamps differ; check format & tag independence.
+        head_a = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_a, capture_output=True, text=True, check=True).stdout.strip()[:12]
+        self.assertEqual(res_a.stdout.strip(), f"7.3.8-g{head_a}")
 
     # --- vermagic helper (sourced from the build script) -------------------
 

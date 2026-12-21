@@ -158,6 +158,8 @@ require_tools() {
 	fi
 }
 
+TARGET_KERNEL_RELEASE=""
+
 setup_reproducibility_env() {
 	export LC_ALL=C
 	export TZ=UTC0
@@ -169,6 +171,30 @@ setup_reproducibility_env() {
 	export KBUILD_BUILD_VERSION="${KBUILD_BUILD_VERSION:-1}"
 	export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-omnipha}"
 	export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-mt6855}"
+}
+
+# Compute a tag-independent KERNELRELEASE ("<kernelversion>-g<12hex>[-dirty]")
+# so host and device clones produce the exact same release string for a commit
+# even when a local-only annotated tag (e.g. v7.3.8) exists in only one clone
+# (issue #112). Pass it on the make command line for both Image and modules.
+determine_kernel_release() {
+	if [ -n "${KERNELRELEASE:-}" ]; then
+		printf '%s\n' "${KERNELRELEASE}"
+		return 0
+	fi
+	if [ "${SKIP_KERNEL}" = "1" ] && [ -f "${OUT_DIR}/include/config/kernel.release" ]; then
+		cat "${OUT_DIR}/include/config/kernel.release"
+		return 0
+	fi
+	local kver head dirty=""
+	kver="$(make -s --no-print-directory -C "${REPO_ROOT}" kernelversion)"
+	[ -n "${kver}" ] || { echo "ERROR: cannot determine kernelversion from Makefile" >&2; exit 1; }
+	head="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD 2>/dev/null || true)"
+	[ -n "${head}" ] || { echo "ERROR: cannot determine git HEAD for KERNELRELEASE" >&2; exit 1; }
+	if git -C "${REPO_ROOT}" --no-optional-locks status -uno --porcelain 2>/dev/null | grep -q .; then
+		dirty="-dirty"
+	fi
+	printf '%s-g%.12s%s\n' "${kver}" "${head}" "${dirty}"
 }
 
 verify_busybox_aarch64() {
@@ -945,13 +971,20 @@ build_kernel() {
 	check_clean_generated_headers
 	mkdir -p "${OUT_DIR}"
 	if [ ! -f "${OUT_DIR}/.config" ] || [ "${SYNC_DEFCONFIG}" = "1" ]; then
-		make O="${OUT_DIR}" ARCH=arm64 LLVM=1 "${DEFCONFIG}"
+		make O="${OUT_DIR}" ARCH=arm64 LLVM=1 KERNELRELEASE="${TARGET_KERNEL_RELEASE}" "${DEFCONFIG}"
 	fi
-	make -j"${JOBS}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 Image Image.gz
+	make -j"${JOBS}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 KERNELRELEASE="${TARGET_KERNEL_RELEASE}" Image Image.gz
+	local built_krel
+	built_krel="$(kernel_release)"
+	if [ "${built_krel}" != "${TARGET_KERNEL_RELEASE}" ]; then
+		echo "ERROR: built kernel.release '${built_krel}' != TARGET_KERNEL_RELEASE '${TARGET_KERNEL_RELEASE}' (issue #112)" >&2
+		exit 1
+	fi
+	echo "== Kernel release: ${built_krel} =="
 }
 
 build_dtb() {
-	make -j"${JOBS}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 "${DTB_REL}"
+	make -j"${JOBS}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 KERNELRELEASE="${TARGET_KERNEL_RELEASE}" "${DTB_REL}"
 	[ -f "${OUT_DIR}/arch/arm64/boot/dts/${DTB_REL}" ] || {
 		echo "ERROR: DTB not found after build: ${OUT_DIR}/arch/arm64/boot/dts/${DTB_REL}" >&2
 		exit 1
@@ -960,11 +993,17 @@ build_dtb() {
 
 build_modules() {
 	check_clean_generated_headers
-	make -j"${JOBS}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 modules_prepare
+	make -j"${JOBS}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 KERNELRELEASE="${TARGET_KERNEL_RELEASE}" modules_prepare
+	local mod_krel
+	mod_krel="$(kernel_release)"
+	if [ "${mod_krel}" != "${TARGET_KERNEL_RELEASE}" ]; then
+		echo "ERROR: modules_prepare kernel.release '${mod_krel}' != TARGET_KERNEL_RELEASE '${TARGET_KERNEL_RELEASE}' (issue #112)" >&2
+		exit 1
+	fi
 	expected_vermagic >/dev/null
 	rm -rf "${OUT_DIR}/modules"
-	make -j"${JOBS}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 modules
-	make O="${OUT_DIR}" ARCH=arm64 LLVM=1 INSTALL_MOD_PATH="${OUT_DIR}/modules" modules_install
+	make -j"${JOBS}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 KERNELRELEASE="${TARGET_KERNEL_RELEASE}" modules
+	make O="${OUT_DIR}" ARCH=arm64 LLVM=1 KERNELRELEASE="${TARGET_KERNEL_RELEASE}" INSTALL_MOD_PATH="${OUT_DIR}/modules" modules_install
 }
 
 # Read the kernel release this build tree produces (utsrelease).
@@ -1197,6 +1236,12 @@ main() {
 		mkdir -p "${OUT_DIR}" "${DIST_DIR}"
 	fi
 
+	TARGET_KERNEL_RELEASE="$(determine_kernel_release)"
+	echo "== Target KERNELRELEASE: ${TARGET_KERNEL_RELEASE} =="
+	if [ -z "${ROOT_SPEC}" ]; then
+		echo "WARNING: --root not specified; boot.img cmdline has no root= and will stop in initramfs rescue shell" >&2
+	fi
+
 	if [ "${SKIP_KERNEL}" != "1" ]; then
 		build_kernel
 	fi
@@ -1216,6 +1261,24 @@ main() {
 		pack_modules_tar "${krel}"
 	fi
 	pack_boot_img
+
+	if [ "${WITH_MODULES}" = "1" ] && [ "${AVB_FOOTER}" = "1" ]; then
+		[ -f "${DIST_DIR}/modules.tar.gz" ] || {
+			echo "ERROR: ${DIST_DIR}/modules.tar.gz missing; cannot verify boot.img release against modules (issue #112)" >&2
+			exit 1
+		}
+		local gate_args=(
+			--verify-only
+			--boot "${DIST_DIR}/boot.img"
+			--modules "${DIST_DIR}/modules.tar.gz"
+			--expected-release "${TARGET_KERNEL_RELEASE}"
+		)
+		case " ${CMDLINE} " in
+			*" panic="*) ;;
+			*) gate_args+=(--allow-no-panic) ;;
+		esac
+		python3 "${REPO_ROOT}/Documentation/kingkong-11/kingkong-11-kernel-update" "${gate_args[@]}"
+	fi
 
 	cp -f "${OUT_DIR}/arch/arm64/boot/Image" "${DIST_DIR}/Image" 2>/dev/null || true
 	cp -f "${OUT_DIR}/arch/arm64/boot/Image.gz" "${DIST_DIR}/Image.gz" 2>/dev/null || true

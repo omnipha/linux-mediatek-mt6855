@@ -450,6 +450,330 @@ class TestReadbackAndReleaseGate(unittest.TestCase):
         self.assertIn("DO NOT REPORT SUCCESS", proc.stderr)
         self.assertIn("mod_unload", proc.stderr)
 
+    def _make_avb_boot(
+        self,
+        path: Path,
+        krel: str,
+        cmdline: bytes = b"panic=10 root=PARTLABEL=linux rootfstype=ext4 rw rootwait\x00",
+        raw_payload: bytes | None = None,
+    ) -> Path:
+        if raw_payload is None:
+            payload = gzip.compress(f"Linux version {krel} #1 SMP\x00".encode())
+        else:
+            payload = raw_payload
+        hdr = kk11.BOOT_V4.pack(
+            kk11.BOOT_MAGIC,
+            len(payload),
+            16,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            4,
+            cmdline,
+            0,
+        ).ljust(kk11.PAGE_SIZE, b"\x00")
+        vbmeta_off = 16384
+        footer = struct.pack("!4s2LQQQ28x", kk11.AVB_FOOTER_MAGIC, 1, 0, vbmeta_off, vbmeta_off, 64)
+        img = bytearray(kk11.BOOT_PARTITION_SIZE)
+        img[: len(hdr)] = hdr
+        img[kk11.PAGE_SIZE : kk11.PAGE_SIZE + len(payload)] = payload
+        img[vbmeta_off : vbmeta_off + 4] = kk11.AVB_META_MAGIC
+        img[-64:] = footer
+        path.write_bytes(bytes(img))
+        return path
+
+    def _make_mod_dir(self, modules_root: Path, krel: str, entries: dict[str, bytes]) -> Path:
+        base = modules_root / krel
+        base.mkdir(parents=True, exist_ok=True)
+        for rel, data in entries.items():
+            p = base / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+        return base
+
+    def test_verify_only_passes_and_prints_all_vermagics(self):
+        """#112: --verify-only compares decompressed boot.img, expected, and 100% of .ko."""
+        import subprocess
+
+        krel = "7.3.8-g49413585c8ec"
+        boot = self._make_avb_boot(self.root / "boot.img", krel)
+        tar_path = self.root / "modules.tar.gz"
+        _make_tar(tar_path, {
+            f"lib/modules/{krel}/kernel/drivers/soc/mediatek/mt6855-mfg-pwr.ko": _fake_ko(krel),
+            f"lib/modules/{krel}/extra/pvrsrvkm_mt6855.ko": _fake_ko(krel),
+            f"lib/modules/{krel}/kernel/drivers/net/wwan/wwan.ko": _fake_ko(krel),
+        })
+
+        script = Path(__file__).resolve().parent.parent / "kingkong-11-kernel-update"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "--verify-only",
+                "--boot",
+                str(boot),
+                "--modules",
+                str(tar_path),
+                "--expected-release",
+                krel,
+                "--print-vermagics",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("VERIFY-ONLY OK", proc.stdout)
+        self.assertIn("Verified 3/3 staged .ko modules", proc.stdout)
+        self.assertIn("mt6855-mfg-pwr.ko", proc.stdout)
+        self.assertIn("pvrsrvkm_mt6855.ko", proc.stdout)
+        self.assertIn("wwan.ko", proc.stdout)
+
+    def test_verify_only_rejects_00074_style_release_vs_vermagic_mismatch(self):
+        """Exact #112 reproduction: boot.img 7.3.8-g49413585c8ec vs .ko 7.3.8-00074-g49413585c8ec."""
+        import subprocess
+
+        boot_krel = "7.3.8-g49413585c8ec"
+        mod_krel = "7.3.8-00074-g49413585c8ec"
+        boot = self._make_avb_boot(self.root / "boot.img", boot_krel)
+        tar_path = self.root / "modules.tar.gz"
+        _make_tar(tar_path, {
+            f"lib/modules/{mod_krel}/kernel/drivers/soc/mediatek/mt6855-mfg-pwr.ko": _fake_ko(mod_krel),
+            f"lib/modules/{mod_krel}/extra/pvrsrvkm_mt6855.ko": _fake_ko(mod_krel),
+        })
+
+        script = Path(__file__).resolve().parent.parent / "kingkong-11-kernel-update"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "--verify-only",
+                "--boot",
+                str(boot),
+                "--modules",
+                str(tar_path),
+                "--expected-release",
+                boot_krel,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("DO NOT REPORT SUCCESS", proc.stderr)
+        self.assertIn(boot_krel, proc.stderr)
+        self.assertIn(mod_krel, proc.stderr)
+
+    def test_verify_only_rejects_single_mismatched_or_corrupt_ko(self):
+        """One stale or unreadable .ko in modules.tar.gz must fail the pre-flash gate."""
+        import subprocess
+
+        krel = "7.3.8-g49413585c8ec"
+        boot = self._make_avb_boot(self.root / "boot.img", krel)
+        script = Path(__file__).resolve().parent.parent / "kingkong-11-kernel-update"
+
+        for label, bad_data, expect in (
+            ("mismatch", _fake_ko("7.3.8-00074-g49413585c8ec"), "7.3.8-00074-g49413585c8ec"),
+            ("corrupt", b"\x7fELF no vermagic here", "empty/unreadable vermagic"),
+            ("no_mod_unload", b"\x7fELF\nvermagic=" + krel.encode() + b" SMP preempt aarch64\x00", "mod_unload"),
+        ):
+            tar_path = self.root / f"modules-{label}.tar.gz"
+            _make_tar(tar_path, {
+                f"lib/modules/{krel}/kernel/drivers/soc/mediatek/mt6855-mfg-pwr.ko": _fake_ko(krel),
+                f"lib/modules/{krel}/extra/pvrsrvkm_mt6855.ko": _fake_ko(krel),
+                f"lib/modules/{krel}/kernel/drivers/net/wwan/wwan.ko": bad_data,
+            })
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "--verify-only",
+                    "--boot",
+                    str(boot),
+                    "--modules",
+                    str(tar_path),
+                    "--expected-release",
+                    krel,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0, label)
+            self.assertIn("wwan.ko", proc.stderr, label)
+            self.assertIn(expect, proc.stderr, label)
+
+    def test_verify_only_rejects_multi_krel_tarball_with_extra_release(self):
+        """A tarball carrying a second release directory != boot.img must fail."""
+        import subprocess
+
+        krel = "7.3.8-g49413585c8ec"
+        extra = "7.3.8-00074-g49413585c8ec"
+        boot = self._make_avb_boot(self.root / "boot.img", krel)
+        tar_path = self.root / "modules-multi.tar.gz"
+        _make_tar(tar_path, {
+            f"lib/modules/{krel}/kernel/drivers/soc/mediatek/mt6855-mfg-pwr.ko": _fake_ko(krel),
+            f"lib/modules/{krel}/extra/pvrsrvkm_mt6855.ko": _fake_ko(krel),
+            f"lib/modules/{extra}/kernel/drivers/soc/mediatek/mt6855-mfg-pwr.ko": _fake_ko(extra),
+            f"lib/modules/{extra}/extra/pvrsrvkm_mt6855.ko": _fake_ko(extra),
+        })
+        script = Path(__file__).resolve().parent.parent / "kingkong-11-kernel-update"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "--verify-only",
+                "--boot",
+                str(boot),
+                "--modules",
+                str(tar_path),
+                "--expected-release",
+                krel,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("unexpected release", proc.stderr)
+        self.assertIn(extra, proc.stderr)
+
+    def test_verify_only_checks_installed_modules_root_when_no_tarball(self):
+        """Without --modules, the gate must check <modules-root>/<krel>/*.ko."""
+        import subprocess
+
+        krel = "7.3.8-g49413585c8ec"
+        boot = self._make_avb_boot(self.root / "boot.img", krel)
+        mods_root = self.root / "lib-modules"
+        script = Path(__file__).resolve().parent.parent / "kingkong-11-kernel-update"
+
+        # Missing directory must fail.
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "--verify-only",
+                "--boot",
+                str(boot),
+                "--expected-release",
+                krel,
+                "--modules-root",
+                str(mods_root),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("staged module directory missing", proc.stderr)
+
+        # Matching directory must pass.
+        self._make_mod_dir(mods_root, krel, {
+            "kernel/drivers/soc/mediatek/mt6855-mfg-pwr.ko": _fake_ko(krel),
+            "extra/pvrsrvkm_mt6855.ko": _fake_ko(krel),
+        })
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "--verify-only",
+                "--boot",
+                str(boot),
+                "--expected-release",
+                krel,
+                "--modules-root",
+                str(mods_root),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Verified 2/2 staged .ko modules", proc.stdout)
+
+        # Stale .ko copied into <modules-root>/<krel> must fail loudly.
+        (mods_root / krel / "kernel/drivers/soc/mediatek/mt6855-mfg-pwr.ko").write_bytes(
+            _fake_ko("7.3.8-00074-g49413585c8ec")
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "--verify-only",
+                "--boot",
+                str(boot),
+                "--expected-release",
+                krel,
+                "--modules-root",
+                str(mods_root),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("7.3.8-00074-g49413585c8ec", proc.stderr)
+
+    def test_verify_only_rejects_corrupt_gzip_and_missing_root(self):
+        """Corrupt gzip payload and --require-root without root= must both fail loudly."""
+        import subprocess
+
+        krel = "7.3.8-g49413585c8ec"
+        mods_root = self.root / "lib-modules"
+        self._make_mod_dir(mods_root, krel, {
+            "kernel/drivers/soc/mediatek/mt6855-mfg-pwr.ko": _fake_ko(krel),
+            "extra/pvrsrvkm_mt6855.ko": _fake_ko(krel),
+        })
+        script = Path(__file__).resolve().parent.parent / "kingkong-11-kernel-update"
+
+        bad_gz = self._make_avb_boot(
+            self.root / "bad-gz.img", krel, raw_payload=b"\x1f\x8b\x08\x00corrupt"
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "--verify-only",
+                "--boot",
+                str(bad_gz),
+                "--expected-release",
+                krel,
+                "--modules-root",
+                str(mods_root),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("DO NOT REPORT SUCCESS", proc.stderr)
+
+        no_root = self._make_avb_boot(
+            self.root / "no-root.img", krel, cmdline=b"panic=10\x00"
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "--verify-only",
+                "--require-root",
+                "--boot",
+                str(no_root),
+                "--expected-release",
+                krel,
+                "--modules-root",
+                str(mods_root),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("no root=", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
