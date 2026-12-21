@@ -5,10 +5,83 @@ On `7.3.8-ge66c25f6df57`, `05e3:0756` (Genesys Logic USB Storage behind a non-PD
 splitter) enumerated on the first `role=host` switch (`0.34 s`), proving `9d5b2db37` fixed
 the `00056` IRQ-masking bug, but exposed three remaining kernel bugs plus the missing
 auto-switch for non-PD powered splitters. Commit `0bf195b5479276d3f6c7f386fc53ba934c9a031c`
-fixes all three kernel bugs and adds `kingkong-11-usb-otg.service`. Kernel
-`7.3.8-g0bf195b54792` is built, vermagic-verified (`113/113` `.ko`), backed up, and
-flashed once to `boot_a` (readback verified). The single reboot cannot be executed from
-inside the on-device `agy` session; the supervisor performs the reboot.
+fixes all three kernel bugs and adds `kingkong-11-usb-otg.service`. Kernel `7.3.8-g0bf195b54792` is built, vermagic-verified (`113/113` `.ko`), backed up, and
+flashed once to `boot_a` (readback verified). No further flash is performed; the supervisor
+authorized one graceful `systemctl reboot` into `7.3.8-g0bf195b54792` (owner standing reboot
+approval, `ownerRebootApproved=true`).
+
+## Pre-reboot safety gate & evidence (2026-12-21, boot `d49c5542`)
+- Ancestors of `09f04fad54feebb333c2502849f653f2b13eaca2`:
+  - `#112` guard `49413585c8ec5de783e9b2ecff08dc5029a0727d` (ancestor: yes)
+  - `#111` fix `0bf195b5479276d3f6c7f386fc53ba934c9a031c` (ancestor: yes)
+- Running state at UTC `2026-12-21T14:58:24Z`:
+  - `boot_id`: `d49c5542-ef90-4cf6-8655-9a62c05b6fae`
+  - `uname -r`: `7.3.8-ge66c25f6df57` (`113` `.ko` modules present for rollback)
+  - `uptime -s`: `2026-12-21 15:08:24`
+  - `wwan0` `rx_bytes`: `2511104`, `tx_bytes`: `122990`
+  - ModemManager state: `connected`
+  - `pstore` archive count: `4` (`/sys/fs/pstore/` empty)
+  - `usb_role`: `device`, `udc_state`: `not attached`
+  - Services: `kingkong-11-modem`, `kingkong-11-speech`, `kingkong-11-watchdog`,
+    `kingkong-11-early-setup`, `deck`, `ModemManager`, `NetworkManager` `enabled` + `active`;
+    `kingkong-11-usb-otg`, `kingkong-11-reboot-verify`, `kingkong-11-phase-c-112` `enabled`
+    (`inactive` pre-reboot).
+- Pre-boot gate (all passed, no flash executed):
+  - `boot_a` (`/dev/sdc30`) embedded release reads `7.3.8-g0bf195b54792` and matches
+    `out/dist/boot.img` byte-for-byte (`67108864 B`, header v4).
+  - `kingkong-11-kernel-update --verify-only --boot out/dist/boot.img --modules out/dist/modules.tar.gz --expected-release 7.3.8-g0bf195b54792` passed (`113/113` `.ko`, `mod_unload` present, GPU modules verified).
+  - `/lib/modules/7.3.8-g0bf195b54792/` holds `113/113` vermagic-verified `.ko` files
+    incl. `wwan.ko` and `pvrsrvkm_mt6855.ko`, plus `modules.dep`/`modules.alias`.
+  - Restored canonical stock rollback filename `/root/boot_a-rollback-7.3.8-g76551e4c9508.img`:
+    verified embedded release of `/root/boot_a.prev.img` is `7.3.8-g76551e4c9508`, copied
+    with `cp -p` and verified byte-identical via `cmp` (kept `.prev` and all other rollbacks).
+  - Rollback images present on `/root`:
+    - `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` (restored copy of `.prev`)
+    - `/root/boot_a.prev.img`
+    - `/root/boot_a-rollback-7.3.8-ge66c25f6df57.img`
+    - `/root/boot_a-rollback-7.3.8-00056-g845a69a53e29.img`
+    - `/root/boot_a-rollback-pre-111-reflash-7.3.8-00056-g845a69a53e29.img`
+  - `boot_b` (`/dev/sdc55`) check: read-only scan shows `0` non-zero `1 MiB` chunks (empty/zeroed).
+    Not written here because this assignment forbids flashing, `kingkong-11-kernel-update`
+    locks `--slot a`, and companion `*_b` partitions are zeroed on this unit (`status-details.md`).
+  - Known monitor issue: `/usr/local/sbin/kingkong-11-phase-c-112` currently hardcodes
+    `7.3.8-ge66c25f6df57` for `rel_ok`, so its initial automatic run on `7.3.8-g0bf195b54792`
+    will report `rel_ok:false` / `pass:false` even if mobile data is green.
+  - All `6` stashes (`stash@{0}..stash@{5}`) preserved.
+
+## Post-reboot continuation plan (after session restart on new `boot_id`)
+0. Idempotence: confirm `uname -r == 7.3.8-g0bf195b54792` and
+   `boot_id != d49c5542-ef90-4cf6-8655-9a62c05b6fae`. Skip all pre-reboot and reboot steps.
+   Do not flash.
+1. Kernel & vermagic gate: confirm `uname -r == 7.3.8-g0bf195b54792 == staged .ko vermagic`
+   (`113/113`, `mod_unload` present, `wwan.ko` present), `0` panics, `pstore` count stays `4`.
+2. Mobile data FIRST: inspect `/var/lib/kingkong-11/phase-c-112.json` subfields directly
+   (`modem_active`, `wwan0_ip`, `ko_ok`, `wwan_ko`, `mm_ok`, `deck_ok`, `burst_ok`,
+   `rx_bytes_delta`, `panics`), ignoring hardcoded `rel_ok`/`pass=false` on the initial run,
+   and confirm `wwan0` `rx_bytes` advance. If mobile data regressed, diagnose and fix first.
+3. Fix `/usr/local/sbin/kingkong-11-phase-c-112` to compute `rel_ok` against the staged/flashed
+   release instead of hardcoded `7.3.8-ge66c25f6df57` (keep output schema, path, and behavior
+   otherwise identical; keep `#112` closed — monitor infra only). Re-run it once on
+   `7.3.8-g0bf195b54792` and confirm `rel_ok:true` and `pass:true`.
+4. OTG automated checks on `7.3.8-g0bf195b54792` (no physical media assumed):
+   - `kingkong-11-usb-otg.service` enabled and runs cleanly; check logs for splitter detection
+     if attached.
+   - Exercise `device <-> host <-> device` transitions as far as verifiable without physical
+     media attach; confirm no `BDEVICE timeout`, clean root disconnect, and gadget (`ecm+acm`)
+     returns cleanly.
+   - Confirm zero `dma_direct_map_phys` / `DMA addr ... overflow` warnings in `dmesg`.
+   - Confirm `#112` musb probe guard `49413585c8ec5de783e9b2ecff08dc5029a0727d` stays in lineage.
+   - Check charging UI / power supply properties do not regress during host mode as far as
+     verifiable without a physical stick (`#69` tracks the display itself).
+5. Evidence & issue tracking:
+   - Comment on `#111` with full SHAs, both `boot_id`s, the kernel-safety chain (one flash
+     consumed pre-block, readback verified, ONE boot, release equality, vermagic gate),
+     mobile-data results verbatim, OTG check results, `boot_b` untouched note, and rollback-image
+     presence by filename. Reference `#88` in the same comment; do not close `#88`.
+   - Keep `#111` open if the physical OTG media read (owner plugs stick/card reader) is still
+     pending; close only if automated acceptance fully passes and no physical step remains.
+   - Update at most one short row in `Documentation/kingkong-11/STATUS.md`.
+   - Keep all 6 stashes, all rollback images, and a clean worktree. Never force-push.
 
 ## Verified before reboot (2026-12-21, boot `d49c5542`)
 - Commit: `0bf195b5479276d3f6c7f386fc53ba934c9a031c` (`#112` guard
