@@ -72,11 +72,26 @@ CMUX_MAX_UIH_INFO = 500
 RUN_DIR = Path("/run/kingkong-11-modem")
 CTL_SOCK_PATH = RUN_DIR / "ctl.sock"
 DNS_LIST_PATH = RUN_DIR / "dns.list"
+MM_READY_PATH = RUN_DIR / "mm-ready"
+DEFAULT_ATAG_BOOT_PATH = Path("/proc/device-tree/chosen/atag,boot")
+DEFAULT_RESERVED_MEM_DIR = Path("/proc/device-tree/reserved-memory")
+BOOTMODE_RETRY_INITIAL_S = 10.0
+BOOTMODE_RETRY_MAX_S = 120.0
+BOOTMODE_RETRY_MAX_ATTEMPTS = 6
+BOOTMODE_LABELS: dict[int, str] = {
+    0x0: "NORMAL",
+    0x1: "META",
+    0x4: "FACTORY",
+    0x5: "ADVMETA",
+    0x6: "ATE_FACTORY",
+    0x8: "KPOC",
+}
 NM_DISPATCHER_PATH = Path("/etc/NetworkManager/dispatcher.d/90-kingkong11-wwan0")
 WWAN_IFACE = "wwan0"
 WWAN_MTU = 1400
 WWAN_ROUTE_METRIC = 700
 WWAN_DNS_PRIORITY = 120
+NM_TAKEOVER_TIMEOUT_S = 60.0
 DEFAULT_MOUNT_BASE = Path("/mnt/vendor")
 DEFAULT_AT_DEV = Path("/dev/wwan0at0")
 DEFAULT_BRIDGE_DEVS: tuple[Path, Path] = (
@@ -148,11 +163,40 @@ def parse_bootmode(raw: bytes) -> int | None:
     return words[2]
 
 
-def read_bootmode(path: Path = Path("/proc/device-tree/chosen/atag,boot")) -> int | None:
+def bootmode_label(bm: int) -> str:
+    return BOOTMODE_LABELS.get(bm, "NONZERO")
+
+
+def read_bootmode(path: Path = DEFAULT_ATAG_BOOT_PATH) -> int | None:
     try:
         return parse_bootmode(path.read_bytes())
     except OSError:
         return None
+
+
+def has_modem_smem_nodes(reserved_mem_dir: Path = DEFAULT_RESERVED_MEM_DIR) -> bool:
+    """Return True if LK populated both AP-MD non-cacheable and cacheable SMEM DT nodes."""
+    try:
+        if not reserved_mem_dir.is_dir():
+            return False
+        names = {p.name for p in reserved_mem_dir.iterdir()}
+    except OSError:
+        return False
+    return any(n.endswith("ap_md_nc_smem") for n in names) and any(
+        n.endswith("ap_md_c_smem") for n in names
+    )
+
+
+def bootmode_retry_delay(
+    attempt: int,
+    *,
+    initial_s: float = BOOTMODE_RETRY_INITIAL_S,
+    max_s: float = BOOTMODE_RETRY_MAX_S,
+) -> float:
+    """Return bounded exponential backoff delay in seconds for a 1-based attempt."""
+    if attempt < 1:
+        attempt = 1
+    return min(initial_s * (2 ** (attempt - 1)), max_s)
 
 
 def parse_mount_points(proc_mounts_text: str) -> set[str]:
@@ -305,7 +349,7 @@ def classify_at_result(raw: str) -> str:
     return "OTHER"
 
 
-def should_intercept_mm_cmd(line: str, pdp_active: bool) -> bytes | None:
+def should_intercept_mm_cmd(line: str, pdp_active: bool, pdp_aid: int = 1) -> bytes | None:
     """Return local AT response bytes if a client command must be intercepted."""
     s = line.strip()
     u = s.upper()
@@ -319,15 +363,258 @@ def should_intercept_mm_cmd(line: str, pdp_active: bool) -> bytes | None:
         return b"\r\nERROR\r\n"
     if u in ("ATZ", "ATZ0", "AT&F", "AT&F0", "ATE0", "ATE1", "ATE0Q0V1"):
         return b"\r\nOK\r\n"
-    if pdp_active and (u.startswith("AT+CGDCONT=") or u.startswith("AT+CGACT=")):
-        if not u.startswith("AT+CGDCONT=?") and not u.startswith("AT+CGACT=?"):
+    if pdp_active and u.startswith("AT+CGDCONT=") and not u.startswith("AT+CGDCONT=?"):
+        # Protect only the active PDP CID; allow MM to define secondary CIDs
+        # (e.g. CID 2 with "IP") so profile validation never fails with NotFound.
+        m_cid = re.match(r"^AT\+CGDCONT=(\d+)(?:,|$)", u)
+        if m_cid is None or int(m_cid.group(1)) == pdp_aid:
             return b"\r\nOK\r\n"
+    if pdp_active and u.startswith("AT+CGACT=") and not u.startswith("AT+CGACT=?"):
+        return b"\r\nOK\r\n"
+    if u == "AT*EMRDY?":
+        return b"\r\n*EMRDY: 1\r\n\r\nOK\r\n"
+    if u == "AT*EPIN?":
+        return b"\r\n*EPIN: 3, 10, 3, 10\r\n\r\nOK\r\n"
+    if u.startswith("AT+CNMI=") and not u.startswith("AT+CNMI=?"):
+        # ModemManager's ericsson-mbm plugin resets CNMI to <mode>=1, which
+        # disables the +CMTI storage indication this daemon relies on. Answer
+        # locally with the persisted inbound setting and never touch the modem.
+        return b"\r\nOK\r\n"
+    if (
+        u.startswith("AT*ERINFO=")
+        or u.startswith("AT*E2NAP=")
+        or u.startswith("AT*EPEE=")
+        or u.startswith("AT*EIAD=")
+        or u.startswith("AT*EIAAUW=")
+    ):
+        return b"\r\nOK\r\n"
     return None
+
+
+def format_e2ipcfg(ipv4: str, dns_v4: Sequence[str]) -> bytes:
+    """Format Ericsson MBM *E2IPCFG response strictly in RAM (never log)."""
+    dns_list = list(dns_v4) if dns_v4 else ["1.1.1.1", "8.8.8.8"]
+    parts = [f'(1,"{ipv4}")', f'(2,"{ipv4}")']
+    for dns in dns_list[:2]:
+        parts.append(f'(3,"{dns}")')
+    return f"\r\n*E2IPCFG: {','.join(parts)}\r\n\r\nOK\r\n".encode("ascii")
 
 
 def is_sms_body_cmd(line: str) -> bool:
     u = line.strip().upper()
     return u.startswith("AT+CMGS=") or u.startswith("AT+CMGW=")
+
+
+_SMS_URC_TAGS: tuple[str, ...] = ("CMTI", "CMT", "CDS", "CBM")
+_SMS_MULTILINE_URC_TAGS: tuple[str, ...] = ("CMT", "CDS", "CBM")
+_SMS_ACK_URC_TAGS: tuple[str, ...] = ("CMT", "CDS")
+_SMS_VALID_STORAGES: tuple[str, ...] = ("SM", "ME", "MT")
+
+SMS_CNMI_INBOUND = "AT+CNMI=2,1,2,1,0"
+SMS_CNMI_INBOUND_MODE = 2
+SMS_CNMI_INBOUND_MT = 1
+SMS_MM_FETCH_GRACE_S = 2.0
+SMS_ACK_PDU_WAIT_S = 1.0
+
+
+def parse_cnmi_params(raw: str) -> tuple[int, ...] | None:
+    """Return integer fields from an AT+CNMI? response, or None."""
+    m = re.search(r"\+CNMI:\s*([0-9,\s]+)", raw)
+    if not m:
+        return None
+    vals = [int(tok.strip()) for tok in m.group(1).split(",") if tok.strip().isdigit()]
+    return tuple(vals) if vals else None
+
+
+def parse_cnmi_mode(raw: str) -> int | None:
+    """Return the CNMI <mode> (first field) from an AT+CNMI? response."""
+    params = parse_cnmi_params(raw)
+    return params[0] if params else None
+
+
+def parse_csms_service(raw: str) -> int | None:
+    """Return the CSMS <service> field (0 or 1) from an AT+CSMS? response."""
+    m = re.search(r"\+CSMS:\s*(\d+)", raw)
+    return int(m.group(1)) if m else None
+
+
+def _normalize_sms_storage(raw_mem: str) -> str:
+    mem = raw_mem.strip().strip('"').upper()
+    if mem in ("ME_P", "SM_P"):
+        return mem[:-2]
+    return mem
+
+
+def parse_cmti_location(data: bytes) -> tuple[str, int] | None:
+    """Parse (normalized_storage, index) from +CMTI strictly in RAM.
+
+    Privacy invariant: callers must never log or expose the returned storage
+    name or slot index.
+    """
+    if not data:
+        return None
+    txt = data.decode("latin1", errors="ignore")
+    m = re.search(r'\+CMTI:\s*"([^"]+)"\s*,\s*(\d+)', txt)
+    if not m:
+        return None
+    return _normalize_sms_storage(m.group(1)), int(m.group(2))
+
+
+def parse_cmgr_or_cmgl_index(line: str) -> int | None:
+    """Extract numeric message index from AT+CMGR=<idx> strictly in RAM."""
+    m = re.match(r"^\s*AT\+CMGR=\s*(\d+)\s*$", line, re.IGNORECASE)
+    return int(m.group(1)) if m else None
+
+
+def count_sms_list_entries(raw: str, tag: str) -> tuple[int, int, int | None]:
+    """Return (entry_count, total_pdu_len, first_index) from +CMGR/+CMGL text.
+
+    Privacy invariant: returns only counts, payload length and optional RAM-only
+    slot index for +CMTI re-surfacing — never numbers, timestamps or text.
+    """
+    count = 0
+    total_len = 0
+    first_idx: int | None = None
+    expect_pdu = False
+    prefix = f"+{tag.upper()}:"
+    for ln in raw.replace("\r", "\n").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if expect_pdu:
+            expect_pdu = False
+            if s in ("OK", "ERROR") or s.startswith(("+CME ERROR:", "+CMS ERROR:")):
+                # Unexpected terminator; fall through to inspect line normally.
+                pass
+            else:
+                total_len += len(s)
+                continue
+        if s.upper().startswith(prefix):
+            count += 1
+            expect_pdu = True
+            if tag.upper() == "CMGL" and first_idx is None:
+                m_idx = re.match(r"^\+CMGL:\s*(\d+)\b", s, re.IGNORECASE)
+                if m_idx:
+                    first_idx = int(m_idx.group(1))
+    return count, total_len, first_idx
+
+
+def _line_sms_urc_tag(line: str) -> str | None:
+    s = line.strip()
+    if not s.startswith("+") or ":" not in s:
+        return None
+    head = s[1:].split(":", 1)[0].strip().upper()
+    return head if head in _SMS_URC_TAGS else None
+
+
+def _ensure_urc_crlf(chunk: bytes) -> bytes:
+    if not chunk:
+        return chunk
+    if not chunk.startswith(b"\r\n"):
+        if chunk.startswith((b"\r", b"\n")):
+            chunk = b"\r\n" + chunk.lstrip(b"\r\n")
+        else:
+            chunk = b"\r\n" + chunk
+    if not chunk.endswith(b"\r\n"):
+        chunk = chunk.rstrip(b"\r\n") + b"\r\n"
+    return chunk
+
+
+def split_sms_urc_data(
+    data: bytes,
+    pending_pdu_tag: str | None = None,
+) -> tuple[list[tuple[str, bytes, bool]], bytes, str | None]:
+    """Separate inbound SMS URCs from concurrent AT response bytes.
+
+    Returns (urc_events, non_urc_bytes, next_pending_pdu_tag), where each
+    event is (tag, framed_bytes, is_new_urc). Continuation PDU lines for a
+    multi-line +CMT/+CDS/+CBM split across UIH frames carry is_new_urc=False
+    so counters and logs record one entry per indication.
+    """
+    if not data:
+        return [], b"", pending_pdu_tag
+    txt = data.decode("latin1", errors="ignore")
+    lines = txt.splitlines(keepends=True)
+    urc_events: list[tuple[str, bytes, bool]] = []
+    non_urc: list[str] = []
+    pending_blank = ""
+    i = 0
+    cur_pending = pending_pdu_tag
+
+    while i < len(lines):
+        ln = lines[i]
+        stripped = ln.strip()
+        if cur_pending is not None:
+            if not stripped:
+                i += 1
+                continue
+            if stripped in ("OK", "ERROR") or stripped.startswith(("+CME ERROR:", "+CMS ERROR:")):
+                # Do not swallow a final response if a direct-delivery URC was truncated.
+                cur_pending = None
+                continue
+            urc_events.append((cur_pending, ln.encode("latin1", errors="ignore"), False))
+            cur_pending = None
+            i += 1
+            continue
+
+        if not stripped:
+            pending_blank += ln
+            i += 1
+            continue
+
+        tag = _line_sms_urc_tag(ln)
+        if tag is None:
+            if pending_blank:
+                non_urc.append(pending_blank)
+                pending_blank = ""
+            non_urc.append(ln)
+            i += 1
+            continue
+
+        chunk = pending_blank + ln
+        pending_blank = ""
+        i += 1
+        if tag in _SMS_MULTILINE_URC_TAGS:
+            j = i
+            sep = ""
+            while j < len(lines) and not lines[j].strip():
+                sep += lines[j]
+                j += 1
+            if j < len(lines):
+                cand = lines[j].strip()
+                if not (cand in ("OK", "ERROR") or cand.startswith(("+CME ERROR:", "+CMS ERROR:"))):
+                    chunk += sep + lines[j]
+                    i = j + 1
+                else:
+                    cur_pending = None
+            else:
+                cur_pending = tag
+                i = j
+        urc_events.append((tag, _ensure_urc_crlf(chunk.encode("latin1", errors="ignore")), True))
+
+    if pending_blank:
+        non_urc.append(pending_blank)
+    return urc_events, "".join(non_urc).encode("latin1", errors="ignore"), cur_pending
+
+
+def classify_sms_urc(data: bytes) -> str | None:
+    """Return the SMS URC type name present in data, or None.
+
+    Privacy invariant: returns only a fixed tag from _SMS_URC_TAGS. The URC
+    body (storage name, index, originating number, message text, timestamp)
+    is never parsed or returned.
+    """
+    if not data:
+        return None
+    txt = data.decode("latin1", errors="ignore")
+    for ln in txt.replace("\r", "\n").split("\n"):
+        s = ln.strip()
+        if not s.startswith("+"):
+            continue
+        head = s[1:].split(":", 1)[0].split(",", 1)[0].strip().upper()
+        if head in _SMS_URC_TAGS:
+            return head
+    return None
 
 
 _MTK_DROP_MM_PREFIXES = (
@@ -363,7 +650,7 @@ def normalize_reg_for_mm(data: bytes) -> bytes:
     """
     if not any(
         tok in data
-        for tok in (b"+CREG:", b"+CGREG:", b"+CEREG:", b"+CPMS:", b"+CNMI:", b"+CSCS:", b"+E")
+        for tok in (b"+CREG:", b"+CGREG:", b"+CEREG:", b"+CPMS:", b"+CNMI:", b"+CSCS:", b"+CMTI:", b"+E")
     ):
         return data
     txt = data.decode("latin1", errors="ignore")
@@ -371,6 +658,12 @@ def normalize_reg_for_mm(data: bytes) -> bytes:
     for ln in txt.splitlines(keepends=True):
         stripped = ln.lstrip()
         if any(stripped.startswith(p) for p in _MTK_DROP_MM_PREFIXES):
+            continue
+        m_cmti = re.match(r'^(\s*\+CMTI:\s*)"([^"]+)"\s*,\s*(\d+)([\r\n]*)$', ln)
+        if m_cmti:
+            prefix, raw_mem, idx_s, eol = m_cmti.groups()
+            mem = _normalize_sms_storage(raw_mem)
+            out_lines.append(f'{prefix}"{mem}",{idx_s}{eol}')
             continue
         m_cpms = re.match(r"^(\s*\+CPMS:\s*)([^\r\n]*)([\r\n]*)$", ln)
         if m_cpms:
@@ -748,20 +1041,126 @@ def load_modem_modules(
     return loaded_now
 
 
+def module_refcount(
+    mod_name: str,
+    proc_modules_path: Path = Path("/proc/modules"),
+) -> int | None:
+    try:
+        text = proc_modules_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0] == mod_name:
+            try:
+                return int(parts[2])
+            except ValueError:
+                return None
+    return None
+
+
 def unload_md1_boot(
     cmd_fn: Callable[[Sequence[str], float], subprocess.CompletedProcess[str]] = run_cmd,
+    *,
+    attempts: int = 10,
+    retry_delay_s: float = 0.5,
 ) -> bool:
     if "mtk_md1_boot" not in loaded_modules():
         return True
+    attempts = max(1, int(attempts))
     rmmod_bin = resolve_tool("rmmod")
-    for _ in range(5):
+    last_rc = 0
+    last_err = ""
+    last_ref: int | None = None
+    for attempt in range(1, attempts + 1):
         res = cmd_fn([rmmod_bin, "mtk_md1_boot"], DEFAULT_CMD_TIMEOUT)
         if res.returncode == 0:
-            log("unloaded mtk_md1_boot")
+            log(f"unloaded mtk_md1_boot (attempt {attempt}/{attempts})")
             return True
-        time.sleep(0.5)
-    log("failed to unload mtk_md1_boot (still busy)")
+        if "mtk_md1_boot" not in loaded_modules():
+            log(f"mtk_md1_boot already unloaded after attempt {attempt}/{attempts}")
+            return True
+        last_rc = res.returncode
+        last_err = (res.stderr or res.stdout or "").strip().replace("\n", " ")
+        last_ref = module_refcount("mtk_md1_boot")
+        if attempt < attempts:
+            log(
+                f"rmmod mtk_md1_boot attempt {attempt}/{attempts} failed "
+                f"(rc={last_rc}, refcount={last_ref}, err={last_err or 'none'}); "
+                f"retrying in {retry_delay_s:.1f}s"
+            )
+            time.sleep(retry_delay_s)
+    log(
+        f"failed to unload mtk_md1_boot (still busy after {attempts} attempts, "
+        f"rc={last_rc}, refcount={last_ref}, err={last_err or 'none'})"
+    )
     return False
+
+
+def set_mm_ready(ready: bool, ready_path: Path = MM_READY_PATH) -> None:
+    """Create or remove the tmpfs gate read by 77-mm-kingkong11-modem.rules."""
+    if ready:
+        ready_path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(ready_path.parent, 0o700)
+        tmp = ready_path.with_suffix(".tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, b"1\n")
+        finally:
+            os.close(fd)
+        os.replace(tmp, ready_path)
+    else:
+        try:
+            ready_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def withdraw_udev_mm_ports(
+    *,
+    wwan_sys: Path,
+    tty_sys_paths: Sequence[Path],
+    ready_path: Path = MM_READY_PATH,
+    cmd_fn: Callable[[Sequence[str], float], subprocess.CompletedProcess[str]] = run_cmd,
+) -> list[str]:
+    """Clear mm-ready and emit remove for any existing MM-paired ports."""
+    set_mm_ready(False, ready_path)
+    udevadm_bin = resolve_tool("udevadm")
+    port_paths = [str(p) for p in (*tty_sys_paths, wwan_sys) if p.exists()]
+    if port_paths:
+        res = cmd_fn([udevadm_bin, "trigger", "--action=remove", *port_paths], DEFAULT_CMD_TIMEOUT)
+        if res.returncode != 0:
+            log(f"udevadm remove trigger failed rc={res.returncode}")
+        cmd_fn([udevadm_bin, "settle", "--timeout=5"], DEFAULT_CMD_TIMEOUT)
+    return port_paths
+
+
+def notify_udev_mm_ports(
+    *,
+    wwan_sys: Path,
+    tty_sys_paths: Sequence[Path],
+    ready_path: Path = MM_READY_PATH,
+    had_stale_ready: bool = False,
+    loaded_bridge_now: bool = True,
+    cmd_fn: Callable[[Sequence[str], float], subprocess.CompletedProcess[str]] = run_cmd,
+) -> list[str]:
+    """Expose ttyMTMD{0,1} and wwan0 to ModemManager together as one add burst."""
+    udevadm_bin = resolve_tool("udevadm")
+    # Drain kernel add uevents evaluated while mm-ready was absent (tagged
+    # ID_MM_DEVICE_IGNORE=1) before exposing all ports together.
+    cmd_fn([udevadm_bin, "settle", "--timeout=5"], DEFAULT_CMD_TIMEOUT)
+    port_paths = [str(p) for p in (*tty_sys_paths, wwan_sys)]
+    if had_stale_ready or not loaded_bridge_now:
+        res_rm = cmd_fn([udevadm_bin, "trigger", "--action=remove", *port_paths], DEFAULT_CMD_TIMEOUT)
+        if res_rm.returncode != 0:
+            log(f"udevadm remove trigger failed rc={res_rm.returncode}")
+        cmd_fn([udevadm_bin, "settle", "--timeout=5"], DEFAULT_CMD_TIMEOUT)
+    set_mm_ready(True, ready_path)
+    res_add = cmd_fn([udevadm_bin, "trigger", "--action=add", *port_paths], DEFAULT_CMD_TIMEOUT)
+    if res_add.returncode != 0:
+        raise RuntimeError(f"udevadm add trigger failed rc={res_add.returncode}")
+    cmd_fn([udevadm_bin, "settle", "--timeout=5"], DEFAULT_CMD_TIMEOUT)
+    return port_paths
 
 
 class ModemDaemon:
@@ -774,6 +1173,13 @@ class ModemDaemon:
         apns_conf_path: Path | None = None,
         switch_major_sim: bool = False,
         no_data: bool = False,
+        legacy_fallback: bool = False,
+        atag_boot_path: Path = DEFAULT_ATAG_BOOT_PATH,
+        reserved_mem_dir: Path = DEFAULT_RESERVED_MEM_DIR,
+        run_dir: Path | None = None,
+        bootmode_retry_initial_s: float = BOOTMODE_RETRY_INITIAL_S,
+        bootmode_retry_max_s: float = BOOTMODE_RETRY_MAX_S,
+        bootmode_max_attempts: int = BOOTMODE_RETRY_MAX_ATTEMPTS,
     ) -> None:
         self.at_dev = at_dev
         self.bridge_devs = tuple(bridge_devs)
@@ -781,6 +1187,21 @@ class ModemDaemon:
         self.apns_conf_path = apns_conf_path
         self.switch_major_sim = switch_major_sim
         self.no_data = no_data
+        self.legacy_fallback = legacy_fallback
+        self.atag_boot_path = atag_boot_path
+        self.reserved_mem_dir = reserved_mem_dir
+        self._custom_run_dir = run_dir
+        self.bootmode_retry_initial_s = bootmode_retry_initial_s
+        self.bootmode_retry_max_s = bootmode_retry_max_s
+        self.bootmode_max_attempts = max(1, int(bootmode_max_attempts))
+
+        self.state = "init"
+        self.bootmode: int | None = None
+        self.bootmode_smem_present: bool | None = None
+        self.deferred_attempts = 0
+        self.deferred_waited_s = 0.0
+        self.deferred_next_retry_s = 0.0
+        self._bringup_started = False
 
         self.stop_requested = False
         self.fatal_error: str | None = None
@@ -825,15 +1246,49 @@ class ModemDaemon:
         self.pdp_dns_v4: list[str] = []
         self.nm_connected = False
         self.reconnect_needed = False
+        self.data_user_disabled = False
+        self.mbm_enap_active = False
+        self.nm_takeover_error = False
+        self._nm_takeover_warned = False
+        self._mm_exposed_at: float | None = None
         self.keepalive_failures = 0
         self.last_health_t = 0.0
         self.last_pdp_try_t = 0.0
         self.mm_cmd_count = 0
+        self.sms_urc_count = 0
+        self.sms_cmti_count = 0
+        self.sms_cmt_count = 0
+        self.sms_cds_count = 0
+        self.sms_cbm_count = 0
+        self.sms_cmgr_count = 0
+        self.sms_cmgl_count = 0
+        self.sms_ack_count = 0
+        self.sms_mm_fetch_count = 0
+        self.sms_csms_service: int | None = None
+        self._sms_pending_pdu_tag: dict[int, str] = {}
+        self._sms_pending_ack_deadline: dict[int, float] = {}
+        self._sms_pending_ack_count = 0
+        self._sms_pending_cmti: list[dict[str, object]] = []
+        self._had_stale_mm_ready = False
+        self._mm_ports_exposed = False
 
         # Serialized command queue for AT DLCI: entries are
         # (source, payload_bytes, is_sms, timeout_s, reply_fn)
         self.cmd_queue: list[tuple[str, bytes, bool, float, Callable[[bytes], None]]] = []
         self.inflight: dict[str, object] | None = None
+
+    def _run_dir(self) -> Path:
+        return self._custom_run_dir if self._custom_run_dir is not None else RUN_DIR
+
+    def _ctl_sock_path(self) -> Path:
+        if self._custom_run_dir is not None:
+            return self._custom_run_dir / "ctl.sock"
+        return CTL_SOCK_PATH
+
+    def _mm_ready_path(self) -> Path:
+        if self._custom_run_dir is not None:
+            return self._custom_run_dir / "mm-ready"
+        return MM_READY_PATH
 
     def _write_modem(self, data: bytes) -> bool:
         if self.modem_fd is None:
@@ -887,14 +1342,170 @@ class ModemDaemon:
                 return
             off += n
 
-    def _broadcast_urc(self, data: bytes) -> None:
+    def _queue_internal_at(
+        self,
+        cmd: str,
+        timeout_s: float,
+        cb: Callable[[bytes], None],
+        *,
+        front: bool = False,
+    ) -> None:
+        entry = ("internal", (cmd + "\r").encode("ascii"), False, timeout_s, cb)
+        if front:
+            self.cmd_queue.insert(0, entry)
+        else:
+            self.cmd_queue.append(entry)
+        self._dispatch_next_cmd()
+
+    def _record_sms_urc(self, sms_tag: str, data: bytes, *, log_sms: bool = True) -> None:
+        self.sms_urc_count += 1
+        if sms_tag == "CMTI":
+            self.sms_cmti_count += 1
+            loc = parse_cmti_location(data)
+            storage = loc[0] if loc is not None else "ME"
+            idx = loc[1] if loc is not None else None
+            self._sms_pending_cmti.append(
+                {
+                    "storage": storage,
+                    "index": idx,
+                    "deadline": time.monotonic() + SMS_MM_FETCH_GRACE_S,
+                    "resurfaced": False,
+                }
+            )
+        elif sms_tag == "CMT":
+            self.sms_cmt_count += 1
+        elif sms_tag == "CDS":
+            self.sms_cds_count += 1
+        elif sms_tag == "CBM":
+            self.sms_cbm_count += 1
+        if log_sms:
+            log(
+                f"inbound SMS URC +{sms_tag} (count={self.sms_urc_count}, "
+                f"len={len(data)}, bridges={len(self.bridge_fds)})"
+            )
+
+    def _mark_mm_sms_fetch(self, line: str) -> None:
+        if not self._sms_pending_cmti:
+            return
+        u = line.strip().upper()
+        if u.startswith("AT+CMGL="):
+            cleared = len(self._sms_pending_cmti)
+            self._sms_pending_cmti.clear()
+            self.sms_mm_fetch_count += cleared
+            return
+        if u.startswith("AT+CMGR="):
+            req_idx = parse_cmgr_or_cmgl_index(line)
+            for i, entry in enumerate(self._sms_pending_cmti):
+                if entry["index"] is None or req_idx is None or entry["index"] == req_idx:
+                    self._sms_pending_cmti.pop(i)
+                    self.sms_mm_fetch_count += 1
+                    return
+
+    def _surface_cmti_to_bridges(self, storage: str, idx: int) -> None:
+        if storage not in _SMS_VALID_STORAGES:
+            return
+        frame = f'\r\n+CMTI: "{storage}",{idx}\r\n'.encode("ascii")
+        log(f"inbound SMS resurface +CMTI (bridges={len(self.bridge_fds)})")
+        for bidx in range(len(self.bridge_fds)):
+            self._write_bridge(bidx, frame)
+
+    def _process_pending_sms(self) -> None:
+        if self.modem_fd is None or self.inflight is not None or self.cmd_queue:
+            return
+        now = time.monotonic()
+        # Flush any direct-delivery ACK whose companion PDU never arrived.
+        for dlci, deadline in list(self._sms_pending_ack_deadline.items()):
+            if now >= deadline:
+                self._sms_pending_ack_deadline.pop(dlci, None)
+                self._sms_pending_pdu_tag.pop(dlci, None)
+                self._sms_pending_ack_count += 1
+
+        if self._sms_pending_ack_count > 0:
+            self._sms_pending_ack_count -= 1
+
+            def _ack_cb(resp: bytes) -> None:
+                res = classify_at_result(resp.decode("latin1", errors="ignore"))
+                if res == "OK":
+                    self.sms_ack_count += 1
+                log(f"inbound SMS ack +CNMA -> {res} (count={self.sms_ack_count})")
+
+            self._queue_internal_at("AT+CNMA", 5.0, _ack_cb)
+            return
+
+        if not self._sms_pending_cmti:
+            return
+        for i, entry in enumerate(self._sms_pending_cmti):
+            if now < float(entry["deadline"]):
+                continue
+            self._sms_pending_cmti.pop(i)
+            storage = str(entry["storage"])
+            idx = entry["index"]
+            resurfaced = bool(entry["resurfaced"])
+            switch_store = storage in _SMS_VALID_STORAGES and storage != "ME"
+
+            def _restore_me() -> None:
+                if switch_store:
+                    self._queue_internal_at('AT+CPMS="ME"', 4.0, lambda _r: None, front=True)
+
+            def _run_cmgl_fallback() -> None:
+                def _cmgl_cb(resp: bytes) -> None:
+                    txt = resp.decode("latin1", errors="ignore")
+                    res = classify_at_result(txt)
+                    cnt, total_len, first_idx = count_sms_list_entries(txt, "CMGL")
+                    self.sms_cmgl_count += 1
+                    log(f"inbound SMS retrieve via=CMGL res={res} entries={cnt} len={total_len}")
+                    if res == "OK" and cnt > 0 and first_idx is not None and not resurfaced:
+                        self._surface_cmti_to_bridges(storage, first_idx)
+                    _restore_me()
+
+                self._queue_internal_at("AT+CMGL=4", 8.0, _cmgl_cb, front=switch_store)
+
+            def _run_fetch() -> None:
+                if isinstance(idx, int):
+                    def _cmgr_cb(resp: bytes) -> None:
+                        txt = resp.decode("latin1", errors="ignore")
+                        res = classify_at_result(txt)
+                        cnt, total_len, _ = count_sms_list_entries(txt, "CMGR")
+                        self.sms_cmgr_count += 1
+                        log(f"inbound SMS retrieve via=CMGR res={res} entries={cnt} len={total_len}")
+                        if res == "OK" and cnt > 0:
+                            if not resurfaced:
+                                self._surface_cmti_to_bridges(storage, idx)
+                            _restore_me()
+                        else:
+                            _run_cmgl_fallback()
+
+                    self._queue_internal_at(f"AT+CMGR={idx}", 6.0, _cmgr_cb, front=switch_store)
+                else:
+                    _run_cmgl_fallback()
+
+            if switch_store:
+                self._queue_internal_at(f'AT+CPMS="{storage}"', 4.0, lambda _r: _run_fetch())
+            else:
+                _run_fetch()
+            return
+
+    def _broadcast_urc(
+        self,
+        data: bytes,
+        *,
+        count_sms: bool = True,
+        log_sms: bool = True,
+    ) -> None:
         if not data:
             return
         txt = data.decode("latin1", errors="ignore")
+        if count_sms:
+            sms_tag = classify_sms_urc(data)
+            if sms_tag is not None:
+                self._record_sms_urc(sms_tag, data, log_sms=log_sms)
         if "+CGEV:" in txt and ("DEACT" in txt or "DETACH" in txt):
-            log("received PDN/attach deactivation URC; scheduling reconnect")
             self.pdp_active = False
-            self.reconnect_needed = True
+            if self.data_user_disabled:
+                log("received PDN/attach deactivation URC while user disabled data")
+            else:
+                log("received PDN/attach deactivation URC; scheduling reconnect")
+                self.reconnect_needed = True
         for tag, attr in (
             ("CREG", "creg_stat"),
             ("CGREG", "cgreg_stat"),
@@ -942,9 +1553,45 @@ class ModemDaemon:
             elif base == 0xEF:
                 self._on_dlci_data(dlci, info)
 
+    def _schedule_sms_ack_if_needed(self, dlci: int, tag: str, awaiting_pdu: bool) -> None:
+        if tag not in _SMS_ACK_URC_TAGS:
+            return
+        if self.sms_csms_service == 0:
+            return
+        if awaiting_pdu:
+            self._sms_pending_ack_deadline[dlci] = time.monotonic() + SMS_ACK_PDU_WAIT_S
+            return
+        self._sms_pending_ack_deadline.pop(dlci, None)
+        self._sms_pending_ack_count += 1
+
+    def _forward_sms_events(self, dlci: int, events: list[tuple[str, bytes, bool]], next_tag: str | None) -> None:
+        prev_tag = self._sms_pending_pdu_tag.get(dlci)
+        if next_tag is not None:
+            self._sms_pending_pdu_tag[dlci] = next_tag
+        else:
+            self._sms_pending_pdu_tag.pop(dlci, None)
+        for idx_ev, (tag, chunk, is_new) in enumerate(events):
+            self._broadcast_urc(chunk, count_sms=is_new, log_sms=is_new)
+            if is_new:
+                is_last = idx_ev == len(events) - 1
+                still_waiting = is_last and next_tag == tag and tag in _SMS_MULTILINE_URC_TAGS
+                self._schedule_sms_ack_if_needed(dlci, tag, awaiting_pdu=still_waiting)
+            elif prev_tag == tag:
+                self._schedule_sms_ack_if_needed(dlci, tag, awaiting_pdu=False)
+
     def _on_dlci_data(self, dlci: int, info: bytes) -> None:
         if not info:
             return
+        prev_pending = self._sms_pending_pdu_tag.get(dlci)
+        if prev_pending is not None or classify_sms_urc(info) is not None:
+            # Separate inbound SMS URCs (including split +CMT/+CDS/+CBM PDUs)
+            # from concurrent AT response bytes so neither swallows the other.
+            sms_events, non_urc, next_pending = split_sms_urc_data(info, prev_pending)
+            if sms_events or next_pending != prev_pending:
+                self._forward_sms_events(dlci, sms_events, next_pending)
+            if not non_urc:
+                return
+            info = non_urc
         if dlci == self.active_urc_dlci:
             self._broadcast_urc(info)
             return
@@ -1129,11 +1776,15 @@ class ModemDaemon:
             if not line:
                 continue
             self.mm_cmd_count += 1
-            intercept = should_intercept_mm_cmd(line, self.pdp_active)
+            if self._handle_mbm_cmd(idx, line):
+                continue
+            intercept = should_intercept_mm_cmd(line, self.pdp_active, self.pdp_aid)
             if intercept is not None:
                 self._write_bridge(idx, intercept)
                 continue
             verb = classify_at_verb(line)
+            if verb in ("AT+CMGR=", "AT+CMGL="):
+                self._mark_mm_sms_fetch(line)
             sms_cmd = is_sms_body_cmd(line)
             timeout_s = 60.0 if (verb == "ATD" or sms_cmd or verb.startswith("AT+COPS")) else 15.0
 
@@ -1242,7 +1893,7 @@ class ModemDaemon:
             "AT+EGTYPE=4",
             "AT+ERAT=22,128",
             "AT+EDEFROAM=0",
-            "AT+CNMI=2,1,0,0,0",
+            SMS_CNMI_INBOUND,
             "AT+CLIP=1",
             "AT+CRC=1",
             "AT+COLP=0",
@@ -1262,7 +1913,29 @@ class ModemDaemon:
                 cpms_ready = True
                 break
             time.sleep(1.0)
-        log(f"sms_storage_ready={cpms_ready}")
+        # Re-assert inbound SMS notification after the storage switch and
+        # verify it stuck; ModemManager rewrites CNMI during its own setup.
+        cnmi_ok = False
+        cnmi_mode: int | None = None
+        for _ in range(3):
+            self._exec_at_sync(self.active_at_dlci, SMS_CNMI_INBOUND, 2.0)
+            cur = self._exec_at_sync(self.active_at_dlci, "AT+CNMI?", 2.0)
+            params = parse_cnmi_params(cur)
+            cnmi_mode = params[0] if params else None
+            cnmi_ok = (
+                params is not None
+                and len(params) >= 2
+                and params[0] == SMS_CNMI_INBOUND_MODE
+                and params[1] == SMS_CNMI_INBOUND_MT
+            )
+            if cnmi_ok:
+                break
+            time.sleep(1.0)
+        self.sms_csms_service = parse_csms_service(self._exec_at_sync(self.active_at_dlci, "AT+CSMS?", 2.0))
+        log(
+            f"sms_storage_ready={cpms_ready} cnmi_mode={cnmi_mode} "
+            f"cnmi_persisted={cnmi_ok} csms_service={self.sms_csms_service}"
+        )
 
     def _switch_major_capability_to_slot(self, slot_num: int) -> None:
         mask = 1 << (slot_num - 1)
@@ -1283,31 +1956,39 @@ class ModemDaemon:
 
     def _open_bridges_and_notify_mm(self) -> None:
         loaded_now = load_single_module(BRIDGE_MODULE[0], BRIDGE_MODULE[1])
-        if loaded_now:
-            wait_end = time.monotonic() + 5.0
-            while not all(p.exists() for p in self.bridge_devs) and time.monotonic() < wait_end:
-                time.sleep(0.1)
+        wwan_sys = Path("/sys/class/net") / WWAN_IFACE
+        tty_sys_paths = [Path("/sys/class/tty") / p.name for p in self.tty_devs]
+        wait_end = time.monotonic() + 10.0
+        required = (*self.bridge_devs, *tty_sys_paths, wwan_sys)
+        while not all(p.exists() for p in required) and time.monotonic() < wait_end:
+            time.sleep(0.1)
+        missing = [str(p) for p in required if not p.exists()]
+        if missing:
+            raise RuntimeError(f"missing modem port(s) before MM exposure: {','.join(missing)}")
         for path in self.bridge_devs:
-            if not path.exists():
-                raise RuntimeError(f"missing bridge device {path}")
             fd = os.open(str(path), os.O_RDWR | os.O_NONBLOCK)
             self.bridge_fds.append(fd)
-        udevadm_bin = resolve_tool("udevadm")
-        for tty in self.tty_devs:
-            if tty.exists():
-                if not loaded_now:
-                    run_cmd([udevadm_bin, "trigger", "--action=remove", str(tty)], DEFAULT_CMD_TIMEOUT)
-                run_cmd([udevadm_bin, "trigger", "--action=add", str(tty)], DEFAULT_CMD_TIMEOUT)
-        log("opened AT bridge pipes and notified udev for ModemManager")
+        ports = notify_udev_mm_ports(
+            wwan_sys=wwan_sys,
+            tty_sys_paths=tty_sys_paths,
+            ready_path=self._mm_ready_path(),
+            had_stale_ready=self._had_stale_mm_ready,
+            loaded_bridge_now=loaded_now,
+        )
+        self._mm_ports_exposed = True
+        self._mm_exposed_at = time.monotonic()
+        log(f"opened AT bridge pipes and exposed {len(ports)} ports via mm-ready for ModemManager")
 
     def _setup_ctl_socket(self) -> None:
-        RUN_DIR.mkdir(parents=True, exist_ok=True)
-        os.chmod(RUN_DIR, 0o700)
-        if CTL_SOCK_PATH.exists():
-            CTL_SOCK_PATH.unlink()
+        run_dir = self._run_dir()
+        ctl_path = self._ctl_sock_path()
+        run_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(run_dir, 0o700)
+        if ctl_path.exists():
+            ctl_path.unlink()
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(str(CTL_SOCK_PATH))
-        os.chmod(CTL_SOCK_PATH, 0o600)
+        srv.bind(str(ctl_path))
+        os.chmod(ctl_path, 0o600)
         srv.listen(4)
         srv.setblocking(False)
         self.ctl_sock = srv
@@ -1393,7 +2074,112 @@ class ModemDaemon:
         run_cmd([ip_bin, "link", "set", "dev", WWAN_IFACE, "down"], DEFAULT_CMD_TIMEOUT)
         self.nm_connected = False
 
-    def _activate_pdp_and_nm(self) -> bool:
+    def _refresh_pdp_dns(self) -> None:
+        """Refresh carrier IPv4 DNS from MD1 strictly in RAM when empty."""
+        dns_v4: list[str] = []
+        raw_addr = self._exec_at_sync(self.active_at_dlci, f'AT+EPDN={self.pdp_aid},"addr"', 2.0)
+        epdn = parse_epdn_addr(raw_addr)
+        del raw_addr
+        for d_ip in epdn["dns_v4"]:  # type: ignore[union-attr]
+            s = str(d_ip)
+            if s != self.pdp_ipv4 and s not in dns_v4:
+                dns_v4.append(s)
+        raw_rdp = self._exec_at_sync(self.active_at_dlci, f"AT+CGCONTRDP={self.pdp_aid}", 2.0)
+        rdp = parse_cgcontrdp(raw_rdp, self.pdp_ipv4)
+        del raw_rdp
+        for d_ip in rdp["dns_v4"]:  # type: ignore[union-attr]
+            s = str(d_ip)
+            if s != self.pdp_ipv4 and s not in dns_v4:
+                dns_v4.append(s)
+        if dns_v4:
+            self.pdp_dns_v4 = dns_v4
+
+    def _emit_e2nap_disconnected(self) -> None:
+        """Notify ModemManager ericsson-mbm that the active bearer dropped."""
+        self.mbm_enap_active = False
+        self.nm_connected = False
+        self._mm_exposed_at = time.monotonic()
+        self._nm_takeover_warned = False
+        for idx in range(len(self.bridge_fds)):
+            self._write_bridge(idx, b"\r\n*E2NAP: 0\r\n")
+
+    def _handle_mbm_cmd(self, idx: int, line: str) -> bool:
+        """Handle stock ModemManager ericsson-mbm bearer commands over DPMAIF."""
+        u = line.strip().upper()
+        if u == "AT*ENAP?":
+            active = (
+                self.mbm_enap_active
+                and self.pdp_active
+                and self.pdp_ipv4 is not None
+                and not self.data_user_disabled
+            )
+            self._write_bridge(idx, f"\r\n*ENAP: {1 if active else 0}\r\n\r\nOK\r\n".encode("ascii"))
+            return True
+        if u == "AT*E2IPCFG?":
+            if self.pdp_active and self.pdp_ipv4 is not None and not self.data_user_disabled:
+                log(f"bridge{idx} AT*E2IPCFG? -> OK (has_ipv4=True, dns_count={len(self.pdp_dns_v4)})")
+                self._write_bridge(idx, format_e2ipcfg(self.pdp_ipv4, self.pdp_dns_v4))
+            else:
+                log(f"bridge{idx} AT*E2IPCFG? -> ERROR (no active PDP)")
+                self._write_bridge(idx, b"\r\nERROR\r\n")
+            return True
+        if u.startswith("AT*ENAP=1"):
+            self.data_user_disabled = False
+            ok = False
+            if self.pdp_active and self.pdp_ipv4 is not None:
+                raw_p = self._exec_at_sync(self.active_at_dlci, f"AT+CGPADDR={self.pdp_aid}", 2.0)
+                p4, _ = parse_cgpaddr(raw_p)
+                del raw_p
+                if p4 is not None:
+                    self.pdp_ipv4 = p4
+                    if not self.pdp_dns_v4:
+                        self._refresh_pdp_dns()
+                    ok = True
+            if not ok:
+                ok = self._activate_pdp_and_nm(apply_ip=False)
+            if ok:
+                # Hand wwan0 IP/route/DNS ownership cleanly to NetworkManager
+                # (avoid duplicate boot-time /32 + NM /28 addresses/routes).
+                if DNS_LIST_PATH.exists():
+                    try:
+                        DNS_LIST_PATH.unlink()
+                    except OSError:
+                        pass
+                ip_bin = resolve_tool("ip")
+                run_cmd(
+                    [ip_bin, "route", "del", "default", "dev", WWAN_IFACE, "metric", str(WWAN_ROUTE_METRIC)],
+                    DEFAULT_CMD_TIMEOUT,
+                )
+                run_cmd([ip_bin, "addr", "flush", "dev", WWAN_IFACE], DEFAULT_CMD_TIMEOUT)
+                run_cmd([ip_bin, "link", "set", WWAN_IFACE, "mtu", str(WWAN_MTU), "up"], DEFAULT_CMD_TIMEOUT)
+                self.mbm_enap_active = True
+                self.nm_connected = True
+                self.nm_takeover_error = False
+                self._nm_takeover_warned = False
+                log(f"bridge{idx} AT*ENAP=1 -> OK")
+                self._write_bridge(idx, b"\r\nOK\r\n")
+            else:
+                log(f"bridge{idx} AT*ENAP=1 -> ERROR")
+                self._write_bridge(idx, b"\r\nERROR\r\n")
+            return True
+        if u.startswith("AT*ENAP=0"):
+            was_enap = self.mbm_enap_active
+            was_pdp = self.pdp_active
+            self.mbm_enap_active = False
+            if was_enap:
+                # Keep the MD1 PDP context alive and tear down the Linux wwan0
+                # netdev, address, route, and DNS: AT+EAPNACT=0 -> AT+EAPNACT=1
+                # currently stalls MD1 DL forwarding until mtk_md1_boot reloads.
+                self.data_user_disabled = True
+                self._teardown_nm_connection()
+                log(f"bridge{idx} AT*ENAP=0 -> OK (wwan0 down, PDP kept; enap_was={was_enap}, pdp_was={was_pdp})")
+            else:
+                log(f"bridge{idx} AT*ENAP=0 -> OK (ignored; enap_was={was_enap}, pdp_was={was_pdp})")
+            self._write_bridge(idx, b"\r\nOK\r\n")
+            return True
+        return False
+
+    def _activate_pdp_and_nm(self, *, apply_ip: bool = True) -> bool:
         if self.no_data:
             return False
         self.last_pdp_try_t = time.monotonic()
@@ -1403,24 +2189,35 @@ class ModemDaemon:
         if apn_prof is None:
             log("APN resolution returned none; will retry")
             return False
-        apn_str, proto = apn_prof
+        apn_str, orig_proto = apn_prof
+        # NM/ericsson-mbm uses IPv4-only *E2IPCFG with ipv6.method=disabled;
+        # prefer "IP" on CID 1 so MM matches profile 1 directly, falling back
+        # to the XML protocol if the carrier rejects IPv4-only activation.
+        proto_candidates = ["IP", orig_proto] if (not self.legacy_fallback and orig_proto == "IPV4V6") else [orig_proto]
         try:
-            self._exec_at_sync(self.active_at_dlci, f'AT+CGDCONT=1,"{proto}","{apn_str}"', 2.0)
             ip_bin = resolve_tool("ip")
             r_up = run_cmd([ip_bin, "link", "set", WWAN_IFACE, "mtu", str(WWAN_MTU), "up"], DEFAULT_CMD_TIMEOUT)
             if r_up.returncode != 0:
                 log(f"ip link set {WWAN_IFACE} up failed rc={r_up.returncode}")
                 return False
 
-            raw_ea = self._exec_at_sync(self.active_at_dlci, f'AT+EAPNACT=1,"{apn_str}","{proto}",0', 8.0)
-            ea_res = classify_at_result(raw_ea)
-            aid = parse_eapnact_aid(raw_ea)
-            del raw_ea
-            activated = ea_res == "OK"
-            if not activated:
-                cg_res = classify_at_result(self._exec_at_sync(self.active_at_dlci, "AT+CGACT=1,1", 8.0))
-                activated = cg_res == "OK"
-                aid = 1
+            activated = False
+            aid = 1
+            ea_res = "UNKNOWN"
+            for proto in proto_candidates:
+                self._exec_at_sync(self.active_at_dlci, f'AT+CGDCONT=1,"{proto}","{apn_str}"', 2.0)
+                raw_ea = self._exec_at_sync(self.active_at_dlci, f'AT+EAPNACT=1,"{apn_str}","{proto}",0', 8.0)
+                ea_res = classify_at_result(raw_ea)
+                aid = parse_eapnact_aid(raw_ea)
+                del raw_ea
+                activated = ea_res == "OK"
+                if not activated:
+                    cg_res = classify_at_result(self._exec_at_sync(self.active_at_dlci, "AT+CGACT=1,1", 8.0))
+                    activated = cg_res == "OK"
+                    aid = 1
+                if activated:
+                    break
+                log(f"PDP activation with proto={proto} failed (eapnact={ea_res}); trying next")
             if not activated:
                 log(f"PDP activation failed eapnact={ea_res}")
                 return False
@@ -1454,6 +2251,8 @@ class ModemDaemon:
                 log(f"PDP active (aid={aid}, ifst={ifst_res}) but no IPv4 returned")
                 return False
 
+            prev_ipv4 = self.pdp_ipv4
+            was_mbm = self.mbm_enap_active
             self.pdp_active = True
             self.pdp_aid = aid
             self.pdp_ipv4 = str(ipv4)
@@ -1463,13 +2262,25 @@ class ModemDaemon:
                 f"PDP active aid={aid} ifst={ifst_res} has_ipv4=True has_dns={bool(dns_v4)} "
                 f"rat={self.current_act} creg={self.creg_stat} cgreg={self.cgreg_stat} cereg={self.cereg_stat}"
             )
-            return self._apply_nm_connection(str(ipv4), dns_v4)
+            if was_mbm and not apply_ip and prev_ipv4 is not None and self.pdp_ipv4 != prev_ipv4:
+                log("PDP IPv4 changed while NM-owned; notifying ModemManager to reconnect")
+                self._emit_e2nap_disconnected()
+            if apply_ip:
+                return self._apply_nm_connection(str(ipv4), dns_v4)
+            return True
         finally:
             del apn_str, apn_prof
 
     def _status_dict(self) -> dict[str, object]:
         stats_dir = Path(f"/sys/class/net/{WWAN_IFACE}/statistics")
         return {
+            "state": self.state,
+            "bootmode": hex(self.bootmode) if self.bootmode is not None else None,
+            "bootmode_label": bootmode_label(self.bootmode) if self.bootmode is not None else None,
+            "smem_present": self.bootmode_smem_present,
+            "deferred_attempts": self.deferred_attempts,
+            "deferred_next_retry_s": self.deferred_next_retry_s,
+            "degraded": self.state in ("deferred", "deferred_terminal"),
             "active_slot": self.active_slot,
             "at_dlci": self.active_at_dlci,
             "urc_dlci": self.active_urc_dlci,
@@ -1495,7 +2306,21 @@ class ModemDaemon:
             "has_ipv4": self.pdp_ipv4 is not None,
             "dns_count": len(self.pdp_dns_v4),
             "nm_connected": self.nm_connected,
+            "data_user_disabled": self.data_user_disabled,
+            "mbm_enap_active": self.mbm_enap_active,
+            "nm_takeover_error": self.nm_takeover_error,
+            "legacy_fallback": self.legacy_fallback,
             "mm_cmd_count": self.mm_cmd_count,
+            "sms_urc_count": self.sms_urc_count,
+            "sms_cmti_count": self.sms_cmti_count,
+            "sms_cmt_count": self.sms_cmt_count,
+            "sms_cds_count": self.sms_cds_count,
+            "sms_cbm_count": self.sms_cbm_count,
+            "sms_cmgr_count": self.sms_cmgr_count,
+            "sms_cmgl_count": self.sms_cmgl_count,
+            "sms_ack_count": self.sms_ack_count,
+            "sms_mm_fetch_count": self.sms_mm_fetch_count,
+            "sms_csms_service": self.sms_csms_service,
             "wwan0_rx_packets": read_sys_net_int(stats_dir / "rx_packets") or 0,
             "wwan0_rx_bytes": read_sys_net_int(stats_dir / "rx_bytes") or 0,
             "wwan0_tx_packets": read_sys_net_int(stats_dir / "tx_packets") or 0,
@@ -1513,17 +2338,24 @@ class ModemDaemon:
             if cmd == "status":
                 resp = {"ok": True, "status": self._status_dict()}
             elif cmd == "reconnect":
-                self.reconnect_needed = True
-                resp = {"ok": True}
-            elif cmd == "at":
-                dlci = int(req.get("dlci", self.active_at_dlci))
-                line = str(req.get("line", "")).strip()
-                timeout_s = float(req.get("timeout", 4.0))
-                if not line:
-                    resp = {"ok": False, "error": "empty line"}
+                if not self._bringup_started:
+                    resp = {"ok": False, "error": f"modem {self.state}"}
                 else:
-                    out = self._exec_at_sync(dlci, line, min(timeout_s, 30.0))
-                    resp = {"ok": True, "response": out}
+                    self.data_user_disabled = False
+                    self.reconnect_needed = True
+                    resp = {"ok": True}
+            elif cmd == "at":
+                if not self._bringup_started:
+                    resp = {"ok": False, "error": f"modem {self.state}"}
+                else:
+                    dlci = int(req.get("dlci", self.active_at_dlci))
+                    line = str(req.get("line", "")).strip()
+                    timeout_s = float(req.get("timeout", 4.0))
+                    if not line:
+                        resp = {"ok": False, "error": "empty line"}
+                    else:
+                        out = self._exec_at_sync(dlci, line, min(timeout_s, 30.0))
+                        resp = {"ok": True, "response": out}
             else:
                 resp = {"ok": False, "error": "unknown cmd"}
             conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
@@ -1551,10 +2383,17 @@ class ModemDaemon:
             return
         self.keepalive_failures = 0
 
-        if not self.no_data:
-            if not self.pdp_active or not self.nm_connected or self.reconnect_needed:
+        if not self.no_data and not self.data_user_disabled:
+            if (
+                not self.pdp_active
+                or self.reconnect_needed
+                or (self.legacy_fallback and not self.mbm_enap_active and not self.nm_connected)
+            ):
                 if now - self.last_pdp_try_t >= 10.0:
-                    self._activate_pdp_and_nm()
+                    ok = self._activate_pdp_and_nm(apply_ip=(self.legacy_fallback and not self.mbm_enap_active))
+                    if not ok and self.mbm_enap_active:
+                        log("PDP reactivation failed while NM-owned; notifying ModemManager")
+                        self._emit_e2nap_disconnected()
             else:
                 # Confirm PDP address still exists on modem.
                 raw_p = self._exec_at_sync(self.active_at_dlci, f"AT+CGPADDR={self.pdp_aid}", 2.0)
@@ -1564,6 +2403,117 @@ class ModemDaemon:
                     log("PDP address disappeared; scheduling reconnect")
                     self.pdp_active = False
                     self.reconnect_needed = True
+            if (
+                not self.legacy_fallback
+                and not self.mbm_enap_active
+                and self.pdp_active
+                and self._mm_exposed_at is not None
+                and (now - self._mm_exposed_at >= NM_TAKEOVER_TIMEOUT_S)
+            ):
+                self.nm_takeover_error = True
+                if not self._nm_takeover_warned:
+                    self._nm_takeover_warned = True
+                    log(
+                        f"ERROR: NetworkManager did not take over {WWAN_IFACE} within "
+                        f"{int(NM_TAKEOVER_TIMEOUT_S)}s of mm-ready"
+                    )
+
+    def _serve_ctl_during_wait(self, wait_s: float | None) -> None:
+        """Wait for wait_s seconds (or until stop_requested if None) while serving ctl.sock."""
+        deadline = None if wait_s is None else (time.monotonic() + max(0.0, wait_s))
+        while not self.stop_requested:
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return
+                timeout = min(1.0, rem)
+            else:
+                timeout = 1.0
+            rfds = [self.ctl_sock.fileno()] if self.ctl_sock is not None else []
+            if not rfds:
+                time.sleep(timeout)
+                continue
+            try:
+                rlist, _, _ = select.select(rfds, [], [], timeout)
+            except InterruptedError:
+                continue
+            if self.ctl_sock is not None and self.ctl_sock.fileno() in rlist:
+                try:
+                    conn, _ = self.ctl_sock.accept()
+                    self._handle_ctl_client(conn)
+                except OSError:
+                    pass
+
+    def _wait_for_normal_bootmode(self) -> bool:
+        """Check LK bootmode; defer with bounded backoff on readable non-zero values.
+
+        Returns True when normal bring-up (bootmode=0x0) may proceed, or False if
+        stop_requested arrived while deferred or in terminal degraded state.
+        Raises RuntimeError when bootmode cannot be read.
+        """
+        while not self.stop_requested:
+            bm = read_bootmode(self.atag_boot_path)
+            if bm is None:
+                raise RuntimeError(f"cannot read {self.atag_boot_path}")
+            self.bootmode = bm
+            if bm == 0:
+                self.bootmode_smem_present = has_modem_smem_nodes(self.reserved_mem_dir)
+                self.deferred_next_retry_s = 0.0
+                if self.deferred_attempts > 0:
+                    log(
+                        f"bootmode=0x0 {bootmode_label(bm)}: recovered after "
+                        f"{self.deferred_attempts} deferred attempt(s); starting modem bring-up"
+                    )
+                else:
+                    log("bootmode=0x0 OK")
+                self.state = "starting"
+                return True
+
+            self.bootmode_smem_present = has_modem_smem_nodes(self.reserved_mem_dir)
+            if self.ctl_sock is None:
+                # Safe degraded bring-up under non-zero bootmode: clear any stale
+                # mm-ready marker and expose ctl.sock for status without mounting
+                # calibration/NVRAM partitions or loading mtk_md1_boot.
+                if self._mm_ready_path().exists():
+                    log("clearing stale mm-ready marker while modem is deferred")
+                    withdraw_udev_mm_ports(
+                        wwan_sys=Path("/sys/class/net") / WWAN_IFACE,
+                        tty_sys_paths=[Path("/sys/class/tty") / p.name for p in self.tty_devs],
+                        ready_path=self._mm_ready_path(),
+                    )
+                self._setup_ctl_socket()
+
+            self.deferred_attempts += 1
+            label = bootmode_label(bm)
+            if self.deferred_attempts >= self.bootmode_max_attempts:
+                self.state = "deferred_terminal"
+                self.deferred_next_retry_s = 0.0
+                log(
+                    f"bootmode={bm:#x} {label}: modem deferred terminal state "
+                    f"(attempt {self.deferred_attempts}/{self.bootmode_max_attempts}, "
+                    f"waited={int(round(self.deferred_waited_s))}s, "
+                    f"max_wait={int(round(self.bootmode_retry_max_s))}s, "
+                    f"smem_present={self.bootmode_smem_present}); "
+                    "normal reboot (bootmode=0x0) required; staying up degraded"
+                )
+                self._serve_ctl_during_wait(None)
+                return False
+
+            delay_s = bootmode_retry_delay(
+                self.deferred_attempts,
+                initial_s=self.bootmode_retry_initial_s,
+                max_s=self.bootmode_retry_max_s,
+            )
+            self.state = "deferred"
+            self.deferred_next_retry_s = delay_s
+            log(
+                f"bootmode={bm:#x} {label}: modem deferred, retry in {int(round(delay_s))}s "
+                f"(attempt {self.deferred_attempts}/{self.bootmode_max_attempts}, "
+                f"smem_present={self.bootmode_smem_present})"
+            )
+            self._serve_ctl_during_wait(delay_s)
+            self.deferred_waited_s += delay_s
+        return False
 
     def run(self) -> int:
         def _sig_handler(signum: int, _frame: object) -> None:
@@ -1575,23 +2525,31 @@ class ModemDaemon:
 
         exit_code = 0
         try:
-            bm = read_bootmode()
-            if bm is None:
-                raise RuntimeError("cannot read /proc/device-tree/chosen/atag,boot")
-            if bm != 0:
-                raise RuntimeError(f"refusing modem boot under non-zero LK bootmode={bm:#x}")
-            log("bootmode=0x0 OK")
+            if not self._wait_for_normal_bootmode():
+                return 0
 
+            self._bringup_started = True
+            self._had_stale_mm_ready = self._mm_ready_path().exists()
+            if self._had_stale_mm_ready:
+                log("clearing stale mm-ready marker before modem bring-up")
+                withdraw_udev_mm_ports(
+                    wwan_sys=Path("/sys/class/net") / WWAN_IFACE,
+                    tty_sys_paths=[Path("/sys/class/tty") / p.name for p in self.tty_devs],
+                    ready_path=self._mm_ready_path(),
+                )
             ensure_real_root_mounts()
             load_modem_modules()
             self._load_apns_xml()
             self._init_mux_and_sim()
             self._open_bridges_and_notify_mm()
-            self._setup_ctl_socket()
+            if self.ctl_sock is None:
+                self._setup_ctl_socket()
 
-            # Attempt initial PDP bring-up right away; retry in main loop until attached.
+            # Pre-warm PDP without writing fallback IP/route/DNS so NetworkManager
+            # owns wwan0 end to end unless --legacy-fallback is explicitly enabled.
             if not self.no_data:
-                self._activate_pdp_and_nm()
+                self._activate_pdp_and_nm(apply_ip=self.legacy_fallback)
+            self.state = "running"
             self.last_health_t = time.monotonic()
 
             while not self.stop_requested and not self.fatal_error:
@@ -1626,8 +2584,17 @@ class ModemDaemon:
                 self._check_inflight_timeout()
                 if self.inflight is None and self.cmd_queue:
                     self._dispatch_next_cmd()
-                if self.inflight is None and self.reconnect_needed and (time.monotonic() - self.last_pdp_try_t >= 5.0):
-                    self._activate_pdp_and_nm()
+                self._process_pending_sms()
+                if (
+                    self.inflight is None
+                    and not self.data_user_disabled
+                    and self.reconnect_needed
+                    and (time.monotonic() - self.last_pdp_try_t >= 5.0)
+                ):
+                    ok = self._activate_pdp_and_nm(apply_ip=(self.legacy_fallback and not self.mbm_enap_active))
+                    if not ok and self.mbm_enap_active:
+                        log("PDP reactivation failed while NM-owned; notifying ModemManager")
+                        self._emit_e2nap_disconnected()
                 self._periodic_health_check()
 
             if self.fatal_error:
@@ -1641,16 +2608,45 @@ class ModemDaemon:
         return exit_code
 
     def shutdown(self) -> None:
+        ready_path = self._mm_ready_path()
+        ctl_path = self._ctl_sock_path()
+        if self.state in ("deferred", "deferred_terminal"):
+            if self._mm_ports_exposed or ready_path.exists():
+                withdraw_udev_mm_ports(
+                    wwan_sys=Path("/sys/class/net") / WWAN_IFACE,
+                    tty_sys_paths=[Path("/sys/class/tty") / p.name for p in self.tty_devs],
+                    ready_path=ready_path,
+                )
+                self._mm_ports_exposed = False
+            if self.ctl_sock is not None:
+                try:
+                    self.ctl_sock.close()
+                except OSError:
+                    pass
+                self.ctl_sock = None
+            if ctl_path.exists():
+                try:
+                    ctl_path.unlink()
+                except OSError:
+                    pass
+            return
         self._teardown_nm_connection()
+        if self._mm_ports_exposed or ready_path.exists():
+            withdraw_udev_mm_ports(
+                wwan_sys=Path("/sys/class/net") / WWAN_IFACE,
+                tty_sys_paths=[Path("/sys/class/tty") / p.name for p in self.tty_devs],
+                ready_path=ready_path,
+            )
+            self._mm_ports_exposed = False
         if self.ctl_sock is not None:
             try:
                 self.ctl_sock.close()
             except OSError:
                 pass
             self.ctl_sock = None
-        if CTL_SOCK_PATH.exists():
+        if ctl_path.exists():
             try:
-                CTL_SOCK_PATH.unlink()
+                ctl_path.unlink()
             except OSError:
                 pass
         for fd in self.bridge_fds:
@@ -1684,23 +2680,42 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--check-only", action="store_true", help="Check prerequisites without loading modules")
     p.add_argument("--switch-major-sim", action="store_true", help="Attempt AT+ESIMMAP/AT+ES3G major-SIM switch to slot 2")
     p.add_argument("--no-data", action="store_true", help="Skip PDP activation and NetworkManager setup")
+    p.add_argument("--legacy-fallback", action="store_true", help="Apply direct iproute2 fallback route/DNS before NM takes over")
     p.add_argument("--apns-conf", type=Path, default=None, help="Optional apns-conf.xml path override")
+    p.add_argument("--atag-boot", type=Path, default=DEFAULT_ATAG_BOOT_PATH, help="Optional atag,boot path override")
+    p.add_argument("--run-dir", type=Path, default=None, help="Optional runtime state directory override")
     return p
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.check_only:
-        bm = read_bootmode()
+        bm = read_bootmode(args.atag_boot)
         kver = os.uname().release
         mod_root = Path("/lib/modules") / kver
         missing = [rel for _name, rel in MODULE_LOAD_ORDER + (BRIDGE_MODULE,) if not (mod_root / rel).is_file()]
-        log(f"check-only bootmode={hex(bm) if bm is not None else 'UNKNOWN'} missing_modules={missing}")
-        return 0 if (bm == 0 and not missing) else 1
+        if bm is None:
+            log(f"check-only bootmode=UNKNOWN state=fatal missing_modules={missing}")
+            return 1
+        if missing:
+            log(f"check-only bootmode={bm:#x} {bootmode_label(bm)} state=missing_modules missing_modules={missing}")
+            return 1
+        if bm != 0:
+            smem_ok = has_modem_smem_nodes()
+            log(
+                f"check-only bootmode={bm:#x} {bootmode_label(bm)} state=deferred "
+                f"smem_present={smem_ok} missing_modules={missing}"
+            )
+            return 0
+        log(f"check-only bootmode=0x0 {bootmode_label(bm)} state=ready missing_modules={missing}")
+        return 0
     daemon = ModemDaemon(
         apns_conf_path=args.apns_conf,
         switch_major_sim=bool(args.switch_major_sim),
         no_data=bool(args.no_data),
+        legacy_fallback=bool(args.legacy_fallback),
+        atag_boot_path=args.atag_boot,
+        run_dir=args.run_dir,
     )
     return daemon.run()
 

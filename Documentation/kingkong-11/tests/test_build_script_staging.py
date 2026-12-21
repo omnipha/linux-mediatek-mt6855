@@ -25,6 +25,7 @@ sys.dont_write_bytecode = True
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BUILD_SCRIPT = REPO_ROOT / "build-kingkong11.sh"
 GPU_BUILDER = REPO_ROOT / "scripts" / "build-mt6855-gpu.sh"
+WIFI_BUILDER = REPO_ROOT / "scripts" / "build-mt6855-wifi.sh"
 KERNEL_UPDATE = REPO_ROOT / "Documentation" / "kingkong-11" / "kingkong-11-kernel-update"
 
 
@@ -67,6 +68,21 @@ class TestBuildScriptStaging(unittest.TestCase):
         self.assertIn("pvrsrvkm_mt6855.ko", text)
         self.assertIn("include/generated", text)
 
+    def test_wifi_builder_checks_clean_headers_and_full_vermagic(self):
+        """The Wi-Fi/BT OOT builder must enforce #98 clean-header and full vermagic checks."""
+        text = WIFI_BUILDER.read_text(encoding="utf-8")
+        self.assertIn("include/generated", text)
+        self.assertIn("CONFIG_MODULE_UNLOAD", text)
+        self.assertIn("EXPECTED_VERMAGIC", text)
+        self.assertIn("verify_ko_vermagic", text)
+
+    def test_build_script_stages_wifi_and_verifies_boot_release(self):
+        text = BUILD_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("stage_wifi_modules", text)
+        self.assertIn("--with-wifi-modules", text)
+        self.assertIn('rm -rf "${OUT_DIR}/modules"', text)
+        self.assertIn("Verified boot.img kernel release", text)
+
     def test_verify_module_vermagic_rejects_missing_mod_unload(self):
         """build-kingkong11.sh's verify_module_vermagic must reject stale vermagic."""
         text = BUILD_SCRIPT.read_text(encoding="utf-8")
@@ -93,6 +109,9 @@ class TestBuildScriptStaging(unittest.TestCase):
         text = KERNEL_UPDATE.read_text(encoding="utf-8")
         self.assertIn("REQUIRED_MODULES", text)
         self.assertIn("verify_gpu_modules", text)
+        self.assertIn("extract_boot_kernel_release", text)
+        self.assertIn("verify_boot_matches_modules", text)
+        self.assertIn("subprocess.run(cmd, check=True)", text)
 
     # --- vermagic helper (sourced from the build script) -------------------
 
@@ -123,7 +142,7 @@ class TestBuildScriptStaging(unittest.TestCase):
         if not ko.is_file():
             self.skipTest("out/gpu-modules/pvrsrvkm_mt6855.ko not built")
         vm = self._run_module_vermagic(ko.read_bytes())
-        self.assertRegex(vm, r"^7\.3\.8-g[0-9a-f]+")
+        self.assertRegex(vm, r"^7\.3\.8-(?:\d+-)?g[0-9a-f]+")
 
     def test_module_vermagic_empty_on_garbage(self):
         self.assertEqual(self._run_module_vermagic(b"not a module"), "")

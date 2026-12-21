@@ -255,6 +255,16 @@ SND_SOC_DAILINK_DEFS(primary_codec,
 	DAILINK_COMP_ARRAY(COMP_CODEC("mt6369-sound", "mt6369-snd-codec-aif1")),
 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
+SND_SOC_DAILINK_DEFS(hostless_speech,
+	DAILINK_COMP_ARRAY(COMP_CPU("Hostless Speech DAI")),
+	DAILINK_COMP_ARRAY(COMP_DUMMY()),
+	DAILINK_COMP_ARRAY(COMP_PLATFORM("mt6855-hostless-pcm")));
+
+SND_SOC_DAILINK_DEFS(pcm2,
+	DAILINK_COMP_ARRAY(COMP_CPU("PCM 2")),
+	DAILINK_COMP_ARRAY(COMP_DUMMY()),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
 static struct snd_soc_dai_link mt6855_mt6369_dai_links[] = {
 	/* Front-End DAI links (stock names) */
 	{
@@ -302,6 +312,14 @@ static struct snd_soc_dai_link mt6855_mt6369_dai_links[] = {
 		.capture_only = 1,
 		SND_SOC_DAILINK_REG(capture2),
 	},
+	{
+		.name = "Hostless_Speech",
+		.stream_name = "Hostless_Speech",
+		.trigger = { SND_SOC_DPCM_TRIGGER_POST,
+			     SND_SOC_DPCM_TRIGGER_POST },
+		.dynamic = 1,
+		SND_SOC_DAILINK_REG(hostless_speech),
+	},
 	/* Back-End DAI links (stock names) */
 	{
 		.name = "I2S3",
@@ -330,6 +348,11 @@ static struct snd_soc_dai_link mt6855_mt6369_dai_links[] = {
 		.no_pcm = 1,
 		.init = mt6855_mt6369_primary_init,
 		SND_SOC_DAILINK_REG(primary_codec),
+	},
+	{
+		.name = "PCM 2",
+		.no_pcm = 1,
+		SND_SOC_DAILINK_REG(pcm2),
 	},
 };
 

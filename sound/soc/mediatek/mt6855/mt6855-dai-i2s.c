@@ -122,6 +122,8 @@ static const struct snd_kcontrol_new mtk_i2s3_ch1_mix[] = {
 				    AFE_CONN0_I07_O00_SFT, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("DL3_CH1", AFE_CONN0,
 				    AFE_CONN0_I23_O00_SFT, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("PCM_2_CAP_CH1", AFE_CONN0,
+				    AFE_CONN0_I14_O00_SFT, 1, 0),
 };
 
 static const struct snd_kcontrol_new mtk_i2s3_ch2_mix[] = {
@@ -131,6 +133,10 @@ static const struct snd_kcontrol_new mtk_i2s3_ch2_mix[] = {
 				    AFE_CONN1_I08_O01_SFT, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("DL3_CH2", AFE_CONN1,
 				    AFE_CONN1_I24_O01_SFT, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("PCM_2_CAP_CH1", AFE_CONN1,
+				    AFE_CONN1_I14_O01_SFT, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("PCM_2_CAP_CH2", AFE_CONN1,
+				    AFE_CONN1_I21_O01_SFT, 1, 0),
 };
 
 static int mtk_i2s_en_event(struct snd_soc_dapm_widget *w,

@@ -12,10 +12,14 @@ touched.
 """
 
 import argparse
+import fcntl
+import gzip
 import hashlib
+import mmap
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -31,6 +35,8 @@ AVB_META_MAGIC = b"AVB0"
 BOOT_V4 = struct.Struct("<8s9I1536sI")
 BOOT_PARTITION_SIZE = 64 * 1024 * 1024
 CHUNK_SIZE = 1024 * 1024
+BLKFLSBUF = 0x1261  # _IO(0x12, 97) from <linux/fs.h>
+PAGE_SIZE = 4096
 WDT_STATE_PATH = "/sys/class/watchdog/watchdog0/state"
 WDT_SERVICE = "kingkong-11-watchdog.service"
 
@@ -55,7 +61,7 @@ def module_vermagic(data: bytes) -> str:
 def verify_gpu_modules(tar_path: str) -> list[str]:
     """Check that a modules tarball stages the GPU modules for every kernel
     release it carries, and that every .ko in the tarball has a matching
-    vermagic including the mod_unload flag.
+    vermagic including the mod_unload flag and identical full vermagic flags.
 
     Raises RuntimeError when a required module is missing or any module was
     built for a different kernel or from stale generated headers without
@@ -99,6 +105,7 @@ def verify_gpu_modules(tar_path: str) -> list[str]:
             if req not in mods:
                 problems.append(f"{krel}: {req} missing from modules tarball")
                 krel_problems += 1
+        seen_vermagics: set[str] = set()
         for base, vm_full in ko_list:
             tokens = vm_full.split()
             vm_rel = tokens[0] if tokens else ""
@@ -112,6 +119,14 @@ def verify_gpu_modules(tar_path: str) -> list[str]:
                     f"{krel}: {base} vermagic '{vm_full}' missing mod_unload (stale autoconf.h)"
                 )
                 krel_problems += 1
+            else:
+                seen_vermagics.add(vm_full)
+        if len(seen_vermagics) > 1:
+            problems.append(
+                f"{krel}: inconsistent vermagic strings across modules: "
+                + ", ".join(sorted(repr(v) for v in seen_vermagics))
+            )
+            krel_problems += 1
         if krel_problems == 0:
             print(f"GPU modules for {krel}: " + ", ".join(
                 f"{n} (vermagic '{mods[n]}')" for n in REQUIRED_MODULES if n in mods
@@ -121,6 +136,82 @@ def verify_gpu_modules(tar_path: str) -> list[str]:
             "GPU module verification failed: " + "; ".join(problems)
         )
     return sorted(all_mods)
+
+
+def extract_boot_kernel_release_bytes(raw_hdr: bytes, kdata: bytes, label: str) -> str:
+    """Parse an Android boot image v4 header page and kernel payload and return
+    the embedded 'Linux version <release>' string."""
+    if len(raw_hdr) < BOOT_V4.size:
+        raise ValueError(f"{label}: truncated boot header ({len(raw_hdr)} B)")
+    fields = BOOT_V4.unpack_from(raw_hdr, 0)
+    magic, ksz, hdr_ver = fields[0], fields[1], fields[9]
+    if magic != BOOT_MAGIC:
+        raise ValueError(f"{label}: bad ANDROID! magic")
+    if hdr_ver != 4:
+        raise ValueError(f"{label}: expected header_version 4, got {hdr_ver}")
+    if ksz == 0:
+        raise ValueError(f"{label}: empty kernel")
+    if len(kdata) != ksz:
+        raise ValueError(f"{label}: truncated kernel payload ({len(kdata)} != {ksz})")
+    if kdata[:2] == b"\x1f\x8b":
+        kdata = gzip.decompress(kdata)
+    m = re.search(rb"Linux version ([^\s\x00]+)", kdata)
+    if not m:
+        raise ValueError(f"{label}: embedded 'Linux version' banner not found")
+    return m.group(1).decode("ascii", errors="replace")
+
+
+def extract_boot_kernel_release(path: str) -> str:
+    """Read back the embedded 'Linux version <release>' string from an Android
+    boot image v4 (gzipped Image.gz or uncompressed Image)."""
+    with open(path, "rb") as f:
+        raw_hdr = f.read(PAGE_SIZE)
+        if len(raw_hdr) < BOOT_V4.size:
+            raise ValueError(f"{path}: truncated boot header ({len(raw_hdr)} B)")
+        fields = BOOT_V4.unpack_from(raw_hdr, 0)
+        magic, ksz, hdr_ver = fields[0], fields[1], fields[9]
+        if magic != BOOT_MAGIC:
+            raise ValueError(f"{path}: bad ANDROID! magic")
+        if hdr_ver != 4:
+            raise ValueError(f"{path}: expected header_version 4, got {hdr_ver}")
+        if ksz == 0:
+            raise ValueError(f"{path}: empty kernel")
+        f.seek(PAGE_SIZE)
+        kdata = f.read(ksz)
+    return extract_boot_kernel_release_bytes(raw_hdr, kdata, path)
+
+
+def resolve_expected_release(boot_arg: str, explicit: str | None) -> tuple[str, str]:
+    """Return (expected_kernel_release, source_description).
+
+    Uses --expected-release when provided; otherwise reads a sibling
+    kernel-release file next to a local --boot path (e.g. out/dist/kernel-release).
+    Returns ("", "") when neither is supplied (e.g. rollback image without manifest).
+    """
+    if explicit is not None:
+        rel = explicit.strip()
+        if not rel:
+            raise ValueError("--expected-release must not be empty")
+        return rel, "--expected-release"
+    scheme = urllib.parse.urlparse(boot_arg).scheme
+    if scheme not in ("http", "https"):
+        cand = os.path.join(os.path.dirname(os.path.abspath(boot_arg)), "kernel-release")
+        if os.path.isfile(cand):
+            with open(cand, "r", encoding="utf-8") as f:
+                rel = f.read().strip()
+            if not rel:
+                raise ValueError(f"{cand}: sibling kernel-release file is empty")
+            return rel, cand
+    return "", ""
+
+
+def verify_boot_matches_modules(boot_krel: str, mod_krels: list[str]) -> None:
+    """Fail loudly if boot.img kernel release is absent from modules.tar.gz."""
+    if boot_krel not in mod_krels:
+        raise RuntimeError(
+            f"boot.img kernel release '{boot_krel}' does not match "
+            f"modules.tar.gz release(s): {', '.join(mod_krels)} (issue #98)"
+        )
 
 
 def active_slot() -> str:
@@ -274,7 +365,181 @@ def rearm_watchdog_after_flash(was_stopped: bool) -> None:
     print(f"Watchdog post-flash state: {WDT_STATE_PATH}={state}")
 
 
-def flash_and_verify(img_path: str, blk_dev: str, expected_sha: str) -> None:
+def backup_and_verify(blk_dev: str, backup_path: str, size: int) -> None:
+    """Copy `size` bytes from blk_dev to backup_path, fsync, and byte-compare."""
+    tmp_path = backup_path + ".tmp"
+    try:
+        with open(blk_dev, "rb") as src, open(tmp_path, "wb") as dst:
+            copied = 0
+            while copied < size:
+                buf = src.read(min(CHUNK_SIZE, size - copied))
+                if not buf:
+                    break
+                dst.write(buf)
+                copied += len(buf)
+            dst.flush()
+            os.fsync(dst.fileno())
+        if copied != size:
+            raise RuntimeError(f"short backup read from {blk_dev}: {copied} != {size}")
+        with open(blk_dev, "rb") as src, open(tmp_path, "rb") as bak:
+            off = 0
+            while off < size:
+                to_read = min(CHUNK_SIZE, size - off)
+                a = src.read(to_read)
+                b = bak.read(to_read)
+                if a != b or len(a) != to_read:
+                    raise RuntimeError(
+                        f"backup verification failed: {tmp_path} differs from {blk_dev} near offset {off}"
+                    )
+                off += to_read
+        os.replace(tmp_path, backup_path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+
+def verify_readback(
+    img_path: str,
+    blk_dev: str,
+    expected_sha: str,
+    expected_krel: str,
+) -> tuple[str, str, str]:
+    """Re-read blk_dev bypassing the page cache for block devices, verify
+    byte-for-byte equality against img_path, verify SHA-256, and verify the
+    embedded kernel release string inside the readback matches expected_krel.
+
+    Returns (readback_sha256, readback_kernel_release, readback_mode).
+    """
+    size = os.path.getsize(img_path)
+    is_blk = stat.S_ISBLK(os.stat(blk_dev).st_mode)
+    if is_blk:
+        if size % PAGE_SIZE != 0:
+            raise RuntimeError(
+                f"readback verification requires {PAGE_SIZE}-byte aligned image size, got {size}"
+            )
+        # Invalidate the block device buffer/page cache so readback hits UFS.
+        flush_fd = os.open(blk_dev, os.O_RDONLY)
+        try:
+            fcntl.ioctl(flush_fd, BLKFLSBUF, 0)
+        except OSError as exc:
+            raise RuntimeError(f"BLKFLSBUF failed on {blk_dev}: {exc}") from exc
+        finally:
+            os.close(flush_fd)
+        rb_fd = os.open(blk_dev, os.O_RDONLY | os.O_DIRECT)
+        rb_mode = "BLKFLSBUF+O_DIRECT"
+    else:
+        rb_fd = os.open(blk_dev, os.O_RDONLY)
+        rb_mode = "buffered"
+
+    h = hashlib.sha256()
+    rb_hdr = bytearray()
+    rb_kbuf = bytearray()
+    ksz: int | None = None
+    offset = 0
+    first_diff: int | None = None
+    buf_map = mmap.mmap(-1, CHUNK_SIZE) if is_blk else None
+    mv = memoryview(buf_map) if buf_map is not None else None
+    try:
+        with open(img_path, "rb") as src:
+            while offset < size:
+                to_read = min(CHUNK_SIZE, size - offset)
+                if is_blk and mv is not None:
+                    req = ((to_read + PAGE_SIZE - 1) // PAGE_SIZE) * PAGE_SIZE
+                    nread = os.readv(rb_fd, [mv[:req]])
+                    if nread < to_read:
+                        raise RuntimeError(
+                            f"short readback from {blk_dev} at offset {offset}: "
+                            f"got {nread} B, expected {to_read} B"
+                        )
+                    rb_chunk = bytes(mv[:to_read])
+                else:
+                    rb_chunk = os.read(rb_fd, to_read)
+                    if not rb_chunk:
+                        raise RuntimeError(
+                            f"short readback from {blk_dev} at offset {offset}: "
+                            f"got {offset} B total, expected {size} B"
+                        )
+                src_chunk = src.read(len(rb_chunk))
+                if len(src_chunk) != len(rb_chunk):
+                    raise RuntimeError(
+                        f"source size mismatch reading {img_path} at offset {offset}: "
+                        f"{len(src_chunk)} != {len(rb_chunk)}"
+                    )
+                if first_diff is None and rb_chunk != src_chunk:
+                    for i, (rb_b, src_b) in enumerate(zip(rb_chunk, src_chunk)):
+                        if rb_b != src_b:
+                            first_diff = offset + i
+                            break
+                h.update(rb_chunk)
+
+                # Capture boot v4 header + kernel payload directly from readback.
+                chunk_end = offset + len(rb_chunk)
+                if offset < PAGE_SIZE:
+                    take = min(PAGE_SIZE - len(rb_hdr), len(rb_chunk))
+                    rb_hdr.extend(rb_chunk[:take])
+                if ksz is None and len(rb_hdr) == PAGE_SIZE:
+                    fields = BOOT_V4.unpack_from(rb_hdr, 0)
+                    if fields[0] != BOOT_MAGIC:
+                        raise RuntimeError(
+                            f"readback {blk_dev}: bad ANDROID! magic ({fields[0]!r})"
+                        )
+                    if fields[9] != 4:
+                        raise RuntimeError(
+                            f"readback {blk_dev}: expected header_version 4, got {fields[9]}"
+                        )
+                    ksz = fields[1]
+                    if ksz == 0 or PAGE_SIZE + ksz > size:
+                        raise RuntimeError(
+                            f"readback {blk_dev}: invalid kernel_size {ksz} (image {size} B)"
+                        )
+                if ksz is not None:
+                    k_start = PAGE_SIZE
+                    k_end = PAGE_SIZE + ksz
+                    lo = max(offset, k_start)
+                    hi = min(chunk_end, k_end)
+                    if lo < hi:
+                        rb_kbuf.extend(rb_chunk[lo - offset : hi - offset])
+                offset = chunk_end
+    finally:
+        if mv is not None:
+            mv.release()
+        if buf_map is not None:
+            buf_map.close()
+        os.close(rb_fd)
+
+    if offset != size:
+        raise RuntimeError(f"short readback from {blk_dev}: {offset} != {size}")
+    if first_diff is not None:
+        raise RuntimeError(
+            f"readback byte mismatch on {blk_dev} vs {img_path} at offset {first_diff} "
+            f"(0x{first_diff:x}) [{rb_mode}]"
+        )
+    got_sha = h.hexdigest()
+    if got_sha != expected_sha:
+        raise RuntimeError(
+            f"readback SHA-256 mismatch on {blk_dev}: {got_sha} != {expected_sha} [{rb_mode}]"
+        )
+    if ksz is None:
+        raise RuntimeError(f"readback {blk_dev}: missing boot image header")
+    readback_krel = extract_boot_kernel_release_bytes(
+        bytes(rb_hdr), bytes(rb_kbuf), f"readback {blk_dev}"
+    )
+    if readback_krel != expected_krel:
+        raise RuntimeError(
+            f"readback kernel release mismatch on {blk_dev}: "
+            f"got '{readback_krel}', expected '{expected_krel}' [{rb_mode}]"
+        )
+    return got_sha, readback_krel, rb_mode
+
+
+def flash_and_verify(
+    img_path: str,
+    blk_dev: str,
+    expected_sha: str,
+    expected_krel: str | None = None,
+) -> tuple[str, str, str]:
+    if expected_krel is None:
+        expected_krel = extract_boot_kernel_release(img_path)
     size = os.path.getsize(img_path)
     with open(img_path, "rb") as src, open(blk_dev, "r+b", buffering=0) as dst:
         written = 0
@@ -288,11 +553,26 @@ def flash_and_verify(img_path: str, blk_dev: str, expected_sha: str) -> None:
         os.fsync(dst.fileno())
     if written != size:
         raise RuntimeError(f"short write to {blk_dev}: {written} != {size}")
-    got = sha256_file(blk_dev, limit=size)
-    if got != expected_sha:
-        raise RuntimeError(
-            f"readback SHA-256 mismatch on {blk_dev}: {got} != {expected_sha}"
+    return verify_readback(img_path, blk_dev, expected_sha, expected_krel)
+
+
+def print_failure_banner(exc: Exception, write_started: bool, backup_path: str) -> None:
+    print("=" * 72, file=sys.stderr)
+    print("ERROR: kingkong-11-kernel-update FAILED — DO NOT REPORT SUCCESS", file=sys.stderr)
+    print(f"Reason: {exc}", file=sys.stderr)
+    if write_started:
+        print(
+            f"Action: DO NOT REBOOT. boot_a may have been partially or incorrectly written. "
+            f"Restore the verified backup at {backup_path} (or your /root rollback image) "
+            f"and re-verify before rebooting. /boot/SHA256SUMS was NOT updated.",
+            file=sys.stderr,
         )
+    else:
+        print(
+            "Action: No writes were made to boot_a. Fix the reported error and re-run.",
+            file=sys.stderr,
+        )
+    print("=" * 72, file=sys.stderr)
 
 
 def main() -> int:
@@ -324,6 +604,10 @@ def main() -> int:
         help="Override flash-path guard and allow writing boot_a while watchdog0 is active",
     )
     ap.add_argument(
+        "--expected-release",
+        help="Required kernel release string (defaults to sibling kernel-release next to local --boot if present)",
+    )
+    ap.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate and stage without writing to UFS",
@@ -331,96 +615,123 @@ def main() -> int:
     ap.add_argument("--reboot", action="store_true", help="Reboot cleanly after verified write")
     args = ap.parse_args()
 
-    boot_dev = find_part_dev(f"boot_{args.slot}")
+    write_started = False
+    backup_path = ""
+    try:
+        boot_dev = find_part_dev(f"boot_{args.slot}")
+        expected_rel, expected_rel_src = resolve_expected_release(
+            args.boot, args.expected_release
+        )
 
-    with tempfile.TemporaryDirectory(prefix="kingkong11-ota-") as work:
-        sums: dict[str, str] = {}
-        if args.sha256sums:
-            sfile = os.path.join(work, "SHA256SUMS")
-            fetch_to_file(args.sha256sums, sfile)
-            for line in open(sfile, "r", encoding="utf-8"):
-                parts = line.strip().split()
-                if len(parts) == 2:
-                    sums[os.path.basename(parts[1])] = parts[0].lower()
+        with tempfile.TemporaryDirectory(prefix="kingkong11-ota-") as work:
+            sums: dict[str, str] = {}
+            if args.sha256sums:
+                sfile = os.path.join(work, "SHA256SUMS")
+                fetch_to_file(args.sha256sums, sfile)
+                for line in open(sfile, "r", encoding="utf-8"):
+                    parts = line.strip().split()
+                    if len(parts) == 2:
+                        sums[os.path.basename(parts[1])] = parts[0].lower()
 
-        boot_img = os.path.join(work, "boot.img")
-        boot_sha = fetch_to_file(args.boot, boot_img)
-        if "boot.img" in sums and sums["boot.img"] != boot_sha:
-            raise RuntimeError(f"boot.img SHA-256 mismatch: {boot_sha} != {sums['boot.img']}")
-        cmdline = validate_boot_v4_avb(boot_img, require_panic=not args.allow_no_panic)
-        print(f"Verified boot.img ({os.path.getsize(boot_img)} B, v4+AVB1) sha256={boot_sha}")
-        print(f"Cmdline: {cmdline}")
+            boot_img = os.path.join(work, "boot.img")
+            boot_sha = fetch_to_file(args.boot, boot_img)
+            if "boot.img" in sums and sums["boot.img"] != boot_sha:
+                raise RuntimeError(f"boot.img SHA-256 mismatch: {boot_sha} != {sums['boot.img']}")
+            cmdline = validate_boot_v4_avb(boot_img, require_panic=not args.allow_no_panic)
+            boot_krel = extract_boot_kernel_release(boot_img)
+            target_krel = expected_rel or boot_krel
+            if expected_rel and boot_krel != expected_rel:
+                raise RuntimeError(
+                    f"source boot.img kernel release '{boot_krel}' != expected "
+                    f"'{expected_rel}' (from {expected_rel_src})"
+                )
+            rel_note = f"expected={expected_rel} ({expected_rel_src})" if expected_rel else f"expected={target_krel} (from boot.img)"
+            print(f"Verified boot.img ({os.path.getsize(boot_img)} B, v4+AVB1) release={boot_krel} {rel_note} sha256={boot_sha}")
+            print(f"Cmdline: {cmdline}")
 
-        mod_tar = ""
-        if args.modules:
-            mod_tar = os.path.join(work, "modules.tar.gz")
-            fetch_to_file(args.modules, mod_tar)
-            if "modules.tar.gz" in sums and sums["modules.tar.gz"] != sha256_file(mod_tar):
-                raise RuntimeError("modules.tar.gz SHA-256 mismatch against SHA256SUMS")
-            krels = verify_gpu_modules(mod_tar)
-            print(f"Verified GPU module staging for kernel release(s): {', '.join(krels)}")
-
-        if args.dry_run:
-            wdt_state = read_watchdog_state()
-            print(
-                f"DRY-RUN OK: would disarm watchdog (current={wdt_state}) and "
-                f"write ONLY {boot_dev} (PARTLABEL=boot_{args.slot})"
-            )
-            return 0
-
-        os.makedirs(args.backup_dir, exist_ok=True)
-        backup_path = os.path.join(args.backup_dir, f"boot_{args.slot}.prev.img")
-        shutil.copyfile(boot_dev, backup_path)
-        print(f"Backed up {boot_dev} -> {backup_path}")
-
-        wdt_stopped = disarm_watchdog_for_flash(allow_armed=args.allow_armed_watchdog)
-        flash_succeeded = False
-        try:
+            mod_tar = ""
             if args.modules:
-                krels: set[str] = set()
-                with tarfile.open(mod_tar, "r:gz") as tf:
-                    for m in tf.getmembers():
-                        parts = [p for p in m.name.lstrip("./").split("/") if p]
-                        if "modules" not in parts:
-                            continue
-                        idx = parts.index("modules")
-                        # Never touch top-level /, /lib, /usr, /usr/lib, or /usr/lib/modules
-                        # metadata (preserves usrmerge /usr/lib 0755 root:root against host umask).
-                        if idx + 1 >= len(parts):
-                            continue
-                        krel = parts[idx + 1]
-                        krels.add(krel)
-                        if len(parts) == idx + 3 and parts[-1] in ("build", "source") and m.issym():
-                            continue
-                        m.uid = 0
-                        m.gid = 0
-                        m.uname = "root"
-                        m.gname = "root"
-                        if m.isdir():
-                            m.mode = 0o755
-                        elif m.isfile():
-                            m.mode = 0o644
-                        tf.extract(m, "/", filter="fully_trusted")
-                for krel in sorted(krels) or [""]:
-                    cmd = ["depmod", "-a"] + ([krel] if krel else [])
-                    subprocess.run(cmd, check=False)
-                print(f"Installed kernel modules and updated depmod ({', '.join(sorted(krels)) or 'current'}).")
+                mod_tar = os.path.join(work, "modules.tar.gz")
+                fetch_to_file(args.modules, mod_tar)
+                if "modules.tar.gz" in sums and sums["modules.tar.gz"] != sha256_file(mod_tar):
+                    raise RuntimeError("modules.tar.gz SHA-256 mismatch against SHA256SUMS")
+                krels = verify_gpu_modules(mod_tar)
+                verify_boot_matches_modules(target_krel, krels)
+                print(f"Verified GPU/module staging matches kernel release {target_krel} (tarball: {', '.join(krels)})")
 
-            flash_and_verify(boot_img, boot_dev, boot_sha)
-            print(f"Flashed and verified {boot_dev} (sha256={boot_sha})")
+            if args.dry_run:
+                wdt_state = read_watchdog_state()
+                print(
+                    f"DRY-RUN OK: would disarm watchdog (current={wdt_state}), verify readback "
+                    f"kernel release '{target_krel}', and write ONLY {boot_dev} (PARTLABEL=boot_{args.slot})"
+                )
+                return 0
 
-            os.makedirs("/boot", exist_ok=True)
-            with open("/boot/SHA256SUMS", "w", encoding="utf-8") as sf:
-                sf.write(f"{boot_sha}  boot.img\n")
-            os.sync()
-            flash_succeeded = True
-        finally:
-            if not (flash_succeeded and args.reboot):
-                rearm_watchdog_after_flash(wdt_stopped)
+            os.makedirs(args.backup_dir, exist_ok=True)
+            backup_path = os.path.join(args.backup_dir, f"boot_{args.slot}.prev.img")
+            backup_and_verify(boot_dev, backup_path, BOOT_PARTITION_SIZE)
+            print(f"Backed up and verified {boot_dev} -> {backup_path} ({BOOT_PARTITION_SIZE} B)")
 
-    if args.reboot:
-        subprocess.run(["systemctl", "reboot"], check=False)
-    return 0
+            wdt_stopped = disarm_watchdog_for_flash(allow_armed=args.allow_armed_watchdog)
+            flash_succeeded = False
+            try:
+                if args.modules:
+                    krels_set: set[str] = set()
+                    with tarfile.open(mod_tar, "r:gz") as tf:
+                        for m in tf.getmembers():
+                            parts = [p for p in m.name.lstrip("./").split("/") if p]
+                            if "modules" not in parts:
+                                continue
+                            idx = parts.index("modules")
+                            # Never touch top-level /, /lib, /usr, /usr/lib, or /usr/lib/modules
+                            # metadata (preserves usrmerge /usr/lib 0755 root:root against host umask).
+                            if idx + 1 >= len(parts):
+                                continue
+                            krel = parts[idx + 1]
+                            krels_set.add(krel)
+                            if len(parts) == idx + 3 and parts[-1] in ("build", "source") and m.issym():
+                                continue
+                            m.uid = 0
+                            m.gid = 0
+                            m.uname = "root"
+                            m.gname = "root"
+                            if m.isdir():
+                                m.mode = 0o755
+                            elif m.isfile():
+                                m.mode = 0o644
+                            tf.extract(m, "/", filter="fully_trusted")
+                    for krel in sorted(krels_set) or [""]:
+                        cmd = ["depmod", "-a"] + ([krel] if krel else [])
+                        subprocess.run(cmd, check=True)
+                    print(f"Installed kernel modules and updated depmod ({', '.join(sorted(krels_set)) or 'current'}).")
+
+                write_started = True
+                got_sha, readback_krel, rb_mode = flash_and_verify(
+                    boot_img, boot_dev, boot_sha, expected_krel=target_krel
+                )
+                print(
+                    f"Flashed and readback-verified {boot_dev} ({rb_mode}, "
+                    f"byte-identical {os.path.getsize(boot_img)} B, "
+                    f"release={readback_krel} == {target_krel}, sha256={got_sha})"
+                )
+
+                os.makedirs("/boot", exist_ok=True)
+                with open("/boot/SHA256SUMS", "w", encoding="utf-8") as sf:
+                    sf.write(f"{got_sha}  boot.img\n")
+                    sf.flush()
+                    os.fsync(sf.fileno())
+                os.sync()
+                flash_succeeded = True
+            finally:
+                if not (flash_succeeded and args.reboot):
+                    rearm_watchdog_after_flash(wdt_stopped)
+
+        if args.reboot:
+            subprocess.run(["systemctl", "reboot"], check=False)
+        return 0
+    except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as exc:
+        print_failure_banner(exc, write_started=write_started, backup_path=backup_path)
+        return 1
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@
 
 ✅ works · 🟡 partial · ⚪ not fitted / no driver · 🔴 blocked
 
-One unit, kernel `7.3.8-g0e1256c31112` and earlier. Details in the linked docs.
+One unit, kernel `7.3.8-00053-g726a153aa19a` live and earlier. Details in the linked docs.
 
 [⬅ Overview](../../README.md) · [Measurements](status-details.md) · [Issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
 
@@ -18,7 +18,7 @@ One unit, kernel `7.3.8-g0e1256c31112` and earlier. Details in the linked docs.
 
 | | Area | State | Open |
 |---|---|---|---|
-| ✅ | Boot | Mainline boots from `boot_a`; stock `vendor_boot_a`/`dtbo_a` untouched; built-in DTBO overlay binds board nodes (#48) | |
+| ✅ | Boot | Mainline boots from `boot_a`; stock `vendor_boot_a`/`dtbo_a` untouched; built-in DTBO overlay binds board nodes (#48); `kingkong-11-kernel-update` verifies `BLKFLSBUF`+`O_DIRECT` byte-identical readback + embedded kernel release (#111) | |
 | ✅ | Storage | UFS 3.1 256 GB, `ufshcd-mtk` `rc=0`, rootfs `ext4 rw`, logs in `expdb` | |
 | 🟡 | Storage (microSD) | UHS-I SDR104 200 MHz, `/dev/mmcblk0p1` 14.4 GiB present on current boot, `mkfs.vfat`+`mkfs.ext4`+R/W pass (`#35` closed) | Tray hot-plug at next natural removal (#82) |
 | ✅ | PMIC | MT6363/MT6369/MT6685 on `spmi-mtk`; Stage B/C CONNSYS handoff live, `0` raw-SPMI calls (#45) | |
@@ -49,10 +49,10 @@ One unit, kernel `7.3.8-g0e1256c31112` and earlier. Details in the linked docs.
 |---|---|---|---|
 | ✅ | Wi-Fi | MT6631, auto-reconnect, RF cal pass, 638 s soak (#45) | |
 | 🟡 | USB (device/gadget) | CDC-ECM + CDC-ACM gadget SSH; `#79` post-fix unattached reboot verified on `7.3.8-gbaaaa3604772` (`boot_id 0d2bb13a-9dd5-436a-9786-a4d766e948c0`, `uptime -s 2026-12-16 15:14:13`, `41 s` reboot): `0` `/dev/console` locks, `0` `ttyGS0` `agetty` while UDC `not attached`, `0` PID 1 deadlock | Host-attached `usb0` SSH/getty capture at next PC connection (#79) |
-| 🟡 | USB (host) | TCPC `SNK_READY`, `port0-partner` 1.5 A, `device→host→device` verified (`#42`/`#25` closed) | Real OTG peripheral capture at next use (#88) |
+| 🟡 | USB (host) | `7.3.8-00056-g845a69a53e29` live; `#112` fix `49413585c` (`7.3.8-00074-g49413585c8ec`) **flashed once to `boot_a`** (`BLKFLSBUF+O_DIRECT` byte-identical `67108864 B`, release match, `113/113` installed `.ko` full vermagic incl. `wwan.ko`, `reboot-verify` enabled, **reboot pending**) ([status-details.md](status-details.md)) | Supervisor single verification boot of `00074` (#112), live OTG peripheral check (#111, #88) |
 | ✅ | Bluetooth | `hci0` `UP RUNNING`, BT 5.4, BLE scan 9+ peers (#47) | |
 | 🔴 | FM radio | MT6631 block, no antenna path, no driver (#44) | #89: Step 1 `mtk_fm_stp_probe` implemented (host-only, not run; live test deferred until mobile data works) |
-| 🟡 | Modem, cellular | Gen97 5G (`7.3.8-g0e1256c31112`), persistent `kingkong-11-modem.service` (`enabled`, `mtk-at-bridge.ko` `ttyMTMD0/1`, `90-kingkong11-wwan0`, `77-mm-kingkong11-modem.rules`): cold-start `71.9 s` (`8` modules, `4` `/mnt/vendor` mounts, `7` DLCIs, `0` bad FCS), MM `registered` (`home`, `sm/me/mt`, `EmergencyOnly=false`), `wwan0` metric `700` + DNS failover (`HTTP 200`, `931 B`/`577 B`, `rx=7..20p/1384..3310B`), Chatty SMS loopback `1/1`, MM call dial/hangup OK, `callaudiod` active; `AT+ESIMMAP=2` + `AT+ES3G=2,3` moved SIM2 to protocol 1 (`+EPSMAP: 2,2,1`, `6` LTE cells `RSRP -95 dBm`), EDGE data works ([MODEM-GPS-NFC.md §45](MODEM-GPS-NFC.md#45-persistent-modem-service-modemmanager-at-bridge-callssms--sim2-esimmapes3g-lte-probe-2026-12-20-99100), [status-details.md](status-details.md)) | #99: LTE/EN-DC `stat=3` denial on protocol 1 even with SIM2 + `ESIMMAP=2` + `nvcfg` rw (stock Android comparison next); #100: MD1 speech audio (`/dev/ccci_aud` + AFE); physical wall-clock reboot verify outside on-device CLI session |
+| 🟡 | Modem, cellular | Gen97 5G (`7.3.8-00056-g845a69a53e29` live; `#107` module fix deployed: `0x1022dc40` `pit_seq_end=(0x000000ff->0x000000fb)`, Wi-Fi-off `wwan0` **`1362` RX pkts / `1.47 MB`** across `2724` PITs (`10.85` wraps at `251`), `pit_tmo=0 pit_mm=0 drop=0 err=0`, `ksoftirqd/0` idle, `TXQ[0] 2761/2761` done, `HTTP 204`/`302` + `8/8` `206` + OpenClaw Telegram `works, audit ok`), persistent `kingkong-11-modem.service` (`enabled`, `mtk-at-bridge.ko` `ttyMTMD0/1`, `77-mm-kingkong11-modem.rules` gated on `mm-ready`), NM `kingkong11-mobile-data` (`gsm`, `autoconnect=yes`, `ipv4.method=auto`, `ipv4.route-metric=700`, `ipv6.method=disabled`, Wi-Fi `600` preferred), Chatty SMS loopback `1/1` (inbound `+CMTI`→MM→Chatty `1/1`, `CNMI=2,1,2,1,0` persisted, `#108`), MM call dial/hangup OK, `callaudiod` active; `AT+ESIMMAP=2` + `AT+ES3G=2,3` moved SIM2 to protocol 1 (`+EPSMAP: 2,2,1`, `6` LTE cells `RSRP -95 dBm`), EDGE data works ([MODEM-GPS-NFC.md §45](MODEM-GPS-NFC.md#45-persistent-modem-service-modemmanager-at-bridge-callssms--sim2-esimmapes3g-lte-probe-2026-12-20-99100), [status-details.md](status-details.md)) | #107: Phase C cold-boot reboot + `>1000` RX pkts verify pending; #103: Phase C + inbound Telegram round-trip; #99: LTE/EN-DC `stat=3` denial on protocol 1; #100: MD1 speech audio real-call check; #104: `AT+EAPNACT=0→1` DL stall |
 | 🔴 | GPS/GNSS | MT6631 CONNSYS, needs vendor WMT/STP + `mnld`, no `/sys/class/gnss` | #91: Step 1 `mtk_gnss_stp_probe` hardened + design reviewed (host-only, not run; live test deferred until mobile data works; [MODEM-GPS-NFC.md](MODEM-GPS-NFC.md#6-host-only-review-of-wmtstp-gnss-design--probe-hardening-2026-12-18-91)) |
 | 🟡 | NFC | `slmnfc` `3-0028`, NCI 2.0 `CORE_RESET`/`CORE_INIT`/`RF_DISCOVER` `status=0x00` (#58) | Tag read when a tag is available (#92) |
 | ⚪ | IR blaster | `irtx_pwm` unused, no driver (#41) | Hardware presence unconfirmed |
@@ -61,7 +61,7 @@ One unit, kernel `7.3.8-g0e1256c31112` and earlier. Details in the linked docs.
 
 | | Area | State | Open |
 |---|---|---|---|
-| ✅ | Audio | Speaker + earpiece + AMIC (`rms 13.6–17.8`, 11× on haptic), `mt6369-accdet`+`fsa4480` (#27, #46) | USB-C analog headset plug |
+| 🟡 | Audio | Card `mt6855-mt6369` on `7.3.8-00056-g845a69a53e29`: `10/10` speech crossbar ctls, `pcmC0D5p/c` active; ALSA UCM2 (`HiFi` + `Voice Call`) exposes PipeWire Speaker+Mic and `Voice Call` Earpiece+Mic (`callaudiod` `SelectMode`/`MuteMic` pass); `kingkong-11-speech.service` adds `sd-bus` MM Voice auto-start/stop, live `route` switch, `GET_MD_STATE` restart fix, and P2W gap/underrun/xrun telemetry (`196` fr, `0` underruns/drops/parse errs/xruns, `21 ms` steady max gap, `1 kHz` `rms=7628.7 mag@1k=6273.5`, MO self-call auto `on→off` `0` xruns; `CEER=CM_UNASSIGNED_NUM`) | #100: MT/connected remote call for full two-way air-interface + `RCV` ear check (owner step); `callaudiod 0.1.99` `EnableSpeaker` vs PipeWire 1.6 split `Voice Call` profiles; `VUL2` (`hw:0,4`) zeros (#105); `Playback_2` warning; USB-C headset plug |
 | ✅ | Camera rear main | `s5khm2sp` 108 MP `0x1ad2`, `4000×3000 BA10` `bits [9:0]`, `rotation=270`; `libcamera 0.7.2` SoftISP (`DebayerCpu` & PowerVR `DebayerEGL`) + 3A + PipeWire/portal live; `95 s` full-res `374` fr, `0` IMU SPI timeouts (`#50`, `#59`, `#67`, `#72` closed) | Optional owner viewfinder / colour check |
 | ✅ | Camera front | `s5kgd1sp` 32 MP `0x0841`, `3280×2464 BA10`, `rotation=90`; `libcamera 0.7.2` SoftISP `DebayerCpu` + 3A + PipeWire `15/15` live (`#51`, `#59`, `#67` closed) | Optional owner viewfinder / colour check |
 | ✅ | Camera night vision | `imx350` 20 MP `0x0350`, `2592×1936 Y10`/`R10` raw mono (no debayer), IR LED response, `rotation=270`; `libcamera` + PipeWire exposed (`#52`, `#59`, `#67` closed) | Optional owner viewfinder check |

@@ -24,6 +24,7 @@
 #include <linux/iopoll.h>
 #include <linux/interrupt.h>
 #include <linux/ktime.h>
+#include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mount.h>
@@ -34,6 +35,7 @@
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/poll.h>
 #include <linux/random.h>
 #include <linux/regulator/consumer.h>
 #include <linux/sizes.h>
@@ -43,7 +45,9 @@
 #include <linux/statfs.h>
 #include <linux/time.h>
 #include <linux/timekeeping.h>
+#include <linux/uaccess.h>
 #include <linux/unaligned.h>
+#include <linux/vmalloc.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <linux/wwan.h>
@@ -221,6 +225,18 @@ MODULE_PARM_DESC(fs_real_roots,
 #define MD1_Q5_RX_BUDGET		64U
 #define MD1_Q5_TX_RETRY_MAX		500U
 #define MD1_Q5_CH_SEEN_MAX		4U
+
+#define MTK_CCCI_IOC_MAGIC		'C'
+#define MTK_CCCI_IOC_GET_MD_STATE	_IOR(MTK_CCCI_IOC_MAGIC, 1, unsigned int)
+#define MTK_CCCI_IOC_GET_RAW_AUD_SIZE	_IOR(MTK_CCCI_IOC_MAGIC, 2, unsigned int)
+#define MTK_CCCI_AUD_MAX_PKT		3456U
+#define MTK_CCCI_AUD_RING_SLOTS		64U
+#define MTK_CCCI_AUD_SHM_MIN_SIZE	0xd000U
+
+struct mtk_ccci_aud_pkt {
+	u32 len;
+	u8 data[MTK_CCCI_AUD_MAX_PKT];
+};
 
 struct mtk_md1_smem_entry_info {
 	u64 ap_phy;
@@ -679,7 +695,27 @@ struct mtk_md1_boot {
 	bool post_hs3_active;
 	u8 q5_rx_pkt_buf[MTK_CCCI_Q5_MAX_PKT_SIZE];
 	u8 q5_tx_pkt_buf[MTK_CCCI_Q5_MAX_PKT_SIZE];
-	u8 post_hs3_q0_buf[MTK_CCCI_CTRL_BUF_SIZE];
+	u8 post_hs3_q0_buf[MTK_CCCI_AUD_MAX_PKT];
+
+	struct mutex aud_lock;
+	struct mutex q0_tx_lock;
+	wait_queue_head_t aud_wq;
+	struct miscdevice aud_misc;
+	struct miscdevice raw_aud_misc;
+	bool aud_misc_reg;
+	bool raw_aud_misc_reg;
+	bool aud_tearing_down;
+	u16 q0_tx_seq;
+	u32 aud_rx_head;
+	u32 aud_rx_tail;
+	u32 aud_rx_count;
+	u64 aud_rx_pkts;
+	u64 aud_rx_drops;
+	u64 aud_tx_pkts;
+	struct mtk_ccci_aud_pkt *aud_rx_ring;
+	u64 raw_aud_phy;
+	u32 raw_aud_size;
+	u8 aud_tx_buf[MTK_CCCI_AUD_MAX_PKT];
 };
 
 static struct platform_device *mtk_md1_boot_pdev;
@@ -8451,6 +8487,16 @@ static void mtk_md1_dpmaif_schedule_rx_refill(void *priv)
 	spin_unlock_irqrestore(&ctx->lock, flags);
 }
 
+static void mtk_md1_dpmaif_pit_seq_err(void *priv, u32 pit_idx, u8 obs_seq,
+				       u8 expect_seq, u64 timeouts, u32 consec)
+{
+	struct mtk_md1_boot *ctx = priv;
+
+	dev_err_ratelimited(ctx->dev,
+			    "DPMAIF RX pit_seq mismatch idx=%u obs=%u exp=%u tmo=%llu consec=%u\n",
+			    pit_idx, obs_seq, expect_seq, timeouts, consec);
+}
+
 static void mtk_md1_dpmaif_rx_refill_work_fn(struct work_struct *work)
 {
 	struct mtk_md1_boot *ctx =
@@ -8534,7 +8580,7 @@ static void mtk_md1_teardown_dpmaif_data(struct mtk_md1_boot *ctx)
 							       &hw_bat_r);
 		}
 		dev_info(ctx->dev,
-			 "DPMAIF RX stats: pkts=%llu bytes=%llu drop=%llu err=%llu pit_tmo=%llu refill=%llu pit=(r=%u w=%u hw_w=%u) bat=(r=%u w=%u hw_r=%u) ul=(0x%08x/0x%08x) dl=(0x%08x/0x%08x)\n",
+			 "DPMAIF RX stats: pkts=%llu bytes=%llu drop=%llu err=%llu pit_tmo=%llu refill=%llu pit=(r=%u w=%u hw_w=%u) bat=(r=%u w=%u hw_r=%u) ul=(0x%08x/0x%08x) dl=(0x%08x/0x%08x) pit_mm=%llu\n",
 			 ctx->dpmaif_data.rx.rx_packets,
 			 ctx->dpmaif_data.rx.rx_bytes,
 			 ctx->dpmaif_data.rx.rx_dropped,
@@ -8546,7 +8592,8 @@ static void mtk_md1_teardown_dpmaif_data(struct mtk_md1_boot *ctx)
 			 ctx->dpmaif_data.rx.bat.ring.rd_idx,
 			 ctx->dpmaif_data.rx.bat.ring.wr_idx, hw_bat_r,
 			 ctx->dpmaif.ul_l2_isr, ctx->dpmaif.ul_l2_mask,
-			 ctx->dpmaif.dl_l2_isr, ctx->dpmaif.dl_l2_mask);
+			 ctx->dpmaif.dl_l2_isr, ctx->dpmaif.dl_l2_mask,
+			 ctx->dpmaif_data.rx.pit_seq_mismatches);
 		for (q = 0U; q < MTK_DPMAIF_V3_TXQ_NUM; q++) {
 			struct mtk_dpmaif_txq_data *txq = &ctx->dpmaif_data.txq[q];
 
@@ -8615,6 +8662,7 @@ static int mtk_md1_setup_dpmaif_data(struct mtk_md1_boot *ctx)
 		.tx_dma_unmap_seg = mtk_md1_dpmaif_tx_dma_unmap_seg,
 		.udelay = mtk_md1_dpmaif_udelay,
 		.schedule_rx_refill = mtk_md1_dpmaif_schedule_rx_refill,
+		.pit_seq_err = mtk_md1_dpmaif_pit_seq_err,
 	};
 	struct mtk_dpmaif_data_ops ctx_ops;
 	u32 q;
@@ -8767,7 +8815,7 @@ static int mtk_md1_setup_dpmaif(struct mtk_md1_boot *ctx)
 	}
 
 	dev_info(ctx->dev,
-		 "DPMAIF v%u probe setup OK: cap=0x%x rst_ver=%u coda=0x%08x infra=0x%08x irq=(%d,%d) bat=%u pit=%u sta=(0x%x,0x%x,0x%x) l2=(0x%x/0x%x,0x%x/0x%x)\n",
+		 "DPMAIF v%u probe setup OK: cap=0x%x rst_ver=%u coda=0x%08x infra=0x%08x irq=(%d,%d) bat=%u pit=%u sta=(0x%x,0x%x,0x%x) l2=(0x%x/0x%x,0x%x/0x%x) pit_seq_end=(0x%08x->0x%08x)\n",
 		 cfg.dpmaif_ver, cfg.dpmaif_cap, cfg.hw_reset_ver,
 		 ctx->dpmaif.coda_ver, ctx->dpmaif.infra_ctrl_reg,
 		 ctx->dpmaif_irq, ctx->dpmaif_irq_aux,
@@ -8775,7 +8823,8 @@ static int mtk_md1_setup_dpmaif(struct mtk_md1_boot *ctx)
 		 ctx->dpmaif.bat_sta2, ctx->dpmaif.frg_sta2,
 		 ctx->dpmaif.pit_sta3,
 		 ctx->dpmaif.ul_l2_isr, ctx->dpmaif.ul_l2_mask,
-		 ctx->dpmaif.dl_l2_isr, ctx->dpmaif.dl_l2_mask);
+		 ctx->dpmaif.dl_l2_isr, ctx->dpmaif.dl_l2_mask,
+		 ctx->dpmaif.pit_seq_end_rst, ctx->dpmaif.pit_seq_end_val);
 	return 0;
 
 err_put:
@@ -9110,6 +9159,376 @@ static void mtk_md1_q5_rx_work_fn(struct work_struct *work)
 		queue_work(ctx->q5_wq, &ctx->q5_rx_work);
 }
 
+static void mtk_md1_aud_push_rx(struct mtk_md1_boot *ctx,
+				const u8 *pkt, size_t len)
+{
+	struct mtk_ccci_aud_pkt *slot;
+	u64 rx_no;
+
+	if (!pkt || len < MTK_CCCI_HDR_SIZE || len > MTK_CCCI_AUD_MAX_PKT)
+		return;
+
+	mutex_lock(&ctx->aud_lock);
+	if (!ctx->aud_rx_ring || ctx->aud_tearing_down) {
+		mutex_unlock(&ctx->aud_lock);
+		return;
+	}
+	if (ctx->aud_rx_count >= MTK_CCCI_AUD_RING_SLOTS) {
+		ctx->aud_rx_drops++;
+		mutex_unlock(&ctx->aud_lock);
+		dev_warn_ratelimited(ctx->dev, "ccci_aud RX ring full (drops=%llu)\n",
+				     ctx->aud_rx_drops);
+		return;
+	}
+
+	slot = &ctx->aud_rx_ring[ctx->aud_rx_head];
+	slot->len = (u32)len;
+	memcpy(slot->data, pkt, len);
+	ctx->aud_rx_head = (ctx->aud_rx_head + 1U) % MTK_CCCI_AUD_RING_SLOTS;
+	ctx->aud_rx_count++;
+	rx_no = ++ctx->aud_rx_pkts;
+	mutex_unlock(&ctx->aud_lock);
+
+	wake_up_interruptible(&ctx->aud_wq);
+
+	if (rx_no <= 16U)
+		dev_info(ctx->dev,
+			 "ccci_aud RX[%llu]: len=%zu w1=0x%08x w2=0x%08x w3=0x%08x\n",
+			 rx_no, len,
+			 get_unaligned_le32(pkt + 0x04U),
+			 get_unaligned_le32(pkt + 0x08U),
+			 get_unaligned_le32(pkt + 0x0cU));
+	else
+		dev_dbg(ctx->dev, "ccci_aud RX[%llu]: len=%zu\n", rx_no, len);
+}
+
+static int mtk_md1_q0_send(struct mtk_md1_boot *ctx)
+{
+	u32 busy_val;
+
+	if (!allow_md1_release)
+		return -EPERM;
+
+	wmb(); /* Publish Q0 TX ring write before ringing H2D_RINGQ0 */
+	mutex_lock(&ctx->ccif_send_lock);
+	busy_val = readl(ctx->ap_ccif + CCIF_BUSY);
+	if (busy_val & BIT(MTK_CCIF_H2D_RINGQ0)) {
+		mutex_unlock(&ctx->ccif_send_lock);
+		return 0;
+	}
+	writel(BIT(MTK_CCIF_H2D_RINGQ0), ctx->ap_ccif + CCIF_BUSY);
+	wmb(); /* Publish BUSY latch before TCHNUM doorbell */
+	writel(MTK_CCIF_H2D_RINGQ0, ctx->ap_ccif + CCIF_TCHNUM);
+	mutex_unlock(&ctx->ccif_send_lock);
+	return 0;
+}
+
+static int mtk_md1_aud_open(struct inode *inode, struct file *filp)
+{
+	return nonseekable_open(inode, filp);
+}
+
+static ssize_t mtk_md1_aud_read(struct file *filp, char __user *buf,
+				size_t count, loff_t *ppos)
+{
+	struct miscdevice *mdev = filp->private_data;
+	struct mtk_md1_boot *ctx = container_of(mdev, struct mtk_md1_boot,
+						aud_misc);
+	struct mtk_ccci_aud_pkt *slot;
+	ssize_t ret;
+
+	if (!count)
+		return 0;
+
+	for (;;) {
+		mutex_lock(&ctx->aud_lock);
+		if (ctx->aud_rx_count > 0U && ctx->aud_rx_ring) {
+			slot = &ctx->aud_rx_ring[ctx->aud_rx_tail];
+			if (count < slot->len) {
+				mutex_unlock(&ctx->aud_lock);
+				return -EINVAL;
+			}
+			ret = (ssize_t)slot->len;
+			if (copy_to_user(buf, slot->data, slot->len)) {
+				mutex_unlock(&ctx->aud_lock);
+				return -EFAULT;
+			}
+			ctx->aud_rx_tail = (ctx->aud_rx_tail + 1U) %
+					   MTK_CCCI_AUD_RING_SLOTS;
+			ctx->aud_rx_count--;
+			mutex_unlock(&ctx->aud_lock);
+			return ret;
+		}
+		if (READ_ONCE(ctx->aud_tearing_down) ||
+		    !READ_ONCE(ctx->post_hs3_active)) {
+			mutex_unlock(&ctx->aud_lock);
+			return 0;
+		}
+		mutex_unlock(&ctx->aud_lock);
+
+		if (filp->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+
+		ret = wait_event_interruptible(ctx->aud_wq,
+			READ_ONCE(ctx->aud_rx_count) > 0U ||
+			READ_ONCE(ctx->aud_tearing_down) ||
+			!READ_ONCE(ctx->post_hs3_active));
+		if (ret)
+			return ret;
+	}
+}
+
+static ssize_t mtk_md1_aud_write(struct file *filp, const char __user *buf,
+				 size_t count, loff_t *ppos)
+{
+	struct miscdevice *mdev = filp->private_data;
+	struct mtk_md1_boot *ctx = container_of(mdev, struct mtk_md1_boot,
+						aud_misc);
+	u32 w2, seq;
+	u64 tx_no;
+	int rc;
+
+	if (count < MTK_CCCI_HDR_SIZE || count > MTK_CCCI_AUD_MAX_PKT)
+		return -EINVAL;
+	if (!allow_md1_release)
+		return -EPERM;
+
+	mutex_lock(&ctx->q0_tx_lock);
+	if (READ_ONCE(ctx->aud_tearing_down) ||
+	    !READ_ONCE(ctx->post_hs3_active) || !ctx->ccism_va) {
+		mutex_unlock(&ctx->q0_tx_lock);
+		return -ENODEV;
+	}
+
+	if (copy_from_user(ctx->aud_tx_buf, buf, count)) {
+		mutex_unlock(&ctx->q0_tx_lock);
+		return -EFAULT;
+	}
+
+	w2 = get_unaligned_le32(ctx->aud_tx_buf + 0x08U);
+	if ((w2 & MTK_CCCI_HDR_CH_MASK) != MTK_CCCI_CH_AUDIO_TX) {
+		mutex_unlock(&ctx->q0_tx_lock);
+		return -EINVAL;
+	}
+
+	seq = ctx->q0_tx_seq & 0x7fffU;
+	ctx->q0_tx_seq++;
+	w2 = (w2 & MTK_CCCI_HDR_ASSERT_BIT) |
+	     (seq << MTK_CCCI_HDR_SEQ_SHIFT) | MTK_CCCI_CH_AUDIO_TX;
+	put_unaligned_le32(w2, ctx->aud_tx_buf + 0x08U);
+
+	rc = mtk_ccci_ringbuf_enqueue_tx(ctx->ccism_va,
+					 MTK_CCIF_GEN97_Q0_TOTAL_SIZE,
+					 ctx->aud_tx_buf, count);
+	if (rc) {
+		mutex_unlock(&ctx->q0_tx_lock);
+		return rc;
+	}
+
+	rc = mtk_md1_q0_send(ctx);
+	if (rc) {
+		mutex_unlock(&ctx->q0_tx_lock);
+		return rc;
+	}
+
+	tx_no = ++ctx->aud_tx_pkts;
+	if (tx_no <= 16U)
+		dev_info(ctx->dev,
+			 "ccci_aud TX[%llu]: len=%zu seq=%u w1=0x%08x w3=0x%08x\n",
+			 tx_no, count, seq,
+			 get_unaligned_le32(ctx->aud_tx_buf + 0x04U),
+			 get_unaligned_le32(ctx->aud_tx_buf + 0x0cU));
+	mutex_unlock(&ctx->q0_tx_lock);
+	return (ssize_t)count;
+}
+
+static __poll_t mtk_md1_aud_poll(struct file *filp, poll_table *wait)
+{
+	struct miscdevice *mdev = filp->private_data;
+	struct mtk_md1_boot *ctx = container_of(mdev, struct mtk_md1_boot,
+						aud_misc);
+	__poll_t mask = 0;
+
+	poll_wait(filp, &ctx->aud_wq, wait);
+	if (READ_ONCE(ctx->aud_tearing_down) ||
+	    !READ_ONCE(ctx->post_hs3_active))
+		return EPOLLHUP | EPOLLERR;
+
+	mutex_lock(&ctx->aud_lock);
+	if (ctx->aud_rx_count > 0U)
+		mask |= EPOLLIN | EPOLLRDNORM;
+	mutex_unlock(&ctx->aud_lock);
+	mask |= EPOLLOUT | EPOLLWRNORM;
+	return mask;
+}
+
+static long mtk_md1_aud_ioctl(struct file *filp, unsigned int cmd,
+			      unsigned long arg)
+{
+	struct miscdevice *mdev = filp->private_data;
+	struct mtk_md1_boot *ctx = container_of(mdev, struct mtk_md1_boot,
+						aud_misc);
+	unsigned int state;
+
+	switch (cmd) {
+	case MTK_CCCI_IOC_GET_MD_STATE:
+		state = (ctx->hs_ctx.hs3_verified &&
+			 READ_ONCE(ctx->post_hs3_active) &&
+			 !READ_ONCE(ctx->aud_tearing_down)) ? 2U : 0U;
+		return put_user(state, (unsigned int __user *)arg);
+	default:
+		return -ENOTTY;
+	}
+}
+
+static const struct file_operations mtk_md1_aud_fops = {
+	.owner = THIS_MODULE,
+	.open = mtk_md1_aud_open,
+	.read = mtk_md1_aud_read,
+	.write = mtk_md1_aud_write,
+	.poll = mtk_md1_aud_poll,
+	.unlocked_ioctl = mtk_md1_aud_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
+};
+
+static long mtk_md1_raw_aud_ioctl(struct file *filp, unsigned int cmd,
+				  unsigned long arg)
+{
+	struct miscdevice *mdev = filp->private_data;
+	struct mtk_md1_boot *ctx = container_of(mdev, struct mtk_md1_boot,
+						raw_aud_misc);
+	unsigned int val;
+
+	switch (cmd) {
+	case MTK_CCCI_IOC_GET_MD_STATE:
+		val = (ctx->hs_ctx.hs3_verified &&
+		       READ_ONCE(ctx->post_hs3_active) &&
+		       !READ_ONCE(ctx->aud_tearing_down)) ? 2U : 0U;
+		return put_user(val, (unsigned int __user *)arg);
+	case MTK_CCCI_IOC_GET_RAW_AUD_SIZE:
+		val = ctx->raw_aud_size;
+		return put_user(val, (unsigned int __user *)arg);
+	default:
+		return -ENOTTY;
+	}
+}
+
+static int mtk_md1_raw_aud_mmap(struct file *filp, struct vm_area_struct *vma)
+{
+	struct miscdevice *mdev = filp->private_data;
+	struct mtk_md1_boot *ctx = container_of(mdev, struct mtk_md1_boot,
+						raw_aud_misc);
+	unsigned long map_size = vma->vm_end - vma->vm_start;
+	unsigned long avail = PAGE_ALIGN_DOWN(ctx->raw_aud_size);
+
+	if (!ctx->raw_aud_phy || !avail)
+		return -ENODEV;
+	if (vma->vm_pgoff != 0 || !map_size || map_size > avail)
+		return -EINVAL;
+
+	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+	return remap_pfn_range(vma, vma->vm_start,
+			       PFN_DOWN(ctx->raw_aud_phy),
+			       map_size, vma->vm_page_prot);
+}
+
+static const struct file_operations mtk_md1_raw_aud_fops = {
+	.owner = THIS_MODULE,
+	.open = nonseekable_open,
+	.mmap = mtk_md1_raw_aud_mmap,
+	.unlocked_ioctl = mtk_md1_raw_aud_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
+};
+
+static void mtk_md1_teardown_aud_devs(struct mtk_md1_boot *ctx)
+{
+	mutex_lock(&ctx->aud_lock);
+	ctx->aud_tearing_down = true;
+	mutex_unlock(&ctx->aud_lock);
+	wake_up_interruptible_all(&ctx->aud_wq);
+
+	if (ctx->raw_aud_misc_reg) {
+		misc_deregister(&ctx->raw_aud_misc);
+		ctx->raw_aud_misc_reg = false;
+	}
+	if (ctx->aud_misc_reg) {
+		misc_deregister(&ctx->aud_misc);
+		ctx->aud_misc_reg = false;
+	}
+	mutex_lock(&ctx->aud_lock);
+	kvfree(ctx->aud_rx_ring);
+	ctx->aud_rx_ring = NULL;
+	ctx->aud_rx_head = 0U;
+	ctx->aud_rx_tail = 0U;
+	ctx->aud_rx_count = 0U;
+	mutex_unlock(&ctx->aud_lock);
+}
+
+static int mtk_md1_setup_aud_devs(struct mtk_md1_boot *ctx)
+{
+	const struct mtk_md1_smem_entry_info *raw_aud;
+	u64 nc_base = 0, nc_size = 0;
+	bool nc_nomap = false;
+	int ret;
+
+	ctx->aud_tearing_down = false;
+	ctx->aud_rx_head = 0U;
+	ctx->aud_rx_tail = 0U;
+	ctx->aud_rx_count = 0U;
+	ctx->q0_tx_seq = 0U;
+	ctx->aud_rx_ring = kvcalloc(MTK_CCCI_AUD_RING_SLOTS,
+				    sizeof(*ctx->aud_rx_ring), GFP_KERNEL);
+	if (!ctx->aud_rx_ring)
+		return -ENOMEM;
+
+	ctx->aud_misc.minor = MISC_DYNAMIC_MINOR;
+	ctx->aud_misc.name = "ccci_aud";
+	ctx->aud_misc.fops = &mtk_md1_aud_fops;
+	ctx->aud_misc.mode = 0600;
+	ctx->aud_misc.parent = ctx->dev;
+	ret = misc_register(&ctx->aud_misc);
+	if (ret) {
+		kvfree(ctx->aud_rx_ring);
+		ctx->aud_rx_ring = NULL;
+		return ret;
+	}
+	ctx->aud_misc_reg = true;
+
+	raw_aud = &ctx->lk_layout.nc_smem[MTK_SMEM_USER_RAW_AUDIO];
+	if (raw_aud->valid && raw_aud->ap_phy &&
+	    raw_aud->size >= MTK_CCCI_AUD_SHM_MIN_SIZE &&
+	    PAGE_ALIGNED(raw_aud->ap_phy) &&
+	    !mtk_md1_find_smem_reserved_mem("mediatek,ap_md_nc_smem",
+					    &nc_base, &nc_size, &nc_nomap) &&
+	    nc_nomap && raw_aud->ap_phy >= nc_base &&
+	    raw_aud->ap_phy - nc_base <= nc_size &&
+	    raw_aud->size <= nc_size - (raw_aud->ap_phy - nc_base)) {
+		ctx->raw_aud_phy = raw_aud->ap_phy;
+		ctx->raw_aud_size = raw_aud->size;
+		ctx->raw_aud_misc.minor = MISC_DYNAMIC_MINOR;
+		ctx->raw_aud_misc.name = "ccci_raw_audio";
+		ctx->raw_aud_misc.fops = &mtk_md1_raw_aud_fops;
+		ctx->raw_aud_misc.mode = 0600;
+		ctx->raw_aud_misc.parent = ctx->dev;
+		ret = misc_register(&ctx->raw_aud_misc);
+		if (!ret) {
+			ctx->raw_aud_misc_reg = true;
+			dev_info(ctx->dev,
+				 "ccci_aud + ccci_raw_audio ready (raw_sz=0x%x)\n",
+				 ctx->raw_aud_size);
+		} else {
+			dev_warn(ctx->dev,
+				 "ccci_raw_audio register failed: %d (raw_sz=0x%x)\n",
+				 ret, raw_aud->size);
+		}
+	} else {
+		dev_warn(ctx->dev,
+			 "ccci_aud ready; SMEM_USER_RAW_AUDIO unavailable (valid=%d sz=0x%x)\n",
+			 raw_aud->valid, raw_aud->size);
+	}
+	return 0;
+}
+
 static void mtk_md1_post_hs3_work_fn(struct work_struct *work)
 {
 	struct mtk_md1_boot *ctx = container_of(work, struct mtk_md1_boot,
@@ -9147,12 +9566,20 @@ static void mtk_md1_post_hs3_work_fn(struct work_struct *work)
 					ctx->post_hs3_q0_buf + 0x08U);
 				u32 q0_w3 = get_unaligned_le32(
 					ctx->post_hs3_q0_buf + 0x0cU);
+				u16 q0_ch = (u16)(q0_w2 & MTK_CCCI_HDR_CH_MASK);
+
+				if (q0_ch == MTK_CCCI_CH_AUDIO_RX) {
+					mtk_md1_aud_push_rx(ctx,
+							    ctx->post_hs3_q0_buf,
+							    q0_len);
+					continue;
+				}
 
 				dev_info_ratelimited(ctx->dev,
 						     "Q0 post-HS3 ctrl: len=%zu rc=%d kind=%d ch=%u seq=%u msg=0x%08x resv=0x%08x\n",
 						     q0_len, q0_kind,
 						     ctx->hs_ctx.last_ctrl_kind,
-						     (u16)(q0_w2 & MTK_CCCI_HDR_CH_MASK),
+						     q0_ch,
 						     (u16)((q0_w2 & MTK_CCCI_HDR_SEQ_MASK) >>
 							   MTK_CCCI_HDR_SEQ_SHIFT),
 						     q0_w1, q0_w3);
@@ -9239,8 +9666,13 @@ static void mtk_md1_teardown_q5_ports(struct mtk_md1_boot *ctx)
 	}
 
 	if (ctx->ccism_va) {
+		mtk_md1_teardown_aud_devs(ctx);
+		mutex_lock(&ctx->q0_tx_lock);
 		memunmap(ctx->ccism_va);
 		ctx->ccism_va = NULL;
+		mutex_unlock(&ctx->q0_tx_lock);
+	} else {
+		mtk_md1_teardown_aud_devs(ctx);
 	}
 }
 
@@ -9328,6 +9760,12 @@ static int mtk_md1_setup_q5_ports(struct mtk_md1_boot *ctx)
 			 "Q5 WWAN port registered: %s type=%d rx_ch=%u tx_ch=%u preopen_allow=%d\n",
 			 port->cfg->stock_name, type, port->cfg->rx_ch,
 			 port->cfg->tx_ch, port->cfg->allow_rx_when_closed);
+	}
+
+	ret = mtk_md1_setup_aud_devs(ctx);
+	if (ret) {
+		dev_err(ctx->dev, "ccci_aud setup failed: %d\n", ret);
+		goto err_teardown;
 	}
 
 	spin_lock_irqsave(&ctx->lock, flags);
@@ -9450,7 +9888,10 @@ static int mtk_md1_boot_probe(struct platform_device *pdev)
 	spin_lock_init(&ctx->lock);
 	mutex_init(&ctx->ccif_send_lock);
 	mutex_init(&ctx->q5_tx_lock);
+	mutex_init(&ctx->aud_lock);
+	mutex_init(&ctx->q0_tx_lock);
 	init_waitqueue_head(&ctx->hs1_wq);
+	init_waitqueue_head(&ctx->aud_wq);
 	platform_set_drvdata(pdev, ctx);
 
 	md_np = of_find_compatible_node(NULL, NULL, "mediatek,mddriver");

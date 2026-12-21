@@ -9,8 +9,10 @@ pvrsrvkm_mt6855.ko with a matching vermagic.
 """
 
 import gzip
+import gzip
 import io
 import os
+import struct
 import sys
 import tarfile
 import tempfile
@@ -192,6 +194,261 @@ class TestGpuModuleVerification(unittest.TestCase):
         vm = kk11.module_vermagic(data)
         self.assertTrue(vm.startswith("7.3.8-"), vm)
         self.assertIn("mod_unload", kk11.module_vermagic_full(data).split())
+
+    def test_fails_when_vermagic_flags_inconsistent(self):
+        """Mixed flags across modules for the same kernel release must fail (#98)."""
+        krel = "7.3.8-g0e1256c31112"
+        other = (
+            b"\x7fELF fake ko\nvermagic="
+            + krel.encode()
+            + b" SMP mod_unload aarch64\x00"
+        )
+        _make_tar(self.tar_path, {
+            f"lib/modules/{krel}/kernel/drivers/soc/mediatek/mt6855-mfg-pwr.ko": _fake_ko(krel),
+            f"lib/modules/{krel}/extra/pvrsrvkm_mt6855.ko": _fake_ko(krel),
+            f"lib/modules/{krel}/kernel/drivers/soc/mediatek/mtk-at-bridge.ko": other,
+        })
+        with self.assertRaises(RuntimeError) as ctx:
+            kk11.verify_gpu_modules(str(self.tar_path))
+        self.assertIn("inconsistent vermagic", str(ctx.exception))
+
+    def _make_boot_v4(self, path: Path, kernel_payload: bytes) -> Path:
+        hdr = kk11.BOOT_V4.pack(
+            kk11.BOOT_MAGIC,
+            len(kernel_payload),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            4,
+            b"",
+            0,
+        )
+        hdr = hdr.ljust(4096, b"\x00")
+        path.write_bytes(hdr + kernel_payload)
+        return path
+
+    def test_extract_boot_kernel_release_gzip_and_raw(self):
+        banner = b"junk Linux version 7.3.8-g5a940a57a (omnipha@mt6855) #1 SMP\x00"
+        boot_gz = self._make_boot_v4(self.root / "boot-gz.img", gzip.compress(banner))
+        self.assertEqual(kk11.extract_boot_kernel_release(str(boot_gz)), "7.3.8-g5a940a57a")
+        boot_raw = self._make_boot_v4(self.root / "boot-raw.img", banner)
+        self.assertEqual(kk11.extract_boot_kernel_release(str(boot_raw)), "7.3.8-g5a940a57a")
+
+    def test_extract_boot_kernel_release_missing_banner_fails(self):
+        boot = self._make_boot_v4(self.root / "boot-bad.img", gzip.compress(b"no banner"))
+        with self.assertRaises(ValueError) as ctx:
+            kk11.extract_boot_kernel_release(str(boot))
+        self.assertIn("Linux version", str(ctx.exception))
+
+    def test_verify_boot_matches_modules(self):
+        kk11.verify_boot_matches_modules("7.3.8-g5a940a57a", ["7.3.8-g5a940a57a"])
+        with self.assertRaises(RuntimeError) as ctx:
+            kk11.verify_boot_matches_modules("7.3.8-g4906f547ef70", ["7.3.8-g5a940a57a"])
+        self.assertIn("does not match", str(ctx.exception))
+
+
+class TestReadbackAndReleaseGate(unittest.TestCase):
+    """Issue #111: readback verification, kernel-release identity, and loud failure."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory(prefix="kk11-readback-test-")
+        self.addCleanup(self.tmpdir.cleanup)
+        self.root = Path(self.tmpdir.name).resolve()
+
+    def _make_full_boot(self, path: Path, krel: str, total_size: int = 16384) -> Path:
+        payload = gzip.compress(
+            f"Linux version {krel} (omnipha@mt6855) #1 SMP PREEMPT\x00".encode()
+        )
+        hdr = kk11.BOOT_V4.pack(
+            kk11.BOOT_MAGIC,
+            len(payload),
+            64,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            4,
+            b"panic=10\x00",
+            0,
+        ).ljust(kk11.PAGE_SIZE, b"\x00")
+        body = hdr + payload
+        self.assertLessEqual(len(body), total_size)
+        path.write_bytes(body.ljust(total_size, b"\x00"))
+        return path
+
+    def test_resolve_expected_release_explicit_and_sibling(self):
+        boot = self.root / "boot.img"
+        boot.write_bytes(b"x")
+        self.assertEqual(kk11.resolve_expected_release(str(boot), None), ("", ""))
+        self.assertEqual(
+            kk11.resolve_expected_release(str(boot), "7.3.8-00071-g9d5b2db374d1\n"),
+            ("7.3.8-00071-g9d5b2db374d1", "--expected-release"),
+        )
+        rel_file = self.root / "kernel-release"
+        rel_file.write_text("7.3.8-00071-g9d5b2db374d1\n", encoding="utf-8")
+        self.assertEqual(
+            kk11.resolve_expected_release(str(boot), None),
+            ("7.3.8-00071-g9d5b2db374d1", str(rel_file)),
+        )
+        rel_file.write_text("   \n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            kk11.resolve_expected_release(str(boot), None)
+        self.assertEqual(
+            kk11.resolve_expected_release("http://example.invalid/boot.img", None),
+            ("", ""),
+        )
+
+    def test_flash_and_verify_roundtrip_and_failures(self):
+        krel = "7.3.8-00071-g9d5b2db374d1"
+        src = self._make_full_boot(self.root / "src.img", krel)
+        dst = self.root / "dst.img"
+        dst.write_bytes(b"\xff" * src.stat().st_size)
+        sha = kk11.sha256_file(str(src))
+
+        got_sha, got_krel, mode = kk11.flash_and_verify(
+            str(src), str(dst), sha, expected_krel=krel
+        )
+        self.assertEqual(got_sha, sha)
+        self.assertEqual(got_krel, krel)
+        self.assertEqual(mode, "buffered")
+
+        # Expected release mismatch must fail even when bytes & SHA match.
+        with self.assertRaises(RuntimeError) as ctx:
+            kk11.verify_readback(str(src), str(dst), sha, "7.3.8-g76551e4c9508")
+        self.assertIn("kernel release mismatch", str(ctx.exception))
+        self.assertIn("7.3.8-00071-g9d5b2db374d1", str(ctx.exception))
+        self.assertIn("7.3.8-g76551e4c9508", str(ctx.exception))
+
+        # Expected SHA mismatch must fail.
+        with self.assertRaises(RuntimeError) as ctx:
+            kk11.verify_readback(str(src), str(dst), "0" * 64, krel)
+        self.assertIn("SHA-256 mismatch", str(ctx.exception))
+
+        # Single-byte flip in destination must report exact offset.
+        data = bytearray(dst.read_bytes())
+        data[5000] ^= 0x01
+        dst.write_bytes(bytes(data))
+        with self.assertRaises(RuntimeError) as ctx:
+            kk11.verify_readback(str(src), str(dst), sha, krel)
+        self.assertIn("offset 5000", str(ctx.exception))
+
+        # Truncated readback must fail loudly.
+        dst.write_bytes(src.read_bytes()[:-100])
+        with self.assertRaises(RuntimeError) as ctx:
+            kk11.verify_readback(str(src), str(dst), sha, krel)
+        self.assertIn("short readback", str(ctx.exception))
+
+    def test_backup_and_verify_copies_exact_bytes(self):
+        src = self._make_full_boot(self.root / "part.img", "7.3.8-00056-g845a69a53e29")
+        bak = self.root / "boot_a.prev.img"
+        kk11.backup_and_verify(str(src), str(bak), src.stat().st_size)
+        self.assertEqual(src.read_bytes(), bak.read_bytes())
+
+    def test_cli_fails_loudly_on_kernel_release_mismatch(self):
+        import subprocess
+
+        krel_img = "7.3.8-00056-g845a69a53e29"
+        krel_want = "7.3.8-00071-g9d5b2db374d1"
+        boot = self.root / "boot.img"
+        payload = gzip.compress(f"Linux version {krel_img} #1 SMP\x00".encode())
+        ramdisk = b"R" * 16
+        hdr = kk11.BOOT_V4.pack(
+            kk11.BOOT_MAGIC,
+            len(payload),
+            len(ramdisk),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            4,
+            b"panic=10\x00",
+            0,
+        ).ljust(kk11.PAGE_SIZE, b"\x00")
+        vbmeta_off = 16384
+        footer = struct.pack("!4s2LQQQ28x", kk11.AVB_FOOTER_MAGIC, 1, 0, vbmeta_off, vbmeta_off, 64)
+        img = bytearray(kk11.BOOT_PARTITION_SIZE)
+        img[: len(hdr)] = hdr
+        img[kk11.PAGE_SIZE : kk11.PAGE_SIZE + len(payload)] = payload
+        img[vbmeta_off : vbmeta_off + 4] = kk11.AVB_META_MAGIC
+        img[-64:] = footer
+        boot.write_bytes(bytes(img))
+        (self.root / "kernel-release").write_text(krel_want + "\n", encoding="utf-8")
+
+        script = Path(__file__).resolve().parent.parent / "kingkong-11-kernel-update"
+        proc = subprocess.run(
+            [sys.executable, str(script), "--boot", str(boot), "--dry-run"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("DO NOT REPORT SUCCESS", proc.stderr)
+        self.assertIn(krel_img, proc.stderr)
+        self.assertIn(krel_want, proc.stderr)
+
+    def test_cli_fails_loudly_on_missing_mod_unload(self):
+        import subprocess
+
+        krel = "7.3.8-00071-g9d5b2db374d1"
+        boot = self.root / "boot.img"
+        payload = gzip.compress(f"Linux version {krel} #1 SMP\x00".encode())
+        hdr = kk11.BOOT_V4.pack(
+            kk11.BOOT_MAGIC,
+            len(payload),
+            16,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            4,
+            b"panic=10\x00",
+            0,
+        ).ljust(kk11.PAGE_SIZE, b"\x00")
+        vbmeta_off = 16384
+        footer = struct.pack("!4s2LQQQ28x", kk11.AVB_FOOTER_MAGIC, 1, 0, vbmeta_off, vbmeta_off, 64)
+        img = bytearray(kk11.BOOT_PARTITION_SIZE)
+        img[: len(hdr)] = hdr
+        img[kk11.PAGE_SIZE : kk11.PAGE_SIZE + len(payload)] = payload
+        img[vbmeta_off : vbmeta_off + 4] = kk11.AVB_META_MAGIC
+        img[-64:] = footer
+        boot.write_bytes(bytes(img))
+        (self.root / "kernel-release").write_text(krel + "\n", encoding="utf-8")
+
+        bad_ko = b"\x7fELF fake ko\nvermagic=" + krel.encode() + b" SMP preempt aarch64\x00"
+        tar_path = self.root / "modules.tar.gz"
+        _make_tar(tar_path, {
+            f"lib/modules/{krel}/kernel/drivers/soc/mediatek/mt6855-mfg-pwr.ko": _fake_ko(krel),
+            f"lib/modules/{krel}/extra/pvrsrvkm_mt6855.ko": bad_ko,
+        })
+
+        script = Path(__file__).resolve().parent.parent / "kingkong-11-kernel-update"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "--boot",
+                str(boot),
+                "--modules",
+                str(tar_path),
+                "--dry-run",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("DO NOT REPORT SUCCESS", proc.stderr)
+        self.assertIn("mod_unload", proc.stderr)
 
 
 if __name__ == "__main__":

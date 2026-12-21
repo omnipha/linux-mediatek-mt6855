@@ -79,6 +79,8 @@ static const struct snd_kcontrol_new mtk_adda_dl_ch1_mix[] = {
 				    AFE_CONN3_I07_O03_SFT, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("DL3_CH1", AFE_CONN3,
 				    AFE_CONN3_I23_O03_SFT, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("PCM_2_CAP_CH1", AFE_CONN3,
+				    AFE_CONN3_I14_O03_SFT, 1, 0),
 };
 
 static const struct snd_kcontrol_new mtk_adda_dl_ch2_mix[] = {
@@ -88,6 +90,10 @@ static const struct snd_kcontrol_new mtk_adda_dl_ch2_mix[] = {
 				    AFE_CONN4_I08_O04_SFT, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("DL3_CH2", AFE_CONN4,
 				    AFE_CONN4_I24_O04_SFT, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("PCM_2_CAP_CH1", AFE_CONN4,
+				    AFE_CONN4_I14_O04_SFT, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("PCM_2_CAP_CH2", AFE_CONN4,
+				    AFE_CONN4_I21_O04_SFT, 1, 0),
 };
 
 /* UL1 (VUL12, pcmC0D3c) interconnection mixers (O21 / O22 from ADDA_UL I03/I04) */

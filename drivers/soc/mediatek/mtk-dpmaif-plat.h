@@ -148,6 +148,12 @@
 #define MTK_DPMAIF_AO_DL_PKTINFO_CON2	0x0c08U
 #define MTK_DPMAIF_AO_DL_RDY_CHK_THRES	0x0c0cU
 #define MTK_DPMAIF_AO_DL_RDY_CHK_FRG	0x0c10U
+/*
+ * PD_SRAM_DL (0x1022dc00) + 0x40 = 0x1022dc40. Confirmed in beryl-u-oss
+ * dpmaif_reg_v3.h:344 (NRL2_DPMAIF_AO_DL_PIT_SEQ_END, unused by CCCI) and
+ * upstream t7xx_reg.h:228 (DPMAIF_AO_DL_PIT_SEQ_END).
+ */
+#define MTK_DPMAIF_AO_DL_PIT_SEQ_END	0x0c40U
 #define MTK_DPMAIF_AO_DL_PIT_STA3	0x0c60U
 #define MTK_DPMAIF_AO_DL_FRGBAT_STA2	0x0c78U
 #define MTK_DPMAIF_AO_DL_BAT_STA2	0x0cd8U
@@ -198,6 +204,7 @@
 #define MTK_DPMAIF_FRG_CHECK_THRES_MSK	0x000000ffU
 #define MTK_DPMAIF_FRG_BAT_BUF_SZ_MSK	0x0000ff00U
 #define MTK_DPMAIF_FRG_BAT_FEAT_EN	0x10000000U	/* BIT(28) */
+#define MTK_DPMAIF_DL_PIT_SEQ_MSK	0x000000ffU	/* GENMASK(7, 0) */
 
 #define MTK_DPMAIF_UL_ADD_UPDATE	0x80000000U
 #define MTK_DPMAIF_UL_ADD_NOT_READY	0x80000000U
@@ -311,6 +318,8 @@ struct mtk_dpmaif_plat_state {
 
 	u32 coda_ver;
 	u32 infra_ctrl_reg;
+	u32 pit_seq_end_rst;
+	u32 pit_seq_end_val;
 	u32 ul_l2_isr;
 	u32 ul_l2_mask;
 	u32 dl_l2_isr;

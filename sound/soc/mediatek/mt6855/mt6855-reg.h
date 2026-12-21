@@ -34,16 +34,28 @@
 #define AFE_CONN4			0x0030
 #define AFE_CONN0_I05_O00_SFT		5	/* DL1_CH1 -> I2S3_CH1 */
 #define AFE_CONN0_I07_O00_SFT		7	/* DL2_CH1 -> I2S3_CH1 */
+#define AFE_CONN0_I14_O00_SFT		14	/* PCM_2_CAP_CH1 -> I2S3_CH1 */
 #define AFE_CONN0_I23_O00_SFT		23	/* DL3_CH1 -> I2S3_CH1 */
 #define AFE_CONN1_I06_O01_SFT		6	/* DL1_CH2 -> I2S3_CH2 */
 #define AFE_CONN1_I08_O01_SFT		8	/* DL2_CH2 -> I2S3_CH2 */
+#define AFE_CONN1_I14_O01_SFT		14	/* PCM_2_CAP_CH1 -> I2S3_CH2 */
+#define AFE_CONN1_I21_O01_SFT		21	/* PCM_2_CAP_CH2 -> I2S3_CH2 */
 #define AFE_CONN1_I24_O01_SFT		24	/* DL3_CH2 -> I2S3_CH2 */
 #define AFE_CONN3_I05_O03_SFT		5	/* DL1_CH1 -> ADDA_DL_CH1 */
 #define AFE_CONN3_I07_O03_SFT		7	/* DL2_CH1 -> ADDA_DL_CH1 */
+#define AFE_CONN3_I14_O03_SFT		14	/* PCM_2_CAP_CH1 -> ADDA_DL_CH1 */
 #define AFE_CONN3_I23_O03_SFT		23	/* DL3_CH1 -> ADDA_DL_CH1 */
 #define AFE_CONN4_I06_O04_SFT		6	/* DL1_CH2 -> ADDA_DL_CH2 */
 #define AFE_CONN4_I08_O04_SFT		8	/* DL2_CH2 -> ADDA_DL_CH2 */
+#define AFE_CONN4_I14_O04_SFT		14	/* PCM_2_CAP_CH1 -> ADDA_DL_CH2 */
+#define AFE_CONN4_I21_O04_SFT		21	/* PCM_2_CAP_CH2 -> ADDA_DL_CH2 */
 #define AFE_CONN4_I24_O04_SFT		24	/* DL3_CH2 -> ADDA_DL_CH2 */
+
+/* UL2 (VUL2) interconnection switches from MD1 (PCM_2_CAP_CH1, I14) */
+#define AFE_CONN9			0x0044
+#define AFE_CONN10			0x00bc
+#define AFE_CONN9_I14_SFT		14	/* PCM_2_CAP_CH1 -> UL2_CH1 */
+#define AFE_CONN10_I14_SFT		14	/* PCM_2_CAP_CH1 -> UL2_CH2 */
 
 /* I2S3 output control */
 #define AFE_I2S_CON3			0x0040
@@ -110,6 +122,25 @@
 #define AFE_CONN21_I04_O21_SFT		4	/* ADDA_UL_CH2 -> UL1_CH1 */
 #define AFE_CONN22_I03_O22_SFT		3	/* ADDA_UL_CH1 -> UL1_CH2 */
 #define AFE_CONN22_I04_O22_SFT		4	/* ADDA_UL_CH2 -> UL1_CH2 */
+
+/* PCM 2 (MD1) speech interconnection switches and interface control */
+#define AFE_CONN_PCM2_PB_CH1		0x0460
+#define AFE_CONN_PCM2_PB_CH2		0x0464
+#define AFE_CONN_PCM2_PB_CH4		0x047c
+#define AFE_CONN_PCM2_PB_CH5		0x04b0
+#define AFE_CONN_I00_SFT		0	/* I2S0_CH1 */
+#define AFE_CONN_I01_SFT		1	/* I2S0_CH2 */
+#define AFE_CONN_I03_SFT		3	/* ADDA_UL_CH1 */
+#define AFE_CONN_I04_SFT		4	/* ADDA_UL_CH2 */
+#define AFE_CONN_I05_SFT		5	/* DL1_CH1 */
+#define AFE_CONN_I06_SFT		6	/* DL1_CH2 */
+#define AFE_CONN_I07_SFT		7	/* DL2_CH1 */
+#define AFE_CONN_I08_SFT		8	/* DL2_CH2 */
+
+#define AFE_PCM2_INTF_CON		0x053c
+#define AFE_PCM2_INTF_CON_EN		BIT(0)
+#define AFE_PCM2_INTF_CON_FMT_DEFAULT	0x46
+#define AFE_PCM2_INTF_CON_MODE_SFT	3
 
 /* ADDA DL SDM & MTKAIF RX/PAD control */
 #define AFE_ADDA_DL_SDM_DCCOMP_CON	0x0c50

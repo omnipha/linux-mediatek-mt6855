@@ -37,6 +37,7 @@ SKIP_DTB=0
 NO_INITRAMFS=0
 WITH_MODULES=1
 WITH_GPU_MODULES=1
+WITH_WIFI_MODULES=0
 SYNC_DEFCONFIG=0
 ROOT_SPEC="${ROOT_SPEC:-}"
 ROOT_FSTYPE="${ROOT_FSTYPE:-ext4}"
@@ -78,6 +79,8 @@ Options:
   --sync-defconfig           Force re-applying DEFCONFIG before building kernel
   --no-modules               Skip building kernel modules
   --no-gpu-modules           Skip building the out-of-tree PowerVR GPU module
+  --with-wifi-modules        Build and stage the out-of-tree MT6631 Wi-Fi/BT modules
+  --no-wifi-modules          Skip building the out-of-tree MT6631 Wi-Fi/BT modules
   --no-initramfs             Do not bundle an initramfs in boot.img
   --busybox PATH             Use an explicit aarch64 static busybox binary
   --dropbear-dir PATH        Use an explicit aarch64 Dropbear sysroot overlay
@@ -106,6 +109,8 @@ while [ "$#" -gt 0 ]; do
 		--sync-defconfig) SYNC_DEFCONFIG=1; shift ;;
 		--no-modules) WITH_MODULES=0; shift ;;
 		--no-gpu-modules) WITH_GPU_MODULES=0; shift ;;
+		--with-wifi-modules) WITH_WIFI_MODULES=1; shift ;;
+		--no-wifi-modules) WITH_WIFI_MODULES=0; shift ;;
 		--no-initramfs) NO_INITRAMFS=1; shift ;;
 		--busybox) BUSYBOX="$2"; shift 2 ;;
 		--dropbear-dir) DROPBEAR_DIR="$2"; shift 2 ;;
@@ -957,6 +962,7 @@ build_modules() {
 	check_clean_generated_headers
 	make -j"${JOBS}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 modules_prepare
 	expected_vermagic >/dev/null
+	rm -rf "${OUT_DIR}/modules"
 	make -j"${JOBS}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 modules
 	make O="${OUT_DIR}" ARCH=arm64 LLVM=1 INSTALL_MOD_PATH="${OUT_DIR}/modules" modules_install
 }
@@ -1039,6 +1045,32 @@ stage_gpu_modules() {
 	echo "== Staged pvrsrvkm_mt6855.ko into lib/modules/${krel}/extra (vermagic ${expected}) =="
 }
 
+# Build the out-of-tree MT6631 Wi-Fi/BT modules and stage them into extra/,
+# verifying full vermagic (incl. mod_unload) for every staged .ko (issue #98).
+stage_wifi_modules() {
+	check_clean_generated_headers
+	local krel="$1"
+	local expected
+	expected="$(expected_vermagic)"
+	OUT_DIR="${OUT_DIR}" "${REPO_ROOT}/scripts/build-mt6855-wifi.sh"
+	local mod_dir="${OUT_DIR}/wifi-modules"
+	local dest_dir="${OUT_DIR}/modules/lib/modules/${krel}/extra"
+	mkdir -p "${dest_dir}"
+	local count=0
+	for ko in "${mod_dir}"/*.ko; do
+		[ -f "${ko}" ] || {
+			echo "ERROR: Wi-Fi module build produced no .ko files in ${mod_dir}" >&2
+			exit 1
+		}
+		local base
+		base="$(basename "${ko}")"
+		install -m 0644 "${ko}" "${dest_dir}/${base}"
+		verify_module_vermagic "${dest_dir}/${base}" "${expected}"
+		count=$((count + 1))
+	done
+	echo "== Staged ${count} Wi-Fi/BT modules into lib/modules/${krel}/extra (vermagic ${expected}) =="
+}
+
 # Stage the modules tree into DIST_DIR/modules.tar.gz (the tarball the on-device
 # kingkong-11-kernel-update installs) and record the kernel release next to it.
 pack_modules_tar() {
@@ -1110,6 +1142,27 @@ pack_boot_img() {
 		--pagesize "${BOOT_PAGE_SIZE}" \
 		--output "${DIST_DIR}/boot.img"
 	unpack_bootimg --boot_img "${DIST_DIR}/boot.img" --out "${OUT_DIR}/boot-verify" >/dev/null
+	if [ -f "${OUT_DIR}/include/config/kernel.release" ]; then
+		local expected_krel boot_krel
+		expected_krel="$(kernel_release)"
+		boot_krel="$(python3 - "${DIST_DIR}/boot.img" <<'PY'
+import gzip, re, struct, sys
+with open(sys.argv[1], "rb") as f:
+    hdr = f.read(4096)
+    ksize, = struct.unpack_from("<I", hdr, 8)
+    kdata = f.read(ksize)
+if kdata[:2] == b"\x1f\x8b":
+    kdata = gzip.decompress(kdata)
+m = re.search(rb"Linux version ([^\s\x00]+)", kdata)
+print(m.group(1).decode("ascii", "replace") if m else "")
+PY
+)"
+		if [ "${boot_krel}" != "${expected_krel}" ]; then
+			echo "ERROR: packed boot.img kernel release '${boot_krel}' != expected '${expected_krel}' (issue #98)" >&2
+			exit 1
+		fi
+		echo "== Verified boot.img kernel release: ${boot_krel} =="
+	fi
 
 	if [ "${AVB_FOOTER}" = "1" ]; then
 		local key_path="${AVB_KEY}"
@@ -1156,6 +1209,9 @@ main() {
 		krel="$(kernel_release)"
 		if [ "${WITH_GPU_MODULES}" = "1" ]; then
 			stage_gpu_modules "${krel}"
+		fi
+		if [ "${WITH_WIFI_MODULES}" = "1" ]; then
+			stage_wifi_modules "${krel}"
 		fi
 		pack_modules_tar "${krel}"
 	fi

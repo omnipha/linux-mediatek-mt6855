@@ -195,6 +195,9 @@ static void sim_init(struct sim_hw *hw)
 		0xffffffffU;
 	hw->regs[MTK_DPMAIF_WIN_INFRACFG_AO][MTK_IFRAO_DPMAIF_CTRL_REG / 4U] =
 		MTK_IFRAO_DPMAIF_MD_WAKE_BIT;
+	/* Non-251 reset value with upper bits set to verify masked RMW */
+	hw->regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_DL_PIT_SEQ_END / 4U] =
+		0xa50000ffU;
 }
 
 static int sim_get_clks(void *priv)
@@ -677,6 +680,11 @@ static void test_full_init_and_cleanup_v1(void)
 		MTK_DPMAIF_AP_DL_L2INTR_EN_MSK) == 0U);
 	assert(hw.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_DL_PKTINFO_CON1 / 4U] ==
 	       MTK_DPMAIF_HW_MTU_SIZE);
+	assert(st.pit_seq_end_rst == 0xa50000ffU);
+	assert(st.pit_seq_end_val ==
+	       (0xa5000000U | MTK_DPMAIF_DL_PIT_SEQ_VALUE));
+	assert(hw.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_DL_PIT_SEQ_END / 4U] ==
+	       (0xa5000000U | MTK_DPMAIF_DL_PIT_SEQ_VALUE));
 	assert((hw.regs[MTK_DPMAIF_WIN_PD_UL][MTK_DPMAIF_AO_DL_RDY_CHK_FRG / 4U] &
 		MTK_DPMAIF_FRG_BAT_FEAT_EN) != 0U);
 	assert(hw.regs[MTK_DPMAIF_WIN_AO_UL][MTK_DPMAIF_AO_UL_INIT_SET / 4U] ==

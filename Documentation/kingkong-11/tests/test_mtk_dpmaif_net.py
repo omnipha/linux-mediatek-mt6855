@@ -1095,6 +1095,13 @@ static void test_napi_poll_and_queue_bounds(void)
 	assert(net.rxq[0].napi.poll(&net.rxq[0].napi, 0) == 0);
 	assert(g_sim.napi_complete_cnt == 1 && g_sim.rx_unmask_calls == 1);
 
+	/* Permanent pit_seq mismatch (-EIO, more=false) completes without unmask */
+	g_sim.rx_poll_ret = -EIO;
+	g_sim.rx_poll_more = false;
+	assert(net.rxq[0].napi.poll(&net.rxq[0].napi, 16) == 0);
+	assert(g_sim.napi_complete_cnt == 2 && g_sim.rx_unmask_calls == 1);
+	g_sim.rx_poll_ret = 0;
+
 	/* Concurrent tx_done_notify during -EBUSY tx_submit does not wedge queue */
 	g_sim.race_net = &net;
 	g_sim.race_tx_done_on_busy = true;
@@ -1111,7 +1118,7 @@ static void test_napi_poll_and_queue_bounds(void)
 	/* Closed/stopped RXQ does not call rx_poll */
 	assert(wwan0->netdev_ops->ndo_stop(wwan0) == 0);
 	assert(net.rxq[0].napi.poll(&net.rxq[0].napi, 16) == 0);
-	assert(g_sim.rx_poll_calls == 3);
+	assert(g_sim.rx_poll_calls == 4);
 
 	/* RX delivery validation (open vs closed, MTU, proto, checksum) */
 	assert(wwan0->netdev_ops->ndo_open(wwan0) == 0);

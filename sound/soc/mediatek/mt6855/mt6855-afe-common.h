@@ -23,6 +23,8 @@ enum {
 	MT6855_DAI_I2S_0 = MT6855_MEMIF_NUM,
 	MT6855_DAI_I2S_3,
 	MT6855_DAI_ADDA,
+	MT6855_DAI_PCM_2,
+	MT6855_DAI_HOSTLESS_SPEECH,
 	MT6855_DAI_NUM,
 };
 
@@ -84,6 +86,7 @@ struct mt6855_afe_private {
 	struct pinctrl *pinctrl;
 	struct pinctrl_state *pinctrl_states[MT6855_AFE_GPIO_NUM];
 	struct mutex gpio_lock;
+	struct platform_device *hostless_pdev;
 
 	void *dai_priv[MT6855_DAI_NUM];
 
@@ -103,6 +106,9 @@ struct mt6855_afe_private {
 int mt6855_general_rate_transform(struct device *dev, unsigned int rate);
 int mt6855_dai_adda_register(struct mtk_base_afe *afe);
 int mt6855_dai_i2s_register(struct mtk_base_afe *afe);
+int mt6855_dai_pcm_register(struct mtk_base_afe *afe);
+int mt6855_hostless_driver_register(void);
+void mt6855_hostless_driver_unregister(void);
 int mt6855_afe_gpio_select(struct mtk_base_afe *afe, int gpio_state);
 
 #endif /* _MT6855_AFE_COMMON_H_ */

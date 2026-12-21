@@ -864,9 +864,12 @@ static int dpmaif_data_read_pit_checked(struct mtk_dpmaif_data_state *data,
 					u32 cur_pit,
 					struct mtk_dpmaif_pit_desc *pit_out)
 {
+	u32 max_iters = data->rx.pit_seq_stalled ? 1U :
+						   data->cfg.pit_seq_poll_iters;
+	u8 obs_seq = 0U;
 	u32 iter;
 
-	for (iter = 0U; iter < data->cfg.pit_seq_poll_iters; iter++) {
+	for (iter = 0U; iter < max_iters; iter++) {
 		void *entry = dpmaif_ring_entry_ptr(&data->plat->pit_buf,
 						    cur_pit,
 						    MTK_DPMAIF_DL_PIT_SIZE);
@@ -887,19 +890,48 @@ static int dpmaif_data_read_pit_checked(struct mtk_dpmaif_data_state *data,
 
 		seq = (pit_out->packet_type == MTK_DPMAIF_PIT_PT_PD) ?
 		      pit_out->pd.pit_seq : pit_out->msg.pit_seq;
+		obs_seq = seq;
 		if (seq == data->rx.expect_pit_seq) {
 			data->rx.expect_pit_seq++;
 			if (data->rx.expect_pit_seq >=
 			    MTK_DPMAIF_DL_PIT_SEQ_VALUE)
 				data->rx.expect_pit_seq = 0U;
+			data->rx.pit_seq_consec_tmo = 0U;
+			data->rx.pit_seq_stalled = false;
 			return 0;
 		}
 
-		if (data->ops->udelay)
+		if (iter + 1U < max_iters && data->ops->udelay)
 			data->ops->udelay(data->ops->priv, 20U);
 	}
 
 	data->rx.pit_seq_timeouts++;
+	if (data->rx.pit_seq_consec_tmo < U32_MAX)
+		data->rx.pit_seq_consec_tmo++;
+	data->rx.last_pit_seq_idx = cur_pit;
+	data->rx.last_pit_seq_obs = obs_seq;
+	data->rx.last_pit_seq_exp = data->rx.expect_pit_seq;
+
+	if (data->rx.pit_seq_consec_tmo >= MTK_DPMAIF_DATA_PIT_SEQ_MAX_RETRY) {
+		if (!data->rx.pit_seq_stalled) {
+			data->rx.pit_seq_stalled = true;
+			data->rx.pit_seq_mismatches++;
+			data->rx.rx_errors++;
+			if (data->ops->pit_seq_err)
+				data->ops->pit_seq_err(data->ops->priv,
+						       cur_pit, obs_seq,
+						       data->rx.expect_pit_seq,
+						       data->rx.pit_seq_timeouts,
+						       data->rx.pit_seq_consec_tmo);
+		}
+		return -EIO;
+	}
+
+	if (data->rx.pit_seq_consec_tmo == 1U && data->ops->pit_seq_err)
+		data->ops->pit_seq_err(data->ops->priv, cur_pit, obs_seq,
+				       data->rx.expect_pit_seq,
+				       data->rx.pit_seq_timeouts,
+				       data->rx.pit_seq_consec_tmo);
 	return -EAGAIN;
 }
 
@@ -963,7 +995,7 @@ int mtk_dpmaif_data_rx_poll(void *priv, u32 rxq_idx, int budget, bool *more)
 	struct mtk_dpmaif_rx_asm *asm_pkt;
 	u32 hw_pit_widx = 0U, pit_avail = 0U;
 	u32 processed = 0U, recv_pkts = 0U;
-	bool seq_pending = false;
+	bool seq_pending = false, seq_fatal = false;
 	int ret;
 
 	if (more)
@@ -1005,6 +1037,10 @@ int mtk_dpmaif_data_rx_poll(void *priv, u32 rxq_idx, int budget, bool *more)
 		ret = dpmaif_data_read_pit_checked(data, cur_pit, &pit);
 		if (ret == -EAGAIN) {
 			seq_pending = true;
+			break;
+		}
+		if (ret == -EIO) {
+			seq_fatal = true;
 			break;
 		}
 		if (ret) {
@@ -1063,7 +1099,10 @@ int mtk_dpmaif_data_rx_poll(void *priv, u32 rxq_idx, int budget, bool *more)
 	(void)mtk_dpmaif_plat_clr_ip_busy(data->plat);
 
 	if (more)
-		*more = seq_pending || (processed < pit_avail);
+		*more = !seq_fatal && (seq_pending || (processed < pit_avail));
+
+	if (seq_fatal && recv_pkts == 0U)
+		return -EIO;
 
 	return (int)recv_pkts;
 }

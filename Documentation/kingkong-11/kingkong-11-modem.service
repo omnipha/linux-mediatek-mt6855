@@ -1,13 +1,20 @@
 [Unit]
 Description=Cubot KingKong 11 (MT6855) cellular modem MUX, data, and AT bridge
 After=local-fs.target systemd-udevd.service NetworkManager.service ModemManager.service
-Wants=NetworkManager.service ModemManager.service
+# Wants= kingkong-11-speech.service so modem start/restart brings speech back
+# after this unit starts; speech declares BindsTo=/PartOf=/After= on this unit
+# so stop/restart always stops speech first before unloading mtk_md1_boot.
+Wants=NetworkManager.service ModemManager.service kingkong-11-speech.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
 
 [Service]
 Type=simple
 ExecStart=/usr/local/sbin/kingkong-11-modem
 Restart=on-failure
-RestartSec=5
+RestartSec=30
+RestartSteps=3
+RestartMaxDelaySec=120
 TimeoutStartSec=120
 TimeoutStopSec=30
 StandardOutput=journal

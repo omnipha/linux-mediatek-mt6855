@@ -1,0 +1,24 @@
+[Unit]
+Description=Cubot KingKong 11 (MT6855) MD1 speech control daemon over /dev/ccci_aud
+# BindsTo + PartOf + After keep speech strictly inside the modem lifecycle:
+# stopping, failing, or restarting kingkong-11-modem.service stops speech
+# first so /dev/ccci_aud and /dev/ccci_raw_audio are closed before
+# mtk_md1_boot is unloaded. The modem unit Wants= this unit so start/restart
+# brings speech back up afterwards.
+BindsTo=kingkong-11-modem.service
+PartOf=kingkong-11-modem.service
+After=kingkong-11-modem.service sound.target
+
+[Service]
+Type=simple
+RuntimeDirectory=kingkong-11-speech
+RuntimeDirectoryMode=0700
+ExecStart=/usr/local/sbin/kingkong-11-speech
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
