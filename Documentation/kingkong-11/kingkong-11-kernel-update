@@ -409,6 +409,37 @@ def fetch_to_file(src: str, dst: str) -> str:
     return sha256_file(dst)
 
 
+FORBIDDEN_ROOT_RE = re.compile(r"^/dev/(?:ram\d*|initrd|null|zero)(?:/.*)?$")
+VALID_ROOT_RE = re.compile(r"^(?:PARTLABEL=\S+|PARTUUID=\S+|/dev/\S+)$")
+
+
+def validate_cmdline_root(cmdline: str, label: str) -> str:
+    """Refuse images missing a real root= or carrying root=/dev/ram* (incident 2026-12-21)."""
+    root_tokens = [tok for tok in cmdline.split() if tok.startswith("root=")]
+    if not root_tokens:
+        raise ValueError(
+            f"{label}: cmdline missing required root= parameter "
+            "(e.g. root=PARTLABEL=linux); refusing image that would stay in initramfs"
+        )
+    last_val = ""
+    for tok in root_tokens:
+        val = tok[5:]
+        if not val:
+            raise ValueError(f"{label}: cmdline has empty root= parameter")
+        if FORBIDDEN_ROOT_RE.match(val):
+            raise ValueError(
+                f"{label}: cmdline contains forbidden {tok}; refusing image that "
+                "would stay in initramfs (never inherit root=/dev/ram from /proc/cmdline)"
+            )
+        if not VALID_ROOT_RE.match(val):
+            raise ValueError(
+                f"{label}: cmdline has unsupported {tok} "
+                "(expected root=PARTLABEL=linux, root=PARTUUID=..., or root=/dev/<blkdev>)"
+            )
+        last_val = val
+    return last_val
+
+
 def validate_boot_v4_avb(path: str, require_panic: bool) -> str:
     size = os.path.getsize(path)
     if size != BOOT_PARTITION_SIZE:
@@ -445,6 +476,7 @@ def validate_boot_v4_avb(path: str, require_panic: bool) -> str:
     cmdline = cmdline_b.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
     if require_panic and "panic=" not in cmdline:
         raise ValueError(f"{path}: cmdline missing panic= recovery safety")
+    validate_cmdline_root(cmdline, path)
     return cmdline
 
 
@@ -743,7 +775,7 @@ def main() -> int:
     ap.add_argument(
         "--require-root",
         action="store_true",
-        help="Fail if boot.img cmdline has no root= parameter",
+        help="Kept for compatibility; real root= validation (and rejecting root=/dev/ram) is always enforced",
     )
     ap.add_argument(
         "--allow-armed-watchdog",
@@ -805,11 +837,6 @@ def main() -> int:
             if "boot.img" in sums and sums["boot.img"] != boot_sha:
                 raise RuntimeError(f"boot.img SHA-256 mismatch: {boot_sha} != {sums['boot.img']}")
             cmdline = validate_boot_v4_avb(boot_img, require_panic=not args.allow_no_panic)
-            if not re.search(r"(?:^|\s)root=", cmdline):
-                msg = "boot.img cmdline has no root= parameter (device will stay in initramfs rescue shell)"
-                if args.require_root:
-                    raise RuntimeError(msg)
-                print(f"WARNING: {msg}", file=sys.stderr)
             boot_krel = extract_boot_kernel_release(boot_img)
             target_krel = expected_rel or boot_krel
             if expected_rel and boot_krel != expected_rel:

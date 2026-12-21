@@ -39,7 +39,8 @@ WITH_MODULES=1
 WITH_GPU_MODULES=1
 WITH_WIFI_MODULES=0
 SYNC_DEFCONFIG=0
-ROOT_SPEC="${ROOT_SPEC:-}"
+ROOT_SPEC=""
+ROOT_FLAG_SEEN=0
 ROOT_FSTYPE="${ROOT_FSTYPE:-ext4}"
 
 # Measured on stock CUBOT boot_a (unpack_bootimg):
@@ -92,7 +93,7 @@ Options:
   --initramfs PATH           Use custom LZ4 cpio initramfs for boot.img
   --kernel NAME              Kernel image to pack into boot.img: Image.gz (default) or Image
   --cmdline STR              Override kernel command line
-  --root SPEC                Append persistent root (e.g. PARTLABEL=linux) + rw rootwait
+  --root SPEC                REQUIRED: append persistent root (e.g. PARTLABEL=linux) + rw rootwait
   --rootfstype TYPE          Filesystem type for --root (default: ${ROOT_FSTYPE})
   --out-dir PATH             Kbuild O= directory (default: ${REPO_ROOT}/out)
   --dist-dir PATH            Artifact output directory (default: <out-dir>/dist)
@@ -122,7 +123,7 @@ while [ "$#" -gt 0 ]; do
 		--initramfs) INITRAMFS="$2"; shift 2 ;;
 		--kernel) KERNEL_IMAGE="$2"; shift 2 ;;
 		--cmdline) CMDLINE="$2"; shift 2 ;;
-		--root) ROOT_SPEC="$2"; shift 2 ;;
+		--root) [ "$#" -ge 2 ] || { echo "ERROR: --root requires a value (e.g. PARTLABEL=linux)" >&2; exit 1; }; ROOT_SPEC="$2"; ROOT_FLAG_SEEN=1; shift 2 ;;
 		--rootfstype) ROOT_FSTYPE="$2"; shift 2 ;;
 		--out-dir) OUT_DIR="$2"; shift 2 ;;
 		--dist-dir) DIST_DIR="$2"; shift 2 ;;
@@ -141,9 +142,70 @@ if [ -z "${DIST_DIR}" ]; then
 	DIST_DIR="${OUT_DIR}/dist"
 fi
 
-if [ -n "${ROOT_SPEC}" ]; then
-	CMDLINE="${CMDLINE} root=${ROOT_SPEC} rootfstype=${ROOT_FSTYPE} rw rootwait"
+validate_root_spec() {
+	local spec="$1"
+	if [ -z "${spec}" ]; then
+		echo "ERROR: --root is required (e.g. --root PARTLABEL=linux); refusing to build boot.img without a real rootfs" >&2
+		exit 1
+	fi
+	case "${spec}" in
+		*[[:space:]]*)
+			echo "ERROR: --root must not contain whitespace (got '${spec}')" >&2
+			exit 1
+			;;
+		/dev/ram|/dev/ram[0-9]*|/dev/initrd|/dev/null|/dev/zero)
+			echo "ERROR: --root='${spec}' is forbidden; refusing to build boot.img without a real rootfs" >&2
+			exit 1
+			;;
+		PARTLABEL=?*|PARTUUID=?*|/dev/?*)
+			;;
+		*)
+			echo "ERROR: --root='${spec}' is not a supported real rootfs (use PARTLABEL=linux, PARTUUID=..., or /dev/<blkdev>)" >&2
+			exit 1
+			;;
+	esac
+}
+
+validate_cmdline_root() {
+	local cmdline="$1"
+	local tok val found_root=0
+	for tok in ${cmdline}; do
+		case "${tok}" in
+			root=*)
+				val="${tok#root=}"
+				if [ -z "${val}" ]; then
+					echo "ERROR: boot.img cmdline contains empty root= parameter" >&2
+					exit 1
+				fi
+				case "${val}" in
+					/dev/ram|/dev/ram[0-9]*|/dev/initrd|/dev/null|/dev/zero)
+						echo "ERROR: boot.img cmdline contains forbidden ${tok}; never inherit root= from /proc/cmdline" >&2
+						exit 1
+						;;
+					PARTLABEL=?*|PARTUUID=?*|/dev/?*)
+						found_root=1
+						;;
+					*)
+						echo "ERROR: boot.img cmdline contains unsupported ${tok} (use PARTLABEL=linux, PARTUUID=..., or /dev/<blkdev>)" >&2
+						exit 1
+						;;
+				esac
+				;;
+		esac
+	done
+	if [ "${found_root}" -ne 1 ]; then
+		echo "ERROR: boot.img cmdline has no valid root= parameter (e.g. root=PARTLABEL=linux)" >&2
+		exit 1
+	fi
+}
+
+if [ "${ROOT_FLAG_SEEN}" -ne 1 ]; then
+	echo "ERROR: --root is required (e.g. --root PARTLABEL=linux); refusing to build boot.img without a real rootfs" >&2
+	exit 1
 fi
+validate_root_spec "${ROOT_SPEC}"
+CMDLINE="${CMDLINE} root=${ROOT_SPEC} rootfstype=${ROOT_FSTYPE} rw rootwait"
+validate_cmdline_root "${CMDLINE}"
 
 require_tools() {
 	local missing=0
@@ -1169,6 +1231,7 @@ pack_boot_img() {
 	if [ "${SKIP_DTB}" != "1" ] && [ "${BOOT_HEADER_VERSION}" = "2" ]; then
 		dtb_args=(--dtb "${OUT_DIR}/arch/arm64/boot/dts/${DTB_REL}")
 	fi
+	validate_cmdline_root "${CMDLINE}"
 	rm -f "${DIST_DIR}/boot.img"
 	mkbootimg \
 		--kernel "${kernel}" \
@@ -1238,9 +1301,6 @@ main() {
 
 	TARGET_KERNEL_RELEASE="$(determine_kernel_release)"
 	echo "== Target KERNELRELEASE: ${TARGET_KERNEL_RELEASE} =="
-	if [ -z "${ROOT_SPEC}" ]; then
-		echo "WARNING: --root not specified; boot.img cmdline has no root= and will stop in initramfs rescue shell" >&2
-	fi
 
 	if [ "${SKIP_KERNEL}" != "1" ]; then
 		build_kernel

@@ -369,7 +369,7 @@ class TestReadbackAndReleaseGate(unittest.TestCase):
             0,
             0,
             4,
-            b"panic=10\x00",
+            b"panic=10 root=PARTLABEL=linux rootfstype=ext4 rw rootwait\x00",
             0,
         ).ljust(kk11.PAGE_SIZE, b"\x00")
         vbmeta_off = 16384
@@ -411,7 +411,7 @@ class TestReadbackAndReleaseGate(unittest.TestCase):
             0,
             0,
             4,
-            b"panic=10\x00",
+            b"panic=10 root=PARTLABEL=linux rootfstype=ext4 rw rootwait\x00",
             0,
         ).ljust(kk11.PAGE_SIZE, b"\x00")
         vbmeta_off = 16384
@@ -717,8 +717,8 @@ class TestReadbackAndReleaseGate(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("7.3.8-00074-g49413585c8ec", proc.stderr)
 
-    def test_verify_only_rejects_corrupt_gzip_and_missing_root(self):
-        """Corrupt gzip payload and --require-root without root= must both fail loudly."""
+    def test_verify_only_rejects_corrupt_gzip_and_missing_or_ram_root(self):
+        """Corrupt gzip payload, missing root=, and root=/dev/ram* must fail loudly even without --require-root."""
         import subprocess
 
         krel = "7.3.8-g49413585c8ec"
@@ -751,28 +751,68 @@ class TestReadbackAndReleaseGate(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("DO NOT REPORT SUCCESS", proc.stderr)
 
-        no_root = self._make_avb_boot(
-            self.root / "no-root.img", krel, cmdline=b"panic=10\x00"
-        )
-        proc = subprocess.run(
-            [
-                sys.executable,
-                str(script),
-                "--verify-only",
-                "--require-root",
-                "--boot",
-                str(no_root),
-                "--expected-release",
-                krel,
-                "--modules-root",
-                str(mods_root),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("no root=", proc.stderr)
+        for label, cmdline, expect in (
+            ("no_root", b"panic=10\x00", "missing required root="),
+            ("myroot_only", b"panic=10 myroot=PARTLABEL=linux\x00", "missing required root="),
+            ("empty_root", b"panic=10 root=\x00", "empty root="),
+            ("dev_ram", b"panic=10 root=/dev/ram\x00", "forbidden root=/dev/ram"),
+            ("dev_ram0", b"panic=10 root=/dev/ram0\x00", "forbidden root=/dev/ram0"),
+            (
+                "dev_ram_and_linux",
+                b"panic=10 root=/dev/ram root=PARTLABEL=linux\x00",
+                "forbidden root=/dev/ram",
+            ),
+            ("unsupported_label", b"panic=10 root=LABEL=linux\x00", "unsupported root="),
+            ("no_panic", b"root=PARTLABEL=linux\x00", "missing panic="),
+        ):
+            bad_img = self._make_avb_boot(
+                self.root / f"{label}.img", krel, cmdline=cmdline
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "--verify-only",
+                    "--boot",
+                    str(bad_img),
+                    "--expected-release",
+                    krel,
+                    "--modules-root",
+                    str(mods_root),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0, label)
+            self.assertIn("DO NOT REPORT SUCCESS", proc.stderr, label)
+            self.assertIn(expect, proc.stderr, label)
+
+        # Valid real rootfs specs must pass.
+        for label, cmdline in (
+            ("partlabel", b"panic=10 root=PARTLABEL=linux rootfstype=ext4 rw rootwait\x00"),
+            ("partuuid", b"panic=10 root=PARTUUID=12345678-1234-1234-1234-123456789abc rw rootwait\x00"),
+            ("dev_sdc66", b"panic=10 root=/dev/sdc66 rw rootwait\x00"),
+        ):
+            ok_img = self._make_avb_boot(self.root / f"ok-{label}.img", krel, cmdline=cmdline)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "--verify-only",
+                    "--boot",
+                    str(ok_img),
+                    "--expected-release",
+                    krel,
+                    "--modules-root",
+                    str(mods_root),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"{label}: {proc.stderr}")
+            self.assertIn("VERIFY-ONLY OK", proc.stdout, label)
 
 
 if __name__ == "__main__":

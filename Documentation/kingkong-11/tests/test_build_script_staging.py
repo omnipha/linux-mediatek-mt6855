@@ -234,6 +234,59 @@ class TestBuildScriptStaging(unittest.TestCase):
         krels = kk11.verify_gpu_modules(str(tar_path))
         self.assertEqual(krels, [krel])
 
+    def test_build_script_requires_real_root(self):
+        """Incident 2026-12-21: build-kingkong11.sh must hard-abort without valid --root."""
+        for label, extra_args in (
+            ("missing", []),
+            ("empty", ["--root", ""]),
+            ("ram", ["--root", "/dev/ram"]),
+            ("ram0", ["--root", "/dev/ram0"]),
+            ("ram_in_cmdline", ["--root", "PARTLABEL=linux", "--cmdline", "root=/dev/ram panic=10"]),
+            ("unsupported", ["--root", "LABEL=linux"]),
+            ("cmdline_only_no_flag", ["--cmdline", "root=PARTLABEL=linux panic=10"]),
+        ):
+            proc = subprocess.run(
+                ["bash", str(BUILD_SCRIPT), *extra_args],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0, f"expected non-zero for {label}")
+            self.assertIn("ERROR:", proc.stderr, f"expected ERROR for {label}")
+
+        # Passing --root PARTLABEL=linux passes the root gate (fails cleanly before make via --help? check validator directly).
+        text = BUILD_SCRIPT.read_text(encoding="utf-8")
+        m1 = re.search(r"^validate_root_spec\(\) \{.*?^\}", text, re.M | re.S)
+        m2 = re.search(r"^validate_cmdline_root\(\) \{.*?^\}", text, re.M | re.S)
+        self.assertIsNotNone(m1)
+        self.assertIsNotNone(m2)
+        harness = self.root / "root_harness.sh"
+        harness.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            + m1.group(0)
+            + "\n"
+            + m2.group(0)
+            + '\nvalidate_root_spec "$1"\nvalidate_cmdline_root "$2"\n',
+            encoding="utf-8",
+        )
+        os.chmod(harness, 0o755)
+        for spec, cmd in (
+            ("PARTLABEL=linux", "panic=10 root=PARTLABEL=linux rootfstype=ext4 rw rootwait"),
+            ("PARTUUID=1234-5678", "panic=10 root=PARTUUID=1234-5678 rw rootwait"),
+            ("/dev/sdc66", "panic=10 root=/dev/sdc66 rw rootwait"),
+        ):
+            res = subprocess.run(["bash", str(harness), spec, cmd], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"{spec}: {res.stderr}")
+        for spec, cmd in (
+            ("/dev/ram", "panic=10 root=/dev/ram"),
+            ("PARTLABEL=linux", "panic=10 root=/dev/ram root=PARTLABEL=linux"),
+            ("PARTLABEL=linux", "panic=10 myroot=PARTLABEL=linux"),
+            ("PARTLABEL=linux", "panic=10 root="),
+            ("PARTLABEL=linux", "panic=10"),
+        ):
+            res = subprocess.run(["bash", str(harness), spec, cmd], capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0, f"should reject {spec} / {cmd}")
+
     def test_tarball_without_gpu_module_is_rejected(self):
         """The OTA verifier must reject a tarball lacking pvrsrvkm (#98)."""
         import importlib.machinery
