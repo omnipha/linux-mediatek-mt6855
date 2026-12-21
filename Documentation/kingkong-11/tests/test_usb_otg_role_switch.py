@@ -62,6 +62,7 @@ class TestUsbOtgRoleSwitch(unittest.TestCase):
         harness = r"""
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -134,24 +135,33 @@ struct musb {
 	u8 softconnect;
 };
 
+struct work_struct { int dummy; };
+
 struct mtk_glue {
 	struct device *dev;
 	struct musb *musb;
 	struct phy *phy;
 	enum phy_mode phy_mode;
 	enum usb_role role;
+	int role_lock;
+	int role_lock_depth;
+	struct work_struct babble_recover_work;
 };
 
 enum event_kind {
 	EV_PHY_ON, EV_PHY_OFF, EV_PHY_MODE, EV_G_DISC, EV_ROOT_DISC,
 	EV_SESSION_ON, EV_SESSION_OFF, EV_USLEEP, EV_UDELAY, EV_LOCK,
 	EV_POLL_SLEEP, EV_POLL_ATOMIC, EV_SOFTCONN_ON, EV_SOFTCONN_OFF,
+	EV_ROLE_LOCK, EV_ROLE_UNLOCK,
 };
 static enum event_kind events[128];
 static int ev_cnt;
 static int last_phy_mode = -1;
 static bool devctl_bdevice_clear_on_poll = true;
 static u8 hw_devctl_vbus_bits = 0;
+
+static int role_lock_acquires;
+static int role_lock_releases;
 
 static void log_ev(enum event_kind k) {
 	assert(ev_cnt < 128);
@@ -220,6 +230,8 @@ static void musb_root_disconnect(struct musb *m) {
 	log_ev(EV_ROOT_DISC);
 }
 static void musb_g_disconnect(struct musb *m) { (void)m; log_ev(EV_G_DISC); }
+#define container_of(ptr, type, member) \
+	((type *)((char *)(ptr) - offsetof(type, member)))
 static int phy_power_on(struct phy *p) { (void)p; log_ev(EV_PHY_ON); return 0; }
 static void phy_power_off(struct phy *p) { (void)p; log_ev(EV_PHY_OFF); }
 static void phy_set_mode(struct phy *p, enum phy_mode mode) {
@@ -229,6 +241,18 @@ static void usleep_range(unsigned a, unsigned b) { (void)a; (void)b; log_ev(EV_U
 static void udelay(unsigned us) { (void)us; log_ev(EV_UDELAY); }
 #define spin_lock_irqsave(l, f) do { (void)(f); (void)(l); log_ev(EV_LOCK); } while (0)
 #define spin_unlock_irqrestore(l, f) do { (void)(f); (void)(l); } while (0)
+#define mutex_lock(l) do { \
+	struct mtk_glue *_g = container_of((l), struct mtk_glue, role_lock); \
+	assert(_g->role_lock_depth == 0); \
+	_g->role_lock_depth++; \
+	role_lock_acquires++; \
+} while (0)
+#define mutex_unlock(l) do { \
+	struct mtk_glue *_g = container_of((l), struct mtk_glue, role_lock); \
+	assert(_g->role_lock_depth == 1); \
+	_g->role_lock_depth--; \
+	role_lock_releases++; \
+} while (0)
 #define dev_err(d, fmt, ...) do { (void)(d); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define dev_warn(d, fmt, ...) do { (void)(d); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define dev_info(d, fmt, ...) do { (void)(d); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
@@ -397,6 +421,8 @@ int main(void) {
 
 	/* 5. Invalid role rejected */
 	assert(mtk_otg_switch_set(&glue, (enum usb_role)99) == -EINVAL);
+	assert(glue.role_lock_depth == 0);
+	assert(role_lock_acquires > 0 && role_lock_acquires == role_lock_releases);
 	puts("OK");
 	return 0;
 }
@@ -467,7 +493,26 @@ int main(void) {
         reg_pos = probe_fn.index("platform_device_register_full(&pinfo)")
         sw_init_pos = probe_fn.index("mtk_otg_switch_init(glue)")
         self.assertGreater(sw_init_pos, reg_pos)
+        self.assertLess(probe_fn.index("mutex_init(&glue->role_lock)"), reg_pos)
+        self.assertLess(
+            probe_fn.index("INIT_WORK(&glue->babble_recover_work,"),
+            reg_pos,
+        )
         self.assertIn("glue->musb && glue->musb->is_initialized", probe_fn)
+
+        self.assertIn("cancel_work_sync(&glue->babble_recover_work);", exit_fn)
+        self.assertLess(
+            exit_fn.index("cancel_work_sync(&glue->babble_recover_work);"),
+            exit_fn.index("mutex_lock(&glue->role_lock);"),
+        )
+        self.assertLess(
+            exit_fn.index("mutex_lock(&glue->role_lock);"),
+            exit_fn.index("glue->musb = NULL;"),
+        )
+        self.assertLess(
+            exit_fn.index("glue->musb = NULL;"),
+            exit_fn.index("mutex_unlock(&glue->role_lock);"),
+        )
 
         remove_fn = _extract_c_block(
             src,
@@ -477,6 +522,274 @@ int main(void) {
         self.assertLess(
             remove_fn.index("mtk_otg_switch_exit(glue)"),
             remove_fn.index("platform_device_unregister(glue->musb_pdev)"),
+        )
+
+    def test_babble_recover_role_lock_and_rh_autosuspend_lock(self):
+        src = MEDIATEK_C.read_text(encoding="utf-8")
+        apply_block = _extract_c_block(
+            src,
+            "static u8 mtk_musb_base_power(",
+            "static int mtk_otg_switch_set(",
+        )
+        work_block = _extract_c_block(
+            src,
+            "static void mtk_musb_babble_recover_work(",
+            "static int mtk_musb_recover(",
+        )
+        harness = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+
+#define EAGAIN 11
+#define EINVAL 22
+#define CONFIG_USB_INVENTRA_DMA 1
+
+#define USB_L1INTM 0x00a4
+#define MUSB_POWER 0x01
+#define MUSB_INTRTX 0x02
+#define MUSB_INTRRX 0x04
+#define MUSB_INTRTXE 0x06
+#define MUSB_INTRRXE 0x08
+#define MUSB_INTRUSB 0x0a
+#define MUSB_INTRUSBE 0x0b
+#define MUSB_DEVCTL 0x60
+#define MUSB_HSDMA_INTR 0x200
+
+#define MUSB_POWER_ISOUPDATE 0x80
+#define MUSB_POWER_SOFTCONN 0x40
+#define MUSB_POWER_HSENAB 0x20
+#define MUSB_DEVCTL_BDEVICE 0x80
+#define MUSB_DEVCTL_VBUS 0x18
+#define MUSB_DEVCTL_SESSION 0x01
+#define USB_SPEED_HIGH 3
+#define USB_SPEED_UNKNOWN 0
+#define USB_PORT_STAT_POWER 0x0100
+#define USB_PORT_STAT_C_CONNECTION 0x0001
+#define VBUSERR_RETRY_COUNT 3
+
+#define TX_INT_STATUS (1u << 0)
+#define RX_INT_STATUS (1u << 1)
+#define USBCOM_INT_STATUS (1u << 2)
+#define DMA_INT_STATUS (1u << 3)
+#define DMA_INTR_STATUS_MSK 0xffu
+#define DMA_INTR_UNMASK_SET_MSK (0xffu << 24)
+
+enum usb_role { USB_ROLE_NONE = 0, USB_ROLE_HOST = 1, USB_ROLE_DEVICE = 2 };
+enum phy_mode { PHY_MODE_USB_OTG = 0, PHY_MODE_USB_HOST = 1, PHY_MODE_USB_DEVICE = 2 };
+enum usb_otg_state { OTG_STATE_B_IDLE = 0, OTG_STATE_A_WAIT_VRISE = 1 };
+
+struct musb_hdrc_config { int maximum_speed; };
+struct hcd_self { int is_b_host; };
+struct usb_hcd { struct hcd_self self; };
+struct device { int dummy; };
+struct phy { int dummy; };
+struct work_struct { int dummy; };
+
+struct musb {
+	uint8_t regs[0x300];
+	void *mregs;
+	struct musb_hdrc_config *config;
+	struct usb_hcd *hcd;
+	int lock;
+	bool is_host;
+	bool is_active;
+	bool is_initialized;
+	enum usb_otg_state state;
+	u16 epmask;
+	u16 intrtxe;
+	u16 intrrxe;
+	int vbuserr_retry;
+	u32 port1_status;
+	void *gadget_driver;
+	u8 softconnect;
+};
+
+struct mtk_glue {
+	struct device *dev;
+	struct musb *musb;
+	struct phy *phy;
+	enum phy_mode phy_mode;
+	enum usb_role role;
+	int role_lock;
+	int role_lock_depth;
+	struct work_struct babble_recover_work;
+};
+
+static int phy_pwr_cnt;
+static int role_lock_acquires;
+static int role_lock_releases;
+static int phy_off_cnt;
+static int phy_on_cnt;
+static int root_disc_cnt;
+
+static u8 impl_readb(void *base, unsigned off) { return ((uint8_t *)base)[off]; }
+static u16 impl_readw(void *base, unsigned off) {
+	u16 v; memcpy(&v, (uint8_t *)base + off, 2); return v;
+}
+static u32 musb_readl(void *base, unsigned off) {
+	u32 v; memcpy(&v, (uint8_t *)base + off, 4); return v;
+}
+static void impl_writeb(void *base, unsigned off, u8 v) { ((uint8_t *)base)[off] = v; }
+static void impl_writew(void *base, unsigned off, u16 v) { memcpy((uint8_t *)base + off, &v, 2); }
+static void musb_writel(void *base, unsigned off, u32 v) { memcpy((uint8_t *)base + off, &v, 4); }
+static u8 impl_clearb(void *base, unsigned off) {
+	u8 v = impl_readb(base, off); impl_writeb(base, off, v); return v;
+}
+static u16 impl_clearw(void *base, unsigned off) {
+	u16 v = impl_readw(base, off); impl_writew(base, off, v); return v;
+}
+
+static u8 (*musb_readb)(void *, unsigned) = impl_readb;
+static void (*musb_writeb)(void *, unsigned, u8) = impl_writeb;
+static u8 (*musb_clearb)(void *, unsigned) = impl_clearb;
+static u16 (*musb_readw)(void *, unsigned) = impl_readw;
+static void (*musb_writew)(void *, unsigned, u16) = impl_writew;
+static u16 (*musb_clearw)(void *, unsigned) = impl_clearw;
+
+#define container_of(ptr, type, member) \
+	((type *)((char *)(ptr) - offsetof(type, member)))
+#define MUSB_HST_MODE(m) ((m)->is_host = true)
+#define MUSB_DEV_MODE(m) ((m)->is_host = false)
+static void musb_set_state(struct musb *m, enum usb_otg_state s) { m->state = s; }
+static void musb_root_disconnect(struct musb *m) { (void)m; root_disc_cnt++; }
+static void musb_g_disconnect(struct musb *m) { (void)m; }
+static int phy_power_on(struct phy *p) { (void)p; phy_pwr_cnt++; phy_on_cnt++; return 0; }
+static void phy_power_off(struct phy *p) { (void)p; phy_pwr_cnt--; phy_off_cnt++; }
+static void phy_set_mode(struct phy *p, enum phy_mode mode) { (void)p; (void)mode; }
+static void usleep_range(unsigned a, unsigned b) { (void)a; (void)b; }
+static void udelay(unsigned us) { (void)us; }
+#define spin_lock_irqsave(l, f) do { (void)(l); (void)(f); } while (0)
+#define spin_unlock_irqrestore(l, f) do { (void)(l); (void)(f); } while (0)
+#define mutex_lock(l) do { \
+	struct mtk_glue *_g = container_of((l), struct mtk_glue, role_lock); \
+	assert(_g->role_lock_depth == 0); \
+	_g->role_lock_depth++; \
+	role_lock_acquires++; \
+} while (0)
+#define mutex_unlock(l) do { \
+	struct mtk_glue *_g = container_of((l), struct mtk_glue, role_lock); \
+	assert(_g->role_lock_depth == 1); \
+	_g->role_lock_depth--; \
+	role_lock_releases++; \
+} while (0)
+#define dev_err(d, fmt, ...) do { (void)(d); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+#define dev_warn(d, fmt, ...) do { (void)(d); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+#define dev_info(d, fmt, ...) do { (void)(d); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+#define readb_poll_timeout(addr, val, cond, delay_us, timeout_us) ({ \
+	*(uint8_t *)(addr) &= ~MUSB_DEVCTL_BDEVICE; (val) = *(uint8_t *)(addr); (cond) ? 0 : -110; \
+})
+#define readb_poll_timeout_atomic(addr, val, cond, delay_us, timeout_us) ({ \
+	*(uint8_t *)(addr) &= ~MUSB_DEVCTL_BDEVICE; (val) = *(uint8_t *)(addr); (cond) ? 0 : -110; \
+})
+""" + apply_block + "\n" + work_block + r"""
+int main(void) {
+	struct musb_hdrc_config cfg = { .maximum_speed = USB_SPEED_HIGH };
+	struct usb_hcd hcd = { 0 };
+	struct device dev = { 0 };
+	struct phy phy = { 0 };
+	struct musb musb;
+	struct mtk_glue glue;
+
+	memset(&musb, 0, sizeof(musb));
+	musb.mregs = musb.regs;
+	musb.config = &cfg;
+	musb.hcd = &hcd;
+	musb.epmask = 0x00ff;
+	musb.is_initialized = true;
+	glue = (struct mtk_glue){ .dev = &dev, .musb = &musb, .phy = &phy, .phy_mode = PHY_MODE_USB_HOST, .role = USB_ROLE_HOST };
+
+	/* 1. HOST babble recovery holds single role_lock across NONE->HOST and balances PHY refcount */
+	phy_pwr_cnt = 1;
+	mtk_musb_babble_recover_work(&glue.babble_recover_work);
+	assert(role_lock_acquires == 1 && role_lock_releases == 1);
+	assert(glue.role_lock_depth == 0);
+	assert(glue.role == USB_ROLE_HOST);
+	assert(root_disc_cnt == 1);
+	assert(phy_off_cnt == 1 && phy_on_cnt == 1 && phy_pwr_cnt == 1);
+
+	/* 2. Concurrent role switch to DEVICE before work acquires role_lock is preserved */
+	phy_off_cnt = phy_on_cnt = root_disc_cnt = 0;
+	glue.role = USB_ROLE_DEVICE;
+	mtk_musb_babble_recover_work(&glue.babble_recover_work);
+	assert(role_lock_acquires == 2 && role_lock_releases == 2);
+	assert(glue.role_lock_depth == 0);
+	assert(glue.role == USB_ROLE_DEVICE);
+	assert(phy_off_cnt == 0 && phy_on_cnt == 0 && root_disc_cnt == 0);
+
+	/* 3. Teardown clearing glue->musb under role_lock makes recovery a safe no-op */
+	glue.role = USB_ROLE_HOST;
+	glue.musb = NULL;
+	mtk_musb_babble_recover_work(&glue.babble_recover_work);
+	assert(role_lock_acquires == 3 && role_lock_releases == 3);
+	assert(glue.role_lock_depth == 0);
+	assert(phy_off_cnt == 0 && phy_on_cnt == 0 && root_disc_cnt == 0);
+
+	puts("OK");
+	return 0;
+}
+"""
+        c_path = self.tmp_path / "test_babble_recover_lock.c"
+        bin_path = self.tmp_path / "test_babble_recover_lock"
+        c_path.write_text(harness, encoding="utf-8")
+
+        comp = subprocess.run(
+            [self.cc, "-O2", "-Wall", "-Wextra", "-Werror", str(c_path), "-o", str(bin_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(comp.returncode, 0, f"compile failed:\n{comp.stderr}")
+
+        run = subprocess.run(
+            [str(bin_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(run.returncode, 0, f"runner failed:\n{run.stderr}")
+        self.assertEqual(run.stdout.strip(), "OK")
+
+        musb_host = (REPO_ROOT / "drivers/usb/musb/musb_host.c").read_text(encoding="utf-8")
+        cleanup_fn = _extract_c_block(
+            musb_host, "void musb_host_cleanup(", "void musb_host_free("
+        )
+        self.assertIn("usb_lock_device(rhdev);", cleanup_fn)
+        self.assertLess(
+            cleanup_fn.index("usb_lock_device(rhdev);"),
+            cleanup_fn.index("usb_enable_autosuspend(rhdev);"),
+        )
+        self.assertLess(
+            cleanup_fn.index("usb_enable_autosuspend(rhdev);"),
+            cleanup_fn.index("usb_unlock_device(rhdev);"),
+        )
+        self.assertLess(
+            cleanup_fn.index("usb_unlock_device(rhdev);"),
+            cleanup_fn.index("usb_remove_hcd(musb->hcd);"),
+        )
+
+        setup_fn = _extract_c_block(
+            musb_host, "int musb_host_setup(", "void musb_host_resume_root_hub("
+        )
+        self.assertIn("if (musb->disable_rh_autosuspend && hcd->self.root_hub)", setup_fn)
+        self.assertLess(
+            setup_fn.index("usb_lock_device(rhdev);"),
+            setup_fn.index("usb_disable_autosuspend(rhdev);"),
+        )
+        self.assertLess(
+            setup_fn.index("usb_disable_autosuspend(rhdev);"),
+            setup_fn.index("usb_unlock_device(rhdev);"),
         )
 
     def test_companion_driver_guards(self):

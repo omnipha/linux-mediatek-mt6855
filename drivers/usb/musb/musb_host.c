@@ -2726,10 +2726,16 @@ int musb_host_alloc(struct musb *musb)
 
 void musb_host_cleanup(struct musb *musb)
 {
+	struct usb_device *rhdev;
+
 	if (musb->port_mode == MUSB_PERIPHERAL)
 		return;
-	if (musb->disable_rh_autosuspend && musb->hcd->self.root_hub)
-		usb_enable_autosuspend(musb->hcd->self.root_hub);
+	rhdev = musb->hcd->self.root_hub;
+	if (musb->disable_rh_autosuspend && rhdev) {
+		usb_lock_device(rhdev);
+		usb_enable_autosuspend(rhdev);
+		usb_unlock_device(rhdev);
+	}
 	usb_remove_hcd(musb->hcd);
 }
 
@@ -2766,8 +2772,13 @@ int musb_host_setup(struct musb *musb, int power_budget)
 
 	device_wakeup_enable(hcd->self.controller);
 
-	if (musb->disable_rh_autosuspend)
-		usb_disable_autosuspend(hcd->self.root_hub);
+	if (musb->disable_rh_autosuspend && hcd->self.root_hub) {
+		struct usb_device *rhdev = hcd->self.root_hub;
+
+		usb_lock_device(rhdev);
+		usb_disable_autosuspend(rhdev);
+		usb_unlock_device(rhdev);
+	}
 
 	return 0;
 }

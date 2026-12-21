@@ -12,6 +12,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -56,6 +57,7 @@ struct mtk_glue {
 	enum usb_role role;
 	enum usb_role default_role;
 	struct usb_role_switch *role_sw;
+	struct mutex role_lock; /* serializes non-atomic role/PHY transitions */
 	struct work_struct babble_recover_work;
 };
 
@@ -123,6 +125,11 @@ static void mtk_musb_arm_irqs(struct musb *musb)
 		    USBCOM_INT_STATUS | DMA_INT_STATUS);
 }
 
+/*
+ * Callers passing lock_held=false must hold glue->role_lock so role state and
+ * T-PHY power refcounts cannot race across concurrent role switches or babble
+ * recovery.  lock_held=true is reserved for the atomic mode_store() path.
+ */
 static int mtk_otg_switch_apply_role(struct mtk_glue *glue, enum usb_role role,
 				     bool lock_held)
 {
@@ -311,7 +318,13 @@ static int mtk_otg_switch_apply_role(struct mtk_glue *glue, enum usb_role role,
 
 static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 {
-	return mtk_otg_switch_apply_role(glue, role, false);
+	int ret;
+
+	mutex_lock(&glue->role_lock);
+	ret = mtk_otg_switch_apply_role(glue, role, false);
+	mutex_unlock(&glue->role_lock);
+
+	return ret;
 }
 
 static int musb_usb_role_sx_set(struct usb_role_switch *sw, enum usb_role role)
@@ -355,11 +368,13 @@ static void mtk_musb_babble_recover_work(struct work_struct *work)
 {
 	struct mtk_glue *glue = container_of(work, struct mtk_glue,
 					     babble_recover_work);
-	struct musb *musb = glue->musb;
+	struct musb *musb;
 	int ret;
 
+	mutex_lock(&glue->role_lock);
+	musb = glue->musb;
 	if (!musb || !musb->is_initialized || glue->role != USB_ROLE_HOST)
-		return;
+		goto out_unlock;
 
 	dev_warn(glue->dev, "babble: rebuilding USB host role and PHY\n");
 
@@ -371,13 +386,16 @@ static void mtk_musb_babble_recover_work(struct work_struct *work)
 	if (ret) {
 		dev_err(glue->dev, "babble: failed to quiesce host role: %d\n",
 			ret);
-		return;
+		goto out_unlock;
 	}
 
 	ret = mtk_otg_switch_apply_role(glue, USB_ROLE_HOST, false);
 	if (ret)
 		dev_err(glue->dev, "babble: failed to restore host role: %d\n",
 			ret);
+
+out_unlock:
+	mutex_unlock(&glue->role_lock);
 }
 
 static int mtk_musb_recover(struct musb *musb)
@@ -613,10 +631,12 @@ static int mtk_musb_exit(struct musb *musb)
 	struct device *dev = musb->controller;
 	struct mtk_glue *glue = dev_get_drvdata(dev->parent);
 
-	/* musb->lock is not held here, so waiting for the work is safe. */
+	/* musb->lock and glue->role_lock are not held here, so waiting is safe. */
 	cancel_work_sync(&glue->babble_recover_work);
 	mtk_otg_switch_exit(glue);
+	mutex_lock(&glue->role_lock);
 	glue->musb = NULL;
+	mutex_unlock(&glue->role_lock);
 	phy_power_off(glue->phy);
 	phy_exit(glue->phy);
 	clk_bulk_disable_unprepare(glue->num_clks, glue->clks);
@@ -715,6 +735,7 @@ static int mtk_musb_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	glue->dev = dev;
+	mutex_init(&glue->role_lock);
 	INIT_WORK(&glue->babble_recover_work, mtk_musb_babble_recover_work);
 	pdata = devm_kzalloc(dev, sizeof(*pdata), GFP_KERNEL);
 	if (!pdata)
