@@ -56,6 +56,7 @@ struct mtk_glue {
 	enum usb_role role;
 	enum usb_role default_role;
 	struct usb_role_switch *role_sw;
+	struct work_struct babble_recover_work;
 };
 
 static int mtk_musb_clks_get(struct mtk_glue *glue)
@@ -345,6 +346,64 @@ static void mtk_otg_switch_exit(struct mtk_glue *glue)
 	glue->role_sw = NULL;
 }
 
+/*
+ * Babble recovery runs with musb->lock held and interrupts disabled.  The
+ * MT6855 T-PHY has to be power cycled to restore IDDIG/VBUS detection, which
+ * can sleep, so rebuild the host role in process context instead.
+ */
+static void mtk_musb_babble_recover_work(struct work_struct *work)
+{
+	struct mtk_glue *glue = container_of(work, struct mtk_glue,
+					     babble_recover_work);
+	struct musb *musb = glue->musb;
+	int ret;
+
+	if (!musb || !musb->is_initialized || glue->role != USB_ROLE_HOST)
+		return;
+
+	dev_warn(glue->dev, "babble: rebuilding USB host role and PHY\n");
+
+	/*
+	 * Going through NONE performs the root disconnect and balances the PHY
+	 * power cycle.  It also avoids the host->host no-op in apply_role().
+	 */
+	ret = mtk_otg_switch_apply_role(glue, USB_ROLE_NONE, false);
+	if (ret) {
+		dev_err(glue->dev, "babble: failed to quiesce host role: %d\n",
+			ret);
+		return;
+	}
+
+	ret = mtk_otg_switch_apply_role(glue, USB_ROLE_HOST, false);
+	if (ret)
+		dev_err(glue->dev, "babble: failed to restore host role: %d\n",
+			ret);
+}
+
+static int mtk_musb_recover(struct musb *musb)
+{
+	struct mtk_glue *glue = dev_get_drvdata(musb->controller->parent);
+
+	if (!of_device_is_compatible(glue->dev->of_node,
+				     "mediatek,mt6855-usb20"))
+		return 0;
+
+	dev_warn(musb->controller,
+		 "babble: devctl=0x%02x power=0x%02x state=%s role=%d\n",
+		 musb_readb(musb->mregs, MUSB_DEVCTL),
+		 musb_readb(musb->mregs, MUSB_POWER),
+		 musb_otg_state_string(musb), glue->role);
+
+	/* Do not process endpoint IRQs captured before the controller reset. */
+	musb->int_tx = 0;
+	musb->int_rx = 0;
+	musb->is_active = 0;
+	schedule_work(&glue->babble_recover_work);
+
+	/* Generic recovery (root disconnect + ep reconfig) runs after this. */
+	return 0;
+}
+
 static irqreturn_t generic_interrupt(int irq, void *__hci)
 {
 	unsigned long flags;
@@ -473,6 +532,11 @@ static int mtk_musb_init(struct musb *musb)
 	musb->is_host = false;
 	musb->isr = mtk_musb_interrupt;
 
+	/* Keep connect events alive on MT6855 while the virtual HCD exists. */
+	musb->disable_rh_autosuspend =
+		of_device_is_compatible(glue->dev->of_node,
+					"mediatek,mt6855-usb20");
+
 	/* Set TX/RX toggle enable */
 	musb_writew(musb->mregs, MUSB_TXTOGEN, MTK_TOGGLE_EN);
 	musb_writew(musb->mregs, MUSB_RXTOGEN, MTK_TOGGLE_EN);
@@ -549,6 +613,8 @@ static int mtk_musb_exit(struct musb *musb)
 	struct device *dev = musb->controller;
 	struct mtk_glue *glue = dev_get_drvdata(dev->parent);
 
+	/* musb->lock is not held here, so waiting for the work is safe. */
+	cancel_work_sync(&glue->babble_recover_work);
 	mtk_otg_switch_exit(glue);
 	glue->musb = NULL;
 	phy_power_off(glue->phy);
@@ -574,6 +640,7 @@ static const struct musb_platform_ops mtk_musb_ops = {
 	.clearw = mtk_musb_clearw,
 	.busctl_offset = mtk_musb_busctl_offset,
 	.set_mode = mtk_musb_set_mode,
+	.recover = mtk_musb_recover,
 };
 
 #define MTK_MUSB_MAX_EP_NUM	8
@@ -648,6 +715,7 @@ static int mtk_musb_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	glue->dev = dev;
+	INIT_WORK(&glue->babble_recover_work, mtk_musb_babble_recover_work);
 	pdata = devm_kzalloc(dev, sizeof(*pdata), GFP_KERNEL);
 	if (!pdata)
 		return -ENOMEM;

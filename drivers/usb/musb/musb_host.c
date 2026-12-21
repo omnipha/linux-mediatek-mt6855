@@ -2728,6 +2728,8 @@ void musb_host_cleanup(struct musb *musb)
 {
 	if (musb->port_mode == MUSB_PERIPHERAL)
 		return;
+	if (musb->disable_rh_autosuspend && musb->hcd->self.root_hub)
+		usb_enable_autosuspend(musb->hcd->self.root_hub);
 	usb_remove_hcd(musb->hcd);
 }
 
@@ -2763,6 +2765,10 @@ int musb_host_setup(struct musb *musb, int power_budget)
 		return ret;
 
 	device_wakeup_enable(hcd->self.controller);
+
+	if (musb->disable_rh_autosuspend)
+		usb_disable_autosuspend(hcd->self.root_hub);
+
 	return 0;
 }
 

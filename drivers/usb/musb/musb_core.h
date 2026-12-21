@@ -363,6 +363,7 @@ struct musb {
 	unsigned long		idle_timeout;	/* Next timeout in jiffies */
 
 	unsigned		is_initialized:1;
+	unsigned		disable_rh_autosuspend:1;
 	unsigned		is_runtime_suspended:1;
 
 	/* active means connected and not suspended */
