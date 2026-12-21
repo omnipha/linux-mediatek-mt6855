@@ -690,15 +690,24 @@ def normalize_reg_for_mm(data: bytes) -> bytes:
             if len(toks) == 4:
                 new_body = f"2,{toks[1]}"
             elif tag == "CGREG" and len(toks) >= 8 and toks[5].startswith('"'):
-                new_body = f"2,{toks[1]},{toks[2]},{toks[3]},{toks[4]}"
+                act_s = "7" if toks[4] == "13" else toks[4]
+                new_body = f"2,{toks[1]},{toks[2]},{toks[3]},{act_s}"
             elif len(toks) >= 7:
-                new_body = f"2,{toks[1]},{toks[2]},{toks[3]},{toks[4]}"
+                act_s = "7" if toks[4] == "13" else toks[4]
+                new_body = f"2,{toks[1]},{toks[2]},{toks[3]},{act_s}"
             else:
                 new_body = f"2,{','.join(toks[1:-2])}"
             out_lines.append(f"{prefix}{new_body}{eol}")
+        elif len(toks) >= 5 and toks[0] == "2" and toks[1].isdigit() and toks[4] == "13":
+            new_body = f"2,{toks[1]},{toks[2]},{toks[3]},7"
+            out_lines.append(f"{prefix}{new_body}{eol}")
         elif len(toks) >= 6 and toks[0].isdigit() and toks[1].startswith('"'):
             # Unsolicited +C*REG: <stat>,<lac>,<ci>,<act>[,<rac>],<ct>,<rc>
-            new_body = f"{toks[0]},{toks[1]},{toks[2]},{toks[3]}"
+            act_s = "7" if toks[3] == "13" else toks[3]
+            new_body = f"{toks[0]},{toks[1]},{toks[2]},{act_s}"
+            out_lines.append(f"{prefix}{new_body}{eol}")
+        elif len(toks) == 4 and toks[0].isdigit() and toks[1].startswith('"') and toks[3] == "13":
+            new_body = f"{toks[0]},{toks[1]},{toks[2]},7"
             out_lines.append(f"{prefix}{new_body}{eol}")
         else:
             out_lines.append(ln)
@@ -850,7 +859,12 @@ def parse_cgcontrdp(raw: str, self_ipv4: str | None = None) -> dict[str, object]
 
 def parse_eapnact_aid(raw: str) -> int:
     m = re.search(r"\+EAPNACT:\s*(\d+)", raw)
-    return int(m.group(1)) if m else 1
+    if m:
+        return int(m.group(1))
+    m_cgev = re.search(r"\+CGEV:\s*ME PDN ACT\s*(\d+)", raw)
+    if m_cgev:
+        return int(m_cgev.group(1))
+    return 1
 
 
 def select_default_apn_profile_from_xml(xml_text: str, mcc: str, mnc: str) -> dict[str, object] | None:
@@ -2222,30 +2236,52 @@ class ModemDaemon:
                 log(f"PDP activation failed eapnact={ea_res}")
                 return False
 
-            ifst_res = classify_at_result(
-                self._exec_at_sync(self.active_at_dlci, f'AT+EPDN={aid},"ifst",16', 1.5)
-            )
-            time.sleep(0.8)
-            raw_addr = self._exec_at_sync(self.active_at_dlci, f'AT+EPDN={aid},"addr"', 2.0)
-            epdn = parse_epdn_addr(raw_addr)
-            del raw_addr
-            ipv4 = epdn["ipv4"]
-            dns_v4 = list(epdn["dns_v4"])  # type: ignore[arg-type]
+            def _query_pdp_for_aid(cand_aid: int, *, set_ifst: bool) -> tuple[str, str | None, list[str]]:
+                ifst_res_local = "SKIP"
+                if set_ifst:
+                    ifst_res_local = classify_at_result(
+                        self._exec_at_sync(self.active_at_dlci, f'AT+EPDN={cand_aid},"ifst",16', 1.5)
+                    )
+                    time.sleep(0.8)
+                raw_addr = self._exec_at_sync(self.active_at_dlci, f'AT+EPDN={cand_aid},"addr"', 2.0)
+                epdn = parse_epdn_addr(raw_addr)
+                del raw_addr
+                v4 = epdn["ipv4"]
+                d4 = list(epdn["dns_v4"])  # type: ignore[arg-type]
 
-            raw_paddr = self._exec_at_sync(self.active_at_dlci, f"AT+CGPADDR={aid}", 2.0)
-            p4, _p6 = parse_cgpaddr(raw_paddr)
-            del raw_paddr
-            if ipv4 is None and p4 is not None:
-                ipv4 = p4
+                raw_paddr = self._exec_at_sync(self.active_at_dlci, f"AT+CGPADDR={cand_aid}", 2.0)
+                p4, _p6 = parse_cgpaddr(raw_paddr)
+                del raw_paddr
+                if v4 is None and p4 is not None:
+                    v4 = p4
 
-            raw_rdp = self._exec_at_sync(self.active_at_dlci, f"AT+CGCONTRDP={aid}", 2.0)
-            rdp = parse_cgcontrdp(raw_rdp, str(ipv4) if ipv4 else None)
-            del raw_rdp
-            if ipv4 is None and rdp["ipv4"] is not None:
-                ipv4 = rdp["ipv4"]
-            for d_ip in rdp["dns_v4"]:  # type: ignore[union-attr]
-                if d_ip != ipv4 and d_ip not in dns_v4:
-                    dns_v4.append(str(d_ip))
+                raw_rdp = self._exec_at_sync(self.active_at_dlci, f"AT+CGCONTRDP={cand_aid}", 2.0)
+                rdp = parse_cgcontrdp(raw_rdp, str(v4) if v4 else None)
+                del raw_rdp
+                if v4 is None and rdp["ipv4"] is not None:
+                    v4 = rdp["ipv4"]
+                for d_ip in rdp["dns_v4"]:  # type: ignore[union-attr]
+                    if d_ip != v4 and d_ip not in d4:
+                        d4.append(str(d_ip))
+                return ifst_res_local, (str(v4) if v4 is not None else None), d4
+
+            # On LTE/5G EN-DC, the initial attach context is often aid=0
+            # while EDGE uses aid=1; probe parsed aid first, then fall back.
+            ifst_res, ipv4, dns_v4 = _query_pdp_for_aid(aid, set_ifst=True)
+            if not ipv4:
+                for fallback_aid in (0, 1):
+                    if fallback_aid == aid:
+                        continue
+                    _st, f_v4, f_d4 = _query_pdp_for_aid(fallback_aid, set_ifst=False)
+                    if f_v4:
+                        aid = fallback_aid
+                        ifst_res = classify_at_result(
+                            self._exec_at_sync(self.active_at_dlci, f'AT+EPDN={aid},"ifst",16', 1.5)
+                        )
+                        time.sleep(0.8)
+                        ipv4 = f_v4
+                        dns_v4 = f_d4
+                        break
 
             if not ipv4:
                 log(f"PDP active (aid={aid}, ifst={ifst_res}) but no IPv4 returned")

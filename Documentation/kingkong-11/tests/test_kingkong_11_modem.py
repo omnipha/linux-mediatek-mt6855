@@ -187,6 +187,24 @@ class TestModemDaemonHelpers(unittest.TestCase):
         self.assertEqual(MOD.normalize_reg_for_mm(cnmi_cur), b"+CNMI: 1,2,2,1,0\r\n")
         ecpi_raw = b'\r\n+ECPI: 1,130,0,0,0,0,"10000000",129,""\r\n+ESPEECH: 1,0\r\nOK\r\n'
         self.assertEqual(MOD.normalize_reg_for_mm(ecpi_raw), b"\r\nOK\r\n")
+        # MTK AcT=13 (EN-DC) maps to 7 (E-UTRAN) for ModemManager 1.24.2.
+        raw_endc = (
+            b'\r\n+CEREG: 3,1,"0001","00000002",13,0,0\r\n'
+            b'+CGREG: 3,1,"0001","00000002",13,"01",0,0\r\n'
+            b'+CREG: 1,"0001","00000002",13,0,0\r\n'
+            b'+CEREG: 2,1,"0001","00000002",13\r\n'
+            b'+CREG: 1,"0001","00000002",13\r\n'
+        )
+        self.assertEqual(
+            MOD.normalize_reg_for_mm(raw_endc),
+            (
+                b'\r\n+CEREG: 2,1,"0001","00000002",7\r\n'
+                b'+CGREG: 2,1,"0001","00000002",7\r\n'
+                b'+CREG: 1,"0001","00000002",7\r\n'
+                b'+CEREG: 2,1,"0001","00000002",7\r\n'
+                b'+CREG: 1,"0001","00000002",7\r\n'
+            ),
+        )
 
     def test_classify_sms_urc_is_type_only(self):
         # Synthetic inbound URCs: only the fixed tag may ever be returned.
@@ -896,6 +914,64 @@ class TestModemDaemonHelpers(unittest.TestCase):
         self.assertEqual(tried_protos, ["IP", "IPV4V6"])
         self.assertTrue(d2.pdp_active)
         self.assertFalse(d2.nm_connected)
+
+        # LTE/5G EN-DC initial attach activates cid=0 via +CGEV: ME PDN ACT 0.
+        self.assertEqual(MOD.parse_eapnact_aid("+CGEV: ME PDN ACT 0\r\nOK\r\n"), 0)
+        self.assertEqual(MOD.parse_eapnact_aid("+EAPNACT: 2\r\nOK\r\n"), 2)
+        d3 = MOD.ModemDaemon()
+        ifst_aids: list[str] = []
+
+        def fake_at_lte(_dlci, cmd, _timeout=2.0):
+            if cmd.startswith("AT+EAPNACT=1,"):
+                return "+CGEV: ME PDN ACT 0\r\nOK\r\n"
+            if cmd.startswith("AT+EPDN=") and '"ifst",16' in cmd:
+                ifst_aids.append(cmd.split("=", 1)[1].split(",", 1)[0])
+                return '+EPDN: 0,"new",1,100,1500,1,"x"\r\nOK\r\n'
+            if cmd == "AT+CGPADDR=0":
+                return '+CGPADDR: 0,"10.20.30.40"\r\nOK\r\n'
+            if cmd == "AT+CGCONTRDP=0":
+                return '+CGCONTRDP: 0,5,"x","10.20.30.40",,10.0.0.1,10.0.0.2\r\nOK\r\n'
+            return "OK\r\n"
+
+        with (
+            mock.patch.object(d3, "_refresh_reg_state", return_value=True),
+            mock.patch.object(d3, "_resolve_apn_in_ram", return_value=("net.test", "IPV4V6")),
+            mock.patch.object(d3, "_exec_at_sync", side_effect=fake_at_lte),
+            mock.patch.object(MOD, "run_cmd", side_effect=fake_run),
+            mock.patch.object(MOD.time, "sleep"),
+        ):
+            self.assertTrue(d3._activate_pdp_and_nm(apply_ip=False))
+        self.assertEqual(d3.pdp_aid, 0)
+        self.assertEqual(ifst_aids, ["0"])
+        self.assertEqual(d3.pdp_dns_v4, ["10.0.0.1", "10.0.0.2"])
+
+        # Fallback to aid=0 when EAPNACT echoes plain OK with no +CGEV line.
+        d4 = MOD.ModemDaemon()
+        ifst_aids4: list[str] = []
+
+        def fake_at_lte_fb(_dlci, cmd, _timeout=2.0):
+            if cmd.startswith("AT+EAPNACT=1,"):
+                return "OK\r\n"
+            if cmd.startswith("AT+EPDN=") and '"ifst",16' in cmd:
+                ifst_aids4.append(cmd.split("=", 1)[1].split(",", 1)[0])
+                return "OK\r\n"
+            if cmd == "AT+CGPADDR=0":
+                return '+CGPADDR: 0,"10.20.30.40"\r\nOK\r\n'
+            if cmd == "AT+CGCONTRDP=0":
+                return '+CGCONTRDP: 0,5,"x","10.20.30.40",,10.0.0.1\r\nOK\r\n'
+            return "OK\r\n"
+
+        with (
+            mock.patch.object(d4, "_refresh_reg_state", return_value=True),
+            mock.patch.object(d4, "_resolve_apn_in_ram", return_value=("net.test", "IP")),
+            mock.patch.object(d4, "_exec_at_sync", side_effect=fake_at_lte_fb),
+            mock.patch.object(MOD, "run_cmd", side_effect=fake_run),
+            mock.patch.object(MOD.time, "sleep"),
+        ):
+            self.assertTrue(d4._activate_pdp_and_nm(apply_ip=False))
+        self.assertEqual(d4.pdp_aid, 0)
+        self.assertEqual(ifst_aids4, ["1", "0"])
+        self.assertEqual(d4.pdp_dns_v4, ["10.0.0.1"])
 
     def test_bootmode_helpers_and_backoff(self):
         self.assertEqual(MOD.bootmode_label(0x0), "NORMAL")
