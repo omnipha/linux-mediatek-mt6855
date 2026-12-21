@@ -215,23 +215,20 @@ explicitly ignores).
 - Verified: `brightness 805 → 0` after the timeout with `dpms` still `On`;
   `SIGUSR1`/input restores `805`; `systemctl is-active` green.
 
-### Time Sync (no RTC: NTP from build host)
+### Time Sync
 
-- MT6855 exposes no `/dev/rtc` and stock has no `hwclock`; boot time defaults
-  to kernel build time (38 days off). Fixed by:
-  - On device: `/usr/local/sbin/kingkong11-time-sync` (SNTP client, Python) +
-    `kingkong11-time-sync.service` (oneshot, enabled, starts after network):
-    servers `172.16.42.18:12323`, `192.168.178.173:12323`, fallback
-    `pool.ntp.org:123`; cache `/var/lib/kingkong11/last-epoch` for
-    no-network boots.
-  - On build host: `~/bin/kingkong11-ntp-server.py` as user systemd unit
-    `kingkong11-ntp-server.service`, listens on `0.0.0.0:12323` (UDP 123
-    needs root).
-  - Timezone set to `Europe/Berlin` via `timedatectl` (device runs systemd,
-    host `CET +0100` matches).
-- Verified: `date` after sync = `Sun Dec 13 19:22:36 CET 2026`, wall clock
-  on panel matches (`images/screen-lockscreen-time-correct-2026-12-13.png`),
-  `apt` TLS works again (was failing on 38-day-old clock).
+- MT6855 has a working PMIC RTC: `/dev/rtc0` (`mt6685-rtc`), kernel config
+  `CONFIG_RTC_HCTOSYS=y` with `rtc0` — the clock is set from RTC at boot,
+  before network. Measured 2026-12-21: time survived a reboot correctly;
+  earlier `no RTC` notes from 2026-12-13 were wrong (the RTC driver was
+  likely not yet up in that kernel).
+- `systemd-timesyncd` (active) does fine sync via NTP pool. No custom NTP
+  server needed on the build host.
+- Legacy on-device helper: `kingkong11-time-sync.service` (SNTP client with
+  `last-epoch` cache, hosts `172.16.42.18:12323`/`192.168.178.173:12323`)
+  is enabled but redundant; the host NTP server it depended on was removed
+  2026-12-21. Safe to disable.
+- Timezone: `Europe/Berlin` via `timedatectl`.
 
 ## On-Device OTA Kernel Updates (`kingkong-11-kernel-update`)
 
