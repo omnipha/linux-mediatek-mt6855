@@ -75,9 +75,28 @@ DNS_LIST_PATH = RUN_DIR / "dns.list"
 MM_READY_PATH = RUN_DIR / "mm-ready"
 DEFAULT_ATAG_BOOT_PATH = Path("/proc/device-tree/chosen/atag,boot")
 DEFAULT_RESERVED_MEM_DIR = Path("/proc/device-tree/reserved-memory")
+DEFAULT_RECOVERY_STATE_PATH = Path("/var/lib/kingkong-11/kpoc-recovery.json")
+DEFAULT_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 BOOTMODE_RETRY_INITIAL_S = 10.0
 BOOTMODE_RETRY_MAX_S = 120.0
 BOOTMODE_RETRY_MAX_ATTEMPTS = 6
+KPOC_RECOVERY_MAX_ATTEMPTS = 2
+KPOC_RECOVERY_COOLDOWN_S = 900.0
+SPEECH_UNIT = "kingkong-11-speech.service"
+WWAN_DATA_PROBE_URLS: tuple[str, ...] = (
+    "http://91.189.91.49/",
+    "http://185.125.190.96/",
+    "http://connect.ubuntu.com/_internet_check",
+)
+DEGRADED_STATES: frozenset[str] = frozenset(
+    {
+        "deferred",
+        "deferred_terminal",
+        "kpoc_recovery_cooldown",
+        "kpoc_recovery_rebooting",
+        "kpoc_recovery_exhausted",
+    }
+)
 BOOTMODE_LABELS: dict[int, str] = {
     0x0: "NORMAL",
     0x1: "META",
@@ -197,6 +216,181 @@ def bootmode_retry_delay(
     if attempt < 1:
         attempt = 1
     return min(initial_s * (2 ** (attempt - 1)), max_s)
+
+
+def read_boot_id(path: Path = DEFAULT_BOOT_ID_PATH) -> str | None:
+    try:
+        val = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return val or None
+
+
+def load_kpoc_recovery_state(path: Path = DEFAULT_RECOVERY_STATE_PATH) -> tuple[list[dict[str, object]], bool]:
+    """Load persisted KPOC recovery attempts. Returns (attempts, corrupt)."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return [], False
+    except OSError:
+        return [], True
+    try:
+        data = json.loads(raw)
+    except (ValueError, json.JSONDecodeError):
+        return [], True
+    if not isinstance(data, dict):
+        return [], True
+    items = data.get("attempts")
+    if not isinstance(items, list):
+        return [], True
+    attempts: list[dict[str, object]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            return [], True
+        bid = item.get("boot_id")
+        epoch = item.get("epoch")
+        if not isinstance(bid, str) or not bid.strip():
+            return [], True
+        if isinstance(epoch, bool) or not isinstance(epoch, (int, float)):
+            return [], True
+        entry: dict[str, object] = {"boot_id": bid.strip(), "epoch": float(epoch)}
+        bm_val = item.get("bootmode")
+        if isinstance(bm_val, str) and bm_val:
+            entry["bootmode"] = bm_val
+        attempts.append(entry)
+    return attempts, False
+
+
+def save_kpoc_recovery_state(
+    path: Path,
+    attempts: Sequence[dict[str, object]],
+) -> None:
+    """Atomically persist KPOC recovery guard state with fsync."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"version": 1, "attempts": list(attempts)}, sort_keys=True) + "\n"
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, payload.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def clear_kpoc_recovery_state(path: Path = DEFAULT_RECOVERY_STATE_PATH) -> bool:
+    """Remove persisted KPOC recovery guard state. Returns True if a file existed."""
+    try:
+        path.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def evaluate_kpoc_recovery(
+    attempts: Sequence[dict[str, object]],
+    *,
+    corrupt: bool,
+    current_boot_id: str | None,
+    now_epoch: float,
+    max_attempts: int = KPOC_RECOVERY_MAX_ATTEMPTS,
+    cooldown_s: float = KPOC_RECOVERY_COOLDOWN_S,
+) -> tuple[str, float]:
+    """Decide whether a one-shot KPOC recovery reboot is permitted.
+
+    Returns (decision, cooldown_remaining_s) where decision is one of:
+    'reboot', 'cooldown', 'clock_backwards', 'already_attempted_this_boot',
+    'exhausted', 'corrupt', 'no_boot_id'.
+    """
+    if corrupt:
+        return "corrupt", 0.0
+    if not current_boot_id:
+        return "no_boot_id", 0.0
+    if len(attempts) >= max_attempts:
+        return "exhausted", 0.0
+    if any(str(a.get("boot_id", "")) == current_boot_id for a in attempts):
+        return "already_attempted_this_boot", 0.0
+    if attempts:
+        last_epoch = max(float(a["epoch"]) for a in attempts)
+        elapsed = now_epoch - last_epoch
+        if elapsed < 0:
+            return "clock_backwards", float(cooldown_s)
+        if elapsed < cooldown_s:
+            return "cooldown", float(cooldown_s - elapsed)
+    return "reboot", 0.0
+
+
+def is_wwan0_data_working(
+    *,
+    iface: str = WWAN_IFACE,
+    sys_net_dir: Path = Path("/sys/class/net"),
+    cmd_fn: Callable[[Sequence[str], float], subprocess.CompletedProcess[str]] = run_cmd,
+    probe_urls: Sequence[str] = WWAN_DATA_PROBE_URLS,
+    probe_timeout_s: float = 8.0,
+) -> bool:
+    """Return True if wwan0 is UP with IPv4 and passes a bounded HTTP probe.
+
+    Privacy invariant: never prints or logs IP addresses or response bodies.
+    """
+    iface_dir = sys_net_dir / iface
+    if not iface_dir.exists():
+        return False
+    try:
+        flags = int((iface_dir / "flags").read_text(encoding="utf-8").strip(), 0)
+    except (OSError, ValueError):
+        return False
+    if not (flags & 0x1):  # IFF_UP
+        return False
+    try:
+        ip_res = cmd_fn([resolve_tool("ip"), "-4", "-o", "addr", "show", "dev", iface], DEFAULT_CMD_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if ip_res.returncode != 0 or " inet " not in ip_res.stdout:
+        return False
+    curl_bin = resolve_tool("curl")
+    max_t = str(max(1, int(probe_timeout_s)))
+    for url in probe_urls:
+        try:
+            res = cmd_fn(
+                [curl_bin, "-s", "-o", "/dev/null", "-w", "%{http_code}", "--interface", iface, "--max-time", max_t, url],
+                probe_timeout_s + 4.0,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if res.returncode == 0 and res.stdout.strip() in ("200", "204", "301", "302"):
+            return True
+    return False
+
+
+def perform_kpoc_recovery_reboot(
+    cmd_fn: Callable[[Sequence[str], float], subprocess.CompletedProcess[str]] = run_cmd,
+    *,
+    speech_unit: str = SPEECH_UNIT,
+) -> bool:
+    """Stop kingkong-11-speech first (#110 /dev/ccci_aud refcount), then reboot."""
+    systemctl_bin = resolve_tool("systemctl")
+    try:
+        stop_res = cmd_fn([systemctl_bin, "stop", speech_unit], DEFAULT_CMD_TIMEOUT)
+        if stop_res.returncode == 0:
+            log(f"stopped {speech_unit} before KPOC recovery reboot")
+        else:
+            log(
+                f"warning: stopping {speech_unit} before KPOC recovery reboot returned "
+                f"rc={stop_res.returncode}; proceeding with reboot"
+            )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log(f"warning: stopping {speech_unit} failed ({exc}); proceeding with reboot")
+
+    try:
+        reb_res = cmd_fn([systemctl_bin, "reboot"], DEFAULT_CMD_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log(f"ERROR: KPOC recovery reboot command failed: {exc}")
+        return False
+    if reb_res.returncode != 0:
+        log(f"ERROR: KPOC recovery reboot command returned rc={reb_res.returncode}")
+        return False
+    log("KPOC recovery reboot requested via systemctl reboot")
+    return True
 
 
 def parse_mount_points(proc_mounts_text: str) -> set[str]:
@@ -1191,9 +1385,16 @@ class ModemDaemon:
         atag_boot_path: Path = DEFAULT_ATAG_BOOT_PATH,
         reserved_mem_dir: Path = DEFAULT_RESERVED_MEM_DIR,
         run_dir: Path | None = None,
+        recovery_state_path: Path = DEFAULT_RECOVERY_STATE_PATH,
+        boot_id_path: Path = DEFAULT_BOOT_ID_PATH,
         bootmode_retry_initial_s: float = BOOTMODE_RETRY_INITIAL_S,
         bootmode_retry_max_s: float = BOOTMODE_RETRY_MAX_S,
         bootmode_max_attempts: int = BOOTMODE_RETRY_MAX_ATTEMPTS,
+        kpoc_recovery_max_attempts: int = KPOC_RECOVERY_MAX_ATTEMPTS,
+        kpoc_recovery_cooldown_s: float = KPOC_RECOVERY_COOLDOWN_S,
+        wwan_data_check_fn: Callable[[], bool] | None = None,
+        recovery_reboot_fn: Callable[[], bool] | None = None,
+        clock_epoch_fn: Callable[[], float] | None = None,
     ) -> None:
         self.at_dev = at_dev
         self.bridge_devs = tuple(bridge_devs)
@@ -1205,9 +1406,16 @@ class ModemDaemon:
         self.atag_boot_path = atag_boot_path
         self.reserved_mem_dir = reserved_mem_dir
         self._custom_run_dir = run_dir
+        self.recovery_state_path = recovery_state_path
+        self.boot_id_path = boot_id_path
         self.bootmode_retry_initial_s = bootmode_retry_initial_s
         self.bootmode_retry_max_s = bootmode_retry_max_s
         self.bootmode_max_attempts = max(1, int(bootmode_max_attempts))
+        self.kpoc_recovery_max_attempts = max(1, int(kpoc_recovery_max_attempts))
+        self.kpoc_recovery_cooldown_s = max(0.0, float(kpoc_recovery_cooldown_s))
+        self._wwan_data_check_fn = wwan_data_check_fn if wwan_data_check_fn is not None else is_wwan0_data_working
+        self._recovery_reboot_fn = recovery_reboot_fn if recovery_reboot_fn is not None else perform_kpoc_recovery_reboot
+        self._clock_epoch_fn = clock_epoch_fn if clock_epoch_fn is not None else time.time
 
         self.state = "init"
         self.bootmode: int | None = None
@@ -1215,6 +1423,12 @@ class ModemDaemon:
         self.deferred_attempts = 0
         self.deferred_waited_s = 0.0
         self.deferred_next_retry_s = 0.0
+        self.kpoc_recovery_attempts = 0
+        self.kpoc_recovery_last_epoch: float | None = None
+        self.kpoc_recovery_cooldown_s_remaining = 0.0
+        self.kpoc_recovery_reason: str | None = None
+        self.kpoc_recovery_corrupt = False
+        self._recovery_guard_cleared = False
         self._bringup_started = False
 
         self.stop_requested = False
@@ -2170,6 +2384,7 @@ class ModemDaemon:
                 self.nm_connected = True
                 self.nm_takeover_error = False
                 self._nm_takeover_warned = False
+                self._maybe_clear_kpoc_recovery_guard()
                 log(f"bridge{idx} AT*ENAP=1 -> OK")
                 self._write_bridge(idx, b"\r\nOK\r\n")
             else:
@@ -2316,7 +2531,13 @@ class ModemDaemon:
             "smem_present": self.bootmode_smem_present,
             "deferred_attempts": self.deferred_attempts,
             "deferred_next_retry_s": self.deferred_next_retry_s,
-            "degraded": self.state in ("deferred", "deferred_terminal"),
+            "degraded": self.state in DEGRADED_STATES,
+            "recovery_attempts": self.kpoc_recovery_attempts,
+            "recovery_max_attempts": self.kpoc_recovery_max_attempts,
+            "recovery_cooldown_s": round(self.kpoc_recovery_cooldown_s_remaining, 1),
+            "recovery_reason": self.kpoc_recovery_reason,
+            "recovery_last_epoch": self.kpoc_recovery_last_epoch,
+            "recovery_guard_corrupt": self.kpoc_recovery_corrupt,
             "active_slot": self.active_slot,
             "at_dlci": self.active_at_dlci,
             "urc_dlci": self.active_urc_dlci,
@@ -2427,7 +2648,9 @@ class ModemDaemon:
             ):
                 if now - self.last_pdp_try_t >= 10.0:
                     ok = self._activate_pdp_and_nm(apply_ip=(self.legacy_fallback and not self.mbm_enap_active))
-                    if not ok and self.mbm_enap_active:
+                    if ok:
+                        self._maybe_clear_kpoc_recovery_guard()
+                    elif self.mbm_enap_active:
                         log("PDP reactivation failed while NM-owned; notifying ModemManager")
                         self._emit_e2nap_disconnected()
             else:
@@ -2480,6 +2703,149 @@ class ModemDaemon:
                 except OSError:
                     pass
 
+    def _sync_kpoc_recovery_status(self) -> tuple[list[dict[str, object]], bool]:
+        attempts, corrupt = load_kpoc_recovery_state(self.recovery_state_path)
+        self.kpoc_recovery_attempts = len(attempts)
+        self.kpoc_recovery_corrupt = corrupt
+        self.kpoc_recovery_last_epoch = max((float(a["epoch"]) for a in attempts), default=None)
+        return attempts, corrupt
+
+    def _maybe_clear_kpoc_recovery_guard(self) -> None:
+        if self._recovery_guard_cleared:
+            return
+        if self.bootmode != 0 or self.state != "running" or not self._mm_ports_exposed:
+            return
+        if not self.no_data and not self.pdp_active:
+            return
+        try:
+            removed = clear_kpoc_recovery_state(self.recovery_state_path)
+        except OSError as exc:
+            log(f"warning: failed to clear KPOC recovery guard: errno={exc.errno}")
+            return
+        self._recovery_guard_cleared = True
+        self.kpoc_recovery_attempts = 0
+        self.kpoc_recovery_last_epoch = None
+        self.kpoc_recovery_cooldown_s_remaining = 0.0
+        self.kpoc_recovery_corrupt = False
+        self.kpoc_recovery_reason = None
+        if removed:
+            log("cleared KPOC recovery guard after verified bootmode=0x0 with modem ready")
+
+    def _handle_kpoc_terminal_state(self, bm: int) -> float | None:
+        """Handle terminal non-zero bootmode deferral.
+
+        Returns cooldown seconds to sleep before re-checking, or None to park
+        in a clean degraded state until stop_requested.
+        """
+        label = bootmode_label(bm)
+        attempts, corrupt = self._sync_kpoc_recovery_status()
+        self.deferred_next_retry_s = 0.0
+
+        if self.bootmode_smem_present:
+            self.state = "deferred_terminal"
+            self.kpoc_recovery_cooldown_s_remaining = 0.0
+            self.kpoc_recovery_reason = "smem_present"
+            log(
+                f"bootmode={bm:#x} {label}: modem deferred terminal state "
+                f"(attempt {self.deferred_attempts}/{self.bootmode_max_attempts}, "
+                f"waited={int(round(self.deferred_waited_s))}s, smem_present=True); "
+                "recovery reboot skipped because MD1 SMEM nodes are present"
+            )
+            return None
+
+        if self._wwan_data_check_fn():
+            self.state = "deferred_terminal"
+            self.kpoc_recovery_cooldown_s_remaining = 0.0
+            self.kpoc_recovery_reason = "wwan0_data_working"
+            log(
+                f"bootmode={bm:#x} {label}: recovery reboot skipped because {WWAN_IFACE} "
+                "data is working; staying up degraded"
+            )
+            return None
+
+        cur_boot_id = read_boot_id(self.boot_id_path)
+        now_epoch = float(self._clock_epoch_fn())
+        decision, cooldown_rem = evaluate_kpoc_recovery(
+            attempts,
+            corrupt=corrupt,
+            current_boot_id=cur_boot_id,
+            now_epoch=now_epoch,
+            max_attempts=self.kpoc_recovery_max_attempts,
+            cooldown_s=self.kpoc_recovery_cooldown_s,
+        )
+
+        if decision in ("cooldown", "clock_backwards"):
+            self.state = "kpoc_recovery_cooldown"
+            self.kpoc_recovery_cooldown_s_remaining = cooldown_rem
+            self.kpoc_recovery_reason = decision
+            log(
+                f"bootmode={bm:#x} {label}: KPOC recovery reboot waiting {int(round(cooldown_rem))}s "
+                f"({decision}, attempts={len(attempts)}/{self.kpoc_recovery_max_attempts})"
+            )
+            return cooldown_rem
+
+        if decision == "already_attempted_this_boot":
+            self.state = "deferred_terminal"
+            self.kpoc_recovery_cooldown_s_remaining = 0.0
+            self.kpoc_recovery_reason = decision
+            log(
+                f"bootmode={bm:#x} {label}: recovery reboot already attempted on this boot "
+                f"(attempts={len(attempts)}/{self.kpoc_recovery_max_attempts}); staying up degraded"
+            )
+            return None
+
+        if decision != "reboot":
+            reason_map = {
+                "exhausted": "max_attempts_reached",
+                "corrupt": "guard_state_corrupt",
+                "no_boot_id": "boot_id_unavailable",
+            }
+            self.state = "kpoc_recovery_exhausted"
+            self.kpoc_recovery_cooldown_s_remaining = 0.0
+            self.kpoc_recovery_reason = reason_map.get(decision, decision)
+            log(
+                f"bootmode={bm:#x} {label}: KPOC recovery exhausted "
+                f"(reason={self.kpoc_recovery_reason}, "
+                f"attempts={len(attempts)}/{self.kpoc_recovery_max_attempts}); "
+                "normal reboot (bootmode=0x0) required; staying up degraded"
+            )
+            return None
+
+        assert cur_boot_id is not None
+        new_attempts = list(attempts)
+        new_attempts.append({"boot_id": cur_boot_id, "epoch": now_epoch, "bootmode": hex(bm)})
+        try:
+            save_kpoc_recovery_state(self.recovery_state_path, new_attempts)
+        except OSError as exc:
+            self.state = "kpoc_recovery_exhausted"
+            self.kpoc_recovery_cooldown_s_remaining = 0.0
+            self.kpoc_recovery_reason = "guard_persist_failed"
+            log(
+                f"bootmode={bm:#x} {label}: failed to persist KPOC recovery guard "
+                f"(errno={exc.errno}); aborting recovery reboot; staying up degraded"
+            )
+            return None
+
+        self.kpoc_recovery_attempts = len(new_attempts)
+        self.kpoc_recovery_last_epoch = now_epoch
+        self.kpoc_recovery_cooldown_s_remaining = 0.0
+        self.kpoc_recovery_reason = "reboot_initiated"
+        self.state = "kpoc_recovery_rebooting"
+        log(
+            f"bootmode={bm:#x} {label}: initiating guarded KPOC recovery reboot "
+            f"(attempt {len(new_attempts)}/{self.kpoc_recovery_max_attempts}, "
+            f"smem_present=False, wwan0_working=False)"
+        )
+        ok = self._recovery_reboot_fn()
+        if not ok:
+            self.state = "kpoc_recovery_exhausted"
+            self.kpoc_recovery_reason = "reboot_cmd_failed"
+            log(
+                f"bootmode={bm:#x} {label}: KPOC recovery reboot failed; "
+                "guard recorded; staying up degraded"
+            )
+        return None
+
     def _wait_for_normal_bootmode(self) -> bool:
         """Check LK bootmode; defer with bounded backoff on readable non-zero values.
 
@@ -2506,6 +2872,7 @@ class ModemDaemon:
                 return True
 
             self.bootmode_smem_present = has_modem_smem_nodes(self.reserved_mem_dir)
+            self._sync_kpoc_recovery_status()
             if self.ctl_sock is None:
                 # Safe degraded bring-up under non-zero bootmode: clear any stale
                 # mm-ready marker and expose ctl.sock for status without mounting
@@ -2519,21 +2886,21 @@ class ModemDaemon:
                     )
                 self._setup_ctl_socket()
 
+            if self.deferred_attempts >= self.bootmode_max_attempts:
+                cooldown_wait = self._handle_kpoc_terminal_state(bm)
+                self._serve_ctl_during_wait(cooldown_wait)
+                if cooldown_wait is None:
+                    return False
+                continue
+
             self.deferred_attempts += 1
             label = bootmode_label(bm)
             if self.deferred_attempts >= self.bootmode_max_attempts:
-                self.state = "deferred_terminal"
-                self.deferred_next_retry_s = 0.0
-                log(
-                    f"bootmode={bm:#x} {label}: modem deferred terminal state "
-                    f"(attempt {self.deferred_attempts}/{self.bootmode_max_attempts}, "
-                    f"waited={int(round(self.deferred_waited_s))}s, "
-                    f"max_wait={int(round(self.bootmode_retry_max_s))}s, "
-                    f"smem_present={self.bootmode_smem_present}); "
-                    "normal reboot (bootmode=0x0) required; staying up degraded"
-                )
-                self._serve_ctl_during_wait(None)
-                return False
+                cooldown_wait = self._handle_kpoc_terminal_state(bm)
+                self._serve_ctl_during_wait(cooldown_wait)
+                if cooldown_wait is None:
+                    return False
+                continue
 
             delay_s = bootmode_retry_delay(
                 self.deferred_attempts,
@@ -2586,6 +2953,7 @@ class ModemDaemon:
             if not self.no_data:
                 self._activate_pdp_and_nm(apply_ip=self.legacy_fallback)
             self.state = "running"
+            self._maybe_clear_kpoc_recovery_guard()
             self.last_health_t = time.monotonic()
 
             while not self.stop_requested and not self.fatal_error:
@@ -2628,7 +2996,9 @@ class ModemDaemon:
                     and (time.monotonic() - self.last_pdp_try_t >= 5.0)
                 ):
                     ok = self._activate_pdp_and_nm(apply_ip=(self.legacy_fallback and not self.mbm_enap_active))
-                    if not ok and self.mbm_enap_active:
+                    if ok:
+                        self._maybe_clear_kpoc_recovery_guard()
+                    elif self.mbm_enap_active:
                         log("PDP reactivation failed while NM-owned; notifying ModemManager")
                         self._emit_e2nap_disconnected()
                 self._periodic_health_check()
@@ -2646,7 +3016,7 @@ class ModemDaemon:
     def shutdown(self) -> None:
         ready_path = self._mm_ready_path()
         ctl_path = self._ctl_sock_path()
-        if self.state in ("deferred", "deferred_terminal"):
+        if self.state in DEGRADED_STATES:
             if self._mm_ports_exposed or ready_path.exists():
                 withdraw_udev_mm_ports(
                     wwan_sys=Path("/sys/class/net") / WWAN_IFACE,
@@ -2719,7 +3089,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--legacy-fallback", action="store_true", help="Apply direct iproute2 fallback route/DNS before NM takes over")
     p.add_argument("--apns-conf", type=Path, default=None, help="Optional apns-conf.xml path override")
     p.add_argument("--atag-boot", type=Path, default=DEFAULT_ATAG_BOOT_PATH, help="Optional atag,boot path override")
+    p.add_argument("--reserved-mem-dir", type=Path, default=DEFAULT_RESERVED_MEM_DIR, help="Optional reserved-memory DT directory override")
     p.add_argument("--run-dir", type=Path, default=None, help="Optional runtime state directory override")
+    p.add_argument("--recovery-state", type=Path, default=DEFAULT_RECOVERY_STATE_PATH, help="Optional KPOC recovery guard state file override")
     return p
 
 
@@ -2737,7 +3109,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             log(f"check-only bootmode={bm:#x} {bootmode_label(bm)} state=missing_modules missing_modules={missing}")
             return 1
         if bm != 0:
-            smem_ok = has_modem_smem_nodes()
+            smem_ok = has_modem_smem_nodes(args.reserved_mem_dir)
             log(
                 f"check-only bootmode={bm:#x} {bootmode_label(bm)} state=deferred "
                 f"smem_present={smem_ok} missing_modules={missing}"
@@ -2751,7 +3123,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         no_data=bool(args.no_data),
         legacy_fallback=bool(args.legacy_fallback),
         atag_boot_path=args.atag_boot,
+        reserved_mem_dir=args.reserved_mem_dir,
         run_dir=args.run_dir,
+        recovery_state_path=args.recovery_state,
     )
     return daemon.run()
 

@@ -1009,15 +1009,22 @@ class TestModemDaemonHelpers(unittest.TestCase):
             rmem = root / "reserved-memory"
             rmem.mkdir()
             (rmem / "mblock-25-ccci_tag_mem").mkdir()
+            (rmem / "mblock-30-ap_md_nc_smem").mkdir()
+            (rmem / "mblock-31-ap_md_c_smem").mkdir()
             run_dir = root / "run"
             run_dir.mkdir()
             stale_ready = run_dir / "mm-ready"
             stale_ready.write_bytes(b"1\n")
+            guard = root / "kpoc-recovery.json"
+            reboots: list[int] = []
 
             daemon = MOD.ModemDaemon(
                 atag_boot_path=atag,
                 reserved_mem_dir=rmem,
                 run_dir=run_dir,
+                recovery_state_path=guard,
+                wwan_data_check_fn=lambda: False,
+                recovery_reboot_fn=lambda: (reboots.append(1), True)[1],
             )
             waits: list[float | None] = []
             logs: list[str] = []
@@ -1042,8 +1049,11 @@ class TestModemDaemonHelpers(unittest.TestCase):
                     self.assertEqual(st["state"], "deferred_terminal")
                     self.assertEqual(st["bootmode"], "0x8")
                     self.assertEqual(st["bootmode_label"], "KPOC")
-                    self.assertFalse(st["smem_present"])
+                    self.assertTrue(st["smem_present"])
                     self.assertEqual(st["deferred_attempts"], 6)
+                    self.assertEqual(st["recovery_attempts"], 0)
+                    self.assertEqual(st["recovery_max_attempts"], 2)
+                    self.assertEqual(st["recovery_reason"], "smem_present")
                     self.assertTrue(st["degraded"])
                     daemon.stop_requested = True
 
@@ -1062,6 +1072,8 @@ class TestModemDaemonHelpers(unittest.TestCase):
 
             self.assertEqual(rc, 0)
             self.assertEqual(waits, [10.0, 20.0, 40.0, 80.0, 120.0, None])
+            self.assertEqual(reboots, [])
+            self.assertFalse(guard.exists())
             self.assertEqual(daemon.state, "deferred_terminal")
             self.assertFalse(stale_ready.exists())
             self.assertFalse((run_dir / "ctl.sock").exists())
@@ -1073,8 +1085,460 @@ class TestModemDaemonHelpers(unittest.TestCase):
             m_td.assert_not_called()
             m_unload.assert_not_called()
             self.assertTrue(any("bootmode=0x8 KPOC: modem deferred, retry in 10s" in ln for ln in logs))
-            self.assertTrue(any("deferred terminal state" in ln for ln in logs))
+            self.assertTrue(any("recovery reboot skipped because MD1 SMEM nodes are present" in ln for ln in logs))
             self.assertFalse(any("FATAL:" in ln for ln in logs))
+
+    def test_kpoc_recovery_helpers_and_reboot_ordering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            guard = root / "state" / "kpoc-recovery.json"
+            self.assertEqual(MOD.load_kpoc_recovery_state(guard), ([], False))
+
+            attempts = [{"boot_id": "boot-1", "epoch": 1000.0, "bootmode": "0x8"}]
+            MOD.save_kpoc_recovery_state(guard, attempts)
+            self.assertEqual(MOD.load_kpoc_recovery_state(guard), (attempts, False))
+            self.assertEqual(guard.stat().st_mode & 0o777, 0o600)
+
+            self.assertEqual(
+                MOD.evaluate_kpoc_recovery([], corrupt=False, current_boot_id="b1", now_epoch=1000.0),
+                ("reboot", 0.0),
+            )
+            self.assertEqual(
+                MOD.evaluate_kpoc_recovery(attempts, corrupt=False, current_boot_id="boot-1", now_epoch=2000.0),
+                ("already_attempted_this_boot", 0.0),
+            )
+            self.assertEqual(
+                MOD.evaluate_kpoc_recovery(attempts, corrupt=False, current_boot_id="boot-2", now_epoch=1300.0),
+                ("cooldown", 600.0),
+            )
+            self.assertEqual(
+                MOD.evaluate_kpoc_recovery(attempts, corrupt=False, current_boot_id="boot-2", now_epoch=500.0),
+                ("clock_backwards", 900.0),
+            )
+            self.assertEqual(
+                MOD.evaluate_kpoc_recovery(attempts, corrupt=False, current_boot_id="boot-2", now_epoch=1900.0),
+                ("reboot", 0.0),
+            )
+            two = attempts + [{"boot_id": "boot-2", "epoch": 1900.0, "bootmode": "0x8"}]
+            self.assertEqual(
+                MOD.evaluate_kpoc_recovery(two, corrupt=False, current_boot_id="boot-3", now_epoch=9999.0),
+                ("exhausted", 0.0),
+            )
+            self.assertEqual(
+                MOD.evaluate_kpoc_recovery([], corrupt=True, current_boot_id="b1", now_epoch=1000.0),
+                ("corrupt", 0.0),
+            )
+            self.assertEqual(
+                MOD.evaluate_kpoc_recovery([], corrupt=False, current_boot_id=None, now_epoch=1000.0),
+                ("no_boot_id", 0.0),
+            )
+
+            guard.write_text("{not-json", encoding="utf-8")
+            self.assertEqual(MOD.load_kpoc_recovery_state(guard), ([], True))
+            guard.write_text(json.dumps({"attempts": [{"boot_id": "", "epoch": 1}]}), encoding="utf-8")
+            self.assertEqual(MOD.load_kpoc_recovery_state(guard), ([], True))
+            guard.write_text(json.dumps({"attempts": [{"boot_id": "b1", "epoch": True}]}), encoding="utf-8")
+            self.assertEqual(MOD.load_kpoc_recovery_state(guard), ([], True))
+            self.assertTrue(MOD.clear_kpoc_recovery_state(guard))
+            self.assertFalse(MOD.clear_kpoc_recovery_state(guard))
+
+            # is_wwan0_data_working() matrix.
+            sys_net = root / "net"
+            sys_net.mkdir()
+            self.assertFalse(MOD.is_wwan0_data_working(sys_net_dir=sys_net))
+            wwan_dir = sys_net / "wwan0"
+            wwan_dir.mkdir()
+            (wwan_dir / "flags").write_text("0x90\n", encoding="utf-8")  # IFF_UP unset
+            self.assertFalse(MOD.is_wwan0_data_working(sys_net_dir=sys_net))
+            (wwan_dir / "flags").write_text("0x91\n", encoding="utf-8")  # IFF_UP set
+
+            def fake_no_ip(_argv, _t):
+                return subprocess.CompletedProcess([], 0, "", "")
+
+            self.assertFalse(MOD.is_wwan0_data_working(sys_net_dir=sys_net, cmd_fn=fake_no_ip))
+
+            def fake_ip_and_204(argv, _t):
+                if argv[0].endswith("ip"):
+                    return subprocess.CompletedProcess(list(argv), 0, "6: wwan0 inet 10.0.0.1/32 scope global\n", "")
+                return subprocess.CompletedProcess(list(argv), 0, "204", "")
+
+            self.assertTrue(MOD.is_wwan0_data_working(sys_net_dir=sys_net, cmd_fn=fake_ip_and_204))
+
+            def fake_ip_and_fail(argv, _t):
+                if argv[0].endswith("ip"):
+                    return subprocess.CompletedProcess(list(argv), 0, "6: wwan0 inet 10.0.0.1/32 scope global\n", "")
+                return subprocess.CompletedProcess(list(argv), 28, "000", "")
+
+            self.assertFalse(MOD.is_wwan0_data_working(sys_net_dir=sys_net, cmd_fn=fake_ip_and_fail))
+
+            # perform_kpoc_recovery_reboot(): speech MUST stop strictly before reboot.
+            calls: list[list[str]] = []
+
+            def fake_sys(argv, _t):
+                calls.append(list(argv[1:]))
+                return subprocess.CompletedProcess(list(argv), 0, "", "")
+
+            with mock.patch.object(MOD, "log"):
+                self.assertTrue(MOD.perform_kpoc_recovery_reboot(cmd_fn=fake_sys))
+            self.assertEqual(calls, [["stop", "kingkong-11-speech.service"], ["reboot"]])
+
+            calls.clear()
+
+            def fake_sys_stop_fail(argv, _t):
+                calls.append(list(argv[1:]))
+                rc = 1 if argv[1] == "stop" else 0
+                return subprocess.CompletedProcess(list(argv), rc, "", "")
+
+            with mock.patch.object(MOD, "log"):
+                self.assertTrue(MOD.perform_kpoc_recovery_reboot(cmd_fn=fake_sys_stop_fail))
+            self.assertEqual(calls, [["stop", "kingkong-11-speech.service"], ["reboot"]])
+
+            def fake_sys_reb_fail(argv, _t):
+                rc = 1 if argv[1] == "reboot" else 0
+                return subprocess.CompletedProcess(list(argv), rc, "", "")
+
+            with mock.patch.object(MOD, "log"):
+                self.assertFalse(MOD.perform_kpoc_recovery_reboot(cmd_fn=fake_sys_reb_fail))
+
+    def test_kpoc_recovery_full_matrix(self):
+        import threading
+
+        def _query_ctl(daemon, sock_path: Path) -> dict[str, object]:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(2.0)
+            sock.connect(str(sock_path))
+            sock.sendall(json.dumps({"cmd": "status"}).encode("utf-8"))
+            t = threading.Thread(target=lambda: daemon._handle_ctl_client(daemon.ctl_sock.accept()[0]))
+            t.start()
+            raw = sock.recv(4096)
+            t.join(timeout=2.0)
+            sock.close()
+            return json.loads(raw.decode("utf-8"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            atag = root / "atag,boot"
+            atag.write_bytes(struct.pack("<4I", 16, 0x41000802, 8, 2))
+            rmem = root / "reserved-memory"
+            rmem.mkdir()
+            (rmem / "mblock-25-ccci_tag_mem").mkdir()  # SMEM absent
+            run_dir = root / "run"
+            run_dir.mkdir()
+            guard = root / "kpoc-recovery.json"
+            boot_id_file = root / "boot_id"
+
+            # 1) Boot 1: defer -> guarded recovery reboot attempt 1/2 (state saved BEFORE reboot).
+            boot_id_file.write_text("boot-uuid-1\n", encoding="utf-8")
+            events: list[str] = []
+
+            def fake_reboot_1():
+                saved, corrupt = MOD.load_kpoc_recovery_state(guard)
+                self.assertFalse(corrupt)
+                self.assertEqual(len(saved), 1)
+                self.assertEqual(saved[0]["boot_id"], "boot-uuid-1")
+                self.assertEqual(saved[0]["epoch"], 1000.0)
+                self.assertEqual(saved[0]["bootmode"], "0x8")
+                events.append("reboot-1")
+                return True
+
+            d1 = MOD.ModemDaemon(
+                atag_boot_path=atag,
+                reserved_mem_dir=rmem,
+                run_dir=run_dir,
+                recovery_state_path=guard,
+                boot_id_path=boot_id_file,
+                wwan_data_check_fn=lambda: False,
+                recovery_reboot_fn=fake_reboot_1,
+                clock_epoch_fn=lambda: 1000.0,
+            )
+            waits1: list[float | None] = []
+
+            def fake_wait_1(wait_s):
+                waits1.append(wait_s)
+                if wait_s is None:
+                    payload = _query_ctl(d1, run_dir / "ctl.sock")
+                    self.assertTrue(payload["ok"])
+                    st = payload["status"]
+                    self.assertEqual(st["state"], "kpoc_recovery_rebooting")
+                    self.assertTrue(st["degraded"])
+                    self.assertEqual(st["recovery_attempts"], 1)
+                    self.assertEqual(st["recovery_max_attempts"], 2)
+                    self.assertEqual(st["recovery_reason"], "reboot_initiated")
+                    d1.stop_requested = True
+
+            with (
+                mock.patch.object(MOD, "log"),
+                mock.patch.object(d1, "_serve_ctl_during_wait", side_effect=fake_wait_1),
+                mock.patch.object(MOD, "ensure_real_root_mounts") as m_mount,
+                mock.patch.object(MOD, "load_modem_modules") as m_load,
+                mock.patch.object(MOD, "unload_md1_boot") as m_unload,
+                mock.patch.object(d1, "_teardown_nm_connection") as m_td,
+            ):
+                self.assertEqual(d1.run(), 0)
+            self.assertEqual(waits1, [10.0, 20.0, 40.0, 80.0, 120.0, None])
+            self.assertEqual(events, ["reboot-1"])
+            m_mount.assert_not_called()
+            m_load.assert_not_called()
+            m_unload.assert_not_called()
+            m_td.assert_not_called()
+
+            # 2) Same-boot restart: already attempted on boot-uuid-1 -> no reboot.
+            d_same = MOD.ModemDaemon(
+                atag_boot_path=atag,
+                reserved_mem_dir=rmem,
+                run_dir=run_dir,
+                recovery_state_path=guard,
+                boot_id_path=boot_id_file,
+                wwan_data_check_fn=lambda: False,
+                recovery_reboot_fn=lambda: (events.append("BAD-same"), True)[1],
+                clock_epoch_fn=lambda: 1100.0,
+            )
+            with (
+                mock.patch.object(MOD, "log"),
+                mock.patch.object(d_same, "_serve_ctl_during_wait", side_effect=lambda w: setattr(d_same, "stop_requested", w is None)),
+            ):
+                self.assertEqual(d_same.run(), 0)
+            self.assertEqual(d_same.state, "deferred_terminal")
+            self.assertEqual(d_same.kpoc_recovery_reason, "already_attempted_this_boot")
+            self.assertEqual(events, ["reboot-1"])
+
+            # 3) Boot 2: cooldown (elapsed=300s < 900s) -> wait 600s -> attempt 2/2.
+            boot_id_file.write_text("boot-uuid-2\n", encoding="utf-8")
+            now_box = [1300.0]
+            waits2: list[float | None] = []
+
+            d2 = MOD.ModemDaemon(
+                atag_boot_path=atag,
+                reserved_mem_dir=rmem,
+                run_dir=run_dir,
+                recovery_state_path=guard,
+                boot_id_path=boot_id_file,
+                wwan_data_check_fn=lambda: False,
+                recovery_reboot_fn=lambda: (events.append("reboot-2"), True)[1],
+                clock_epoch_fn=lambda: now_box[0],
+            )
+
+            def fake_wait_2(wait_s):
+                waits2.append(wait_s)
+                if wait_s == 600.0:
+                    payload = _query_ctl(d2, run_dir / "ctl.sock")
+                    st = payload["status"]
+                    self.assertEqual(st["state"], "kpoc_recovery_cooldown")
+                    self.assertTrue(st["degraded"])
+                    self.assertEqual(st["recovery_cooldown_s"], 600.0)
+                    self.assertEqual(st["recovery_reason"], "cooldown")
+                    now_box[0] = 1900.0
+                elif wait_s is None:
+                    d2.stop_requested = True
+
+            with (
+                mock.patch.object(MOD, "log"),
+                mock.patch.object(d2, "_serve_ctl_during_wait", side_effect=fake_wait_2),
+            ):
+                self.assertEqual(d2.run(), 0)
+            self.assertEqual(waits2, [10.0, 20.0, 40.0, 80.0, 120.0, 600.0, None])
+            self.assertEqual(events, ["reboot-1", "reboot-2"])
+            saved2, _ = MOD.load_kpoc_recovery_state(guard)
+            self.assertEqual([e["boot_id"] for e in saved2], ["boot-uuid-1", "boot-uuid-2"])
+
+            # 4) Boot 3: exhausted (2/2) -> never reboot, state=kpoc_recovery_exhausted, exit 0.
+            boot_id_file.write_text("boot-uuid-3\n", encoding="utf-8")
+            d3 = MOD.ModemDaemon(
+                atag_boot_path=atag,
+                reserved_mem_dir=rmem,
+                run_dir=run_dir,
+                recovery_state_path=guard,
+                boot_id_path=boot_id_file,
+                wwan_data_check_fn=lambda: False,
+                recovery_reboot_fn=lambda: (events.append("BAD-exhausted"), True)[1],
+                clock_epoch_fn=lambda: 9999.0,
+            )
+
+            def fake_wait_3(wait_s):
+                if wait_s is None:
+                    payload = _query_ctl(d3, run_dir / "ctl.sock")
+                    st = payload["status"]
+                    self.assertEqual(st["state"], "kpoc_recovery_exhausted")
+                    self.assertTrue(st["degraded"])
+                    self.assertEqual(st["recovery_attempts"], 2)
+                    self.assertEqual(st["recovery_reason"], "max_attempts_reached")
+                    d3.stop_requested = True
+
+            with (
+                mock.patch.object(MOD, "log"),
+                mock.patch.object(d3, "_serve_ctl_during_wait", side_effect=fake_wait_3),
+            ):
+                self.assertEqual(d3.run(), 0)
+            self.assertEqual(events, ["reboot-1", "reboot-2"])
+
+            # 5) wwan0 data working -> never reboot even with empty guard.
+            wwan_guard = root / "wwan-ok-guard.json"
+            dw = MOD.ModemDaemon(
+                atag_boot_path=atag,
+                reserved_mem_dir=rmem,
+                run_dir=run_dir,
+                recovery_state_path=wwan_guard,
+                boot_id_path=boot_id_file,
+                wwan_data_check_fn=lambda: True,
+                recovery_reboot_fn=lambda: (events.append("BAD-wwan-ok"), True)[1],
+                clock_epoch_fn=lambda: 9999.0,
+            )
+            with (
+                mock.patch.object(MOD, "log"),
+                mock.patch.object(dw, "_serve_ctl_during_wait", side_effect=lambda w: setattr(dw, "stop_requested", w is None)),
+            ):
+                self.assertEqual(dw.run(), 0)
+            self.assertEqual(dw.state, "deferred_terminal")
+            self.assertEqual(dw.kpoc_recovery_reason, "wwan0_data_working")
+            self.assertFalse(wwan_guard.exists())
+
+            # 6) Corrupt guard -> fail safe, never reboot, exit 0.
+            bad_guard = root / "corrupt-guard.json"
+            bad_guard.write_text("corrupt", encoding="utf-8")
+            dc = MOD.ModemDaemon(
+                atag_boot_path=atag,
+                reserved_mem_dir=rmem,
+                run_dir=run_dir,
+                recovery_state_path=bad_guard,
+                boot_id_path=boot_id_file,
+                wwan_data_check_fn=lambda: False,
+                recovery_reboot_fn=lambda: (events.append("BAD-corrupt"), True)[1],
+                clock_epoch_fn=lambda: 9999.0,
+            )
+            with (
+                mock.patch.object(MOD, "log"),
+                mock.patch.object(dc, "_serve_ctl_during_wait", side_effect=lambda w: setattr(dc, "stop_requested", w is None)),
+            ):
+                self.assertEqual(dc.run(), 0)
+            self.assertEqual(dc.state, "kpoc_recovery_exhausted")
+            self.assertEqual(dc.kpoc_recovery_reason, "guard_state_corrupt")
+            self.assertTrue(dc.kpoc_recovery_corrupt)
+
+            # 7) Reboot command failure -> stays exhausted, guard retained, exit 0.
+            fail_guard = root / "fail-guard.json"
+            df = MOD.ModemDaemon(
+                atag_boot_path=atag,
+                reserved_mem_dir=rmem,
+                run_dir=run_dir,
+                recovery_state_path=fail_guard,
+                boot_id_path=boot_id_file,
+                wwan_data_check_fn=lambda: False,
+                recovery_reboot_fn=lambda: False,
+                clock_epoch_fn=lambda: 5000.0,
+            )
+            with (
+                mock.patch.object(MOD, "log"),
+                mock.patch.object(df, "_serve_ctl_during_wait", side_effect=lambda w: setattr(df, "stop_requested", w is None)),
+            ):
+                self.assertEqual(df.run(), 0)
+            self.assertEqual(df.state, "kpoc_recovery_exhausted")
+            self.assertEqual(df.kpoc_recovery_reason, "reboot_cmd_failed")
+            self.assertTrue(fail_guard.exists())
+
+            # 8) Guard persist failure -> aborts reboot, stays exhausted, exit 0.
+            persist_guard = root / "persist-guard.json"
+            dp = MOD.ModemDaemon(
+                atag_boot_path=atag,
+                reserved_mem_dir=rmem,
+                run_dir=run_dir,
+                recovery_state_path=persist_guard,
+                boot_id_path=boot_id_file,
+                wwan_data_check_fn=lambda: False,
+                recovery_reboot_fn=lambda: (events.append("BAD-persist"), True)[1],
+                clock_epoch_fn=lambda: 5000.0,
+            )
+            with (
+                mock.patch.object(MOD, "log"),
+                mock.patch.object(MOD, "save_kpoc_recovery_state", side_effect=OSError(28, "ENOSPC")),
+                mock.patch.object(dp, "_serve_ctl_during_wait", side_effect=lambda w: setattr(dp, "stop_requested", w is None)),
+            ):
+                self.assertEqual(dp.run(), 0)
+            self.assertEqual(dp.state, "kpoc_recovery_exhausted")
+            self.assertEqual(dp.kpoc_recovery_reason, "guard_persist_failed")
+            self.assertEqual(events, ["reboot-1", "reboot-2"])
+
+            # 9) Normal boot 0x0 failure BEFORE modem ready does NOT clear guard.
+            atag.write_bytes(struct.pack("<4I", 16, 0x41000802, 0, 2))
+            self.assertTrue(guard.exists())
+            dn_fail = MOD.ModemDaemon(
+                atag_boot_path=atag,
+                reserved_mem_dir=rmem,
+                run_dir=run_dir,
+                recovery_state_path=guard,
+                no_data=False,
+            )
+            with (
+                mock.patch.object(MOD, "log"),
+                mock.patch.object(MOD, "ensure_real_root_mounts"),
+                mock.patch.object(MOD, "load_modem_modules"),
+                mock.patch.object(dn_fail, "_load_apns_xml"),
+                mock.patch.object(dn_fail, "_init_mux_and_sim"),
+                mock.patch.object(dn_fail, "_open_bridges_and_notify_mm", side_effect=RuntimeError("boom")),
+                mock.patch.object(dn_fail, "_teardown_nm_connection"),
+                mock.patch.object(MOD, "unload_md1_boot"),
+            ):
+                self.assertEqual(dn_fail.run(), 1)
+            self.assertTrue(guard.exists())
+
+            # 10) Normal boot 0x0 with no_data=False and pdp_active=False keeps guard until PDP active.
+            dn_ok = MOD.ModemDaemon(
+                atag_boot_path=atag,
+                reserved_mem_dir=rmem,
+                run_dir=run_dir,
+                recovery_state_path=guard,
+                no_data=False,
+            )
+
+            def fake_expose():
+                dn_ok._mm_ports_exposed = True
+                dn_ok.stop_requested = True
+
+            with (
+                mock.patch.object(MOD, "log"),
+                mock.patch.object(MOD, "ensure_real_root_mounts"),
+                mock.patch.object(MOD, "load_modem_modules"),
+                mock.patch.object(dn_ok, "_load_apns_xml"),
+                mock.patch.object(dn_ok, "_init_mux_and_sim"),
+                mock.patch.object(dn_ok, "_open_bridges_and_notify_mm", side_effect=fake_expose),
+                mock.patch.object(dn_ok, "_activate_pdp_and_nm", return_value=False),
+                mock.patch.object(dn_ok, "_teardown_nm_connection"),
+                mock.patch.object(MOD, "unload_md1_boot"),
+            ):
+                self.assertEqual(dn_ok.run(), 0)
+            self.assertTrue(guard.exists())
+
+            # Once PDP activates on bootmode=0x0 with modem ready, guard clears.
+            dn_ok._mm_ports_exposed = True
+            dn_ok.pdp_active = True
+            dn_ok._maybe_clear_kpoc_recovery_guard()
+            self.assertFalse(guard.exists())
+
+            # Normal boot 0x0 with no_data=True clears guard once state=running and mm ports exposed.
+            MOD.save_kpoc_recovery_state(guard, [{"boot_id": "boot-uuid-1", "epoch": 1000.0, "bootmode": "0x8"}])
+            dn_nodata = MOD.ModemDaemon(
+                atag_boot_path=atag,
+                reserved_mem_dir=rmem,
+                run_dir=run_dir,
+                recovery_state_path=guard,
+                no_data=True,
+            )
+
+            def fake_expose_nodata():
+                dn_nodata._mm_ports_exposed = True
+                dn_nodata.stop_requested = True
+
+            with (
+                mock.patch.object(MOD, "log"),
+                mock.patch.object(MOD, "ensure_real_root_mounts"),
+                mock.patch.object(MOD, "load_modem_modules"),
+                mock.patch.object(dn_nodata, "_load_apns_xml"),
+                mock.patch.object(dn_nodata, "_init_mux_and_sim"),
+                mock.patch.object(dn_nodata, "_open_bridges_and_notify_mm", side_effect=fake_expose_nodata),
+                mock.patch.object(dn_nodata, "_teardown_nm_connection"),
+                mock.patch.object(MOD, "unload_md1_boot"),
+            ):
+                self.assertEqual(dn_nodata.run(), 0)
+            self.assertFalse(guard.exists())
 
     def test_run_recovers_when_bootmode_transitions_to_normal(self):
         with tempfile.TemporaryDirectory() as tmp:
