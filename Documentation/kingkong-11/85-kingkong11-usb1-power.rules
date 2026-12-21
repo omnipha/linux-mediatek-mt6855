@@ -1,0 +1,17 @@
+# Cubot KingKong 11 (MT6855): keep the MUSB USB 2.0 root hub powered on (#114).
+# /lib/udev/hwdb.d/60-autosuspend-chromiumos.hwdb matches usb:v1D6Bp0002* and
+# /lib/udev/rules.d/60-autosuspend.rules writes power/control="auto" at coldplug,
+# overriding usb_disable_autosuspend(rhdev) in drivers/usb/musb/musb_host.c.
+# Numbered after 60-autosuspend.rules and matched on add|change|bind so coldplug
+# and udevadm trigger remain idempotent.
+
+ACTION!="add|change|bind", GOTO="kk11_usb1_power_end"
+
+# MUSB root hub (usb1): keep power/control="on" so runtime suspend cannot miss
+# hot-plug or reconnect events on MT6855.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1d6b", ATTR{idProduct}=="0002", ENV{OF_COMPATIBLE_0}=="mediatek,mt6855-usb20", TEST=="power/control", ATTR{power/control}="on"
+
+# MUSB platform device (musb-hdrc.2.auto): keep power/control="on" alongside its root hub.
+SUBSYSTEM=="platform", KERNEL=="musb-hdrc.*", ENV{OF_COMPATIBLE_0}=="mediatek,mt6855-usb20", TEST=="power/control", ATTR{power/control}="on"
+
+LABEL="kk11_usb1_power_end"
