@@ -3416,5 +3416,39 @@ Measured on `KINGKONG_11`, kernel `7.3.8-00056-g845a69a53e29`, boot `a3c55e85-09
   - Real coupled restart (`systemctl restart kingkong-11-modem.service`, `22:28:42 CET`, `rc=0`): `speech` stopped (`22:28:42.466386`) before `modem` SIGTERM (`22:28:42.467589`), `unloaded mtk_md1_boot (attempt 1/10)` (`22:28:43.855727`), restarted as `modem` `PID 11241` / `speech` `PID 11243` (`NRestarts=0`).
   - Post-restart state: `modem ctl.sock` `state="running"`, `bootmode="0x0"`, `degraded=false`, `recovery_attempts=0`, `recovery_max_attempts=2`, `recovery_cooldown_s=0.0`, `recovery_reason=null`, `recovery_guard_corrupt=false`, `dlcis_opened=7`, `frames_bad_fcs=0`, `pdp_active=true`, `pdp_aid=0`, `has_ipv4=true`, `dns_count=2`, `nm_connected=true`, `mbm_enap_active=true`, `nm_takeover_error=false`; `speech ctl.sock` `state="ready"`, `md_alive_acked=true`, `rx_parse_errs=0`, `mm_connected=true`, `reopens=0`; `mmcli` `connected`/`home`/`attached`/`signal=40`; forced `curl -4 --interface wwan0` HTTP **`204`** (`rx_bytes 0 -> 291`, `+291 B`); `deck.service` + `pipewire.service` + `kingkong11-gpu-init` + `kingkong-11-usb-otg` + `kingkong-11-watchdog` + `ModemManager` + `NetworkManager` active; `/proc/pvr/status` `OK`, `Server Errors: 0`, `HWR Event Count: 0`; `systemctl --failed`: `0`; `0` kernel panic/Oops/BUG/SError since restart; `boot_id` unchanged; `/var/lib/kingkong-11/kpoc-recovery.json` absent; rollback images (`/root/boot_a-rollback-7.3.8-g76551e4c9508.img`, `/var/backups/kingkong11-ota/boot_a.prev.img`), `boot_b`, and `stash@{0}..stash@{6}` preserved.
 
+## 2026-12-21 22:38–22:41 CET: `#103(3)` journald retention bump (`128M -> 512M`) & pre-reboot KPOC guard check (userspace only, no flash)
+
+- **Baseline before change (`KINGKONG_11`, `7.3.8-g207d2909935a`, `boot_id 36fba012-6c45-4eb6-a7c5-d82763523282`, `bootmode=0x0`):**
+  - Config `/etc/systemd/journald.conf.d/99-kingkong11-persistent.conf` (`84 B`): `Storage=persistent`, `SystemMaxUse=128M`, `RuntimeMaxUse=64M`, `SyncIntervalSec=5s` (no `SystemKeepFree`).
+  - `du -sh /var/log/journal`: `124M` (`37` files under `/var/log/journal/<machine-id>/`).
+  - `journalctl --disk-usage`: `Archived and active journals take up 123.3M in the file system.`
+  - `journalctl --list-boots`: `17` retained boots (`-16..0`); oldest retained boot (`head -1` row): `-16 ef23874fcd41450cbbaae07847400e16 Sun 2026-12-20 21:28:42 CET Sun 2026-12-20 22:09:13 CET`.
+  - `systemd-journald` startup line on boot `0`: `System Journal (/var/log/journal/<machine-id>) is 126.8M, max 128M, 1.1M free.` (immediate rotation pressure). `Runtime Journal ... is 8M, max 64M, 56M free.`; flush `76.006ms for 1988 entries`.
+  - Boot sequence timestamps & uptime span (boot `36fba012`, measured at `22:39–22:40 CET`): `uptime -s` `2026-12-21 21:27:37 CET`, uptime `4326.50 s` (`~1 h 12 m`); `systemd-analyze`: `22.749s (kernel) + 1min 35.174s (userspace) = 1min 57.924s`, `graphical.target reached after 1min 35.162s in userspace`; first boot-`0` journal entry `2026-12-21T21:28:01+01:00` (`Missed 734 kernel messages`, first kernel monotonic `[23.372601]`), last baseline entry `2026-12-21T22:40:21+01:00` (`12022` entries, last kernel monotonic `[4358.772402]`).
+  - Pre-change `journalctl --header`: first archived journal `State: ARCHIVED`, `Disk usage: 2.8M`, `Head/Tail` `2026-12-20 21:28:42..22:27:30 CET`.
+  - Disk headroom (`/` = `/dev/sdc66`): `205G` total (`219,660,144,640 B`), `40G` used (`41,986,621,440 B`), `156G` avail (`166,489,624,576 B`, `21%`); max `+384M` (`~0.38G`) growth leaves `~155.6G` free (`> 120G`).
+  - Pre-change runtime health: `systemctl --failed` `0`; `modem ctl.sock` `state="running"`, `bootmode="0x0"`, `degraded=false`, `recovery_attempts=0`, `pdp_active=true`, `nm_connected=true`, `wwan0_rx_bytes=14060`; `speech ctl.sock` `state="ready"`, `md_alive_acked=true`, `reopens=0`; `deck`, `ModemManager`, `NetworkManager`, `kingkong-11-usb-otg`, `kingkong-11-watchdog`, `kingkong11-gpu-init` all `active`.
+- **Retention bump deployed & verified live (no reboot yet):**
+  - Tracked `Documentation/kingkong-11/journald-persistent.conf` (`Storage=persistent`, `SystemMaxUse=512M`, `SystemKeepFree=4G`, `RuntimeMaxUse=64M`, `SyncIntervalSec=5s`) with comment header citing `#103(3)` and `#109`; updated inline heredoc in `Documentation/kingkong-11/kingkong-11-rootfs-sync` to match.
+  - Installed byte-identically (`cmp` clean) to `/etc/systemd/journald.conf.d/99-kingkong11-persistent.conf` (`0644 root:root`) and `/usr/local/sbin/kingkong-11-rootfs-sync` (`0755 root:root`).
+  - `systemctl restart systemd-journald`: `ActiveState=active`, `MainPID=12897`, `NRestarts=0`, `systemd-analyze cat-config systemd/journald.conf` shows `Storage=persistent`, `SystemMaxUse=512M`, `SystemKeepFree=4G`, `RuntimeMaxUse=64M`, `SyncIntervalSec=5s`.
+  - Journald live line: `System Journal (/var/log/journal/<machine-id>) is 123.3M, max 512M, 388.6M free.`
+  - `journalctl --disk-usage`: `123.3M`; `du -sh /var/log/journal`: `124M`; `df -h /`: `205G` total, `40G` used, `156G` free (`21%`).
+  - Active `system.journal` header: `State: ONLINE`, `Boot ID: 36fba0126c454eb6a7c5d82763523282`, `Rotate suggested: no`, `Disk usage: 8M`, `Tail monotonic timestamp: 1h 13min 24.267s`.
+  - Zero logs lost: oldest boot `-16 ef23874fcd41450cbbaae07847400e16` (`2026-12-20 21:28:42..22:09:13 CET`) still present; boot `0` continuous from `2026-12-21T21:28:01+01:00` through `22:41:04+01:00`.
+- **KPOC guard non-regression check (step 2, no code change):**
+  - `cmp`: `/usr/local/sbin/kingkong-11-modem` and `/etc/systemd/system/kingkong-11-modem.service` byte-identical to repo copies.
+  - `systemd-analyze verify /etc/systemd/system/kingkong-11-modem.service /etc/systemd/system/kingkong-11-speech.service`: `rc=0`.
+  - `/var/lib/kingkong-11/kpoc-recovery.json`: absent (no attempts added).
+  - `--check-only` matrix (`--atag-boot` / `--reserved-mem-dir` / `--run-dir` isolation): live `0x0` -> `rc=0 state=ready`; sim `0x0` -> `rc=0 state=ready`; sim `0x8` (SMEM present) -> `rc=0 state=deferred smem_present=True`; sim `0x8` (SMEM empty) -> `rc=0 state=deferred smem_present=False`; sim missing -> `rc=1 state=fatal`.
+- **Pre-reboot safety check (before step 1c single reboot):**
+  - `/root/boot_a-rollback-7.3.8-g76551e4c9508.img`: intact (`67108864 B`, `ANDROID!` v4, embedded `7.3.8-g76551e4c9508`).
+  - `/var/backups/kingkong11-ota/boot_a.prev.img`: intact (`67108864 B`, `ANDROID!` v4, embedded `7.3.8-ge66c25f6df57`).
+  - `/root/boot_a-rollback-7.3.8-ge66c25f6df57.img`: intact (`67108864 B`, `ANDROID!` v4, embedded `7.3.8-ge66c25f6df57`).
+  - `boot_b` (`/dev/sdc55`, `67108864 B`): `0` non-zero `1 MiB` chunks (empty/zeroed, untouched — same as prior boots; not a bootable fallback on this unit).
+  - `/var/lib/kingkong-11/phase-c-112.json` (`2026-12-21T20:29:35Z`) and `reboot-verify.json` (`2026-12-21T20:29:19Z`) both `pass=true` (`117/117` `.ko`); `/sys/fs/pstore/` empty (`4` older archived files in `/var/lib/systemd/pstore/`); `stash@{0}..stash@{6}` intact.
+  - `#103(3)` remains **OPEN** (raw `2026-12-20 18:12` logs remain gone; only future incidents are preserved). Fresh-boot verification follows the single step 1c reboot.
+
+
 
 

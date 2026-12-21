@@ -61,9 +61,16 @@ EOF
 chmod 0644 "${ROOT}/etc/fstab"
 
 cat > "${ROOT}/etc/systemd/journald.conf.d/99-kingkong11-persistent.conf" <<'EOF'
+# Persistent systemd-journald retention config for Cubot KingKong 11 (MT6855).
+# Installed to /etc/systemd/journald.conf.d/99-kingkong11-persistent.conf.
+#
+# Raised SystemMaxUse from 128M to 512M to preserve hard-reset evidence (#103(3),
+# where 2026-12-20 18:12 raw logs rotated out at 128M) and KPOC bootmode=0x8
+# history (#109). SystemKeepFree=4G keeps >120G free on the 205G rootfs.
 [Journal]
 Storage=persistent
-SystemMaxUse=128M
+SystemMaxUse=512M
+SystemKeepFree=4G
 RuntimeMaxUse=64M
 SyncIntervalSec=5s
 EOF

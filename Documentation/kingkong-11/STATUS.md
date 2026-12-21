@@ -25,6 +25,7 @@ One unit, kernel `7.3.8-g207d2909935a` live (booted 2026-12-21 21:27 CET; earlie
 | ✅ | RTC | `mt6685-rtc` `/dev/rtc0`, ticking | |
 | 🟡 | Entropy | `mtk-sec-rng` live via module smoke test (`arm,sec-rng` SMC `0x8200026a`, `rng_current=mtk-sec-rng`, `quality=900`): 1 MiB `/dev/hwrng` read passed (`50.75 KiB/s`, `65536/65536` unique 16 B blocks, `entropy=7.99981`, [HWRNG.md](HWRNG.md)) | #83: enable in defconfig & verify across-reboot bind on next kernel build |
 | ✅ | Rootfs | Debian `forky` ext4 208 GiB, `deck` `NRestarts=0` | |
+| 🟡 | Journald | Persistent `SystemMaxUse=512M` + `SystemKeepFree=4G` ([journald-persistent.conf](journald-persistent.conf)), live `123.3M / 512M` (`388.6M free`, `156G` `/` free, oldest boot `-16` kept; [status-details.md](status-details.md)) | Fresh-boot verify pending; #103(3) stays open (past `18:12` logs rotated out) |
 | ✅ | Agent runtime | `node v24.24.0`, cold-boot WLAN SSH, `apt`, 12 h soak healthy | |
 | 🟡 | Boot stability | `mtk_smi_larb_config_port_gen2_general` NULL deref on `mt6855_camsv` load, Oops+panic at boot `aa85e688` (2026-12-16 23:08:53); current boot `255a056b` (since 23:09:40) healthy, `0` failed units. Cause of the preceding 23:08:06 reset unproven. Repo-side ordering-safe `larb->mmu` pending-config fix landed in `mtk-smi.c` (replaces ineffective `-EPROBE_DEFER` resume return; `mtk-smi.o` compile-checked, `3/3` host tests pass; running kernel unpatched) | #81: boot new kernel image (20 cold boots + camera capture) |
 | ✅ | Thermal | 21 LVTS zones, 3 cooling devices, closed-loop clamp verified | |
