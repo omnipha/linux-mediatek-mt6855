@@ -129,6 +129,15 @@ approval, `ownerRebootApproved=true`).
    - Record results verbatim on `#111` (referencing `#88`, no serials/secrets/checksums)
      and close `#111` once acceptance passes.
 
+## Post-reboot verification results (2026-12-21, boot `bd5e19de`)
+- First boot attempt `86af565dc0fc45769d7704ae675e4367` (`16:00:19 CET`) hit an unrelated `seatd` / PowerVR `rgx.sh` `synchronous external abort` (`0x96000010`) + `SError` (`0xbe000011`) before USB-OTG probed, auto-recovered via `panic=10` (`pstore` archived, count `4`); filed separately as `#113`.
+- Recovered live boot `bd5e19de-744a-4572-8c2a-6f98b7d29cd3` (`uptime -s 2026-12-21 16:01:10 CET`):
+  - `uname -r == 7.3.8-g0bf195b54792 == boot_a` embedded release; `113/113` `.ko` vermagic match (`mod_unload=113`, `wwan.ko` present); `panics=0`; `#112` guard `49413585c8ec5de783e9b2ecff08dc5029a0727d` intact.
+  - Initial `phase-c-112.json` (`15:05:08Z`): all functional subfields green (`burst 12/12` HTTP `206`, `rx_bytes_delta=2510563`, `mm_state=connected`, `deck_active=active`); only hardcoded `rel_ok`/`pass` were `false`.
+  - Fixed `/usr/local/sbin/kingkong-11-phase-c-112` to resolve `expected_rel` dynamically from `/dev/disk/by-partlabel/boot_<slot>` + `/lib/modules/<rel>` check (`#112` stays closed). Re-run (`rc=0`, `15:09:13Z`): `rel_ok=true`, `pass=true`, `burst 12/12` HTTP `206`, `rx_bytes_delta=2507305`, `panics=0`, `pstore_count=4`, `reboot_verify_pass=true`.
+  - `kingkong-11-usb-otg.service` `enabled` + `active`: auto-probed `host` (no VBUS boost) and enumerated `1-1 (05e3:0756)` → `sdd` (empty removable media). Two `host -> device -> host` cycles passed cleanly with immediate disconnect (no zombie `1-1`), `devctl=0x19` (no `BDEVICE timeout`), `0` `dma_direct_map_phys` / `overflow` warnings, `0` reset loops, and `acm.GS0` + `ecm.usb0` gadget intact. Power supply / `upower` remained consistent (`Full`/`100%`) with the powered splitter attached.
+  - **Single remaining blocker (`#111` & `#88` stay open):** owner physical OTG media test (real read from inserted card/stick, passive `Rd` OTG adapter boost + non-charging UI, physical unplug/replug return to PC gadget mode).
+
 ## Constraints carried forward
 - Keep all rollback images and all 6 stashes untouched.
 - Never force-push.
