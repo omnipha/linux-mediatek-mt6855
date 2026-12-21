@@ -130,6 +130,7 @@ static int mtk_otg_switch_apply_role(struct mtk_glue *glue, enum usb_role role,
 	unsigned long flags = 0;
 	u8 devctl, power_wr, power_rd;
 	bool gadget_bound = false;
+	bool cycle_phy;
 	u8 softconn = 0;
 
 	if (role == prev_role)
@@ -155,13 +156,15 @@ static int mtk_otg_switch_apply_role(struct mtk_glue *glue, enum usb_role role,
 		return -EAGAIN;
 	}
 
+	cycle_phy = !lock_held && prev_role != USB_ROLE_NONE &&
+		    (role == USB_ROLE_HOST || prev_role == USB_ROLE_HOST);
+
 	if (!lock_held)
 		spin_lock_irqsave(&musb->lock, flags);
 
 	if (prev_role == USB_ROLE_HOST) {
 		if (musb->hcd)
 			musb_root_disconnect(musb);
-		musb->port1_status = 0;
 	} else if (prev_role == USB_ROLE_DEVICE && musb->gadget_driver) {
 		musb_g_disconnect(musb);
 	}
@@ -195,8 +198,25 @@ static int mtk_otg_switch_apply_role(struct mtk_glue *glue, enum usb_role role,
 		return 0;
 	}
 
-	if (prev_role == USB_ROLE_NONE)
-		phy_power_on(glue->phy);
+	/*
+	 * Cycle the T-PHY across DEVICE <-> HOST transitions so U2PHYDTM1
+	 * drops VBUSVALID/AVALID and asserts SESSEND before re-running the
+	 * MT6855 wake toggle; keep phy_power_on() before phy_set_mode()
+	 * because u2_phy_instance_power_on() sets P2C_RG_IDDIG=1.
+	 */
+	if (cycle_phy) {
+		phy_power_off(glue->phy);
+		usleep_range(1000, 2000);
+	}
+
+	if (prev_role == USB_ROLE_NONE || cycle_phy) {
+		int ret = phy_power_on(glue->phy);
+
+		if (ret)
+			dev_warn(glue->dev,
+				 "phy_power_on failed during role %d->%d: %d\n",
+				 prev_role, role, ret);
+	}
 
 	phy_set_mode(glue->phy, role == USB_ROLE_HOST ? PHY_MODE_USB_HOST
 						      : PHY_MODE_USB_DEVICE);

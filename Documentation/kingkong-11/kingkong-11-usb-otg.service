@@ -1,0 +1,13 @@
+[Unit]
+Description=Auto host-mode probe for non-PD powered USB-C OTG splitters (KingKong 11)
+After=local-fs.target sys-kernel-config.mount
+ConditionPathExists=/sys/class/usb_role/11210000.usb0-role-switch/role
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/kingkong-11-usb-otg
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,240 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Auto host-mode helper for Cubot KingKong 11 (MT6855) non-PD powered USB-C
+# OTG splitters / hubs (issue #111 / #88).
+#
+# Passive USB-C OTG adapters (Rd on CC) are handled directly in the kernel by
+# mt6375-tcpc + tcpm (5 V OTG boost + USB_ROLE_HOST). Non-PD charging-
+# passthrough OTG splitters present Rp (e.g. 1.5 A) with VBUS already supplied
+# externally and no USB PD DR_Swap, so tcpm leaves the controller in device
+# role even when no USB host is present and a peripheral is wired to D+/D-.
+#
+# This helper NEVER touches typec sysfs, port_type, power_role, or VBUS boost.
+# For each non-PD sink attach where the gadget UDC remains "not attached" past
+# a grace window, it switches only the MUSB usb_role to "host" once, waits for
+# a USB peripheral to enumerate, and keeps host mode only if a device appears;
+# otherwise it immediately restores "device" (preserving gadget/tethering and
+# avoiding loops).
+
+import os
+import signal
+import sys
+import time
+
+PORT_DIR = "/sys/class/typec/port0"
+PARTNER_DIR = os.path.join(PORT_DIR, "port0-partner")
+POWER_ROLE_PATH = os.path.join(PORT_DIR, "power_role")
+PARTNER_PD_PATH = os.path.join(PARTNER_DIR, "supports_usb_power_delivery")
+ROLE_PATH = "/sys/class/usb_role/11210000.usb0-role-switch/role"
+GADGET_UDC_PATH = "/sys/kernel/config/usb_gadget/kingkong11/UDC"
+UDC_CLASS_DIR = "/sys/class/udc"
+USB_DEVICES_DIR = "/sys/bus/usb/devices"
+
+ATTACH_GRACE_S = 5.0
+ENUM_WAIT_S = 2.0
+POLL_INTERVAL_S = 0.25
+
+
+def _read_text(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def _write_text(path, value):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(value + "\n")
+
+
+class OtgAutoSwitch:
+    def __init__(
+        self,
+        partner_dir=PARTNER_DIR,
+        power_role_path=POWER_ROLE_PATH,
+        partner_pd_path=PARTNER_PD_PATH,
+        role_path=ROLE_PATH,
+        gadget_udc_path=GADGET_UDC_PATH,
+        udc_class_dir=UDC_CLASS_DIR,
+        usb_devices_dir=USB_DEVICES_DIR,
+        attach_grace_s=ATTACH_GRACE_S,
+        enum_wait_s=ENUM_WAIT_S,
+        clock=time.monotonic,
+        log=None,
+    ):
+        self.partner_dir = partner_dir
+        self.power_role_path = power_role_path
+        self.partner_pd_path = partner_pd_path
+        self.role_path = role_path
+        self.gadget_udc_path = gadget_udc_path
+        self.udc_class_dir = udc_class_dir
+        self.usb_devices_dir = usb_devices_dir
+        self.attach_grace_s = attach_grace_s
+        self.enum_wait_s = enum_wait_s
+        self.clock = clock
+        self.log = log if log is not None else self._default_log
+
+        self.partner_ino = None
+        self.attach_since = None
+        self.probed_this_attach = False
+        self.we_forced_host = False
+        self.probe_deadline = None
+
+    @staticmethod
+    def _default_log(msg):
+        print(f"kingkong-11-usb-otg: {msg}", flush=True)
+
+    def _partner_inode(self):
+        try:
+            return os.stat(self.partner_dir).st_ino
+        except OSError:
+            return None
+
+    def _is_sink_role(self):
+        val = _read_text(self.power_role_path)
+        return val is not None and "[sink]" in val
+
+    def _is_non_pd_partner(self):
+        val = _read_text(self.partner_pd_path)
+        return val == "no"
+
+    def _udc_unattached(self):
+        udc = _read_text(self.gadget_udc_path)
+        if not udc:
+            return False
+        state = _read_text(os.path.join(self.udc_class_dir, udc, "state"))
+        return state == "not attached"
+
+    def _enumerated_peripherals(self):
+        found = []
+        try:
+            entries = sorted(os.listdir(self.usb_devices_dir))
+        except OSError:
+            return found
+
+        for name in entries:
+            if name.startswith("usb") or ":" in name:
+                continue
+            dev_dir = os.path.join(self.usb_devices_dir, name)
+            vid = _read_text(os.path.join(dev_dir, "idVendor"))
+            pid = _read_text(os.path.join(dev_dir, "idProduct"))
+            if vid and pid:
+                found.append((name, f"{vid}:{pid}"))
+        return found
+
+    def _reset_attach(self):
+        self.partner_ino = None
+        self.attach_since = None
+        self.probed_this_attach = False
+        self.we_forced_host = False
+        self.probe_deadline = None
+
+    def _set_role(self, role):
+        try:
+            _write_text(self.role_path, role)
+            return True
+        except OSError as exc:
+            self.log(f"failed to write role={role}: {exc}")
+            return False
+
+    def step(self):
+        now = self.clock()
+        ino = self._partner_inode()
+        if ino is None:
+            if self.partner_ino is not None:
+                self.log("partner detached; resetting probe state")
+                self._reset_attach()
+            return
+
+        if ino != self.partner_ino:
+            self._reset_attach()
+            self.partner_ino = ino
+            self.attach_since = now
+
+        role = _read_text(self.role_path)
+        if role is None:
+            return
+
+        if self.probe_deadline is not None:
+            if role != "host":
+                self.probe_deadline = None
+                self.we_forced_host = False
+                return
+            devs = self._enumerated_peripherals()
+            if devs:
+                desc = ", ".join(f"{name} ({vidpid})" for name, vidpid in devs)
+                self.log(f"peripheral enumerated in host mode (no VBUS boost): {desc}")
+                self.probe_deadline = None
+                self.we_forced_host = True
+                return
+            if now >= self.probe_deadline:
+                self.log("no peripheral enumerated; returning role to device")
+                self.probe_deadline = None
+                self.we_forced_host = False
+                self._set_role("device")
+            return
+
+        if self.we_forced_host:
+            if role != "host":
+                self.log(f"role changed to {role}; respecting external role control")
+                self.we_forced_host = False
+            return
+
+        if self.probed_this_attach:
+            return
+
+        if not self._is_sink_role() or not self._is_non_pd_partner():
+            self.attach_since = now
+            return
+
+        if role != "device":
+            self.attach_since = now
+            return
+
+        if not self._udc_unattached():
+            self.probed_this_attach = True
+            return
+
+        if self.attach_since is None or (now - self.attach_since) < self.attach_grace_s:
+            return
+
+        self.probed_this_attach = True
+        self.log("non-PD sink unattached past grace; probing host role (no VBUS boost)")
+        if self._set_role("host"):
+            self.probe_deadline = now + self.enum_wait_s
+
+    def cleanup(self):
+        if (
+            (self.we_forced_host or self.probe_deadline is not None)
+            and self._partner_inode() is not None
+            and _read_text(self.role_path) == "host"
+        ):
+            self.log("stopping; restoring role=device")
+            self._set_role("device")
+        self._reset_attach()
+
+
+def main():
+    stop = False
+
+    def _on_stop(_signum, _frame):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, _on_stop)
+    signal.signal(signal.SIGINT, _on_stop)
+
+    helper = OtgAutoSwitch()
+    try:
+        while not stop:
+            helper.step()
+            time.sleep(POLL_INTERVAL_S)
+    finally:
+        helper.cleanup()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

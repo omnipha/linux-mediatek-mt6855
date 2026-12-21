@@ -94,6 +94,7 @@ typedef uint32_t u32;
 #define USB_SPEED_HIGH 3
 #define USB_SPEED_UNKNOWN 0
 #define USB_PORT_STAT_POWER 0x0100
+#define USB_PORT_STAT_C_CONNECTION 0x0001
 #define VBUSERR_RETRY_COUNT 3
 
 #define TX_INT_STATUS (1u << 0)
@@ -214,9 +215,12 @@ static void set_all_musb_io(void) {
 #define MUSB_HST_MODE(m) ((m)->is_host = true)
 #define MUSB_DEV_MODE(m) ((m)->is_host = false)
 static void musb_set_state(struct musb *m, enum usb_otg_state s) { m->state = s; }
-static void musb_root_disconnect(struct musb *m) { (void)m; log_ev(EV_ROOT_DISC); }
+static void musb_root_disconnect(struct musb *m) {
+	m->port1_status = USB_PORT_STAT_POWER | (USB_PORT_STAT_C_CONNECTION << 16);
+	log_ev(EV_ROOT_DISC);
+}
 static void musb_g_disconnect(struct musb *m) { (void)m; log_ev(EV_G_DISC); }
-static void phy_power_on(struct phy *p) { (void)p; log_ev(EV_PHY_ON); }
+static int phy_power_on(struct phy *p) { (void)p; log_ev(EV_PHY_ON); return 0; }
 static void phy_power_off(struct phy *p) { (void)p; log_ev(EV_PHY_OFF); }
 static void phy_set_mode(struct phy *p, enum phy_mode mode) {
 	(void)p; last_phy_mode = mode; log_ev(EV_PHY_MODE);
@@ -332,8 +336,10 @@ int main(void) {
 	assert(musb_readl(musb.mregs, USB_L1INTM) == 0x0f);
 	assert(last_phy_mode == PHY_MODE_USB_HOST);
 	assert(find_ev(EV_G_DISC) >= 0);
-	assert(find_ev(EV_SOFTCONN_OFF) >= 0 && find_ev(EV_SOFTCONN_OFF) < find_ev(EV_PHY_MODE));
-	assert(find_ev(EV_SESSION_OFF) >= 0 && find_ev(EV_SESSION_OFF) < find_ev(EV_PHY_MODE));
+	assert(find_ev(EV_PHY_OFF) >= 0 && find_ev(EV_PHY_OFF) < find_ev(EV_PHY_ON));
+	assert(find_ev(EV_PHY_ON) < find_ev(EV_PHY_MODE));
+	assert(find_ev(EV_SOFTCONN_OFF) >= 0 && find_ev(EV_SOFTCONN_OFF) < find_ev(EV_PHY_OFF));
+	assert(find_ev(EV_SESSION_OFF) >= 0 && find_ev(EV_SESSION_OFF) < find_ev(EV_PHY_OFF));
 	assert(find_ev(EV_PHY_MODE) < find_ev(EV_SESSION_ON));
 	assert(find_ev(EV_POLL_SLEEP) > find_ev(EV_SESSION_ON));
 
@@ -344,12 +350,14 @@ int main(void) {
 	assert(mtk_otg_switch_set(&glue, USB_ROLE_DEVICE) == 0);
 	assert(glue.role == USB_ROLE_DEVICE && !musb.is_host);
 	assert(musb.state == OTG_STATE_B_IDLE);
-	assert(musb.port1_status == 0);
+	assert(musb.port1_status == (USB_PORT_STAT_POWER | (USB_PORT_STAT_C_CONNECTION << 16)));
 	assert(musb.is_active == 1);
 	assert((musb_readb(musb.mregs, MUSB_DEVCTL) & MUSB_DEVCTL_SESSION) == 0);
 	assert((musb_readb(musb.mregs, MUSB_POWER) & MUSB_POWER_SOFTCONN) != 0);
 	assert(musb_readb(musb.mregs, MUSB_INTRUSBE) == 0xf7);
 	assert(find_ev(EV_ROOT_DISC) >= 0);
+	assert(find_ev(EV_PHY_OFF) >= 0 && find_ev(EV_PHY_OFF) < find_ev(EV_PHY_ON));
+	assert(find_ev(EV_PHY_ON) < find_ev(EV_PHY_MODE));
 	assert(find_ev(EV_PHY_MODE) < find_ev(EV_SOFTCONN_ON));
 
 	/* 2b. HOST -> DEVICE with VBUS absent asserts SESSION */
@@ -359,26 +367,32 @@ int main(void) {
 	assert(musb.is_active == 0);
 	assert((musb_readb(musb.mregs, MUSB_DEVCTL) & MUSB_DEVCTL_SESSION) != 0);
 
-	/* 3. NONE -> HOST calls phy_power_on BEFORE phy_set_mode BEFORE SESSION */
+	/* 3. HOST -> NONE preserves C_CONNECTION; NONE -> HOST calls phy_power_on BEFORE phy_set_mode */
+	assert(mtk_otg_switch_set(&glue, USB_ROLE_HOST) == 0);
 	reset_events();
 	assert(mtk_otg_switch_set(&glue, USB_ROLE_NONE) == 0);
 	assert(glue.role == USB_ROLE_NONE);
+	assert(musb.port1_status == (USB_PORT_STAT_POWER | (USB_PORT_STAT_C_CONNECTION << 16)));
+	assert(find_ev(EV_ROOT_DISC) >= 0);
 	assert(find_ev(EV_PHY_OFF) >= 0);
 	assert((musb_readb(musb.mregs, MUSB_POWER) & MUSB_POWER_SOFTCONN) == 0);
 	reset_events();
 	assert(mtk_otg_switch_set(&glue, USB_ROLE_HOST) == 0);
 	assert(find_ev(EV_PHY_ON) >= 0);
+	assert(find_ev(EV_PHY_OFF) < 0);
 	assert(find_ev(EV_PHY_ON) < find_ev(EV_PHY_MODE));
 	assert(find_ev(EV_PHY_MODE) < find_ev(EV_SESSION_ON));
 
-	/* 4. lock_held=true (mode_store path) avoids lock/usleep/sleeping poll */
+	/* 4. lock_held=true (mode_store path) avoids lock/usleep/sleeping poll and PHY cycle */
 	reset_events();
 	assert(mtk_otg_switch_apply_role(&glue, USB_ROLE_DEVICE, true) == 0);
 	assert(find_ev(EV_LOCK) < 0 && find_ev(EV_USLEEP) < 0 && find_ev(EV_POLL_SLEEP) < 0);
+	assert(find_ev(EV_PHY_OFF) < 0 && find_ev(EV_PHY_ON) < 0);
 	assert(find_ev(EV_UDELAY) >= 0);
 	reset_events();
 	assert(mtk_otg_switch_apply_role(&glue, USB_ROLE_HOST, true) == 0);
 	assert(find_ev(EV_LOCK) < 0 && find_ev(EV_USLEEP) < 0 && find_ev(EV_POLL_SLEEP) < 0);
+	assert(find_ev(EV_PHY_OFF) < 0 && find_ev(EV_PHY_ON) < 0);
 	assert(find_ev(EV_POLL_ATOMIC) >= 0);
 
 	/* 5. Invalid role rejected */
@@ -468,6 +482,16 @@ int main(void) {
     def test_companion_driver_guards(self):
         gadget = MUSB_GADGET_C.read_text(encoding="utf-8")
         self.assertIn("if (is_on && is_host_active(musb))", gadget)
+
+        musb_host = (REPO_ROOT / "drivers/usb/musb/musb_host.c").read_text(encoding="utf-8")
+        hc_driver = _extract_c_block(
+            musb_host,
+            "static const struct hc_driver musb_hc_driver = {",
+            "\n};",
+        )
+        self.assertIn("#ifndef CONFIG_MUSB_PIO_ONLY", hc_driver)
+        self.assertIn("| HCD_DMA", hc_driver)
+        self.assertNotIn("HCD_USB2 | HCD_DMA | HCD_MEMORY", hc_driver)
         self.assertEqual(
             gadget.count("if (musb->port_mode == MUSB_OTG && is_host_active(musb))"),
             2,
