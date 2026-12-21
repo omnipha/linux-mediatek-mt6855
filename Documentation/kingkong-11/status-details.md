@@ -3080,3 +3080,19 @@ Measured on `KINGKONG_11`, kernel `7.3.8-00056-g845a69a53e29`, boot `a3c55e85-09
   - All 3 `/root/` rollback/prev images unchanged (identical byte sizes and mtimes).
   - Re-enabled `kingkong-11-reboot-verify.service` (`enabled`, runs on next boot after `kingkong-11-modem.service`); all 8 runtime services (`kingkong-11-watchdog`, `kingkong-11-modem`, `kingkong-11-speech`, `kingkong11-gpu-init`, `deck`, `upower`, `NetworkManager`, `ModemManager`) remain `active`.
 - **Pending (supervisor-owned single boot):** The single verification reboot cannot be executed from inside the on-device `agy` session (matches [phase-c-107-handoff.md](phase-c-107-handoff.md) and [phase-c-111-handoff.md](phase-c-111-handoff.md)); `#112` remains OPEN pending post-boot verification (`uname -r == 7.3.8-00074-g49413585c8ec`, panic/pstore check, installed module vermagic check, `kingkong-11-reboot-verify` result, live `wwan0` mobile-data probe, `deck` + cellular indicator check, and one evidence comment on `#112`).
+
+### 2026-12-21 — Issue `#112` resolved: `7.3.8-ge66c25f6df57` post-reboot verification (supervisor-verified)
+
+- **Commits:**
+  - Release/vermagic gate fix: `e66c25f6df5786b23c675cc99a284c64edddc235` (`kingkong-11: make kernel release tag-independent and add pre-flash vermagic gate (#112)`).
+  - MUSB probe role-switch guard ancestor: `49413585c8ec5de783e9b2ecff08dc5029a0727d`.
+  - Merge with `origin/main` (`46212a0e39755180c3f3e2ae239a8e20d9c97706`, carrying `e2ccfd880266127701e711ff2a1cb3c327527110` time-sync docs correction): `ae3141b50949d37a4aa1666b8b353cd92e886dfb` (clean merge, both sides preserved).
+- **Post-reboot state (supervisor-verified 2026-12-21 15:12+ CET; model `KINGKONG_11`):**
+  - Rebooted `2026-12-21 15:08:24 CET`.
+  - Running kernel: `7.3.8-ge66c25f6df57`.
+  - `boot_id`: `524e9488-e6f6-4b35-aec6-8b894e81d53e` → `d49c5542-ef90-4cf6-8655-9a62c05b6fae`.
+  - `/var/lib/kingkong-11/phase-c-112.json` (`ts 14:12:25Z`): `pass=true`, `rel_ok=true`, `ko_ok 113/113`, `wwan_ko true`, `mm connected`, `deck active`, `burst 12/12 HTTP 206`, `rx_bytes_delta 2511104`, `panics 0`, `pstore 4`, `reboot_verify_pass true`.
+  - Pre-reboot note: `reboot-verify.json` (`ts 14:10:02Z`) `pass=true` was from the pre-reboot boot (`524e9488-e6f6-4b35-aec6-8b894e81d53e`); post-reboot evidence is `phase-c-112.json`.
+  - Live runtime: `wwan0` RX `2511104` bytes / `1866` packets; ModemManager connected; `modem`, `gpu-init`, `deck`, and `NetworkManager` active.
+- **Rollback images preserved:** `/root/boot_a-rollback-7.3.8-00056-g845a69a53e29.img` and `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` remain in place (untouched).
+- **Resolution:** `#112` closed as completed (2026-12-21). Remaining `#111`/`#88` live USB-C OTG peripheral check stays tracked separately.
