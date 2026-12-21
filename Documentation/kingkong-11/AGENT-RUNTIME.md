@@ -26,7 +26,7 @@ Measured read-only on Cubot KingKong 11 (`KINGKONG_11`), kernel `7.3.8-g464777ed
 | Unit template | `/usr/local/share/kingkong11-agent.service` (mode `0644`, template only; not enabled or copied to user config) |
 | WLAN (`wlan0`) | `connected` on 5 GHz (`5580 MHz`, `-77 dBm`, rx `195.0` / tx `87.5 MBit/s`), DHCP IPv4 assigned, internet ping `0%` loss (`1.1.1.1`: 3/3 avg `17.4 ms`; `deb.debian.org`: 2/2 avg `21.2 ms`) |
 | SSH | `openssh-server` active; key-only SSH verified over USB gadget and WLAN DHCP IP for both `root` and `user` (`systemctl --user is-system-running` → `running`) |
-| Time / apt TLS | no RTC; `kingkong11-time-sync.service` succeeded (`Europe/Berlin`), `apt-get update` over HTTPS succeeded |
+| Time / apt TLS | PMIC RTC `mt6685` (`/dev/rtc0`, `RTC_HCTOSYS`) + `systemd-timesyncd`; `apt-get update` over HTTPS succeeded |
 | Display session (`deck.service`) | `active (running)` (`MainPID=1063`, `tty7`, `/run/user/1000/wayland-0`); user `deck.service` and `rudder` `active (running)` with `NRestarts=0`, `0` user-unit errors, `0` `systemd-logind`/PAM errors (system `deck.service` had `NRestarts=1` / `1` journal err line at early boot before `mediatek-drm` bound `/dev/dri/card0` at `t=18.66s`, then 0 errors and no crashloop) |
 | User `user` | uid 1000, groups incl. `sudo`, `video`, `render`, `netdev`, `input` |
 
