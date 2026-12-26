@@ -814,7 +814,12 @@ static int mt6855_afe_pcm_dev_probe(struct platform_device *pdev)
 	afe->get_memif_pbuf_size = mt6855_get_memif_pbuf_size;
 	afe->request_dram_resource = mt6855_afe_dram_request;
 	afe->release_dram_resource = mt6855_afe_dram_release;
-	afe->memif_32bit_supported = 1;
+	/*
+	 * MT6855 memif DMA treats hd_mode=2 as 16-bit packed mode (two 16-bit
+	 * samples per 32-bit word); use hd_mode=1, hd_align=1 (24_8) for
+	 * S32_LE, matching stock MT6855 and mt8186.
+	 */
+	afe->memif_32bit_supported = 0;
 
 	afe->runtime_resume = mt6855_afe_runtime_resume;
 	afe->runtime_suspend = mt6855_afe_runtime_suspend;

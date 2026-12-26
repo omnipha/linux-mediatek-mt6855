@@ -3837,3 +3837,63 @@ Measured live on `KINGKONG_11`, running kernel `7.3.8-g207d2909935a`, `boot_id 5
   - `#98`: `/usr/local/sbin/kingkong-11-kernel-update` matches repo byte-for-byte; `pvrsrvkm` `Driver Status: OK`, `Firmware Status: OK`, `Server Errors: 0`, `HWR Event Count: 0`; `test_aw88395_card_recovery.py` + `test_kernel_update_gpu_verify.py` + `test_kingkong_11_speech.py` -> `36/36 OK` (`11.392s`).
   - `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` (`67108864 B`) and `stash@{0}..stash@{6}` preserved untouched.
   - Note: a full `boot.img` + `modules.tar.gz` rebuild is still needed for `out/`/`out/dist/` image parity (`snd-soc-mt6855-afe.ko` persists in rootfs `/lib/modules/7.3.8-g207d2909935a/`).
+
+## 2026-12-26 — `#116` `S32_LE` capture packing fix on `UL1`/`UL2` (`memif_32bit_supported = 0`, module-only, no flash, no reboot)
+
+Measured live on `KINGKONG_11`, running kernel `7.3.8-g207d2909935a`, `boot_id 5baab1cd-a17d-4f87-bf63-6b874c132e3a`, base commit `90cd6520b99d7131c71edc52e4d90d5762183055` (module-only rebuild of `snd-soc-mt6855-afe.ko`, no kernel image build, no flash, no reboot, no partition writes). All sensitive identifiers redacted.
+
+- **Root cause (confirmed on stock `snd-soc-mt6855-afe.ko` / `snd-soc-mtk-common.ko` read-only and live MT6855 silicon):**
+  - Stock `snd-soc-mt6855-afe.ko` `memif_data` uses identical `hd_shift=0` / `hd_align_mshift=4` on `AFE_DL1_CON0` (`0x004c`), `AFE_DL2_CON0` (`0x0068`), `AFE_DL3_CON0` (`0x0084`), `AFE_VUL2_CON0` (`0x020c`), and `AFE_VUL12_CON0` (`0x0374`), and stock `mt6855_afe_runtime_resume` writes `0` to `AFE_MEMIF_CON0` (`0x08cc`) `BIT(1)` (`CPU_HD_ALIGN`) and `0xffffffff` to `AFE_CONN_24BIT` (`0x0048`) / `AFE_CONN_24BIT_1` (`0x0994`) — all matching our driver.
+  - Stock `snd-soc-mtk-common.ko` `mtk_memif_set_format()` reads `afe->memif_32bit_supported` (`offset +0x84`): `0` selects `hd_mode=1, hd_align=1` (`24_8`), non-zero selects `hd_mode=2, hd_align=0`.
+  - Stock `snd-soc-mt6855-afe.ko` `mt6855_afe_pcm_dev_probe()` leaves `afe->memif_32bit_supported = 0` (coalesced 64-bit store of `memif_size=22` at `+0x80` clears `+0x84`).
+  - Our tree set `afe->memif_32bit_supported = 1` in `sound/soc/mediatek/mt6855/mt6855-afe-pcm.c`, writing `hd_mode=2, hd_align=0` (`0x04000062` / `0x04000162`) for `S32_LE`. Live MT6855 DMA treats `hd_mode=2` (`0b10`) as 16-bit packed mode (`(R[t]<<16)|L[t]` in stereo, `(s[2t+1]<<16)|s[2t]` in mono), producing two 16-bit samples per 32-bit word and doubling the apparent DFT frequency (`1000 Hz -> 2000 Hz`).
+  - `S24_LE` (`hd_mode=1, hd_align=0`, `0x04000061` / `0x04000161`) already worked as true sign-extended `8_24` on both `UL1` and `UL2`.
+- **Before-fix live measurements (`7.3.8-g207d2909935a`, `90cd6520b`, `16000 Hz`):**
+  - `UL2` (`hw:0,4`, `route=none`, `tone=1000 Hz`, `amp=12000`, `0x020c=0x4000060/0x4000061/0x4000062`):
+    - `S16_LE 2ch`: `rms=13446.58`, `pk=17821`, `peak=1000 Hz` (`mag=18561.17`), `words=[ch0=0x3f33 ch1=0x3f33 ch0=0x3657 ch1=0x3657 ch0=0x2b68 ch1=0x2b68]`.
+    - `S16_LE 1ch`: `rms=13446.58`, `pk=17821`, `peak=1000 Hz` (`mag=18561.18`), `words=[ch0=0x32ac ch0=0x3c4a ch0=0x4591]`.
+    - `S24_LE 2ch`: `rms=3442324.39` (`13446.58×256`), `pk=4562176`, `peak=1000 Hz` (`mag=4751667.29`), `words=[ch0=0xffe5fd00 ch1=0xffe5fd00 ch0=0xffd8f100 ch1=0xffd8f100]`.
+    - `S32_LE 2ch`: `rms=881216837.53`, `pk=1060323123`, **`peak=2000 Hz` (`mag=1222290135.54`)**, `words=[ch0=0x2b6c2b6c ch1=0xe5f5e5f5 ch0=0xd8e6d8e6 ch1=0xcd4fcd4f ch0=0xc3b0c3b0 ch1=0xba63ba63]`.
+    - `S32_LE 1ch`: `rms=881216579.60`, `pk=1060324762`, **`peak=2000 Hz` (`mag=1222289706.23`)**, `words=[ch0=0xd8ebe5fc ch0=0xc3b5cd51 ch0=0xc0d7ba6d ch0=0xd498c9af]`.
+  - `UL1` (`hw:0,3`, `AIF Out Mux=Sgen`, `0x0374=0x4000060/0x4000061/0x4000062`):
+    - `S16_LE 2ch`: `words=[ch0=0x0a73 ch1=0x0a73 ch0=0x0a68 ch1=0x0a68 ch0=0x0a5c ch1=0x0a5c]`.
+    - `S24_LE 2ch`: `words=[ch0=0x000a7ac1 ch1=0x000a7ac1 ch0=0x000a6eff ch1=0x000a6eff]`.
+    - `S32_LE 2ch`: `words=[ch0=0x069f069f ch1=0x06980698 ch0=0x06900690 ch1=0x06890689]` (packed identical 16-bit halves).
+    - `S32_LE 1ch`: `words=[ch0=0x06a806b0 ch0=0x069906a1 ch0=0x068b0692 ch0=0x067c0683]` (two sequential 16-bit samples per word).
+    - Earlier `#116` baseline (`route=spk`, `tone=1000 Hz`): `ch0=0x00060006 ch1=0xfffbfffb`, `ch0=0x000b000b ch1=0xfff6fff6`, `ch0=0x00120012 ch1=0xffecffec`.
+  - Note: during diagnosis, `kingkong-11-speech` (left in `p2w` from `#105`) timed out waiting for `0xaf31`; `systemctl restart kingkong-11-modem` recovered MD1 speech cleanly (ModemManager re-enumerated `/org/freedesktop/ModemManager1/Modem/2`).
+- **Fix (`sound/soc/mediatek/mt6855/mt6855-afe-pcm.c`):**
+  - Change `afe->memif_32bit_supported = 1;` to `afe->memif_32bit_supported = 0;` (with brief comment; matches stock MT6855 and `mt8186`).
+  - `git diff sound/ | scripts/checkpatch.pl --no-signoff --no-tree -`: `0 errors, 0 warnings, 13 lines checked`.
+- **Module-only rebuild, backup, install & rollback:**
+  - Rebuilt all 5 objects (`mt6855-afe-clk`, `mt6855-afe-pcm`, `mt6855-dai-adda`, `mt6855-dai-i2s`, `mt6855-dai-pcm`) from current `main` (preserving `#105`'s `AFE_CONN32`/`AFE_CONN33` and volatile `0x0b80..0x0b8c`) in scratch `out-audio/` against read-only `out/` (`clang 21.1.8`, `ld.lld 21.1.8`, `SOURCE_DATE_EPOCH=1797000000`, `KBUILD_BUILD_USER=omnipha`, `KBUILD_BUILD_HOST=mt6855`, `modpost -M -E`, `0` unresolved symbols vs `base.symvers` `12466` lines, `intree=Y`, `depends=snd-soc-mtk-common`, `size=1136808 B`, `vermagic=7.3.8-g207d2909935a SMP preempt mod_unload aarch64`). Verified `str wzr, [x20, #0x7c]` (`memif_32bit_supported=0`), `0x0b80..0x0b8c` volatile check, and `0x04cc`/`0x0408` present in rebuilt `.ko`. Removed `out-audio/` afterwards; `out/` and `out/dist/` timestamps/sizes untouched (`Dec 21`).
+  - Backed up previous `#105` `snd-soc-mt6855-afe.ko` (`1138344 B`) to `/var/lib/kingkong-11/audio-ko-backup-20261226-s32le/kernel/sound/soc/mediatek/mt6855/snd-soc-mt6855-afe.ko` (earlier backups preserved untouched).
+  - Installed atomically (`root:root 0644`), ran `/sbin/depmod -a 7.3.8-g207d2909935a`, restored `modules.*` mode `0644`.
+  - Full vermagic audit (`llvm-readelf -p .modinfo`): `total=121 distinct=1 bad=0`, unanimous `'7.3.8-g207d2909935a SMP preempt mod_unload aarch64'`.
+  - Reloaded `snd_soc_mt6855_afe` + `mt6855_mt6369` cleanly (`MT6855 AFE registered (9 DAIs, IRQ 200)`, `MTKAIF calibration OK: phase[0/1]=2/2 cycle[0/1]=3/3`, `MT6855 audio card registered (10 links)`, `aw88395 6-0035: start success` ×5).
+  - Rollback: stop `kingkong-11-speech` and user PipeWire/WirePlumber, `rmmod mt6855_mt6369 snd_soc_mt6855_afe`, copy `/var/lib/kingkong-11/audio-ko-backup-20261226-s32le/kernel/sound/soc/mediatek/mt6855/snd-soc-mt6855-afe.ko` back into `/lib/modules/7.3.8-g207d2909935a/kernel/sound/soc/mediatek/mt6855/`, run `depmod -a 7.3.8-g207d2909935a`, `chmod 0644 .../modules.*`, `modprobe -a snd_soc_mt6855_afe mt6855_mt6369`, restart PipeWire/WirePlumber and `kingkong-11-speech`.
+- **After-fix live acceptance measurements (`7.3.8-g207d2909935a`, `16000 Hz`, pure ALSA + `ctl.sock`, zero `/dev/mem` writes): PASS:**
+  - `UL2` (`hw:0,4`, `route=none`, `tone=1000 Hz`, `amp=12000`):
+    - `S16_LE 2ch` (`0x20c=0x4000060`): `rms=13446.09`, `pk=17849`, `peak=1000 Hz` (`m1k=18560.68`, `m2k=0.17`), `words=[ch0=0xc3b2 ch1=0xc3b2 ch0=0xba62 ch1=0xba62]`.
+    - `S16_LE 1ch` (`0x20c=0x4000160`): `rms=13446.09`, `pk=17849`, `peak=1000 Hz` (`m1k=18560.49`, `m2k=0.07`).
+    - `S24_LE 2ch` (`0x20c=0x4000061`): `rms=3442199.40`, `pk=4569344`, `peak=1000 Hz` (`m1k=4751543.09`, `m2k=31.59`), `words=[ch0=0xffe5f400 ch1=0xffe5f400 ch0=0xffd8e600 ch1=0xffd8e600]`.
+    - `S24_LE 1ch` (`0x20c=0x4000161`): `rms=3442199.40`, `pk=4569344`, `peak=1000 Hz` (`m1k=4751504.37`, `m2k=31.04`).
+    - `S32_LE 2ch` (`0x20c=0x4000071`): `rms=881203045.26` (`13446.09×65536`), `pk=1169752064` (`17849×65536`), **`peak=1000 Hz` (`m1k=1216376518.93`, `m2k=9803.59`)**, `words=[ch0=0x2b730000 ch1=0x2b730000 ch0=0xe5eb0000 ch1=0xe5eb0000 ch0=0xd8d70000 ch1=0xd8d70000]` (exact `24_8` MSB-aligned).
+    - `S32_LE 1ch` (`0x20c=0x4000171`): `rms=881203045.26`, `pk=1169752064`, **`peak=1000 Hz` (`m1k=1216384971.9`, `m2k=7958.75`)**, `words=[ch0=0x27030000 ch0=0x32970000 ch0=0x3c340000 ch0=0x45710000]`.
+    - Channel isolation (`S32_LE 2ch`): `UL2_CH1` only -> `ch0 peak=1000 Hz`, `ch1 nz=0`; `UL2_CH2` only -> `ch0 nz=0`, `ch1 peak=1000 Hz`; `tone=0` -> `ch0 nz=0`, `ch1 nz=0`.
+  - `UL1` (`hw:0,3`, `route=spk`, `tone=1000 Hz`, `amp=12000`, `handset_vol=12`):
+    - `S16_LE 2ch` (`0x374=0x4000060`): `rms=5960.04`, `pk=13476`, `peak=1000 Hz` (`m1k=5908.82`, `m2k=15.41`).
+    - `S16_LE 1ch` (`0x374=0x4000160`): `rms=5917.29`, `pk=13364`, `peak=1000 Hz` (`m1k=5889.83`, `m2k=16.72`).
+    - `S24_LE 2ch` (`0x374=0x4000061`): `rms=1512902.28`, `pk=3415199`, `peak=1000 Hz` (`m1k=1509386.22`, `m2k=4666.26`), `sign_bad=0`, `words=[ch0=0x00105e86 ch1=0x00105e86 ch0=0x000cf2be ch1=0x000cf2be ch0=0x0033ab54 ch1=0x0033ab54]`.
+    - `S24_LE 1ch` (`0x374=0x4000161`): `rms=1514049.38`, `pk=3425689`, `peak=1000 Hz` (`m1k=1511547.9`, `m2k=4913.97`), `sign_bad=0`.
+    - `S32_LE 2ch` (`0x374=0x4000071`): `rms=387739909.70` (`/65536=5916.44`), `pk=877515776`, **`peak=1000 Hz` (`m1k=387403928.85`, `m2k=1290270.41`)**, **`dup16=0/10667`**, **`low8_nz=0`**, `words=[ch0=0x0725bf00 ch1=0x0725bf00 ch0=0x06332c00 ch1=0x06332c00 ch0=0x10868800 ch1=0x10868800]` (full 24-bit resolution in bits `[31:8]`).
+    - `S32_LE 1ch` (`0x374=0x4000171`): `rms=388045653.04`, `pk=877430528`, **`peak=1000 Hz` (`m1k=387856764.74`, `m2k=1313855.31`)**, **`dup16=0/10667`**, **`low8_nz=0`**.
+- **Separate pre-existing finding filed as `#117` (not modified in `#116`):**
+  - `DL2` (`hw:0,1`, `0x0068`) and `DL3` (`hw:0,2`, `0x0084`) returned `rc=0` and programmed `0xa313020` (`S16_LE`), `0xa313021` (`S24_LE`), `0xa313031` (`S32_LE`). `Hostless_Speech` (`hw:0,5`) returned `pb_rc=0 cp_rc=0`.
+  - `DL1` (`hw:0,0`, `Playback_1`) returned `rc=0` with `pcm0p` advancing, yet left `0x004c` (`AFE_DL1_CON0`) at `0x313020` (`0x0054=0`, `0x005c=0`, `0x0064=0xf`) and drove `VUL2` (`0x020c=0x0a000071`, `0x0214/0x021c/0x0224`, `0x060c=0x1770`, `0x03a0=0x4000`, `0x1b00=0x80000`). Root cause: `mt6855-afe-pcm.c` calls `list_add()` so `memif` DAIs sit at indices `4..8`, and `sound/soc/soc-core.c:2592-2595` reassigns `DL1`'s `.id=0` to `component->num_dai=4` (`MT6855_MEMIF_VUL2`). Tracked in `#117`.
+- **Regression & integrity gates: PASS:**
+  - Card & codec: `0 [mt6855mt6369]`, `aw88395 6-0035` bound (`0` `reg update failed`/`-6`), `0` audio Oops/BUG/WARNING in `dmesg` and `journalctl` since `20:49:00`, `tainted=4608`, `/sys/fs/pstore` empty, `mtk_md1_boot` probes `= 1` in `dmesg`.
+  - `#97`: `wwan0` `UP` (IPv4 `/28` redacted), forced `curl -4 --interface wwan0 https://www.google.com/generate_204` -> `HTTP 204` (`0.425557 s`), `rx_bytes 0 -> 6734` (`+6734 B`), `rx_errors=0`, `rx_dropped=0`; `mmcli -m any` (`/org/freedesktop/ModemManager1/Modem/2`): `state: connected`, `power state: on`, `access tech: lte`, `packet service state: attached`; `kingkong11-mobile-data:gsm:activated`; `kingkong-11-modem`, `kingkong-11-speech`, `ModemManager`, `NetworkManager`, `deck`, `systemd-journald` all `active` (`NRestarts=0`); `systemctl --failed` = `0`.
+  - `#98`: `/usr/local/sbin/kingkong-11-kernel-update` byte-identical to repo copy; `121/121` staged `.ko` unanimous vermagic; `pvrsrvkm` `OK` (`Server Errors: 0`, `HWR Event Count: 0`); `test_kernel_update_gpu_verify.py` + `test_aw88395_card_recovery.py` + `test_kingkong_11_speech.py` -> `36/36 OK` (`11.313s`).
+  - `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` (`67108864 B`) and `stash@{0}..stash@{6}` preserved untouched.
+  - Note: a full `boot.img` + `modules.tar.gz` rebuild is still needed for `out/`/`out/dist/` image parity (`snd-soc-mt6855-afe.ko` persists in rootfs `/lib/modules/7.3.8-g207d2909935a/`).
