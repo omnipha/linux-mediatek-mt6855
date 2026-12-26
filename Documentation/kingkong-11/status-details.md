@@ -3993,3 +3993,49 @@ Measured live on `KINGKONG_11`, running kernel `7.3.8-g207d2909935a`, `boot_id 5
   - `#98`: `/usr/local/sbin/kingkong-11-kernel-update` byte-identical to repo, `121/121` staged `.ko` unanimous vermagic, `pvrsrvkm` `Driver Status: OK` / `Firmware Status: OK` / `Server Errors: 0` / `HWR Event Count: 0`, `test_kernel_update_gpu_verify.py` + `test_aw88395_card_recovery.py` + `test_kingkong_11_speech.py` -> `36/36 OK` (`11.223s`).
   - `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` (`67108864 B`) and `stash@{0}..stash@{6}` preserved untouched.
   - Note: a full `boot.img` + `modules.tar.gz` rebuild is still needed for `out/`/`out/dist/` image parity (`snd-soc-mt6855-afe.ko` and `mt6855-mt6369.ko` persist in rootfs `/lib/modules/7.3.8-g207d2909935a/`).
+
+## 2026-12-26 — `#100` staged artifact parity rebuild (`out/dist/modules.tar.gz`, no flash, no reboot, no install)
+
+Measured on `KINGKONG_11`, running kernel `7.3.8-g207d2909935a`, `boot_id 5baab1cd-a17d-4f87-bf63-6b874c132e3a`, `HEAD 5e6eec00db274a85bc6d62791147063e25433e24` (same commit as `origin/main`). No flash, no reboot, no install onto `/lib/modules/`, no module reload, no service restart, no partition writes (`sdc63` `sectors_written` `0 -> 0`, delta `= 0`). Zero secrets, IMEI/IMSI/ICCID, serials, calibration, APN, PLMN, partition contents, or backup checksums included.
+
+- **Read-only diagnosis (pre-rebuild `out/dist/` vs running `7.3.8-g207d2909935a` and `/lib/modules/7.3.8-g207d2909935a/`):**
+  - `git diff 207d2909935a..5e6eec00d` touches only `Documentation/` and loadable module sources under `sound/soc/codecs/` and `sound/soc/mediatek/mt6855/` (`CONFIG_SND_SOC_{MT6855_AFE,MT6855_MT6369,AW88395_LIB,AW88395,MT6369,MT6369_ACCDET}=m`); zero built-in kernel, DTS, defconfig, or initramfs changes.
+  - `Image` (`19470344 B`), `Image.gz` (`8590609 B`), `mt6855-cubot-kingkong-11.dtb` (`52879 B`), `initramfs.cpio.lz4` (`3920610 B`, `init.omnipha` == `build-kingkong11.sh`, `sbin/gadget-setup.sh` == `Documentation/kingkong-11/gadget-setup.sh`), `boot.img` (`67108864 B`, v4+AVB1, embeds `Image.gz` + `initramfs.cpio.lz4` byte-identically, `Linux version 7.3.8-g207d2909935a`, `panic=10 oops=panic`, `root=PARTLABEL=linux rootfstype=ext4 rw rootwait`), and `kernel-release` (`20 B`, `7.3.8-g207d2909935a`): **current** (left untouched in `out/dist/`).
+  - `modules.tar.gz` (`39695120 B`, `117` `.ko` = `110` in-tree + `pvrsrvkm_mt6855.ko` + `6` MT6631 Wi-Fi/BT `.ko`): **stale** (`111/117` byte-identical to live; `6` audio `.ko` stale pre-fix Dec 21 builds):
+    - `kernel/sound/soc/codecs/snd-soc-aw88395-lib.ko`: old `600080 B` vs live `601824 B`
+    - `kernel/sound/soc/codecs/snd-soc-aw88395.ko`: old `401752 B` vs live `404440 B`
+    - `kernel/sound/soc/codecs/snd-soc-mt6369-accdet.ko`: old `328904 B` vs live `330056 B`
+    - `kernel/sound/soc/codecs/snd-soc-mt6369.ko`: old `408128 B` vs live `408144 B`
+    - `kernel/sound/soc/mediatek/mt6855/mt6855-mt6369.ko`: old `342264 B` vs live `410736 B`
+    - `kernel/sound/soc/mediatek/mt6855/snd-soc-mt6855-afe.ko`: old `1136616 B` vs live `1141112 B`
+  - Unreferenced leftovers / external live modules (left untouched, documented):
+    - `out/dist/modules-rtw88.tar.gz` (`41252979 B`, Dec 21 19:10): stale `7.3.8-g184d8d374f7d` tarball (`115` `.ko`, missing the `6` MT6631 Wi-Fi/BT `.ko`, `0/115` identical to live).
+    - `out/dist/initramfs.cpio` (`7115264 B`, Dec 21 19:07): unreferenced leftover (not produced by `build-kingkong11.sh` or packed into `boot.img`; differs in `10` bytes — mode `0664` vs `0600` on an `etc/dropbear` entry — from decompressed `initramfs.cpio.lz4`).
+    - Live `/lib/modules/7.3.8-g207d2909935a/extra/rtw88_{core,usb,8822b,8822bu}.ko` (Dec 22 11:40, external overrides shadowing `kernel/drivers/net/wireless/realtek/rtw88/rtw88_*.ko` via `modules.dep`; `121` total live `.ko` vs `117` in `modules.tar.gz`).
+- **Rebuild via `build-kingkong11.sh` (existing `--root=` gates preserved):**
+  - Pre-build gate checks: `./build-kingkong11.sh`, `--root /dev/ram`, and `--root /dev/ram0` all exited `1` refusing to build.
+  - Ran `KERNELRELEASE=7.3.8-g207d2909935a ./build-kingkong11.sh --root PARTLABEL=linux --with-wifi-modules --dist-dir /tmp/dist-parity-100` (`rc=0`, `5m0s`, intact `O=out`).
+  - `Image`, `Image.gz`, `mt6855-cubot-kingkong-11.dtb`, `initramfs.cpio.lz4`, `boot.img` (`sha256 a87d6093704b3e91c3645a1fab084902652b821af908d4c967f5d89fdb4cae0e`), and `kernel-release` all came out **byte-identical** to existing `out/dist/`, so the existing Dec 21 image files were left untouched.
+  - Staged rebuilt `modules.tar.gz` (`39723247 B`), updated `kernel-release` (`7.3.8-g207d2909935a`), regenerated `SHA256SUMS` (`sha256sum -c`: `9/9 OK`), and removed `/tmp/dist-parity-100`.
+- **Rebuilt `out/dist/modules.tar.gz` vs live `/lib/modules/7.3.8-g207d2909935a/` (ELF section-level comparison):**
+  - `111/117` `.ko` files (including `pvrsrvkm_mt6855.ko` and all `6` MT6631 Wi-Fi/BT `.ko`s): **byte-identical** to live.
+  - `6/6` audio `.ko` files: **not whole-file byte-identical** (strict acceptance blocker for literal byte-identity), because the live `.ko`s were compiled earlier in deleted scratch directories (`out-audio` for the `4` codecs, `/tmp/out-audio-mono1` for the `2` `mt6855` modules), whereas `build-kingkong11.sh` builds in `O=out` with relative source paths:
+    - `snd-soc-aw88395-lib.ko`: new `601808 B` vs live `601824 B` (`-16 B`); diffs only `.debug_line_str` (`.../out` vs `.../out-audio`), `.debug_str`, `.debug_line_str` `$d` mapping symbol, `.note.gnu.build-id`.
+    - `snd-soc-aw88395.ko`: new `404432 B` vs live `404440 B` (`-8 B`); same debug-only + `.note.gnu.build-id` diff.
+    - `snd-soc-mt6369-accdet.ko`: new `330040 B` vs live `330056 B` (`-16 B`); same debug-only + `.note.gnu.build-id` diff.
+    - `snd-soc-mt6369.ko`: new `408128 B` vs live `408144 B` (`-16 B`); same debug-only + `.note.gnu.build-id` diff.
+    - `mt6855-mt6369.ko`: new `410504 B` vs live `410736 B` (`-232 B`); diffs only `.debug_line`, `.rela.debug_line`, `.debug_line_str` (`../sound/...` vs `/home/user/github_repos/linux-mediatek-mt6855/sound/...` and `/tmp/out-audio-mono1/.../*.mod.c`), `.debug_str`, `.debug_line`/`.debug_line_str` `$d` mapping symbols, `.note.gnu.build-id`.
+    - `snd-soc-mt6855-afe.ko`: new `1140248 B` vs live `1141112 B` (`-864 B`); diffs only `.debug_line`, `.debug_line_str`, `.debug_str`, `.debug_line`/`.debug_line_str` `$d` mapping symbols, `.note.gnu.build-id`.
+  - All `6/6` audio `.ko`s have **100% identical** `.text`, `.init.text`, `.exit.text`, `.rodata`, `.data`, `.bss`, `.modinfo`, `__ksymtab`, all non-debug `.rela.*` sections, all real ELF symbols, and `llvm-objdump -d` body. Audio markers confirmed present inside `out/dist/modules.tar.gz` (`UL_MONO_1`, `UL_MONO_1_CH1`, `Capture_Mono_1`); `modules.dep` contains `snd-soc-mt6855-afe.ko`, `mt6855-mt6369.ko`, `pvrsrvkm_mt6855.ko`, `wlan_drv_gen4m_6855.ko`, `wmt_drv.ko`, and `hci_mtk_stp.ko`.
+  - Note: literal whole-file byte-identity requires either waiving DWARF/build-id differences or installing the rebuilt `out/dist/modules.tar.gz` (separately gated step). Live `.ko`s were deliberately not copied into `modules.tar.gz` to keep `build-kingkong11.sh` authentic.
+- **`#98` gate & host tests:**
+  - `/usr/local/sbin/kingkong-11-kernel-update` byte-identical to `Documentation/kingkong-11/kingkong-11-kernel-update`.
+  - Full vermagic audit of `out/dist/modules.tar.gz`: `117/117`, `distinct=1`, unanimous `'7.3.8-g207d2909935a SMP preempt mod_unload aarch64'` (`mod_unload` present).
+  - `python3 /usr/local/sbin/kingkong-11-kernel-update --verify-only --boot out/dist/boot.img --modules out/dist/modules.tar.gz --sha256sums out/dist/SHA256SUMS --expected-release 7.3.8-g207d2909935a` -> `rc=0` (`VERIFY-ONLY OK`).
+  - Negative loud-fail checks (`--verify-only`, before any write): bad `--expected-release` `rc=1`, bad `SHA256SUMS` `rc=1`, missing `mod_unload` `rc=1`, missing `pvrsrvkm_mt6855.ko` `rc=1` (all printed failure banner with no writes).
+  - Unit tests (`PYTHONDONTWRITEBYTECODE=1`): `test_build_script_staging.py` + `test_kernel_update_gpu_verify.py` + `test_aw88395_card_recovery.py` + `test_kingkong_11_speech.py` -> **`49/49 OK`** (`12.421s`). Full `unittest discover -s Documentation/kingkong-11/tests -p 'test_*.py'` -> **`310/313`** (`69.170s`); the `3` failures are all pre-existing in `test_modem_live_probe.py` (`TestReversibleCycleOrchestration`), which reads live `/dev/wwan0at0` and `/dev/wwan0mipc0` on the running device (`ports_after=(at=True,mipc=True)`).
+- **Live device unchanged & green:**
+  - `boot_id` unchanged (`5baab1cd-a17d-4f87-bf63-6b874c132e3a`), `sdc63` `sectors_written` `0 -> 0` (delta `= 0`), live `/lib/modules/7.3.8-g207d2909935a/` audio timestamps untouched (`Dec 26 19:50` / `21:22–21:23`).
+  - `wwan0` `UP`, forced `curl -4 --interface wwan0 https://www.google.com/generate_204` -> `204`, `rx_bytes` `6519 -> 13253` (`+6734 B`), `rx_errors=0`, `rx_dropped=0`.
+  - Card `0 [mt6855mt6369]`; `kingkong-11-modem`, `kingkong-11-speech`, `ModemManager`, `NetworkManager`, `deck` (user) all `active`; `systemctl --failed` = `0`, user `--failed` = `0`; `/sys/fs/pstore/` empty (`sudo -n ls -la`).
+  - `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` (`67108864 B`, `Dec 20 21:26`, `sudo -n ls -la`) and `stash@{0}..stash@{6}` preserved untouched.
