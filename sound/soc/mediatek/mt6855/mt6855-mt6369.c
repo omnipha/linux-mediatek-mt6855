@@ -520,19 +520,31 @@ static int mt6855_mt6369_i2c_notify(struct notifier_block *nb,
 		container_of(nb, struct mt6855_mt6369_priv, i2c_nb);
 	struct device *dev = data;
 
-	if (action != BUS_NOTIFY_BOUND_DRIVER || !dev)
+	if (!dev || dev_of_node(dev) != priv->spk_codec_node)
 		return NOTIFY_DONE;
 
-	if (dev_of_node(dev) != priv->spk_codec_node)
+	if (READ_ONCE(priv->removing))
 		return NOTIFY_DONE;
 
-	if (!READ_ONCE(priv->using_dummy_spk) || READ_ONCE(priv->removing))
+	switch (action) {
+	case BUS_NOTIFY_BOUND_DRIVER:
+		cancel_delayed_work(&priv->fallback_work);
+		if (!READ_ONCE(priv->using_dummy_spk))
+			return NOTIFY_DONE;
+		schedule_delayed_work(&priv->rebind_work,
+				      msecs_to_jiffies(MT6855_SPK_REBIND_DELAY_MS));
+		return NOTIFY_OK;
+	case BUS_NOTIFY_UNBOUND_DRIVER:
+	case BUS_NOTIFY_REMOVED_DEVICE:
+		cancel_delayed_work(&priv->rebind_work);
+		if (READ_ONCE(priv->using_dummy_spk))
+			return NOTIFY_DONE;
+		schedule_delayed_work(&priv->fallback_work,
+				      msecs_to_jiffies(MT6855_SPK_FALLBACK_DELAY_MS));
+		return NOTIFY_OK;
+	default:
 		return NOTIFY_DONE;
-
-	schedule_delayed_work(&priv->rebind_work,
-			      msecs_to_jiffies(MT6855_SPK_REBIND_DELAY_MS));
-
-	return NOTIFY_OK;
+	}
 }
 
 static void mt6855_mt6369_put_nodes(struct mt6855_mt6369_priv *priv)
@@ -612,8 +624,30 @@ static int mt6855_mt6369_dev_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -EINVAL, "missing I2S3 DAI link\n");
 	}
 
+	/*
+	 * Register the i2c bus notifier before snd_soc_register_card() so both
+	 * deferred probes and runtime unbinds/removals of the speaker codec
+	 * are covered for the entire lifetime of the device.
+	 */
+	ret = bus_register_notifier(&i2c_bus_type, &priv->i2c_nb);
+	if (ret)
+		dev_warn(dev,
+			 "failed to register i2c notifier for speaker codec recovery: %d\n",
+			 ret);
+	else
+		priv->i2c_nb_registered = true;
+
 	ret = snd_soc_register_card(card);
 	if (ret) {
+		scoped_guard(mutex, &priv->state_lock) {
+			WRITE_ONCE(priv->removing, true);
+		}
+		if (priv->i2c_nb_registered) {
+			bus_unregister_notifier(&i2c_bus_type, &priv->i2c_nb);
+			priv->i2c_nb_registered = false;
+		}
+		cancel_delayed_work_sync(&priv->fallback_work);
+		cancel_delayed_work_sync(&priv->rebind_work);
 		mt6855_mt6369_put_nodes(priv);
 		return dev_err_probe(dev, ret,
 				     "snd_soc_register_card failed\n");
@@ -632,18 +666,9 @@ static int mt6855_mt6369_dev_probe(struct platform_device *pdev)
 		}
 	}
 
-	if (need_defer_setup) {
-		int nret = bus_register_notifier(&i2c_bus_type, &priv->i2c_nb);
-
-		if (nret)
-			dev_warn(dev,
-				 "failed to register i2c notifier for late speaker codec: %d\n",
-				 nret);
-		else
-			priv->i2c_nb_registered = true;
+	if (need_defer_setup)
 		schedule_delayed_work(&priv->fallback_work,
 				      msecs_to_jiffies(MT6855_SPK_FALLBACK_DELAY_MS));
-	}
 
 	return 0;
 }

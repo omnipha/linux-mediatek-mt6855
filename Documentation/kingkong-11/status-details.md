@@ -3698,3 +3698,57 @@ Measured live on `KINGKONG_11`, running kernel `7.3.8-g207d2909935a`, `boot_id a
   - `wwan0` `UP` (IPv4 assigned), forced `curl -4 --interface wwan0 https://connectivitycheck.gstatic.com/generate_204` -> `HTTP 204` (`0.382380 s`), `rx_bytes 2530051 -> 2536557` (`+6506 B`), `rx_errors=0`, `rx_dropped=0`.
   - `kingkong-11-modem` (`PID 895`, `NRestarts=0`, `state=running`, `bootmode=0x0`, `pdp_active=true`, `nm_connected=true`, `nm_takeover_error=false`), `kingkong-11-speech` (`PID 899`, `NRestarts=0`, `state=ready`, `md_alive_acked=true`, `reopens=0`), `ModemManager`, `NetworkManager`, `deck`, `systemd-journald` all `active`; `systemctl --failed` = `0`; `callaudiod` running (`PID 1176`, connected to PipeWire); `pvrsrvkm` `OK` (`HWR=0`, `Server Errors=0`).
   - `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` (`67108864 B`) and `stash@{0}..stash@{6}` preserved untouched.
+
+## 2026-12-26 — Runtime speaker-unbind gap closed in `mt6855-mt6369` and verified live (`2×` cycles, no flash, reboot deferred, `#100` / `#105`)
+
+Measured live on `KINGKONG_11`, running kernel `7.3.8-g207d2909935a`, `boot_id a48c1d91-5167-403f-b667-f12e1c0704e5` (no kernel image build, no flash, no partition writes, no reboot).
+
+- **Source fix (`sound/soc/mediatek/mt6855/mt6855-mt6369.c`):**
+  - Register `priv->i2c_nb` on `&i2c_bus_type` unconditionally in `mt6855_mt6369_dev_probe()` (outside `priv->state_lock`, before `snd_soc_register_card()`) so runtime unbinds/removals are watched for the entire device lifetime; on `snd_soc_register_card()` error, set `removing=true`, unregister `i2c_nb`, and `cancel_delayed_work_sync()` both delayed works before `mt6855_mt6369_put_nodes()`.
+  - Extend `mt6855_mt6369_i2c_notify()` to handle `BUS_NOTIFY_BOUND_DRIVER`, `BUS_NOTIFY_UNBOUND_DRIVER`, and `BUS_NOTIFY_REMOVED_DEVICE` for `priv->spk_codec_node` (ignoring unrelated devices and `removing=true`, no printk per event):
+    - `BUS_NOTIFY_BOUND_DRIVER`: `cancel_delayed_work(&priv->fallback_work)`; if `using_dummy_spk`, schedule `rebind_work` (`50 ms`).
+    - `BUS_NOTIFY_UNBOUND_DRIVER` / `BUS_NOTIFY_REMOVED_DEVICE`: `cancel_delayed_work(&priv->rebind_work)`; if `!using_dummy_spk`, schedule `fallback_work` (`3000 ms`).
+  - Keep all existing guards (`state_lock`, `removing`, `card_registered`, `using_dummy_spk`) and `mt6855_mt6369_dev_remove()` ordering (`removing=true` -> unregister notifier -> `cancel_delayed_work_sync` -> unregister card -> `put_nodes`). No new global state, no new module parameters.
+  - Because `soc-core.c` `snd_soc_del_component_unlocked()` keeps `card` registered on `unbind_card_list` with `card->instantiated = false`, `fallback_work` handles the already-instantiated-then-torn-down case directly and re-registers `card0` in degraded mode with `snd_soc_dummy_dlc` on `I2S3`.
+- **Host tests & style:**
+  - Extended `Documentation/kingkong-11/tests/test_aw88395_card_recovery.py` (comment-stripped static ordering checks + `BUS_NOTIFY_UNBOUND_DRIVER` / `BUS_NOTIFY_REMOVED_DEVICE` / quick-rebind / `2×` runtime unbind->fallback->rebind cycles in the compiled C harness).
+  - `python3 -m unittest -v Documentation/kingkong-11/tests/test_aw88395_card_recovery.py Documentation/kingkong-11/tests/test_kingkong_11_speech.py` -> `10/10 OK`.
+  - `git diff sound/ | scripts/checkpatch.pl --no-signoff --no-tree -` -> `0 errors, 0 warnings, 88 lines checked`.
+- **Module-only rebuild, backup, atomic install, and rollback:**
+  - Rebuilt only `mt6855-mt6369.ko` in scratch `out-audio/` (`ARCH=arm64 LLVM=1`, `KERNELRELEASE=7.3.8-g207d2909935a`, `SOURCE_DATE_EPOCH=1797000000`, `KBUILD_BUILD_USER=omnipha`, `KBUILD_BUILD_HOST=mt6855`; `diff out/include/config/auto.conf out-audio/include/config/auto.conf` empty). Compiled `mt6369-accdet.o` solely to emit the real `mt6369_accdet_deinit` entry in `out-audio/Module.symvers` (`CONFIG_MODVERSIONS` disabled) alongside filtered `out-audio/base.symvers` (`12466` lines), ran `modpost -M -E`, compiled `.module-common.o` and `mt6855-mt6369.mod.o` with exact Kbuild flags from `out/`, and linked with `ld.lld`. Removed `out-audio/` afterwards.
+  - Verified `vermagic: 7.3.8-g207d2909935a SMP preempt mod_unload aarch64`, `intree: Y`, `depends: snd-soc-mt6369-accdet,snd-soc-mt6369,snd-soc-mt6855-afe`, `0` unresolved symbols (`llvm-nm -u`), size `409656 B`.
+  - Backed up prior `e725ece7f` module (`408744 B`) to `/var/lib/kingkong-11/audio-ko-backup-20261226-runtime-unbind/kernel/sound/soc/mediatek/mt6855/mt6855-mt6369.ko` (original `/var/lib/kingkong-11/audio-ko-backup-20261226/` kept untouched).
+  - Installed atomically (`root:root 0644`) via `.new` + `mv -f`, ran `/sbin/depmod -a 7.3.8-g207d2909935a`, restored `modules.*` mode `0644`. Full vermagic audit: `121/121` OK (`0` bad).
+  - `out/` and `out/dist/` untouched (`Dec 21` mtimes/sizes unchanged on `out/Module.symvers`, `out/include/config/kernel.release`, `out/dist/SHA256SUMS`, `out/dist/boot.img`).
+  - Reloaded `mt6855_mt6369` live (`19:59:23 CET`, `probe ... 8125 usecs`, `input11`, `aw88395 6-0035: start success` ×5); all 6 symbols (`dev_probe`, `fallback_work`, `rebind_work`, `i2c_notify`, `dev_remove`, `card_remove`) verified in `/proc/kallsyms`.
+  - Rollback commands (back to `e725ece7f` `mt6855-mt6369.ko`; original `Dec 21` set remains in `/var/lib/kingkong-11/audio-ko-backup-20261226/`):
+    ```bash
+    systemctl --user stop pipewire-pulse.socket pipewire-pulse.service wireplumber.service pipewire.socket pipewire.service
+    sudo /sbin/rmmod mt6855_mt6369
+    sudo install -o root -g root -m 0644 \
+      /var/lib/kingkong-11/audio-ko-backup-20261226-runtime-unbind/kernel/sound/soc/mediatek/mt6855/mt6855-mt6369.ko \
+      /lib/modules/7.3.8-g207d2909935a/kernel/sound/soc/mediatek/mt6855/mt6855-mt6369.ko.new
+    sudo mv -f \
+      /lib/modules/7.3.8-g207d2909935a/kernel/sound/soc/mediatek/mt6855/mt6855-mt6369.ko.new \
+      /lib/modules/7.3.8-g207d2909935a/kernel/sound/soc/mediatek/mt6855/mt6855-mt6369.ko
+    sudo /sbin/depmod -a 7.3.8-g207d2909935a
+    sudo chmod 0644 /lib/modules/7.3.8-g207d2909935a/modules.*
+    sudo /sbin/modprobe mt6855_mt6369
+    systemctl --user start pipewire.socket pipewire.service wireplumber.service pipewire-pulse.socket pipewire-pulse.service
+    ```
+- **Live acceptance — `2×` runtime `unbind`/`bind` cycles on `aw88395 6-0035` (`19:59:35..19:59:45 CET`): PASS:**
+  - **Cycle 1:**
+    - `19:59:35.577` `unbind`: `t+0.4s` `--- no soundcards ---` -> recovered at **`3.46 s`** (`19:59:38`, `input12`, `MT6855 audio card registered in degraded mode (10 links, speaker codec dummy)`), `card0` (`mt6855mt6369`), `pcmC0D0p..D2p`, `pcmC0D3c`, `pcmC0D4c` (`UL2`), `pcmC0D5p/c` (`Hostless_Speech`), `mt6855-mt6369 Headset Jack` (`event6`), `aw88395` count in debugfs components `= 0`, `aplay -l` lists `Playback_1..3` + `Hostless_Speech`.
+    - `19:59:39.099` `bind`: `aw88395 6-0035` probed (`167139 usecs`) -> restored in **`0.39 s`** (`input13`, `MT6855 audio card registered (10 links)`), `aw88395` in debugfs components `= 1`, `aw88395-aif` in debugfs dais `= 1`, `pcmC0D0p..D5c/p` and `Headset Jack` (`event6`) intact, `aw88395 6-0035: start success` ×5.
+  - **Cycle 2:**
+    - `19:59:40.611` `unbind`: `t+0.4s` `--- no soundcards ---` -> recovered at **`3.24 s`** (`19:59:43`, `input14`, degraded mode), `pcmC0D0p..D5c/p` (`Playback_1` momentarily `0/1` open by PipeWire), `Headset Jack` (`event6`), `aw88395` count in debugfs components `= 0`.
+    - `19:59:43.910` `bind`: `aw88395 6-0035` probed (`157188 usecs`) -> restored in **`0.35 s`** (`input15`, `MT6855 audio card registered (10 links)`), `aw88395` `= 1`, `aw88395-aif` `= 1`, `pcmC0D0p..D5c/p` and `Headset Jack` (`event6`) intact, `aw88395 6-0035: start success` ×5.
+  - `arecord -l`: `Capture_1` (`hw:0,3`), `Capture_2` (`hw:0,4`), `Hostless_Speech` (`hw:0,5`). PipeWire (`wpctl status`): `59. Built-in Audio [alsa]` (`Built-in Audio Internal Earpiece` + `Internal Microphone`).
+  - Zero `Oops:`/`BUG:`/`WARNING:`/`Call trace:`/`SError`/`Kernel panic` since `19:59:35` (sole boot `WARNING:` remains the pre-existing `19:06:08` `workqueue.c:5939` `mtk_md1_boot` line); `tainted=4608` unchanged; `mtk_md1_boot` probe count `= 1` (`0` reloads).
+- **Non-regression (`boot_id a48c1d91-5167-403f-b667-f12e1c0704e5`, unchanged):**
+  - `wwan0` `UP` (IPv4 assigned), forced `curl -4 --interface wwan0 https://connectivitycheck.gstatic.com/generate_204` -> `HTTP 204` (`0.386789 s`), `rx_bytes 2543715 -> 2550273` (`+6558 B`), `rx_errors=0`, `rx_dropped=0`.
+  - `mmcli -m 0`: `state: connected`, `power state: on`, `access tech: lte`, `packet service state: attached`; `kingkong11-mobile-data:gsm:activated`.
+  - `kingkong-11-modem` (`PID 895`, `NRestarts=0`), `kingkong-11-speech` (`PID 899`, `NRestarts=0`, `/dev/ccci_aud` + `/dev/ccci_raw_audio` present), `ModemManager`, `NetworkManager`, `deck`, `systemd-journald`, `pipewire`, `wireplumber`, `pipewire-pulse` all `active`; `systemctl --failed` = `0`; `pvrsrvkm` `OK` (`HWR=0`, `Server Errors=0`); `/sys/fs/pstore` empty.
+  - `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` (`67108864 B`) and `stash@{0}..stash@{6}` preserved untouched.
+- **Cold-boot reboot NOT executed in-session (blocker):**
+  - This agent session (`agy`) executes locally on `kingkong-11` (`PID 1 /sbin/init`), so running `systemctl reboot` from here would kill the agent process before post-reboot verification or reporting could run. An external caller should trigger the single authorized `systemctl reboot` (normal mode, no flash) and verify `#97` + audio + `/var/lib/kingkong-11/{reboot-verify,phase-c-112}.json` on the fresh boot.

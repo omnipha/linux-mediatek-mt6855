@@ -147,11 +147,32 @@ class TestAw88395AndCardRecovery(unittest.TestCase):
         self.assertIn("snd_soc_unregister_card(", remove_fn)
         self.assertIn("mt6855_mt6369_put_nodes(", remove_fn)
         self.assertIn(".remove = mt6855_mt6369_card_remove", card_def)
-        # Probe must register notifier outside state_lock.
-        self.assertGreater(
-            probe_fn.index("bus_register_notifier("),
-            probe_fn.index("need_defer_setup = true;"),
+        # Probe must register notifier unconditionally, outside state_lock,
+        # and before snd_soc_register_card() (unregistered on error path).
+        probe_code = re.sub(r"/\*.*?\*/", "", probe_fn, flags=re.S)
+        self.assertNotIn("scoped_guard(mutex, &priv->state_lock) {\n\t\tbus_register_notifier", probe_code)
+        self.assertLess(
+            probe_code.index("bus_register_notifier("),
+            probe_code.index("snd_soc_register_card("),
         )
+        self.assertLess(
+            probe_code.index("bus_register_notifier("),
+            probe_code.index("if (need_defer_setup)"),
+        )
+        self.assertIn("bus_unregister_notifier(&i2c_bus_type", probe_code)
+        self.assertIn("cancel_delayed_work_sync(&priv->fallback_work)", probe_code)
+        self.assertIn("cancel_delayed_work_sync(&priv->rebind_work)", probe_code)
+
+        notify_fn = _extract_c_block(
+            self.card_src,
+            r"static\s+int\s+mt6855_mt6369_i2c_notify\s*\([^)]*\)",
+        )
+        self.assertIn("BUS_NOTIFY_BOUND_DRIVER", notify_fn)
+        self.assertIn("BUS_NOTIFY_UNBOUND_DRIVER", notify_fn)
+        self.assertIn("BUS_NOTIFY_REMOVED_DEVICE", notify_fn)
+        self.assertIn("cancel_delayed_work(&priv->fallback_work)", notify_fn)
+        self.assertIn("cancel_delayed_work(&priv->rebind_work)", notify_fn)
+        self.assertNotIn("cancel_delayed_work_sync(", notify_fn)
 
         accdet_deinit = _extract_c_block(
             self.accdet_src,
@@ -489,6 +510,8 @@ int main(void)
 
 #define BUS_NOTIFY_BOUND_DRIVER 1
 #define BUS_NOTIFY_UNBIND_DRIVER 2
+#define BUS_NOTIFY_UNBOUND_DRIVER 3
+#define BUS_NOTIFY_REMOVED_DEVICE 4
 #define NOTIFY_DONE 0
 #define NOTIFY_OK 1
 #define READ_ONCE(x) (x)
@@ -550,6 +573,8 @@ static int g_register_inst_seq[4];
 static int g_sched_calls;
 static unsigned long g_sched_delay;
 static struct delayed_work *g_sched_work;
+static int g_cancel_calls;
+static struct delayed_work *g_cancel_work;
 
 static struct device_node *dev_of_node(struct device *d) {{ return d->of_node; }}
 static void *snd_soc_card_get_drvdata(struct snd_soc_card *c) {{ return c->drvdata; }}
@@ -563,6 +588,12 @@ static void schedule_delayed_work(struct delayed_work *w, unsigned long delay)
 \tg_sched_calls++;
 \tg_sched_work = w;
 \tg_sched_delay = delay;
+}}
+static bool cancel_delayed_work(struct delayed_work *w)
+{{
+\tg_cancel_calls++;
+\tg_cancel_work = w;
+\treturn true;
 }}
 static void snd_soc_unregister_card(struct snd_soc_card *c)
 {{
@@ -604,6 +635,8 @@ static void init_env(struct mt6855_mt6369_priv *priv, struct snd_soc_card *card,
 \tg_sched_calls = 0;
 \tg_sched_delay = 0;
 \tg_sched_work = NULL;
+\tg_cancel_calls = 0;
+\tg_cancel_work = NULL;
 
 \tpriv->card = card;
 \tpriv->i2s3_link = i2s3;
@@ -699,11 +732,78 @@ int main(void)
 \tinit_env(&priv, &card, &i2s3, &card_dev, &spk_np);
 \tpriv.removing = true;
 \tmt6855_mt6369_fallback_work(&priv.fallback_work.work);
+\tassert(mt6855_mt6369_i2c_notify(&priv.i2c_nb, BUS_NOTIFY_UNBOUND_DRIVER, &spk_dev) == NOTIFY_DONE);
+\tassert(mt6855_mt6369_i2c_notify(&priv.i2c_nb, BUS_NOTIFY_REMOVED_DEVICE, &spk_dev) == NOTIFY_DONE);
 \tmt6855_mt6369_set_i2s3_dummy(&priv, true);
 \tassert(mt6855_mt6369_i2c_notify(&priv.i2c_nb, BUS_NOTIFY_BOUND_DRIVER, &spk_dev) == NOTIFY_DONE);
 \tg_spk_dai_ready = 1;
 \tmt6855_mt6369_rebind_work(&priv.rebind_work.work);
-\tassert(g_unregister_calls == 0 && g_register_calls == 0 && g_sched_calls == 0);
+\tassert(g_unregister_calls == 0 && g_register_calls == 0 && g_sched_calls == 0 && g_cancel_calls == 0);
+
+\t/* 9. Runtime unbind/remove while instantiated tears down card -> fallback -> rebind (2x). */
+\tinit_env(&priv, &card, &i2s3, &card_dev, &spk_np);
+\tcard.instantiated = 1;
+\tg_spk_dai_ready = 1;
+\tfor (int cycle = 0; cycle < 2; cycle++) {{
+\t\tint base_unreg = g_unregister_calls;
+\t\tint base_reg = g_register_calls;
+
+\t\t/* Unrelated device unbind/remove is ignored. */
+\t\tassert(mt6855_mt6369_i2c_notify(&priv.i2c_nb, BUS_NOTIFY_UNBOUND_DRIVER, &other_dev) == NOTIFY_DONE);
+\t\tassert(mt6855_mt6369_i2c_notify(&priv.i2c_nb, BUS_NOTIFY_REMOVED_DEVICE, &other_dev) == NOTIFY_DONE);
+\t\tassert(g_sched_calls == 0 && g_cancel_calls == 0);
+
+\t\t/* soc-core unbinds card synchronously when speaker codec leaves. */
+\t\tcard.instantiated = 0;
+\t\tmt6855_mt6369_card_remove(&card);
+\t\tg_accdet->jack = NULL;
+\t\tg_spk_dai_ready = 0;
+
+\t\t/* Cycle 0 tests UNBOUND_DRIVER, cycle 1 tests REMOVED_DEVICE. */
+\t\tunsigned long ev = (cycle == 0) ? BUS_NOTIFY_UNBOUND_DRIVER : BUS_NOTIFY_REMOVED_DEVICE;
+\t\tassert(mt6855_mt6369_i2c_notify(&priv.i2c_nb, ev, &spk_dev) == NOTIFY_OK);
+\t\tassert(g_cancel_calls == 1 && g_cancel_work == &priv.rebind_work);
+\t\tassert(g_sched_calls == 1 && g_sched_work == &priv.fallback_work &&
+\t\t       g_sched_delay == MT6855_SPK_FALLBACK_DELAY_MS);
+\t\tg_sched_calls = 0; g_cancel_calls = 0;
+
+\t\t/* fallback_work re-registers card in degraded dummy mode. */
+\t\tg_register_inst_seq[base_reg] = 1;
+\t\tmt6855_mt6369_fallback_work(&priv.fallback_work.work);
+\t\tassert(g_unregister_calls == base_unreg + 1);
+\t\tassert(g_register_calls == base_reg + 1);
+\t\tassert(priv.using_dummy_spk && priv.card_registered);
+\t\tassert(i2s3.codecs == &snd_soc_dummy_dlc && card.instantiated == 1);
+\t\tassert(g_accdet->jack == &priv.headset_jack);
+
+\t\t/* Duplicate UNBOUND/REMOVED while already on dummy is ignored. */
+\t\tassert(mt6855_mt6369_i2c_notify(&priv.i2c_nb, BUS_NOTIFY_UNBOUND_DRIVER, &spk_dev) == NOTIFY_DONE);
+\t\tassert(mt6855_mt6369_i2c_notify(&priv.i2c_nb, BUS_NOTIFY_REMOVED_DEVICE, &spk_dev) == NOTIFY_DONE);
+\t\tassert(g_sched_calls == 0);
+\t\tg_cancel_calls = 0;
+
+\t\t/* Re-binding speaker codec schedules rebind_work and restores real DAI. */
+\t\tassert(mt6855_mt6369_i2c_notify(&priv.i2c_nb, BUS_NOTIFY_BOUND_DRIVER, &spk_dev) == NOTIFY_OK);
+\t\tassert(g_cancel_calls == 1 && g_cancel_work == &priv.fallback_work);
+\t\tassert(g_sched_calls == 1 && g_sched_work == &priv.rebind_work &&
+\t\t       g_sched_delay == MT6855_SPK_REBIND_DELAY_MS);
+\t\tg_sched_calls = 0; g_cancel_calls = 0;
+
+\t\tg_spk_dai_ready = 1;
+\t\tg_register_inst_seq[base_reg + 1] = 1;
+\t\tmt6855_mt6369_rebind_work(&priv.rebind_work.work);
+\t\tassert(g_unregister_calls == base_unreg + 2);
+\t\tassert(g_register_calls == base_reg + 2);
+\t\tassert(!priv.using_dummy_spk && priv.card_registered);
+\t\tassert(i2s3.codecs == priv.spk_codecs && card.instantiated == 1);
+\t\tassert(g_accdet->jack == &priv.headset_jack);
+\t}}
+
+\t/* 10. Quick bind while not yet on dummy cancels pending fallback_work. */
+\tinit_env(&priv, &card, &i2s3, &card_dev, &spk_np);
+\tassert(mt6855_mt6369_i2c_notify(&priv.i2c_nb, BUS_NOTIFY_BOUND_DRIVER, &spk_dev) == NOTIFY_DONE);
+\tassert(g_cancel_calls == 1 && g_cancel_work == &priv.fallback_work);
+\tassert(g_sched_calls == 0);
 
 \tprintf("mt6855_card_harness_ok\\n");
 \treturn 0;
