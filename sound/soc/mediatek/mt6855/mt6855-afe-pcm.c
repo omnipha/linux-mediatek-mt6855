@@ -784,12 +784,13 @@ static int mt6855_afe_pcm_dev_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "could not request AFE IRQ\n");
 
-	/* Register sub-DAIs */
+	/*
+	 * Register sub-DAIs. Each helper uses list_add() (head insertion), so
+	 * register memif last to place DL1 (id 0) at index 0; otherwise ASoC
+	 * reassigns DL1's dai->id to component->num_dai (#117). Matches
+	 * mt8186/mt8192 ordering.
+	 */
 	INIT_LIST_HEAD(&afe->sub_dais);
-
-	ret = mt6855_dai_memif_register(afe);
-	if (ret)
-		return ret;
 
 	ret = mt6855_dai_i2s_register(afe);
 	if (ret)
@@ -800,6 +801,10 @@ static int mt6855_afe_pcm_dev_probe(struct platform_device *pdev)
 		return ret;
 
 	ret = mt6855_dai_pcm_register(afe);
+	if (ret)
+		return ret;
+
+	ret = mt6855_dai_memif_register(afe);
 	if (ret)
 		return ret;
 
