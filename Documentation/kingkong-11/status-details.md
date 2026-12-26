@@ -3601,3 +3601,37 @@ Read-only close-out on `KINGKONG_11`, kernel `7.3.8-g207d2909935a`, `boot_id a48
 - **Preservation & remaining open gate:**
   - `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` (`64M`) and `stash@{0}..stash@{6}` preserved untouched.
   - `#103` stays **OPEN** solely for req(4) (owner Wi-Fi-off check after a KPOC recovery boot + inbound Telegram confirmation).
+
+
+## 2026-12-26 — Missing ALSA `card0` on cold boot `a48c1d91` (`aw88395 6-0035` `-ENXIO` + `mt6855-mt6369` deferral, `#100` / `#105`)
+
+Measured live on `KINGKONG_11`, kernel `7.3.8-g207d2909935a`, `boot_id a48c1d91-5167-403f-b667-f12e1c0704e5` (no reboot, no flash, no partition writes).
+
+- **Symptom on cold boot `a48c1d91` (pre-rebind):**
+  - `/proc/asound/cards` = `--- no soundcards ---`; `/dev/snd/` and `/sys/class/sound/` contained only `timer`; no `Headset Jack` input; `/sys/devices/platform/soc/soc:sound/sound/` absent.
+  - `/sys/kernel/debug/asoc/components` listed `1c804000.spmi:second_pmic@5:mt6369codec`, `11050000.mt6855-afe-pcm`, `mt6855-hostless-pcm`, `snd-soc-dummy`; `dais` listed `mt6369-snd-codec-aif1`, `PCM 2`, `ADDA`, `I2S0`, `I2S3`, `DL1..DL3`, `UL1`, `UL2`, `Hostless Speech DAI`, `snd-soc-dummy-dai`.
+  - `mt6855-mt6369 soc:sound` printed `MT6855 audio card registered (10 links)` and returned `0` only because `snd_soc_bind_card()` returned `-EPROBE_DEFER`, which `sound/soc/soc-core.c:2194-2197` converts to `list_add(&card->list, &unbind_card_list); return 0;`.
+- **Root cause (`aw88395 6-0035` transient `-ENXIO` on shared `i2c-6` + no retry + hard card dependency):**
+  - `6-0034` NACKed during `aw_dev_read_chipid()` (`ret = -6`, expected unfitted part).
+  - `6-0035` (`awinic,aw883xx_smartpa`, `reset-gpio` = `GPIO35`, `supplier:platform:10005000.pinctrl`, `waiting_for_supplier=0`) succeeded reading `chip id = 2049` at `25.433723`, loaded `aw88395_acf.bin` (`35398 B`) at `25.436132`, then failed `aw_dev_reg_update()` at `25.451843` (`+15.7 ms`) with `ret = -6` (`-ENXIO`, returned solely by `drivers/i2c/busses/i2c-mt65xx.c:1236` on `I2C_HS_NACKERR | I2C_ACKERR`; `probe ... returned 6 after 27541 usecs`).
+  - Rails (`mt6363_vio18` `1.82 V`, `mt6369_vio28` `2.8 V`, `mt6369_vaud28` `2.8 V`) were `enabled`, `pin 35 (GPIO35)` was left `0111001110` (output HIGH), `aw88395_acf.bin` reg table (`46` entries, no soft-reset write to `0x00`) was identical to healthy boots, and read-only `I2C_RDWR` probe of `0x35` reg `0x00` returned `2049` `3/3` (`0x34` `-6` `3/3`, `0x3e` `1212` `3/3`).
+  - Monotonic timeline comparison across `13` boots with both `aw88395` and `cst816x` logs (`0, -1..-6, -8, -10, -11, -18..-20`): boot `0` (`a48c1d91`) was the only boot where `cst816x_reset()`'s `GPIO134` release (`cst_cid - 100 ms ≈ 25.456`, `cst_start + 50 ms ≈ 25.457`) overlapped directly with `aw_dev_reg_update()` (`25.436..25.452`, `d1=+0.020 s`, `d2=+0.021 s`; strong temporal correlation for a shared-bus I2C glitch on `11db1000.i2c`, not electrically scope-proven). In `9/12` healthy boots `GPIO134` rose before `aw_acf` (`-0.017` to `-0.105 s`), in `-2`/`-4`/`-19` it missed `reg_update` (`+0.030..+0.135 s` or `-0.005 s`); boot `-19` separately hit `fw check failed` at `26.397811`, consistent with ignored `aw_dev_dsp_update_container()` return values in `aw88395_device.c`.
+  - `11db1000.i2c` runs at default `100 kHz` (no `clock-frequency` property in live DT); `46` writes take `~16–18 ms`, matching the `15.7 ms` offset to failure.
+- **Live recovery without reboot (mitigation):**
+  - `echo 6-0035 | sudo tee /sys/bus/i2c/drivers/aw88395/bind` succeeded on the first try (`1992.025..1992.208`, `184050 usecs`, `GPIO35` claimed `out hi`), immediately triggering ASoC rebind: `mt6369-sound` `CID=0x6921`, `MTKAIF calibration OK: phase[0/1]=2/2 cycle[0/1]=3/3`, `mt6369-accdet` `state=0`, `input6` `mt6855-mt6369 Headset Jack`, `aw88395 6-0035: start success` ×5.
+  - Restored `/proc/asound/cards`: `0 [mt6855mt6369   ]: mt6855-mt6369 - mt6855-mt6369`.
+  - Restored `/dev/snd/`: `controlC0`, `pcmC0D0p`, `pcmC0D1p`, `pcmC0D2p`, `pcmC0D3c`, `pcmC0D4c`, `pcmC0D5c`, `pcmC0D5p`, `timer`.
+  - Device indices: `Playback_1` (`DL1`) `hw:0,0`, `Playback_2` (`DL2`) `hw:0,1`, `Playback_3` (`DL3`) `hw:0,2`, `Capture_1` (`UL1`) `hw:0,3`, `Capture_2` (`UL2`) `hw:0,4` (present again for `#105`), `Hostless_Speech` `hw:0,5` (playback + capture).
+  - PipeWire (`wpctl status`) picked up `70. Built-in Audio [alsa]` (`Built-in Audio Internal Earpiece`, `Built-in Audio Internal Microphone`); `kingkong-11-speech` remained `active` with zero errors.
+- **Durable repo fix (source landed; kernel rebuild/flash required to take effect on cold boot):**
+  - `sound/soc/codecs/aw88395/aw88395_device.{c,h}`: propagate `aw_dev_dsp_update_container()` errors in `aw_dev_dsp_update_fw()` and `aw_dev_dsp_update_cfg()`; split post-ACF-parse programming into exported `aw88395_dev_hw_init()`.
+  - `sound/soc/codecs/aw88395/aw88395.c`: call `aw88395_dev_cfg_load()` once (avoiding double `swab16_array()` on retry), retry `aw88395_dev_hw_init()` up to `3` attempts (`50 ms`, `100 ms` backoff + `aw88395_hw_reset()`) only on transient I2C errors (`-ENXIO`, `-EIO`, `-ETIMEDOUT`, `-EAGAIN`); mark `fw_status = AW88395_DEV_FW_FAILED` on final failure. Unfitted `6-0034` still fails immediately in `aw_dev_read_chipid()` with zero extra delay.
+  - `sound/soc/codecs/mt6369-accdet.{c,h}`: add `mt6369_accdet_deinit()` to clear `priv->jack` under `priv->lock` when the matching jack is torn down during card rebind/removal.
+  - `sound/soc/mediatek/mt6855/mt6855-mt6369.c`: switch from `devm_snd_soc_register_card()` to `snd_soc_register_card()` + `.remove` (`mt6855_mt6369_dev_remove`) with `card.remove = mt6855_mt6369_card_remove`, retain OF node refs until `dev_remove`, log accurately when deferred (`!snd_soc_card_is_instantiated(card)`), fall back `I2S3` to `&snd_soc_dummy_dlc` after `3000 ms` if the speaker DAI is still missing (keeping `card0`, `UL1`, `UL2`, `Hostless_Speech`, `Primary Codec` alive), and listen on `i2c_bus_type` (`BUS_NOTIFY_BOUND_DRIVER`, outside `state_lock`) to rebind back to the real speaker codec (restoring dummy fallback if rebind fails to instantiate).
+- **Verification (no kernel rebuild/flash/reboot performed):**
+  - Host tests: `python3 -m unittest -v Documentation/kingkong-11/tests/test_aw88395_card_recovery.py` -> `5/5 OK` (compiled with `clang -Wall -Wextra -Werror`, including real `__cleanup__` mutex guard checks); `test_kingkong_11_speech.py` -> `5/5 OK`.
+  - Style: `git diff sound/ | scripts/checkpatch.pl --no-signoff --no-tree -` -> `0 errors, 0 warnings, 542 lines checked`.
+  - On-device `/lib/modules/7.3.8-g207d2909935a/build` and top-level `.config` are absent, so module/kernel compilation, flash, and cold-boot verification remain pending the next kernel build.
+- **Non-regression (live, post-bind):**
+  - `wwan0` `UP` (`IPv4` assigned), forced `curl -4 --interface wwan0 https://connectivitycheck.gstatic.com/generate_204` -> `HTTP 204` (`0.387533 s`), `rx_bytes 2523285 -> 2529843` (`+6558`), `rx_errors=0`, `rx_dropped=0`.
+  - `kingkong-11-modem`, `kingkong-11-speech`, `ModemManager`, `NetworkManager`, `deck`, `systemd-journald` all `active`; `systemctl --failed` = `0`; `mtk_md1_boot` reloads = `0`; `boot_id` unchanged (`a48c1d91-5167-403f-b667-f12e1c0704e5`); `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` (`67108864 B`) and `stash@{0}..stash@{6}` intact.

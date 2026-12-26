@@ -9,6 +9,7 @@
 //
 
 #include <linux/cleanup.h>
+#include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/firmware.h>
@@ -18,6 +19,14 @@
 #include "aw88395_device.h"
 #include "aw88395_lib.h"
 #include "aw88395_reg.h"
+
+#define AW88395_DEV_INIT_RETRIES	3
+#define AW88395_DEV_INIT_RETRY_MS	50
+
+static bool aw88395_is_transient_i2c_err(int ret)
+{
+	return ret == -ENXIO || ret == -EIO || ret == -ETIMEDOUT || ret == -EAGAIN;
+}
 
 static const struct regmap_config aw88395_remap_config = {
 	.val_bits = 16,
@@ -490,10 +499,39 @@ static int aw88395_request_firmware_file(struct aw88395 *aw88395)
 	dev_dbg(aw88395->aw_pa->dev, "%s : bin load success\n", __func__);
 
 	scoped_guard(mutex, &aw88395->lock) {
-		/* aw device init */
-		ret = aw88395_dev_init(aw88395->aw_pa, aw88395->aw_cfg);
-		if (ret < 0)
+		int attempt;
+
+		/*
+		 * Parse ACF once because aw88395_dev_cfg_load() byte-swaps
+		 * DSP sections in-place; only retry the hardware register/DSP
+		 * programming after transient I2C errors (e.g., bus glitches
+		 * from sibling devices resetting on the shared I2C bus).
+		 */
+		ret = aw88395_dev_cfg_load(aw88395->aw_pa, aw88395->aw_cfg);
+		if (ret < 0) {
+			dev_err(aw88395->aw_pa->dev, "aw_dev acf parse failed");
+			return -EINVAL;
+		}
+
+		for (attempt = 0; attempt < AW88395_DEV_INIT_RETRIES; attempt++) {
+			if (attempt > 0) {
+				unsigned int delay_ms = AW88395_DEV_INIT_RETRY_MS * attempt;
+
+				dev_warn(aw88395->aw_pa->dev,
+					 "dev init failed (%d), resetting and retrying (%d/%d) after %u ms\n",
+					 ret, attempt + 1, AW88395_DEV_INIT_RETRIES, delay_ms);
+				msleep(delay_ms);
+				aw88395_hw_reset(aw88395);
+			}
+
+			ret = aw88395_dev_hw_init(aw88395->aw_pa);
+			if (!ret || !aw88395_is_transient_i2c_err(ret))
+				break;
+		}
+		if (ret < 0) {
+			aw88395->aw_pa->fw_status = AW88395_DEV_FW_FAILED;
 			dev_err(aw88395->aw_pa->dev, "dev init failed");
+		}
 	}
 
 	return ret;

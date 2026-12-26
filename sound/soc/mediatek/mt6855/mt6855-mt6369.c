@@ -9,12 +9,17 @@
  * mt6855-mt6369.ko on Cubot KingKong 11.
  */
 
+#include <linux/cleanup.h>
 #include <linux/delay.h>
+#include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
+#include <linux/workqueue.h>
 #include <sound/jack.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
@@ -25,9 +30,25 @@
 #include "mt6855-afe-common.h"
 
 #define MTKAIF_CALIB_MAX_PHASE		42
+#define MT6855_SPK_FALLBACK_DELAY_MS	3000
+#define MT6855_SPK_REBIND_DELAY_MS	50
 
 struct mt6855_mt6369_priv {
 	struct snd_soc_jack headset_jack;
+	struct snd_soc_card *card;
+	struct snd_soc_dai_link *i2s3_link;
+	struct snd_soc_dai_link_component spk_codecs[1];
+	struct device_node *platform_node;
+	struct device_node *pmic_codec_node;
+	struct device_node *spk_codec_node;
+	struct mutex state_lock;
+	struct delayed_work fallback_work;
+	struct delayed_work rebind_work;
+	struct notifier_block i2c_nb;
+	bool i2c_nb_registered;
+	bool card_registered;
+	bool using_dummy_spk;
+	bool removing;
 };
 
 static int mt6855_i2s_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
@@ -372,9 +393,18 @@ static const struct snd_soc_dapm_route mt6855_mt6369_routes[] = {
 	{"AIN2", NULL, "Sub Mic"},
 };
 
+static int mt6855_mt6369_card_remove(struct snd_soc_card *card)
+{
+	struct mt6855_mt6369_priv *priv = snd_soc_card_get_drvdata(card);
+
+	mt6369_accdet_deinit(&priv->headset_jack);
+	return 0;
+}
+
 static struct snd_soc_card mt6855_mt6369_card = {
 	.name = "mt6855-mt6369",
 	.owner = THIS_MODULE,
+	.remove = mt6855_mt6369_card_remove,
 	.dai_link = mt6855_mt6369_dai_links,
 	.num_links = ARRAY_SIZE(mt6855_mt6369_dai_links),
 	.dapm_widgets = mt6855_mt6369_widgets,
@@ -383,69 +413,266 @@ static struct snd_soc_card mt6855_mt6369_card = {
 	.num_dapm_routes = ARRAY_SIZE(mt6855_mt6369_routes),
 };
 
+static void mt6855_mt6369_set_i2s3_dummy(struct mt6855_mt6369_priv *priv,
+					 bool use_dummy)
+{
+	if (use_dummy) {
+		priv->i2s3_link->codecs = &snd_soc_dummy_dlc;
+		priv->i2s3_link->num_codecs = 1;
+	} else {
+		priv->i2s3_link->codecs = priv->spk_codecs;
+		priv->i2s3_link->num_codecs = 1;
+	}
+	WRITE_ONCE(priv->using_dummy_spk, use_dummy);
+}
+
+static bool mt6855_mt6369_is_spk_dai_ready(struct mt6855_mt6369_priv *priv)
+{
+	return snd_soc_find_dai_with_mutex(&priv->spk_codecs[0]) != NULL;
+}
+
+static void mt6855_mt6369_fallback_work(struct work_struct *work)
+{
+	struct mt6855_mt6369_priv *priv =
+		container_of(work, struct mt6855_mt6369_priv, fallback_work.work);
+	int ret;
+
+	guard(mutex)(&priv->state_lock);
+	if (priv->removing || !priv->card_registered || priv->using_dummy_spk)
+		return;
+	if (snd_soc_card_is_instantiated(priv->card))
+		return;
+	if (mt6855_mt6369_is_spk_dai_ready(priv))
+		return;
+
+	dev_warn(priv->card->dev,
+		 "I2S3 speaker codec (%pOF) missing after %u ms; falling back to snd-soc-dummy\n",
+		 priv->spk_codec_node, MT6855_SPK_FALLBACK_DELAY_MS);
+
+	snd_soc_unregister_card(priv->card);
+	priv->card_registered = false;
+	mt6855_mt6369_set_i2s3_dummy(priv, true);
+
+	ret = snd_soc_register_card(priv->card);
+	if (ret) {
+		dev_err(priv->card->dev,
+			"degraded card registration failed: %d\n", ret);
+		return;
+	}
+	priv->card_registered = true;
+
+	if (snd_soc_card_is_instantiated(priv->card))
+		dev_warn(priv->card->dev,
+			 "MT6855 audio card registered in degraded mode (%d links, speaker codec dummy)\n",
+			 priv->card->num_links);
+	else
+		dev_info(priv->card->dev,
+			 "MT6855 audio card still deferred in degraded mode\n");
+}
+
+static void mt6855_mt6369_rebind_work(struct work_struct *work)
+{
+	struct mt6855_mt6369_priv *priv =
+		container_of(work, struct mt6855_mt6369_priv, rebind_work.work);
+	int ret;
+
+	guard(mutex)(&priv->state_lock);
+	if (priv->removing || !priv->card_registered || !priv->using_dummy_spk)
+		return;
+	if (!mt6855_mt6369_is_spk_dai_ready(priv))
+		return;
+
+	dev_info(priv->card->dev,
+		 "I2S3 speaker codec (%pOF) appeared; rebinding card\n",
+		 priv->spk_codec_node);
+
+	snd_soc_unregister_card(priv->card);
+	priv->card_registered = false;
+	mt6855_mt6369_set_i2s3_dummy(priv, false);
+
+	ret = snd_soc_register_card(priv->card);
+	if (ret || !snd_soc_card_is_instantiated(priv->card)) {
+		dev_warn(priv->card->dev,
+			 "speaker codec rebind did not instantiate (ret=%d); restoring dummy fallback\n",
+			 ret);
+		if (!ret)
+			snd_soc_unregister_card(priv->card);
+		mt6855_mt6369_set_i2s3_dummy(priv, true);
+		ret = snd_soc_register_card(priv->card);
+		if (ret) {
+			dev_err(priv->card->dev,
+				"failed to restore degraded card: %d\n", ret);
+			return;
+		}
+	}
+	priv->card_registered = true;
+
+	if (snd_soc_card_is_instantiated(priv->card))
+		dev_info(priv->card->dev,
+			 "MT6855 audio card registered (%d links)\n",
+			 priv->card->num_links);
+}
+
+static int mt6855_mt6369_i2c_notify(struct notifier_block *nb,
+				    unsigned long action, void *data)
+{
+	struct mt6855_mt6369_priv *priv =
+		container_of(nb, struct mt6855_mt6369_priv, i2c_nb);
+	struct device *dev = data;
+
+	if (action != BUS_NOTIFY_BOUND_DRIVER || !dev)
+		return NOTIFY_DONE;
+
+	if (dev_of_node(dev) != priv->spk_codec_node)
+		return NOTIFY_DONE;
+
+	if (!READ_ONCE(priv->using_dummy_spk) || READ_ONCE(priv->removing))
+		return NOTIFY_DONE;
+
+	schedule_delayed_work(&priv->rebind_work,
+			      msecs_to_jiffies(MT6855_SPK_REBIND_DELAY_MS));
+
+	return NOTIFY_OK;
+}
+
+static void mt6855_mt6369_put_nodes(struct mt6855_mt6369_priv *priv)
+{
+	of_node_put(priv->pmic_codec_node);
+	of_node_put(priv->spk_codec_node);
+	of_node_put(priv->platform_node);
+	priv->pmic_codec_node = NULL;
+	priv->spk_codec_node = NULL;
+	priv->platform_node = NULL;
+}
+
 static int mt6855_mt6369_dev_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card = &mt6855_mt6369_card;
 	struct device *dev = &pdev->dev;
 	struct mt6855_mt6369_priv *priv;
-	struct device_node *platform_node;
-	struct device_node *spk_subnode, *spk_codec_node = NULL;
-	struct device_node *pmic_codec_node;
+	struct device_node *spk_subnode;
 	struct snd_soc_dai_link *dai_link;
+	bool need_defer_setup = false;
 	int i, ret;
 
 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
 		return -ENOMEM;
 
+	mutex_init(&priv->state_lock);
+	INIT_DELAYED_WORK(&priv->fallback_work, mt6855_mt6369_fallback_work);
+	INIT_DELAYED_WORK(&priv->rebind_work, mt6855_mt6369_rebind_work);
+	priv->i2c_nb.notifier_call = mt6855_mt6369_i2c_notify;
+	priv->card = card;
+
 	card->dev = dev;
 	snd_soc_card_set_drvdata(card, priv);
 
-	platform_node = of_parse_phandle(dev->of_node, "mediatek,platform", 0);
-	if (!platform_node)
+	priv->platform_node = of_parse_phandle(dev->of_node, "mediatek,platform", 0);
+	if (!priv->platform_node)
 		return dev_err_probe(dev, -EINVAL,
 				     "missing mediatek,platform phandle\n");
 
 	spk_subnode = of_get_child_by_name(dev->of_node,
 					   "mediatek,speaker-codec");
 	if (spk_subnode) {
-		spk_codec_node = of_parse_phandle(spk_subnode, "sound-dai", 0);
+		priv->spk_codec_node = of_parse_phandle(spk_subnode, "sound-dai", 0);
 		of_node_put(spk_subnode);
 	}
-	if (!spk_codec_node) {
-		of_node_put(platform_node);
+	if (!priv->spk_codec_node) {
+		mt6855_mt6369_put_nodes(priv);
 		return dev_err_probe(dev, -EINVAL,
 				     "missing mediatek,speaker-codec sound-dai\n");
 	}
 
-	pmic_codec_node = of_find_compatible_node(NULL, NULL,
-						  "mediatek,mt6369-sound");
+	priv->pmic_codec_node = of_find_compatible_node(NULL, NULL,
+							"mediatek,mt6369-sound");
+
+	priv->spk_codecs[0].of_node = priv->spk_codec_node;
+	priv->spk_codecs[0].dai_name = "aw88395-aif";
 
 	for_each_card_prelinks(card, i, dai_link) {
 		if (dai_link->platforms && !dai_link->platforms->name)
-			dai_link->platforms->of_node = platform_node;
+			dai_link->platforms->of_node = priv->platform_node;
 
-		if (strcmp(dai_link->name, "I2S3") == 0)
-			dai_link->codecs->of_node = spk_codec_node;
+		if (strcmp(dai_link->name, "I2S3") == 0) {
+			priv->i2s3_link = dai_link;
+			mt6855_mt6369_set_i2s3_dummy(priv, false);
+		}
 
 		if (strcmp(dai_link->name, "Primary Codec") == 0 &&
-		    pmic_codec_node) {
+		    priv->pmic_codec_node) {
 			dai_link->codecs->name = NULL;
-			dai_link->codecs->of_node = pmic_codec_node;
+			dai_link->codecs->of_node = priv->pmic_codec_node;
 		}
 	}
 
-	ret = devm_snd_soc_register_card(dev, card);
-	of_node_put(pmic_codec_node);
-	of_node_put(spk_codec_node);
-	of_node_put(platform_node);
-	if (ret)
-		return dev_err_probe(dev, ret,
-				     "devm_snd_soc_register_card failed\n");
+	if (!priv->i2s3_link) {
+		mt6855_mt6369_put_nodes(priv);
+		return dev_err_probe(dev, -EINVAL, "missing I2S3 DAI link\n");
+	}
 
-	dev_info(dev, "MT6855 audio card registered (%d links)\n",
-		 card->num_links);
+	ret = snd_soc_register_card(card);
+	if (ret) {
+		mt6855_mt6369_put_nodes(priv);
+		return dev_err_probe(dev, ret,
+				     "snd_soc_register_card failed\n");
+	}
+
+	scoped_guard(mutex, &priv->state_lock) {
+		priv->card_registered = true;
+		if (snd_soc_card_is_instantiated(card)) {
+			dev_info(dev, "MT6855 audio card registered (%d links)\n",
+				 card->num_links);
+		} else {
+			dev_info(dev,
+				 "MT6855 audio card deferred (waiting for components; speaker fallback in %u ms)\n",
+				 MT6855_SPK_FALLBACK_DELAY_MS);
+			need_defer_setup = true;
+		}
+	}
+
+	if (need_defer_setup) {
+		int nret = bus_register_notifier(&i2c_bus_type, &priv->i2c_nb);
+
+		if (nret)
+			dev_warn(dev,
+				 "failed to register i2c notifier for late speaker codec: %d\n",
+				 nret);
+		else
+			priv->i2c_nb_registered = true;
+		schedule_delayed_work(&priv->fallback_work,
+				      msecs_to_jiffies(MT6855_SPK_FALLBACK_DELAY_MS));
+	}
+
 	return 0;
+}
+
+static void mt6855_mt6369_dev_remove(struct platform_device *pdev)
+{
+	struct snd_soc_card *card = platform_get_drvdata(pdev);
+	struct mt6855_mt6369_priv *priv = snd_soc_card_get_drvdata(card);
+
+	scoped_guard(mutex, &priv->state_lock) {
+		WRITE_ONCE(priv->removing, true);
+	}
+
+	if (priv->i2c_nb_registered) {
+		bus_unregister_notifier(&i2c_bus_type, &priv->i2c_nb);
+		priv->i2c_nb_registered = false;
+	}
+
+	cancel_delayed_work_sync(&priv->fallback_work);
+	cancel_delayed_work_sync(&priv->rebind_work);
+
+	scoped_guard(mutex, &priv->state_lock) {
+		if (priv->card_registered) {
+			snd_soc_unregister_card(card);
+			priv->card_registered = false;
+		}
+	}
+
+	mt6855_mt6369_put_nodes(priv);
 }
 
 static const struct of_device_id mt6855_mt6369_dt_match[] = {
@@ -461,6 +688,7 @@ static struct platform_driver mt6855_mt6369_driver = {
 		.pm = &snd_soc_pm_ops,
 	},
 	.probe = mt6855_mt6369_dev_probe,
+	.remove = mt6855_mt6369_dev_remove,
 };
 
 module_platform_driver(mt6855_mt6369_driver);

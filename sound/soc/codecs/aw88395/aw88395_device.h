@@ -195,6 +195,7 @@ struct aw_device {
 };
 
 int aw88395_init(struct aw_device **aw_dev, struct i2c_client *i2c, struct regmap *regmap);
+int aw88395_dev_hw_init(struct aw_device *aw_dev);
 int aw88395_dev_init(struct aw_device *aw_dev, struct aw_container *aw_cfg);
 int aw88395_dev_start(struct aw_device *aw_dev);
 int aw88395_dev_stop(struct aw_device *aw_dev);

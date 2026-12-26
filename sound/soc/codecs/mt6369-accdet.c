@@ -147,6 +147,20 @@ int mt6369_accdet_init(struct snd_soc_card *card, struct snd_soc_jack *jack)
 }
 EXPORT_SYMBOL_GPL(mt6369_accdet_init);
 
+void mt6369_accdet_deinit(struct snd_soc_jack *jack)
+{
+	struct mt6369_accdet_priv *priv = READ_ONCE(g_accdet);
+
+	if (!priv)
+		return;
+
+	mutex_lock(&priv->lock);
+	if (priv->jack == jack)
+		priv->jack = NULL;
+	mutex_unlock(&priv->lock);
+}
+EXPORT_SYMBOL_GPL(mt6369_accdet_deinit);
+
 static ssize_t state_show(struct device *dev, struct device_attribute *attr,
 			  char *buf)
 {

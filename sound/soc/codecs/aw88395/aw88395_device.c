@@ -1161,6 +1161,7 @@ static int aw_dev_dsp_update_container(struct aw_device *aw_dev,
 static int aw_dev_dsp_update_fw(struct aw_device *aw_dev,
 			unsigned char *data, unsigned int len)
 {
+	int ret;
 
 	dev_dbg(aw_dev->dev, "dsp firmware len:%d", len);
 
@@ -1168,7 +1169,11 @@ static int aw_dev_dsp_update_fw(struct aw_device *aw_dev,
 		dev_err(aw_dev->dev, "dsp firmware data is null or len is 0");
 		return -EINVAL;
 	}
-	aw_dev_dsp_update_container(aw_dev, data, len, AW88395_DSP_FW_ADDR);
+	ret = aw_dev_dsp_update_container(aw_dev, data, len, AW88395_DSP_FW_ADDR);
+	if (ret) {
+		dev_err(aw_dev->dev, "update dsp fw failed ret = %d", ret);
+		return ret;
+	}
 	aw_dev->dsp_fw_len = len;
 
 	return 0;
@@ -1209,7 +1214,11 @@ static int aw_dev_dsp_update_cfg(struct aw_device *aw_dev,
 		return -EINVAL;
 	}
 
-	aw_dev_dsp_update_container(aw_dev, data, len, AW88395_DSP_CFG_ADDR);
+	ret = aw_dev_dsp_update_container(aw_dev, data, len, AW88395_DSP_CFG_ADDR);
+	if (ret) {
+		dev_err(aw_dev->dev, "update dsp cfg failed ret = %d", ret);
+		return ret;
+	}
 	aw_dev->dsp_cfg_len = len;
 
 	ret = aw_dev_copy_to_crc_dsp_cfg(aw_dev, data, len);
@@ -1540,18 +1549,13 @@ int aw88395_dev_stop(struct aw_device *aw_dev)
 }
 EXPORT_SYMBOL_GPL(aw88395_dev_stop);
 
-int aw88395_dev_init(struct aw_device *aw_dev, struct aw_container *aw_cfg)
+int aw88395_dev_hw_init(struct aw_device *aw_dev)
 {
 	int ret;
 
-	if ((!aw_dev) || (!aw_cfg)) {
-		pr_err("aw_dev is NULL or aw_cfg is NULL");
+	if (!aw_dev) {
+		pr_err("aw_dev is NULL");
 		return -ENOMEM;
-	}
-	ret = aw88395_dev_cfg_load(aw_dev, aw_cfg);
-	if (ret) {
-		dev_err(aw_dev->dev, "aw_dev acf parse failed");
-		return -EINVAL;
 	}
 	aw_dev->fade_in_time = AW88395_1000_US / 10;
 	aw_dev->fade_out_time = AW88395_1000_US >> 1;
@@ -1580,6 +1584,24 @@ int aw88395_dev_init(struct aw_device *aw_dev, struct aw_container *aw_cfg)
 	aw_dev_pwd(aw_dev, true);
 
 	return 0;
+}
+EXPORT_SYMBOL_GPL(aw88395_dev_hw_init);
+
+int aw88395_dev_init(struct aw_device *aw_dev, struct aw_container *aw_cfg)
+{
+	int ret;
+
+	if ((!aw_dev) || (!aw_cfg)) {
+		pr_err("aw_dev is NULL or aw_cfg is NULL");
+		return -ENOMEM;
+	}
+	ret = aw88395_dev_cfg_load(aw_dev, aw_cfg);
+	if (ret) {
+		dev_err(aw_dev->dev, "aw_dev acf parse failed");
+		return -EINVAL;
+	}
+
+	return aw88395_dev_hw_init(aw_dev);
 }
 EXPORT_SYMBOL_GPL(aw88395_dev_init);
 
