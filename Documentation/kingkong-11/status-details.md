@@ -3576,3 +3576,28 @@ Measured live on `KINGKONG_11`, kernel `7.3.8-g207d2909935a`, repo `6ac6bbc4c2f5
   - Final `ctl.sock`: `state=running`, `bootmode=0x0`, `degraded=False`, `recovery_attempts=0`, `pdp_active=True`, `pdp_aid=0`, `pdp_trans_id=700`, `pdp_if_id=0`, `has_ipv4=True`, `dns_count=2`, `nm_connected=True`, `mbm_enap_active=True`, `nm_takeover_error=False`, `creg=1`, `cgreg=1`, `cereg=1`, `c5greg=1`, `wwan0_rx_bytes=2516259`, `wwan0_tx_bytes=43479`.
   - `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` (`64M`) and `stash@{0}..stash@{6}` preserved untouched.
   - `#103` stays **OPEN**: req(4) (Wi-Fi-off check after a KPOC recovery boot + inbound Telegram confirmation) remains owner-gated.
+
+
+## 2026-12-26 — Phase C cold-boot close-out (`#107` row) & journald retention (`#103`) on `a48c1d91`
+
+Read-only close-out on `KINGKONG_11`, kernel `7.3.8-g207d2909935a`, `boot_id a48c1d91-5167-403f-b667-f12e1c0704e5`, `uptime -s 2026-12-26 19:05:40 CET`, repo `bfde704183e7d53ec3d665e4cc5b2980edf1c635` (no reboot, no flash, no partition writes, no `nmcli con down/up` cycling, burst not re-run). All sensitive identifiers redacted.
+
+- **Re-confirmed live boot state & `#107` Phase C cold-boot evidence (`#107` remains `CLOSED`):**
+  - `/var/lib/kingkong-11/reboot-verify.json` (`2026-12-26T18:07:23Z`): `service_active="active"`, `wwan0_exists=true`, `mm_modems=1`, `registered=true`, `http_ok=true`, `http_codes=" 204"`, `rx_bytes=172`, `pass=true`.
+  - `/var/lib/kingkong-11/phase-c-112.json` (`2026-12-26T18:07:40Z`): `boot_id="a48c1d91-5167-403f-b667-f12e1c0704e5"`, `krel="7.3.8-g207d2909935a"`, `rel_ok=true`, `modem_active="active"`, `wwan0_ip=true`, `ko_total=121`, `ko_ok=121`, `wwan_ko=true`, `mm_state="connected"`, `mm_ok=true`, `deck_active="active"`, `deck_ok=true`, `burst_reqs=12`, `burst_ok=12` (all `206`), `rx_bytes_delta=2506524`, `panics=0`, `pstore_count=4`, `reboot_verify_pass=true`, `pass=true`.
+  - `wwan0` `up`: `rx_bytes=2516602`, `rx_packets=1912`, `tx_bytes=43908`, `tx_packets=747`, `rx_errors=0`, `rx_dropped=0`, `tx_errors=0`, `tx_dropped=0`.
+  - `mtk_md1_boot` probe count `= 1` (`pit_seq_end=(0x000000ff->0x000000fb)`), zero `dpmaif` error/mismatch/overflow/timeout/hung lines; zero real panic/oops/SError/BUG lines in `journalctl -b -k` (only initcall lines `fserror_init`, `register_arm64_panic_block`, `kernel_panic_{sysctls,sysfs}_init`, cmdline parameters, and the pre-existing `workqueue.c:5939` `WARNING` during `mtk_md1_boot` probe).
+  - `/sys/fs/pstore` empty; `4` archived files in `/var/lib/systemd/pstore/` (`console-ramoops-0` `262132 B` `1970-01-01`, `pmsg-ramoops-0` `80 B` `1970-01-01`, `dmesg-ramoops-0` `109123 B` `2026-12-22 12:21`, `dmesg-ramoops-1` `109160 B` `2026-12-22 12:21`); none from this boot.
+  - `/var/lib/kingkong-11/kpoc-recovery.json` and `/run/kingkong-11/kpoc-recovery.json` absent; `systemctl --failed` = `0`; `kingkong-11-modem`, `kingkong-11-speech`, `ModemManager`, `NetworkManager`, `deck`, and `systemd-journald` all `active`.
+  - `/lib/modules/7.3.8-g207d2909935a`: `121/121` `.ko` files, single unanimous vermagic `7.3.8-g207d2909935a SMP preempt mod_unload aarch64` (`0` bad).
+  - Closes out the `STATUS.md` `Modem, cellular` open item `#107: Phase C cold-boot verify pending`.
+- **Journald retention measurement on boot `0` (`a48c1d91`):**
+  - `systemd-journald`: `active`/`running`, `NRestarts=0`, `ActiveEnterTimestamp=Sat 2026-12-26 19:06:04 CET`.
+  - `/etc/systemd/journald.conf.d/99-kingkong11-persistent.conf` byte-identical to `Documentation/kingkong-11/journald-persistent.conf`; effective `Storage=persistent`, `SystemMaxUse=512M`, `SystemKeepFree=4G`, `RuntimeMaxUse=64M`, `SyncIntervalSec=5s` (plus distro default `ForwardToSyslog=yes`).
+  - `journalctl --disk-usage`: `190.6M` (boot-start log: `System Journal (/var/log/journal/<machine-id>) is 190.6M, max 512M, 321.3M free.`; `Runtime Journal` `8M, max 64M, 56M free.`; `du -sh /var/log/journal/` = `191M`, `38` files).
+  - `df -h /`: `205G` size, `40G` used, `155G` avail (`21%`).
+  - `journalctl --list-boots`: `22` boots retained (`-21..0`), oldest `-21 ef23874fcd41450cbbaae07847400e16` (`2026-12-20 21:28:42 CET` to `2026-12-20 22:09:13 CET`). `journalctl --since "2026-12-20 18:00:00" --until "2026-12-20 20:00:00"` returns `-- No entries --` (rotated out under the pre-`5f851fd9f` `128M` cap; `2026-12-20 18:12` reset cause remains unproven from logs).
+  - Boot `0` early log survival: `6423` total lines (`4708` kernel lines); earliest kernel line `2026-12-26T19:06:04+01:00` (latest `19:25:56+01:00`; `Missed 734 kernel messages` only at boot-start ring handoff); early daemon lines intact (`NetworkManager` `19:06:07+01:00`, `kingkong-11-modem` `19:06:08+01:00` through `mm-ready` `19:06:57` and `PDP active` `19:06:58`, `kingkong-11-speech` `19:06:08+01:00`, `ModemManager` `19:06:08+01:00`).
+- **Preservation & remaining open gate:**
+  - `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` (`64M`) and `stash@{0}..stash@{6}` preserved untouched.
+  - `#103` stays **OPEN** solely for req(4) (owner Wi-Fi-off check after a KPOC recovery boot + inbound Telegram confirmation).
