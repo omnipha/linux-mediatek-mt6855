@@ -427,6 +427,10 @@ static bool mt6855_is_volatile_reg(struct device *dev, unsigned int reg)
 	case AFE_VUL12_CUR_MSB:
 	case AFE_VUL2_CUR:
 	case AFE_VUL2_CUR_MSB:
+	case AFE_VUL12_RCH_MON:
+	case AFE_VUL12_LCH_MON:
+	case AFE_VUL2_RCH_MON:
+	case AFE_VUL2_LCH_MON:
 	case AFE_IRQ_MCU_CLR:
 	case AFE_IRQ_MCU_STATUS:
 	case AFE_IRQ_MCU_MISS_CLR:

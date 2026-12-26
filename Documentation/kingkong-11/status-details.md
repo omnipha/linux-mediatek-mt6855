@@ -3791,3 +3791,49 @@ Measured live on `KINGKONG_11`, kernel `7.3.8-g207d2909935a`, commit `020494aeb0
   - `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` (`67108864 B`), `/var/lib/kingkong-11/audio-ko-backup-20261226-runtime-unbind/` (`mt6855-mt6369.ko`, `408744 B`), and `stash@{0}..stash@{6}` preserved untouched.
 - **Open items (issues `#100` and `#105` stay OPEN):**
   - Fresh `boot.img` + `modules.tar.gz` rebuild for image parity; live-speech MT call check (`+ESPEECH:`/`0xaf90`/`0xaf75`, owner); `VUL2` (`hw:0,4`) zeros (`#105`).
+
+## 2026-12-26 — `#105` `Capture_2` (`VUL2`, `hw:0,4`) all-zeros root cause & fix (`AFE_CONN32`/`AFE_CONN33`, module-only, no flash, no reboot)
+
+Measured live on `KINGKONG_11`, running kernel `7.3.8-g207d2909935a`, `boot_id 5baab1cd-a17d-4f87-bf63-6b874c132e3a` (module-only rebuild of `snd-soc-mt6855-afe.ko`, no kernel image build, no flash, no reboot, no partition writes). All sensitive identifiers redacted.
+
+- **Repro & read-only register diagnosis (before fix):**
+  - With `UL2_CH1 PCM_2_CAP_CH1=on`, `UL2_CH2 PCM_2_CAP_CH1=on`, `kingkong-11-speech` `sph_on(route="spk", rate=16000, p2w=true)` and `tone(1000 Hz, amp=12000)` on `ap_data` (`0x2f50`), simultaneous capture gave `UL1` (`hw:0,3`) `S16_LE 2ch` `nz_bytes=123338/128000`, `rms=5935.96`, `pk=14459`, `mag@1k=5843.11`, while `UL2` (`hw:0,4`) returned `nz_bytes=0` across `S16_LE 2ch` (`128000 B`), `S32_LE 2ch` (`128000 B`), and `S16_LE 1ch` (`32000 B`).
+  - Live uncached MMIO (`dummy-syscon@0x0000000011050000` + `/dev/mem` read-only for `0x1000..0x1ffc`) confirmed:
+    - `0x0020=0x4000`, `0x0024=0x4000`, `0x0044=0x4000`, `0x00bc=0x4000`, `0x0048=0xffffffff`, `0x0994=0xffffffff`, `0x020c=0x04000060`, `0x0214=0xf9f80000`, `0x0224=0xf9f87cff`, `0x021c` advancing (`0xf9f857c8 -> 0xf9f864f8 -> 0xf9f87298 -> 0xf9f80360 -> 0xf9f81160 -> 0xf9f81fa0`, wrapping cleanly at `0xf9f87cff`), `0x0374=0x04000060`, `0x03a0=0x6000`, `0x0608=0x07d0`, `0x060c=0x07d0`, `0x053c=0x004f`, `0x1b00=0x80080000`.
+    - `0x022c=0x0`, `0x0230=0x0` (not the `VUL2` monitor registers on MT6855; `0x0228=0x60` is a `CON0` default). Real monitor registers match `mt8192`/`mt8186` layout at `0x0b80`/`0x0b84` (`VUL12` `RCH`/`LCH`, live `0x00e27f81 -> 0x00f667df`) and `0x0b88`/`0x0b8c` (`VUL2` `RCH`/`LCH`, stuck at `0x00000000`).
+    - Routing `I14` (`0x4000`) directly to `UL1` (`0x0470`/`0x0474`) yielded `UL1` `rms=12432.7`, `pk=18806`, `mag@1k=15868.6` (`0x0b80`/`0x0b84` live `0x00c0cb00 -> 0x00271700`), proving `I14` carries the clean digital 1 kHz tone.
+    - Note: `0x004c` (`AFE_DL1_CON0`) and `0x00cc` (`DL4_CON0`) both read `0x00313020` (not `AFE_CONN9`/`10` sideband/RS regs); `0x0044`/`0x00bc` are `AFE_CONN5`/`AFE_CONN6` on `mt8183`/`mt8186`/`mt8192`, while `0x0440`/`0x0444` are `AFE_CONN9`/`AFE_CONN10`.
+- **Root cause:**
+  - `sound/soc/mediatek/mt6855/mt6855-reg.h` defined `AFE_CONN9` (`0x0044`) / `AFE_CONN10` (`0x00bc`) for `memif_ul2_ch1_mix` / `memif_ul2_ch2_mix` in `mt6855-dai-pcm.c`, matching `mt8192`'s `AFE_CONN5`/`AFE_CONN6`, not MT6855's actual `VUL2` crossbar inputs.
+  - On live MT6855 silicon, neither `0x0044`/`0x00bc` nor `0x0440`/`0x0444` nor `0x0448`/`0x044c` feeds `VUL2` (tested with both `I14` and live mic `I03`; `0x0b88`/`0x0b8c` stayed `0`).
+  - Controlled crossbar scan identified `0x04cc` (`AFE_CONN32` on `mt8183`/`mt8186`/`mt8192`) -> `0x0b8c` (`AFE_VUL2_LCH_MON`, `ch0` and mono) and `0x0408` (`AFE_CONN33`) -> `0x0b88` (`AFE_VUL2_RCH_MON`, `ch1`).
+  - Verified live with `I03` mic before patching: `0x04cc=0x8` only -> `S16_LE 2ch` `ch0 nz=15714 rms=29.9` / `ch1 nz=0`, mono `ch0 nz=15674 rms=33.1`; `0x0408=0x8` only -> `S16_LE 2ch` `ch0 nz=0` / `ch1 nz=15714 rms=32.4`, mono `nz_bytes=0`; both `0x04cc=0x8`/`0x0408=0x8` -> `S32_LE 2ch` `nz_bytes=53766`.
+  - Also discovered during the scan that MD1 speech stopped answering `0x2f31`/`0x2f21` after the raw scan (`wwan0 HTTP 204` remained healthy); `systemctl restart kingkong-11-modem` cleanly recovered both `wwan0` and `kingkong-11-speech` (`md_alive_acked=true`, `state=ready`).
+- **Fix (`sound/soc/mediatek/mt6855/`):**
+  - `mt6855-reg.h`: replace `AFE_CONN9`/`AFE_CONN10` (`0x0044`/`0x00bc`) with `AFE_CONN32`/`AFE_CONN33` (`0x04cc`/`0x0408`, `I14` bit 14), and add `AFE_VUL12_{RCH,LCH}_MON` (`0x0b80`/`0x0b84`) and `AFE_VUL2_{RCH,LCH}_MON` (`0x0b88`/`0x0b8c`).
+  - `mt6855-dai-pcm.c`: wire `memif_ul2_ch1_mix` to `AFE_CONN32` and `memif_ul2_ch2_mix` to `AFE_CONN33` (ALSA control names unchanged).
+  - `mt6855-afe-pcm.c`: mark `AFE_VUL12_{RCH,LCH}_MON` and `AFE_VUL2_{RCH,LCH}_MON` volatile in `mt6855_is_volatile_reg()`.
+  - `scripts/checkpatch.pl --no-signoff --no-tree -`: `0 errors, 0 warnings, 60 lines checked`.
+- **Module-only build, backup, install & rollback:**
+  - Rebuilt `snd-soc-mt6855-afe.ko` in scratch `out-audio/` against read-only `out/` (`clang 21.1.8`, `ld.lld 21.1.8`, `modpost -M -E`, filtered `base.symvers` `kept=12466 dropped=1`, `0` unresolved symbols, `intree=Y`, `depends=snd-soc-mtk-common`, `size=1138344 B`). `out/` and `out/dist/` untouched (`Dec 21` timestamps/sizes unchanged).
+  - Backed up prior `snd-soc-mt6855-afe.ko` (`1136616 B`) to `/var/lib/kingkong-11/audio-ko-backup-20261226-vul2-conn32/kernel/sound/soc/mediatek/mt6855/snd-soc-mt6855-afe.ko` (earlier `audio-ko-backup-20261226/` and `audio-ko-backup-20261226-runtime-unbind/` kept untouched).
+  - Installed atomically (`root:root`, `0644`), ran `depmod -a 7.3.8-g207d2909935a`, reloaded `snd_soc_mt6855_afe` + `mt6855_mt6369` (after clearing stray `0x0008` left in `0x0408`/`0x04cc` from the diagnostic probe so regcache defaults read `0x00000000` cleanly).
+  - Rollback: stop user PipeWire/WirePlumber + `kingkong-11-speech`, `rmmod mt6855_mt6369 snd_soc_mt6855_afe`, copy backup `.ko` back to `/lib/modules/7.3.8-g207d2909935a/kernel/sound/soc/mediatek/mt6855/snd-soc-mt6855-afe.ko`, run `depmod -a 7.3.8-g207d2909935a`, `chmod 0644 /lib/modules/7.3.8-g207d2909935a/modules.*`, `modprobe -a snd_soc_mt6855_afe mt6855_mt6369`, restart PipeWire/WirePlumber and `kingkong-11-speech`.
+- **Acceptance measurements (pure ALSA mixer + `kingkong-11-speech` `ctl.sock`, zero `/dev/mem` writes):**
+  - Registers active (`spk+UL1+UL2`, 1 kHz tone): `0x0044=0`, `0x00bc=0`, `0x0408=0x4000`, `0x04cc=0x4000`, `0x0020=0x4000`, `0x0024=0x4000`, `0x0470=0x0008`, `0x0474=0x0010`, `0x0b80=0x00ed8d16/0x00ed5cc9`, `0x0b84=0x00ed8d16/0x00ed5cc9`, `0x0b88=0x00c0d000/0x00d8e900`, `0x0b8c=0x00c0d000/0x00d8e900` (live in both `syscon` and `afe_regmap`), `0x1b00=0x80080000`.
+  - Baseline (tone off): `UL1` `rms=32.59`, `mag@1k=0.96`; `UL2` `nz_bytes=0`, `rms=0.0`.
+  - `1 kHz` tone (`amp=12000`), `route="spk"` simultaneous:
+    - `UL1` (`hw:0,3`, `S16_LE 2ch`): `nz_bytes=127796/128000`, `rms=5973.51`, `pk=11080`, `mag@1k=5896.43` (`tail=5900.73`).
+    - `UL2` (`hw:0,4`, `S16_LE 2ch`): `nz_bytes=127202/128000`, `ch0` & `ch1` `nz=31998/32000`, `rms=13445.75`, `pk=19015`, `mag@1k=17169.2` (`tail=18560.53`).
+  - `UL2` (`hw:0,4`, `S16_LE 1ch`): `nz_bytes=31798/32000`, `ch0` `nz=15999/16000`, `rms=13446.37`, `pk=19015`, `mag@1k=18560.5` (`tail=18560.53`).
+  - Channel isolation (`S16_LE 2ch`): `UL2_CH1` only -> `ch0 rms=13446.35 mag@1k=18560.5`, `ch1 nz=0`; `UL2_CH2` only -> `ch0 nz=0`, `ch1 rms=13445.54 mag@1k=18558.28`.
+  - Silent direct digital check (`route="none"`, `S16_LE 2ch`): `ch0` & `ch1` `rms=13446.27`, `pk=19015`, `mag@1k=18560.16` (`tail=18560.53`).
+  - Separate pre-existing finding (`S32_LE` packing on both `UL1` and `UL2`): with `afe->memif_32bit_supported = 1` (`hd_mode=2`), both `UL2` (`0xb6e9b6e9`, `0xbaa5baa5`, peak at `2000 Hz mag=18649.61`, `rms_s16eq=13445.37..13446.11`) and `UL1` (`0x00060006`, `0xfffbfffb`) pack two identical 16-bit samples into each 32-bit word (`(R<<16)|L` / `2×` speed). Left out of this `#105` patch and tracked separately in `#116`.
+- **Regression & integrity gates: PASS:**
+  - PCM smoke: `DL1` (`hw:0,0`) `rc=0`, `DL2` (`hw:0,1` via `I2S3_CH1/2 DL2_CH1/2`) `rc=0`, `DL3` (`hw:0,2` via `I2S3_CH1/2 DL3_CH1/2`) `rc=0`, `UL1` (`hw:0,3`) `rc=0`, `Hostless_Speech` (`hw:0,5`) `pb_rc=0 cp_rc=0`.
+  - Card & codec: `0 [mt6855mt6369]`, `aw88395 6-0035` bound (`0` `reg update failed` / probe `-6`), `0` `Oops:`/`BUG:`/`SError`/`Unable to handle`/`Kernel panic`, `0` audio `WARNING:`.
+  - Vermagic audit (`llvm-readelf -p .modinfo`): `total=121 distinct=1 bad=0`, unanimous `'7.3.8-g207d2909935a SMP preempt mod_unload aarch64'`.
+  - `#97`: `wwan0` `UP`, forced `curl -4 --interface wwan0 https://www.google.com/generate_204` -> `HTTP 204` (`0.154436 s`), `rx_bytes 7138 -> 13554` (`+6416 B`), `rx_errors=0`, `rx_dropped=0`; `kingkong-11-modem`, `kingkong-11-speech`, `ModemManager`, `NetworkManager`, `deck` all `active`; `systemctl --failed` = `0`.
+  - `#98`: `/usr/local/sbin/kingkong-11-kernel-update` matches repo byte-for-byte; `pvrsrvkm` `Driver Status: OK`, `Firmware Status: OK`, `Server Errors: 0`, `HWR Event Count: 0`; `test_aw88395_card_recovery.py` + `test_kernel_update_gpu_verify.py` + `test_kingkong_11_speech.py` -> `36/36 OK` (`11.392s`).
+  - `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` (`67108864 B`) and `stash@{0}..stash@{6}` preserved untouched.
+  - Note: a full `boot.img` + `modules.tar.gz` rebuild is still needed for `out/`/`out/dist/` image parity (`snd-soc-mt6855-afe.ko` persists in rootfs `/lib/modules/7.3.8-g207d2909935a/`).

@@ -61,13 +61,13 @@ static const struct snd_kcontrol_new mtk_pcm_2_pb_ch5_mix[] = {
 
 /* UL2 (VUL2, Capture_2) interconnection mixers from MD1 downlink */
 static const struct snd_kcontrol_new memif_ul2_ch1_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("PCM_2_CAP_CH1", AFE_CONN9,
-				    AFE_CONN9_I14_SFT, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("PCM_2_CAP_CH1", AFE_CONN32,
+				    AFE_CONN32_I14_SFT, 1, 0),
 };
 
 static const struct snd_kcontrol_new memif_ul2_ch2_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("PCM_2_CAP_CH1", AFE_CONN10,
-				    AFE_CONN10_I14_SFT, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("PCM_2_CAP_CH1", AFE_CONN33,
+				    AFE_CONN33_I14_SFT, 1, 0),
 };
 
 static const struct snd_soc_dapm_widget mtk_dai_pcm_widgets[] = {

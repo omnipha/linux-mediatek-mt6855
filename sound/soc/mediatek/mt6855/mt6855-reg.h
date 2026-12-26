@@ -51,11 +51,16 @@
 #define AFE_CONN4_I21_O04_SFT		21	/* PCM_2_CAP_CH2 -> ADDA_DL_CH2 */
 #define AFE_CONN4_I24_O04_SFT		24	/* DL3_CH2 -> ADDA_DL_CH2 */
 
-/* UL2 (VUL2) interconnection switches from MD1 (PCM_2_CAP_CH1, I14) */
-#define AFE_CONN9			0x0044
-#define AFE_CONN10			0x00bc
-#define AFE_CONN9_I14_SFT		14	/* PCM_2_CAP_CH1 -> UL2_CH1 */
-#define AFE_CONN10_I14_SFT		14	/* PCM_2_CAP_CH1 -> UL2_CH2 */
+/*
+ * UL2 (VUL2, Capture_2) interconnection switches on MT6855 silicon.
+ * Live probing showed 0x0044/0x00bc (AFE_CONN5/AFE_CONN6 on mt8183/mt8186/
+ * mt8192) do not feed VUL2; 0x04cc drives VUL2_LCH (ch0/mono, 0x0b8c) and
+ * 0x0408 drives VUL2_RCH (ch1, 0x0b88).
+ */
+#define AFE_CONN32			0x04cc
+#define AFE_CONN33			0x0408
+#define AFE_CONN32_I14_SFT		14	/* PCM_2_CAP_CH1 -> UL2_CH1 */
+#define AFE_CONN33_I14_SFT		14	/* PCM_2_CAP_CH1 -> UL2_CH2 */
 
 /* I2S3 output control */
 #define AFE_I2S_CON3			0x0040
@@ -202,6 +207,12 @@
 /* Memif global control */
 #define AFE_MEMIF_CON0			0x08cc
 #define AFE_MEMIF_CON0_CPU_HD_ALIGN	BIT(1)
+
+/* UL1 (VUL12) and UL2 (VUL2) channel data monitor registers */
+#define AFE_VUL12_RCH_MON		0x0b80
+#define AFE_VUL12_LCH_MON		0x0b84
+#define AFE_VUL2_RCH_MON		0x0b88
+#define AFE_VUL2_LCH_MON		0x0b8c
 
 /* HD engen enable (APLL1 22M / APLL2 24M) */
 #define AFE_HD_ENGEN_ENABLE		0x0dd0
