@@ -107,10 +107,13 @@ BOOTMODE_LABELS: dict[int, str] = {
 }
 NM_DISPATCHER_PATH = Path("/etc/NetworkManager/dispatcher.d/90-kingkong11-wwan0")
 WWAN_IFACE = "wwan0"
+WWAN_IF_ID = 0
 WWAN_MTU = 1400
 WWAN_ROUTE_METRIC = 700
 WWAN_DNS_PRIORITY = 120
 NM_TAKEOVER_TIMEOUT_S = 60.0
+PDP_IFID_MAX_RETRIES = 4
+PDP_IFID_RETRY_DELAY_S = 0.5
 DEFAULT_MOUNT_BASE = Path("/mnt/vendor")
 DEFAULT_AT_DEV = Path("/dev/wwan0at0")
 DEFAULT_BRIDGE_DEVS: tuple[Path, Path] = (
@@ -1051,6 +1054,23 @@ def parse_cgcontrdp(raw: str, self_ipv4: str | None = None) -> dict[str, object]
     return {"ipv4": ipv4, "ipv6": ipv6, "dns_v4": dns_v4}
 
 
+def parse_epdn_trans_id(raw: str) -> int | None:
+    """Parse MD1 transIntfId from an +EPDN ifst 'new' or 'update' line."""
+    m = re.search(r'\+EPDN:\s*\d+\s*,\s*"new"\s*,\s*\d+\s*,\s*(\d+)', raw)
+    if m:
+        return int(m.group(1))
+    m = re.search(r'\+EPDN:\s*\d+\s*,\s*"update"\s*,\s*(\d+)', raw)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def parse_epdn_if_id(raw: str) -> int | None:
+    """Return CCMNI interface id (transIntfId % 100) from +EPDN ifst output."""
+    tid = parse_epdn_trans_id(raw)
+    return (tid % 100) if tid is not None else None
+
+
 def parse_eapnact_aid(raw: str) -> int:
     m = re.search(r"\+EAPNACT:\s*(\d+)", raw)
     if m:
@@ -1470,6 +1490,8 @@ class ModemDaemon:
         self.apns_xml: str | None = None
         self.pdp_active = False
         self.pdp_aid = 1
+        self.pdp_trans_id: int | None = None
+        self.pdp_if_id: int | None = None
         self.pdp_ipv4: str | None = None
         self.pdp_dns_v4: list[str] = []
         self.nm_connected = False
@@ -2331,6 +2353,26 @@ class ModemDaemon:
         for idx in range(len(self.bridge_fds)):
             self._write_bridge(idx, b"\r\n*E2NAP: 0\r\n")
 
+    def _deactivate_pdp(self) -> bool:
+        """Deactivate the active MD1 PDP context via AT+EAPNACT=0,<aid>,0."""
+        if not self.pdp_active:
+            self.pdp_trans_id = None
+            self.pdp_if_id = None
+            self.pdp_ipv4 = None
+            self.pdp_dns_v4 = []
+            return True
+        aid = self.pdp_aid
+        res = classify_at_result(self._exec_at_sync(self.active_at_dlci, f"AT+EAPNACT=0,{aid},0", 8.0))
+        if res != "OK":
+            log(f"AT+EAPNACT=0,{aid},0 -> {res}; keeping PDP active as fallback")
+            return False
+        self.pdp_active = False
+        self.pdp_trans_id = None
+        self.pdp_if_id = None
+        self.pdp_ipv4 = None
+        self.pdp_dns_v4 = []
+        return True
+
     def _handle_mbm_cmd(self, idx: int, line: str) -> bool:
         """Handle stock ModemManager ericsson-mbm bearer commands over DPMAIF."""
         u = line.strip().upper()
@@ -2354,7 +2396,11 @@ class ModemDaemon:
         if u.startswith("AT*ENAP=1"):
             self.data_user_disabled = False
             ok = False
-            if self.pdp_active and self.pdp_ipv4 is not None:
+            if (
+                self.pdp_active
+                and self.pdp_ipv4 is not None
+                and self.pdp_if_id in (None, WWAN_IF_ID)
+            ):
                 raw_p = self._exec_at_sync(self.active_at_dlci, f"AT+CGPADDR={self.pdp_aid}", 2.0)
                 p4, _ = parse_cgpaddr(raw_p)
                 del raw_p
@@ -2396,12 +2442,14 @@ class ModemDaemon:
             was_pdp = self.pdp_active
             self.mbm_enap_active = False
             if was_enap:
-                # Keep the MD1 PDP context alive and tear down the Linux wwan0
-                # netdev, address, route, and DNS: AT+EAPNACT=0 -> AT+EAPNACT=1
-                # currently stalls MD1 DL forwarding until mtk_md1_boot reloads.
                 self.data_user_disabled = True
+                self.reconnect_needed = False
+                # Deactivate MD1 PDP cleanly; reactivation recycles if MD1's
+                # alternating d2_netif allocator hands back ccmni1 instead of wwan0 (0).
+                deact_ok = self._deactivate_pdp()
                 self._teardown_nm_connection()
-                log(f"bridge{idx} AT*ENAP=0 -> OK (wwan0 down, PDP kept; enap_was={was_enap}, pdp_was={was_pdp})")
+                mode = "PDP deactivated" if deact_ok else "wwan0 down, PDP kept"
+                log(f"bridge{idx} AT*ENAP=0 -> OK ({mode}; enap_was={was_enap}, pdp_was={was_pdp})")
             else:
                 log(f"bridge{idx} AT*ENAP=0 -> OK (ignored; enap_was={was_enap}, pdp_was={was_pdp})")
             self._write_bridge(idx, b"\r\nOK\r\n")
@@ -2430,88 +2478,145 @@ class ModemDaemon:
                 log(f"ip link set {WWAN_IFACE} up failed rc={r_up.returncode}")
                 return False
 
-            activated = False
-            aid = 1
-            ea_res = "UNKNOWN"
-            for proto in proto_candidates:
-                self._exec_at_sync(self.active_at_dlci, f'AT+CGDCONT=1,"{proto}","{apn_str}"', 2.0)
-                raw_ea = self._exec_at_sync(self.active_at_dlci, f'AT+EAPNACT=1,"{apn_str}","{proto}",0', 8.0)
-                ea_res = classify_at_result(raw_ea)
-                aid = parse_eapnact_aid(raw_ea)
-                del raw_ea
-                activated = ea_res == "OK"
-                if not activated:
-                    cg_res = classify_at_result(self._exec_at_sync(self.active_at_dlci, "AT+CGACT=1,1", 8.0))
-                    activated = cg_res == "OK"
-                    aid = 1
-                if activated:
-                    break
-                log(f"PDP activation with proto={proto} failed (eapnact={ea_res}); trying next")
-            if not activated:
-                log(f"PDP activation failed eapnact={ea_res}")
-                return False
+            def _try_activate(cands: Sequence[str], *, set_cgdcont: bool) -> tuple[bool, int, str, str]:
+                ea_res_local = "UNKNOWN"
+                aid_local = 1
+                used_proto = cands[0]
+                for proto in cands:
+                    if set_cgdcont:
+                        self._exec_at_sync(self.active_at_dlci, f'AT+CGDCONT=1,"{proto}","{apn_str}"', 2.0)
+                    raw_ea = self._exec_at_sync(self.active_at_dlci, f'AT+EAPNACT=1,"{apn_str}","{proto}",0', 8.0)
+                    ea_res_local = classify_at_result(raw_ea)
+                    aid_local = parse_eapnact_aid(raw_ea)
+                    del raw_ea
+                    used_proto = proto
+                    ok_local = ea_res_local == "OK"
+                    if not ok_local:
+                        cg_res = classify_at_result(self._exec_at_sync(self.active_at_dlci, "AT+CGACT=1,1", 8.0))
+                        ok_local = cg_res == "OK"
+                        aid_local = 1
+                    if ok_local:
+                        return True, aid_local, ea_res_local, used_proto
+                    log(f"PDP activation with proto={proto} failed (eapnact={ea_res_local}); trying next")
+                return False, aid_local, ea_res_local, used_proto
 
-            def _query_pdp_for_aid(cand_aid: int, *, set_ifst: bool) -> tuple[str, str | None, list[str]]:
+            def _issue_ifst(cand_aid: int) -> tuple[str, int | None, int | None, str | None, list[str]]:
+                raw_ifst = self._exec_at_sync(self.active_at_dlci, f'AT+EPDN={cand_aid},"ifst",16', 1.5)
+                ifst_res_local = classify_at_result(raw_ifst)
+                tid_local = parse_epdn_trans_id(raw_ifst)
+                if_id_local = (tid_local % 100) if tid_local is not None else None
+                epdn_ifst = parse_epdn_addr(raw_ifst)
+                del raw_ifst
+                time.sleep(0.8)
+                v4_ifst = str(epdn_ifst["ipv4"]) if epdn_ifst["ipv4"] is not None else None
+                d4_ifst = [str(d) for d in epdn_ifst["dns_v4"]]  # type: ignore[union-attr]
+                return ifst_res_local, tid_local, if_id_local, v4_ifst, d4_ifst
+
+            def _query_pdp_for_aid(
+                cand_aid: int,
+                *,
+                set_ifst: bool,
+            ) -> tuple[str, str | None, list[str], int | None, int | None]:
                 ifst_res_local = "SKIP"
+                tid_local: int | None = None
+                if_id_local: int | None = None
+                ifst_v4: str | None = None
+                d4: list[str] = []
                 if set_ifst:
-                    ifst_res_local = classify_at_result(
-                        self._exec_at_sync(self.active_at_dlci, f'AT+EPDN={cand_aid},"ifst",16', 1.5)
-                    )
-                    time.sleep(0.8)
-                raw_addr = self._exec_at_sync(self.active_at_dlci, f'AT+EPDN={cand_aid},"addr"', 2.0)
-                epdn = parse_epdn_addr(raw_addr)
-                del raw_addr
-                v4 = epdn["ipv4"]
-                d4 = list(epdn["dns_v4"])  # type: ignore[arg-type]
+                    ifst_res_local, tid_local, if_id_local, ifst_v4, d4 = _issue_ifst(cand_aid)
 
+                # Prefer live AT+CGPADDR / ifst IPv4 over AT+EPDN="addr", which
+                # can stay pinned to the initial boot IPv4 after reactivation.
                 raw_paddr = self._exec_at_sync(self.active_at_dlci, f"AT+CGPADDR={cand_aid}", 2.0)
                 p4, _p6 = parse_cgpaddr(raw_paddr)
                 del raw_paddr
-                if v4 is None and p4 is not None:
-                    v4 = p4
+                v4: str | None = p4 or ifst_v4
+
+                raw_addr = self._exec_at_sync(self.active_at_dlci, f'AT+EPDN={cand_aid},"addr"', 2.0)
+                epdn = parse_epdn_addr(raw_addr)
+                del raw_addr
+                if v4 is None and epdn["ipv4"] is not None:
+                    v4 = str(epdn["ipv4"])
+                for d_ip in epdn["dns_v4"]:  # type: ignore[union-attr]
+                    s = str(d_ip)
+                    if s != v4 and s not in d4:
+                        d4.append(s)
 
                 raw_rdp = self._exec_at_sync(self.active_at_dlci, f"AT+CGCONTRDP={cand_aid}", 2.0)
-                rdp = parse_cgcontrdp(raw_rdp, str(v4) if v4 else None)
+                rdp = parse_cgcontrdp(raw_rdp, v4)
                 del raw_rdp
                 if v4 is None and rdp["ipv4"] is not None:
-                    v4 = rdp["ipv4"]
+                    v4 = str(rdp["ipv4"])
                 for d_ip in rdp["dns_v4"]:  # type: ignore[union-attr]
-                    if d_ip != v4 and d_ip not in d4:
-                        d4.append(str(d_ip))
-                return ifst_res_local, (str(v4) if v4 is not None else None), d4
+                    s = str(d_ip)
+                    if s != v4 and s not in d4:
+                        d4.append(s)
+                return ifst_res_local, v4, d4, tid_local, if_id_local
 
-            # On LTE/5G EN-DC, the initial attach context is often aid=0
-            # while EDGE uses aid=1; probe parsed aid first, then fall back.
-            ifst_res, ipv4, dns_v4 = _query_pdp_for_aid(aid, set_ifst=True)
-            if not ipv4:
-                for fallback_aid in (0, 1):
-                    if fallback_aid == aid:
-                        continue
-                    _st, f_v4, f_d4 = _query_pdp_for_aid(fallback_aid, set_ifst=False)
-                    if f_v4:
-                        aid = fallback_aid
-                        ifst_res = classify_at_result(
-                            self._exec_at_sync(self.active_at_dlci, f'AT+EPDN={aid},"ifst",16', 1.5)
-                        )
-                        time.sleep(0.8)
-                        ipv4 = f_v4
-                        dns_v4 = f_d4
-                        break
+            chosen_proto = proto_candidates[0]
+            aid = 1
+            ifst_res = "SKIP"
+            ifst_tid: int | None = None
+            ifst_if_id: int | None = None
+            ipv4: str | None = None
+            dns_v4: list[str] = []
 
-            if not ipv4:
-                log(f"PDP active (aid={aid}, ifst={ifst_res}) but no IPv4 returned")
-                return False
+            for attempt in range(PDP_IFID_MAX_RETRIES + 1):
+                cands = proto_candidates if attempt == 0 else [chosen_proto]
+                activated, aid, ea_res, chosen_proto = _try_activate(cands, set_cgdcont=(attempt == 0))
+                if not activated:
+                    log(f"PDP activation failed eapnact={ea_res}")
+                    return False
+
+                # On LTE/5G EN-DC, the initial attach context is often aid=0
+                # while EDGE uses aid=1; probe parsed aid first, then fall back.
+                ifst_res, ipv4, dns_v4, ifst_tid, ifst_if_id = _query_pdp_for_aid(aid, set_ifst=True)
+                if not ipv4:
+                    for fallback_aid in (0, 1):
+                        if fallback_aid == aid:
+                            continue
+                        _st, f_v4, f_d4, _ftid, _fif = _query_pdp_for_aid(fallback_aid, set_ifst=False)
+                        if f_v4:
+                            aid = fallback_aid
+                            ifst_res, ifst_tid, ifst_if_id, f_ifst_v4, f_ifst_d4 = _issue_ifst(aid)
+                            ipv4 = f_ifst_v4 or f_v4
+                            dns_v4 = f_d4 or f_ifst_d4
+                            break
+
+                if not ipv4:
+                    log(f"PDP active (aid={aid}, ifst={ifst_res}) but no IPv4 returned")
+                    return False
+
+                # MD1's d2_netif allocator alternates ccmni0/ccmni1 across
+                # AT+EAPNACT=0 -> AT+EAPNACT=1; only ccmni0 matches wwan0 (if_id=0).
+                if ifst_if_id is None or ifst_if_id == WWAN_IF_ID:
+                    break
+                if attempt >= PDP_IFID_MAX_RETRIES:
+                    log(
+                        f"ERROR: PDP aid={aid} stayed on ccmni{ifst_if_id} (trans_id={ifst_tid}) "
+                        f"after {PDP_IFID_MAX_RETRIES} retries; cannot bind {WWAN_IFACE}"
+                    )
+                    return False
+                log(
+                    f"PDP aid={aid} bound to ccmni{ifst_if_id} (trans_id={ifst_tid} != "
+                    f"{WWAN_IFACE} if_id={WWAN_IF_ID}); recycling ({attempt + 1}/{PDP_IFID_MAX_RETRIES})"
+                )
+                self._exec_at_sync(self.active_at_dlci, f"AT+EAPNACT=0,{aid},0", 8.0)
+                time.sleep(PDP_IFID_RETRY_DELAY_S)
 
             prev_ipv4 = self.pdp_ipv4
             was_mbm = self.mbm_enap_active
             self.pdp_active = True
             self.pdp_aid = aid
+            self.pdp_trans_id = ifst_tid
+            self.pdp_if_id = ifst_if_id
             self.pdp_ipv4 = str(ipv4)
             self.pdp_dns_v4 = dns_v4
             self.reconnect_needed = False
             log(
-                f"PDP active aid={aid} ifst={ifst_res} has_ipv4=True has_dns={bool(dns_v4)} "
-                f"rat={self.current_act} creg={self.creg_stat} cgreg={self.cgreg_stat} cereg={self.cereg_stat}"
+                f"PDP active aid={aid} ifst={ifst_res} trans_id={ifst_tid} if_id={ifst_if_id} "
+                f"has_ipv4=True has_dns={bool(dns_v4)} rat={self.current_act} "
+                f"creg={self.creg_stat} cgreg={self.cgreg_stat} cereg={self.cereg_stat}"
             )
             if was_mbm and not apply_ip and prev_ipv4 is not None and self.pdp_ipv4 != prev_ipv4:
                 log("PDP IPv4 changed while NM-owned; notifying ModemManager to reconnect")
@@ -2560,6 +2665,8 @@ class ModemDaemon:
             "egmss": self.egmss,
             "pdp_active": self.pdp_active,
             "pdp_aid": self.pdp_aid,
+            "pdp_trans_id": self.pdp_trans_id,
+            "pdp_if_id": self.pdp_if_id,
             "has_ipv4": self.pdp_ipv4 is not None,
             "dns_count": len(self.pdp_dns_v4),
             "nm_connected": self.nm_connected,

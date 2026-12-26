@@ -871,14 +871,16 @@ class TestModemDaemonHelpers(unittest.TestCase):
             self.assertEqual(written[-1], (0, b"\r\n*E2NAP: 0\r\n"))
             daemon.bridge_fds = []
 
-            # AT*ENAP=0 after active session disables data while keeping PDP alive.
+            # AT*ENAP=0 after active session deactivates PDP cleanly and tears down wwan0.
             daemon.mbm_enap_active = True
             with mock.patch.object(daemon, "_teardown_nm_connection") as m_td:
                 self.assertTrue(daemon._handle_mbm_cmd(0, "AT*ENAP=0"))
                 m_td.assert_called_once()
             self.assertFalse(daemon.mbm_enap_active)
             self.assertTrue(daemon.data_user_disabled)
-            self.assertTrue(daemon.pdp_active)
+            self.assertFalse(daemon.pdp_active)
+            self.assertIsNone(daemon.pdp_ipv4)
+            self.assertEqual(daemon.pdp_dns_v4, [])
             self.assertEqual(written[-1], (0, b"\r\nOK\r\n"))
 
         # _activate_pdp_and_nm(apply_ip=False) prefers "IP" for IPV4V6 APNs,
@@ -942,6 +944,8 @@ class TestModemDaemonHelpers(unittest.TestCase):
         ):
             self.assertTrue(d3._activate_pdp_and_nm(apply_ip=False))
         self.assertEqual(d3.pdp_aid, 0)
+        self.assertEqual(d3.pdp_trans_id, 100)
+        self.assertEqual(d3.pdp_if_id, 0)
         self.assertEqual(ifst_aids, ["0"])
         self.assertEqual(d3.pdp_dns_v4, ["10.0.0.1", "10.0.0.2"])
 
@@ -1635,6 +1639,114 @@ class TestModemDaemonHelpers(unittest.TestCase):
                 self.assertEqual(MOD.main(["--check-only", "--atag-boot", str(atag_ok)]), 1)
                 self.assertEqual(MOD.main(["--check-only", "--atag-boot", str(atag_kpoc)]), 1)
             self.assertTrue(all("state=missing_modules" in ln for ln in logs))
+
+    def test_epdn_if_id_parsing_and_pdp_recycle_to_wwan0(self):
+        self.assertEqual(MOD.parse_epdn_trans_id('+EPDN: 0, "new", 1, 1500, 1500, 1, "10.20.30.40"'), 1500)
+        self.assertEqual(MOD.parse_epdn_if_id('+EPDN: 0, "new", 1, 1500, 1500, 1, "10.20.30.40"'), 0)
+        self.assertEqual(MOD.parse_epdn_trans_id('+EPDN: 1,"new",1,201,1500,3,"10.20.30.40"'), 201)
+        self.assertEqual(MOD.parse_epdn_if_id('+EPDN: 1,"new",1,201,1500,3,"10.20.30.40"'), 1)
+        self.assertEqual(MOD.parse_epdn_trans_id('+EPDN: 0, "update", 1401, 1, "10.20.30.40"'), 1401)
+        self.assertEqual(MOD.parse_epdn_if_id('+EPDN: 0, "update", 1401, 1, "10.20.30.40"'), 1)
+        self.assertIsNone(MOD.parse_epdn_trans_id('+EPDN: 0, "addr", 1, "10.20.30.40"'))
+        self.assertIsNone(MOD.parse_epdn_if_id("OK\r\n"))
+
+        def fake_run(argv, _timeout):
+            return subprocess.CompletedProcess(list(argv), 0, "", "")
+
+        # Recycle from ccmni1 (201) -> ccmni0 (300) and ignore stale EPDN("addr") IPv4.
+        d = MOD.ModemDaemon()
+        seen: list[str] = []
+        seq = [201, 300]
+
+        def fake_at(_dlci, cmd, _timeout=2.0):
+            seen.append(cmd)
+            if cmd.startswith("AT+EAPNACT=1,"):
+                return "+CGEV: ME PDN ACT 0\r\nOK\r\n"
+            if cmd.startswith("AT+EAPNACT=0,"):
+                return "+CGEV: ME PDN DEACT 0\r\nOK\r\n"
+            if cmd == 'AT+EPDN=0,"ifst",16':
+                tid = seq.pop(0)
+                return f'+EPDN: 0, "new", 1, {tid}, 1500, 1, "10.20.30.42"\r\nOK\r\n'
+            if cmd == "AT+CGPADDR=0":
+                return '+CGPADDR: 0,"10.20.30.42",""\r\nOK\r\n'
+            if cmd == 'AT+EPDN=0,"addr"':
+                return '+EPDN: 0, "addr", 1, "10.20.30.99","10.0.0.1","10.0.0.2"\r\nOK\r\n'
+            if cmd == "AT+CGCONTRDP=0":
+                return '+CGCONTRDP: 0,5,"x","10.20.30.42",,10.0.0.1,10.0.0.2\r\nOK\r\n'
+            return "OK\r\n"
+
+        with (
+            mock.patch.object(d, "_refresh_reg_state", return_value=True),
+            mock.patch.object(d, "_resolve_apn_in_ram", return_value=("net.test", "IP")),
+            mock.patch.object(d, "_exec_at_sync", side_effect=fake_at),
+            mock.patch.object(MOD, "run_cmd", side_effect=fake_run),
+            mock.patch.object(MOD.time, "sleep"),
+        ):
+            self.assertTrue(d._activate_pdp_and_nm(apply_ip=False))
+        self.assertIn("AT+EAPNACT=0,0,0", seen)
+        self.assertEqual(seen.count('AT+EPDN=0,"ifst",16'), 2)
+        self.assertEqual(d.pdp_trans_id, 300)
+        self.assertEqual(d.pdp_if_id, 0)
+        self.assertEqual(d.pdp_ipv4, "10.20.30.42")
+        self.assertEqual(d.pdp_dns_v4, ["10.0.0.1", "10.0.0.2"])
+
+        # Exhausting PDP_IFID_MAX_RETRIES on non-zero if_id fails cleanly.
+        d_bad = MOD.ModemDaemon()
+        bad_seen: list[str] = []
+
+        def fake_at_bad(_dlci, cmd, _timeout=2.0):
+            bad_seen.append(cmd)
+            if cmd.startswith("AT+EAPNACT=1,"):
+                return "+CGEV: ME PDN ACT 0\r\nOK\r\n"
+            if cmd == 'AT+EPDN=0,"ifst",16':
+                return '+EPDN: 0, "update", 401, 1, "10.20.30.42"\r\nOK\r\n'
+            if cmd == "AT+CGPADDR=0":
+                return '+CGPADDR: 0,"10.20.30.42",""\r\nOK\r\n'
+            return "OK\r\n"
+
+        with (
+            mock.patch.object(d_bad, "_refresh_reg_state", return_value=True),
+            mock.patch.object(d_bad, "_resolve_apn_in_ram", return_value=("net.test", "IP")),
+            mock.patch.object(d_bad, "_exec_at_sync", side_effect=fake_at_bad),
+            mock.patch.object(MOD, "run_cmd", side_effect=fake_run),
+            mock.patch.object(MOD.time, "sleep"),
+        ):
+            self.assertFalse(d_bad._activate_pdp_and_nm(apply_ip=False))
+        self.assertFalse(d_bad.pdp_active)
+        self.assertEqual(bad_seen.count('AT+EPDN=0,"ifst",16'), MOD.PDP_IFID_MAX_RETRIES + 1)
+
+        # AT*ENAP=0 falls back to keeping PDP active if AT+EAPNACT=0 fails.
+        d_fb = MOD.ModemDaemon()
+        d_fb.mbm_enap_active = True
+        d_fb.pdp_active = True
+        d_fb.pdp_aid = 0
+        d_fb.pdp_ipv4 = "10.20.30.42"
+        written: list[tuple[int, bytes]] = []
+        with (
+            mock.patch.object(d_fb, "_write_bridge", side_effect=lambda i, b: written.append((i, b))),
+            mock.patch.object(d_fb, "_exec_at_sync", return_value="ERROR\r\n"),
+            mock.patch.object(d_fb, "_teardown_nm_connection") as m_td,
+        ):
+            self.assertTrue(d_fb._handle_mbm_cmd(0, "AT*ENAP=0"))
+            m_td.assert_called_once()
+        self.assertTrue(d_fb.data_user_disabled)
+        self.assertTrue(d_fb.pdp_active)
+        self.assertEqual(written[-1], (0, b"\r\nOK\r\n"))
+
+        # AT*ENAP=1 does not reuse an active PDP bound to a non-zero ccmni if_id.
+        d_reuse = MOD.ModemDaemon()
+        d_reuse.pdp_active = True
+        d_reuse.pdp_aid = 0
+        d_reuse.pdp_if_id = 1
+        d_reuse.pdp_ipv4 = "10.20.30.42"
+        with (
+            mock.patch.object(d_reuse, "_write_bridge", side_effect=lambda i, b: written.append((i, b))),
+            mock.patch.object(d_reuse, "_activate_pdp_and_nm", return_value=True) as m_act,
+            mock.patch.object(MOD, "run_cmd", side_effect=fake_run),
+            mock.patch.object(MOD, "DNS_LIST_PATH", Path("/tmp/nonexistent-kk11-dns-test")),
+        ):
+            self.assertTrue(d_reuse._handle_mbm_cmd(0, "AT*ENAP=1,1"))
+            m_act.assert_called_once_with(apply_ip=False)
 
     def test_module_refcount_and_unload_md1_boot_retries_without_force(self):
         with tempfile.TemporaryDirectory() as tmp:

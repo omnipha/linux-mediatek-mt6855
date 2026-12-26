@@ -3490,3 +3490,47 @@ Measured on `KINGKONG_11`, kernel `7.3.8-00056-g845a69a53e29`, boot `a3c55e85-09
 
 
 
+
+## 2026-12-26 — `#104` `AT+EAPNACT` deactivate/reactivate DL stall root-caused & fixed
+
+Measured live on `KINGKONG_11`, kernel `7.3.8-g207d2909935a`, boot `bc8b3d8c-685b-41fc-99f6-468fbe260c78` (no flash, no reboot, no partition writes, zero kernel/module changes). All IPs, APNs, PLMNs, LAC/CIDs, numbers, and identifiers redacted.
+
+- **Independent reproduction (LTE/5G EN-DC, `aid=0`):**
+  - Baseline `curl -4 --interface wwan0 https://www.google.com/generate_204`: `HTTP 204`, `rx_packets 1906 → 1916`, `rx_bytes 2527124 → 2533651` (`+6527 B`), `tx_packets 779 → 794`, `mtk-dpmaif` IRQ `207`: `1157 → 1176` (`+19`).
+  - `AT+EAPNACT=0,0,0` → `+CGEV: ME PDN DEACT 0 | OK`, `+CGACT: 0,0`; `AT+EAPNACT=1` → `+CGEV: ME PDN ACT 0 | OK`, `+CGACT: 0,1`, same IPv4; `AT+EPDN=0,"ifst",16` → **`+EPDN: 0, "new", 1, 201, 1500, 1, "<IP>" | OK`**.
+  - Result: `curl` timed out (`rc=28`, `http=000`), `rx_packets +0`, `rx_bytes +0`, `tx_packets +43`, `tx_bytes +2580`, `mtk-dpmaif` IRQ `+39`. On teardown (forced by the `ifst=17` AT hang below): `DPMAIF RX stats: pkts=1923 bytes=2534039 drop=0 err=0 pit_tmo=0 refill=53 pit=(r=3846 w=3846 hw_w=3846) bat=(r=0 w=1921 hw_r=1923) ul=(0x00000001/0x000003e0) dl=(0x00000000/0x00001fbc) pit_mm=0`; `DPMAIF TXQ[0] stats: pkts=1148 bytes=72494 drbs=2342 done=2342 drop=0 err=0 busy=0 drb=(rel=294 w=294 hw_r=294)` (`hw_w` frozen at `3846`).
+- **Stock `libmtk-ril.so` findings (read-only extraction from `/home/user/stock-reference/vendor_a.img`):**
+  - `RmcDcCommonReqHandler::deactivateDataCall` (`0x33b9cc`) sends `AT+EAPNACT=0,<aid>,<reason>` (`1` default). `onMePdnDeact` / `onMePdnAct` call `confirmPdnUsage` (`0x332a08`: `AT+EAPNACT=2/3/4/5,<aid>`). `updatePdnInformation` (`0x329178`) sends `AT+EPDN=<aid>,"ifst",<proto_bitmap + 0|16>` (`table@0x15dd38 = (1, 2, 4, 1)`). `NetAgentService` runs `AT+EIF=<id>, "ifst", "up"|"down", <addr_type>` on `/dev/ttyC6`.
+  - Live checks on stalled `aid=0`: `AT+EAPNACT=4,0` → `ERROR`; `AT+EAPNACT=2,0` → `OK` (still stalled, `rx=0`); `AT+EPDN=0,"ifst",17` hung `ttyC0` (`Q5 CCIF ch5 busy`, 3× keepalive timeout → clean stop of speech+modem, `rmmod mtk_md1_boot`, restart — do not send `ifst=17`).
+- **Root cause (`ccmni` interface ID alternation in `MOLY` `d2_netif_interface_alloc()`):**
+  - `+EPDN:` returns `transIntfId = 100 * N + if_id` (`"new"` field 4; `"update"` field 3). MD1 alternates `if_id = transIntfId % 100` between `0` (`ccmni0`) and `1` (`ccmni1`) on every PDP activation regardless of wait time (`2100 → 15.0 s wait → 2201`).
+  - Because Linux registers only `wwan0` (`if_id=0`), packets sent from `wwan0` always carry `channel_id=0`; whenever MD1 binds the PDP to `ccmni1` (`if_id=1`), MD1 drops UL packets immediately so no DL PIT entry is ever written (`hw_w` frozen, `rx_packets=0`).
+  - Secondary finding: `AT+EPDN=0,"addr"` stayed pinned to the initial boot IPv4 hash (`19e362`) across IP changes while `AT+CGPADDR=0` and `AT+EPDN=0,"ifst",16` returned the live IPv4 (`276748`, `771b7f`).
+  - Exact correlation matrix across isolated probes (all `curl -4 --interface wwan0 --max-time 5`):
+    - `201` (`if_id=1`, `EAPNACT`): `rc=28`, `drx_p=0`, `drx_b=0` (×2, plus `#104` EDGE `aid=1` `201`)
+    - `500` (`if_id=0`, `EAPNACT`): `HTTP 204`, `drx_p=8`, `drx_b=6416`
+    - `1001` (`if_id=1`, `EAPNACT`): `rc=28`, `drx_p=0`, `drx_b=0`
+    - `1100` (`if_id=0`, `EAPNACT`): `HTTP 204`, `drx_p=8`, `drx_b=6415`
+    - `1401` (`if_id=1`, `update`): `rc=28`, `drx_p=0`, `drx_b=0`
+    - `1500` (`if_id=0`, `wait 0.5 s`): `HTTP 204`, `drx_p=12`, `drx_b=6631`
+    - `1601` (`if_id=1`, `wait 0.5 s`): `rc=28`, `drx_p=0`, `drx_b=0`
+    - `1700` (`if_id=0`, `wait 10.0 s`): `HTTP 204`, `drx_p=15`, `drx_b=6786`
+    - `1801` (`if_id=1`, `wait 0.5 s`): `rc=28`, `drx_p=0`, `drx_b=0`
+    - `1900` (`if_id=0`, `wait 0.5 s`): `HTTP 204`, `drx_p=9`, `drx_b=6467`
+    - `2001` (`if_id=1`, `wait 0.5 s`): `rc=28`, `drx_p=0`, `drx_b=0`
+    - `2100` (`if_id=0`, `update`): `HTTP 204`, `drx_p=8`, `drx_b=6414` (`rx_e=0`, `rx_d=0`)
+    - `2201` (`if_id=1`, `wait 15.0 s` after `if_id=0`): confirmed rotation persists even after `15 s`
+    - Pre-fix 3-cycle `ensure_if0`: `2300` (`HTTP 204`, `85559→91975`, `+6416 B`), `2401→2500` (`HTTP 204`, `91975→98443`, `+6468 B`), `2601→2700` (`HTTP 204`, `98443→104909`, `+6466 B`), all `rx_e=0`, `rx_d=0`.
+    - `CREG` during `AT+EAPNACT=0,0,0` remained `+CREG: 3,1,...,13,0,0`.
+    - Teardown DPMAIF snapshot after those 20+ cycles (`t=1937.914507`): `DPMAIF RX stats: pkts=177 bytes=105209 drop=19 err=0 pit_tmo=0 refill=6 pit=(r=392 w=392 hw_w=392) bat=(r=0 w=183 hw_r=196) ul=(0x00000001/0x000003e0) dl=(0x00000000/0x00001fbc) pit_mm=0`; `DPMAIF TXQ[0] stats: pkts=757 bytes=82238 drbs=1709 done=1709 drop=0 err=0 busy=0 drb=(rel=1709 w=1709 hw_r=1709)`.
+- **Fix & unit tests:**
+  - Updated `Documentation/kingkong-11/kingkong-11-modem` (installed `0755 root:root` byte-identical to `/usr/local/sbin/kingkong-11-modem`): added `parse_epdn_trans_id()`, `parse_epdn_if_id()`, `_deactivate_pdp()`, `WWAN_IF_ID=0`, `PDP_IFID_MAX_RETRIES=4`, `PDP_IFID_RETRY_DELAY_S=0.5`, `pdp_trans_id`/`pdp_if_id` status fields, recycle loop in `_activate_pdp_and_nm()`, live `AT+CGPADDR`/`ifst` IPv4 preference over stale `AT+EPDN="addr"`, `AT*ENAP=0` real PDP deactivation with netdev-only fallback on `AT+EAPNACT=0` failure, and `AT*ENAP=1` guard refusing reuse of non-zero `pdp_if_id`.
+  - Updated `Documentation/kingkong-11/tests/test_kingkong_11_modem.py`: `python3 -m unittest Documentation/kingkong-11/tests/test_kingkong_11_modem.py Documentation/kingkong-11/tests/test_kingkong_11_speech.py -v` → **`38/38 OK` (`5.141 s`)**.
+- **Final live acceptance gate (installed daemon PID `25146`, zero `mtk_md1_boot` reload across all cycles):**
+  - Initial: `aid=0`, `trans_id=100`, `if_id=0`, `mmcli` `connected`/`lte`/`signal=40`/`home`/`attached`, `HTTP 204`, `rx_bytes 0 → 6684`, `rx_e=0`, `rx_d=0`.
+  - Cycle 1 (`nmcli con down/up kingkong11-mobile-data`): `down` `pdp_active=False`, `data_user_disabled=True`, `+CGACT: 0,0`; `up` recycled `201 → 300` (`if_id=0`), `elapsed=7.80 s`, `pid_same=True`, `HTTP 204`, `rx_bytes 6840 → 13411` (`+6571 B`, `rx_p=+11`, `tx_p=+14`, `irq=+17`, `rx_e=0`, `rx_d=0`, `tx_e=0`).
+  - Cycle 2 (`nmcli con down/up`): `down` `pdp_active=False`, `+CGACT: 0,0`; `up` recycled `401 → 500` (`if_id=0`), `elapsed=7.99 s`, `pid_same=True`, `HTTP 204`, `rx_bytes 13619 → 20139` (`+6520 B`, `rx_p=+10`, `tx_p=+14`, `irq=+16`, `rx_e=0`, `rx_d=0`, `tx_e=0`).
+  - Cycle 3 (`nmcli con down/up`): `down` `pdp_active=False`, `+CGACT: 0,0`; `up` recycled `601 → 700` (`if_id=0`), `elapsed=8.01 s`, `pid_same=True`, `HTTP 204`, `rx_bytes 20243 → 26710` (`+6467 B`, `rx_p=+9`, `tx_p=+14`, `irq=+18`, `rx_e=0`, `rx_d=0`, `tx_e=0`).
+  - Final state: `kingkong-11-modem`, `ModemManager`, `NetworkManager`, `kingkong-11-speech` all `active`; `systemctl --failed` = `0`; default routes `wlan0` metric `600`, `wwan0` metric `700`; `mmcli` `connected`/`lte`; `wwan0` `rx_errors=0`, `rx_dropped=0`, `tx_errors=0`.
+  - `#98` non-regression: `/lib/modules/7.3.8-g207d2909935a` has `121/121` `.ko` with single unanimous vermagic `7.3.8-g207d2909935a SMP preempt mod_unload aarch64` (`0` bad); `pvrsrvkm_mt6855` + `mt6855_mfg_pwr` loaded; `keel`/`deck`/`rudder` active.
+  - Preserved: `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` and `stash@{0}..stash@{6}` untouched. Owner-gated `#100`, `#111`, `#88`, `#114`, `#69`, `#103(4)` untouched.
