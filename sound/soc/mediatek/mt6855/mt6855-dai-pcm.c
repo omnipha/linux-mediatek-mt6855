@@ -70,6 +70,12 @@ static const struct snd_kcontrol_new memif_ul2_ch2_mix[] = {
 				    AFE_CONN33_I14_SFT, 1, 0),
 };
 
+/* UL_MONO_1 (MOD_DAI, Capture_Mono_1) interconnection mixer from MD1 DL */
+static const struct snd_kcontrol_new memif_ul_mono_1_mix[] = {
+	SOC_DAPM_SINGLE_AUTODISABLE("PCM_2_CAP_CH1", AFE_CONN38,
+				    AFE_CONN38_I14_SFT, 1, 0),
+};
+
 static const struct snd_soc_dapm_widget mtk_dai_pcm_widgets[] = {
 	SND_SOC_DAPM_MIXER("PCM_2_PB_CH1", SND_SOC_NOPM, 0, 0,
 			   mtk_pcm_2_pb_ch1_mix,
@@ -88,6 +94,9 @@ static const struct snd_soc_dapm_widget mtk_dai_pcm_widgets[] = {
 			   memif_ul2_ch1_mix, ARRAY_SIZE(memif_ul2_ch1_mix)),
 	SND_SOC_DAPM_MIXER("UL2_CH2", SND_SOC_NOPM, 0, 0,
 			   memif_ul2_ch2_mix, ARRAY_SIZE(memif_ul2_ch2_mix)),
+	SND_SOC_DAPM_MIXER("UL_MONO_1_CH1", SND_SOC_NOPM, 0, 0,
+			   memif_ul_mono_1_mix,
+			   ARRAY_SIZE(memif_ul_mono_1_mix)),
 
 	SND_SOC_DAPM_SUPPLY("PCM_2_EN", AFE_PCM2_INTF_CON, 0, 0, NULL, 0),
 
@@ -122,6 +131,10 @@ static const struct snd_soc_dapm_route mtk_dai_pcm_routes[] = {
 	{"UL2_CH2", "PCM_2_CAP_CH1", "PCM 2 Capture"},
 	{"UL2", NULL, "UL2_CH1"},
 	{"UL2", NULL, "UL2_CH2"},
+
+	/* MD1 RX -> UL_MONO_1 (Capture_Mono_1, MOD_DAI) */
+	{"UL_MONO_1_CH1", "PCM_2_CAP_CH1", "PCM 2 Capture"},
+	{"UL_MONO_1", NULL, "UL_MONO_1_CH1"},
 };
 
 /*

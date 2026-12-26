@@ -81,6 +81,24 @@ int mt6855_general_rate_transform(struct device *dev, unsigned int rate)
 	}
 }
 
+static int mt6855_dai_memif_rate_transform(struct device *dev,
+					   unsigned int rate)
+{
+	switch (rate) {
+	case 8000:
+		return 0;
+	case 16000:
+		return 1;
+	case 32000:
+		return 2;
+	case 48000:
+		return 3;
+	default:
+		dev_err(dev, "unsupported MOD_DAI rate %u\n", rate);
+		return -EINVAL;
+	}
+}
+
 static int mt6855_memif_fs(struct snd_pcm_substream *substream,
 			   unsigned int rate)
 {
@@ -88,6 +106,10 @@ static int mt6855_memif_fs(struct snd_pcm_substream *substream,
 	struct snd_soc_component *component =
 		snd_soc_rtdcom_lookup(rtd, AFE_PCM_NAME);
 	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(component);
+	int id = snd_soc_rtd_to_cpu(rtd, 0)->id;
+
+	if (id == MT6855_MEMIF_MOD_DAI)
+		return mt6855_dai_memif_rate_transform(afe->dev, rate);
 
 	return mt6855_general_rate_transform(afe->dev, rate);
 }
@@ -95,6 +117,9 @@ static int mt6855_memif_fs(struct snd_pcm_substream *substream,
 static int mt6855_get_dai_fs(struct mtk_base_afe *afe,
 			     int dai_id, unsigned int rate)
 {
+	if (dai_id == MT6855_MEMIF_MOD_DAI)
+		return mt6855_dai_memif_rate_transform(afe->dev, rate);
+
 	return mt6855_general_rate_transform(afe->dev, rate);
 }
 
@@ -123,6 +148,11 @@ static int mt6855_get_memif_pbuf_size(struct snd_pcm_substream *substream)
 		       SNDRV_PCM_RATE_96000 | \
 		       SNDRV_PCM_RATE_176400 | \
 		       SNDRV_PCM_RATE_192000)
+
+#define MTK_PCM_DAI_RATES (SNDRV_PCM_RATE_8000 | \
+			   SNDRV_PCM_RATE_16000 | \
+			   SNDRV_PCM_RATE_32000 | \
+			   SNDRV_PCM_RATE_48000)
 
 #define MTK_PCM_FORMATS (SNDRV_PCM_FMTBIT_S16_LE | \
 			 SNDRV_PCM_FMTBIT_S24_LE | \
@@ -185,6 +215,18 @@ static struct snd_soc_dai_driver mt6855_memif_dai_driver[] = {
 			.channels_min = 1,
 			.channels_max = 2,
 			.rates = MTK_PCM_RATES,
+			.formats = MTK_PCM_FORMATS,
+		},
+		.ops = &mtk_afe_fe_ops,
+	},
+	{
+		.name = "UL_MONO_1",
+		.id = MT6855_MEMIF_MOD_DAI,
+		.capture = {
+			.stream_name = "UL_MONO_1",
+			.channels_min = 1,
+			.channels_max = 2,
+			.rates = MTK_PCM_DAI_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
 		.ops = &mtk_afe_fe_ops,
@@ -325,6 +367,30 @@ static const struct mtk_base_memif_data memif_data[MT6855_MEMIF_NUM] = {
 		.agent_disable_reg = -1,
 		.agent_disable_shift = -1,
 	},
+	[MT6855_MEMIF_MOD_DAI] = {
+		.name = "MOD_DAI",
+		.id = MT6855_MEMIF_MOD_DAI,
+		.reg_ofs_base = AFE_MOD_DAI_BASE,
+		.reg_ofs_cur = AFE_MOD_DAI_CUR,
+		.reg_ofs_end = AFE_MOD_DAI_END,
+		.reg_ofs_base_msb = AFE_MOD_DAI_BASE_MSB,
+		.reg_ofs_cur_msb = AFE_MOD_DAI_CUR_MSB,
+		.reg_ofs_end_msb = AFE_MOD_DAI_END_MSB,
+		.fs_reg = AFE_MOD_DAI_CON0,
+		.fs_shift = MT6855_MEMIF_MODE_SFT,
+		.fs_maskbit = MT6855_MOD_DAI_MODE_MASK,
+		.mono_reg = AFE_MOD_DAI_CON0,
+		.mono_shift = MT6855_MOD_DAI_MONO_SFT,
+		.mono_invert = 1,
+		.enable_reg = AFE_DAC_CON0_NEW,
+		.enable_shift = AFE_MOD_DAI_ON_SFT,
+		.hd_reg = AFE_MOD_DAI_CON0,
+		.hd_shift = MT6855_MEMIF_HD_SFT,
+		.hd_align_reg = AFE_MOD_DAI_CON0,
+		.hd_align_mshift = MT6855_MEMIF_HD_ALIGN_SFT,
+		.agent_disable_reg = -1,
+		.agent_disable_shift = -1,
+	},
 };
 
 static const struct mtk_base_irq_data irq_data[MT6855_IRQ_NUM] = {
@@ -370,6 +436,20 @@ static const struct mtk_base_irq_data irq_data[MT6855_IRQ_NUM] = {
 		.irq_clr_shift = 2,
 		.irq_status_shift = 2,
 	},
+	[MT6855_IRQ_11] = {
+		.id = MT6855_IRQ_11,
+		.irq_cnt_reg = AFE_IRQ_MCU_CNT11,
+		.irq_cnt_shift = 0,
+		.irq_cnt_maskbit = 0x3ffff,
+		.irq_fs_reg = AFE_IRQ_MCU_CON2,
+		.irq_fs_shift = 12,
+		.irq_fs_maskbit = 0xf,
+		.irq_en_reg = AFE_IRQ_MCU_EN,
+		.irq_en_shift = 11,
+		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_shift = 11,
+		.irq_status_shift = 11,
+	},
 	[MT6855_IRQ_13] = {
 		.id = MT6855_IRQ_13,
 		.irq_cnt_reg = AFE_IRQ_MCU_CNT13,
@@ -406,6 +486,7 @@ static const int memif_irq_usage[MT6855_MEMIF_NUM] = {
 	[MT6855_MEMIF_DL3] = MT6855_IRQ_2,
 	[MT6855_MEMIF_VUL12] = MT6855_IRQ_13,
 	[MT6855_MEMIF_VUL2] = MT6855_IRQ_14,
+	[MT6855_MEMIF_MOD_DAI] = MT6855_IRQ_11,
 };
 
 static bool mt6855_is_volatile_reg(struct device *dev, unsigned int reg)
@@ -427,10 +508,13 @@ static bool mt6855_is_volatile_reg(struct device *dev, unsigned int reg)
 	case AFE_VUL12_CUR_MSB:
 	case AFE_VUL2_CUR:
 	case AFE_VUL2_CUR_MSB:
+	case AFE_MOD_DAI_CUR:
+	case AFE_MOD_DAI_CUR_MSB:
 	case AFE_VUL12_RCH_MON:
 	case AFE_VUL12_LCH_MON:
 	case AFE_VUL2_RCH_MON:
 	case AFE_VUL2_LCH_MON:
+	case AFE_MOD_DAI_DATA_MON:
 	case AFE_IRQ_MCU_CLR:
 	case AFE_IRQ_MCU_STATUS:
 	case AFE_IRQ_MCU_MISS_CLR:

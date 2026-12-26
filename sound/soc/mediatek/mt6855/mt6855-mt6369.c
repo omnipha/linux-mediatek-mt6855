@@ -286,6 +286,11 @@ SND_SOC_DAILINK_DEFS(pcm2,
 	DAILINK_COMP_ARRAY(COMP_DUMMY()),
 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
+SND_SOC_DAILINK_DEFS(capture_mono1,
+	DAILINK_COMP_ARRAY(COMP_CPU("UL_MONO_1")),
+	DAILINK_COMP_ARRAY(COMP_DUMMY()),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
 static struct snd_soc_dai_link mt6855_mt6369_dai_links[] = {
 	/* Front-End DAI links (stock names) */
 	{
@@ -374,6 +379,16 @@ static struct snd_soc_dai_link mt6855_mt6369_dai_links[] = {
 		.name = "PCM 2",
 		.no_pcm = 1,
 		SND_SOC_DAILINK_REG(pcm2),
+	},
+	/* Appended after Hostless_Speech so hw:0,0..5 keep stable indices. */
+	{
+		.name = "Capture_Mono_1",
+		.stream_name = "Capture_Mono_1",
+		.trigger = { SND_SOC_DPCM_TRIGGER_POST,
+			     SND_SOC_DPCM_TRIGGER_POST },
+		.dynamic = 1,
+		.capture_only = 1,
+		SND_SOC_DAILINK_REG(capture_mono1),
 	},
 };
 

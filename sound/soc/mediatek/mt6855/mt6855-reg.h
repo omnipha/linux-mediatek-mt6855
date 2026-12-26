@@ -62,6 +62,14 @@
 #define AFE_CONN32_I14_SFT		14	/* PCM_2_CAP_CH1 -> UL2_CH1 */
 #define AFE_CONN33_I14_SFT		14	/* PCM_2_CAP_CH1 -> UL2_CH2 */
 
+/*
+ * UL_MONO_1 (MOD_DAI, Capture_Mono_1) interconnection switch from MD1
+ * (PCM_2_CAP_CH1, I14) — matches stock snd-soc-mt6855-afe.ko
+ * memif_ul_mono_1_mix (0x044c bit 14).
+ */
+#define AFE_CONN38			0x044c
+#define AFE_CONN38_I14_SFT		14	/* PCM_2_CAP_CH1 -> UL_MONO_1_CH1 */
+
 /* I2S3 output control */
 #define AFE_I2S_CON3			0x0040
 #define AFE_I2S_CON3_EN			BIT(0)
@@ -194,6 +202,7 @@
 #define AFE_IRQ_MCU_CNT2		0x03b0
 #define AFE_IRQ_MCU_STATUS		0x03b4
 #define AFE_IRQ_MCU_MISS_CLR		0x03d4
+#define AFE_IRQ_MCU_CNT11		0x03ec
 #define AFE_IRQ_STATUS_BITS		0x7fffffff
 
 /* APLL tuner config */
@@ -208,11 +217,21 @@
 #define AFE_MEMIF_CON0			0x08cc
 #define AFE_MEMIF_CON0_CPU_HD_ALIGN	BIT(1)
 
-/* UL1 (VUL12) and UL2 (VUL2) channel data monitor registers */
+/* MOD_DAI (UL_MONO_1, Capture_Mono_1) memif */
+#define AFE_MOD_DAI_CON0		0x0b00
+#define AFE_MOD_DAI_BASE_MSB		0x0b04
+#define AFE_MOD_DAI_BASE		0x0b08
+#define AFE_MOD_DAI_CUR_MSB		0x0b0c
+#define AFE_MOD_DAI_CUR			0x0b10
+#define AFE_MOD_DAI_END_MSB		0x0b14
+#define AFE_MOD_DAI_END			0x0b18
+
+/* UL1 (VUL12), UL2 (VUL2), and MOD_DAI channel data monitor registers */
 #define AFE_VUL12_RCH_MON		0x0b80
 #define AFE_VUL12_LCH_MON		0x0b84
 #define AFE_VUL2_RCH_MON		0x0b88
 #define AFE_VUL2_LCH_MON		0x0b8c
+#define AFE_MOD_DAI_DATA_MON		0x0b94
 
 /* HD engen enable (APLL1 22M / APLL2 24M) */
 #define AFE_HD_ENGEN_ENABLE		0x0dd0
@@ -225,18 +244,21 @@
 #define AFE_DL2_ON_SFT			5
 #define AFE_DL3_ON_SFT			6
 #define AFE_VUL2_ON_SFT			19
+#define AFE_MOD_DAI_ON_SFT		30
 #define AFE_VUL12_ON_SFT		31
 
 /* Common memif CON0 bitfields (identical for DL1/DL2/DL3/VUL12/VUL2) */
 #define MT6855_MEMIF_HD_SFT		0
 #define MT6855_MEMIF_HD_ALIGN_SFT	4
 #define MT6855_MEMIF_MONO_SFT		8
+#define MT6855_MOD_DAI_MONO_SFT		10	/* MOD_DAI_DUPLICATE_WR */
 #define MT6855_MEMIF_PBUF_SFT		12
 #define MT6855_MEMIF_PBUF_MASK		0x3
 #define MT6855_MEMIF_MINLEN_SFT		20
 #define MT6855_MEMIF_MINLEN_MASK	0xf
 #define MT6855_MEMIF_MODE_SFT		24
 #define MT6855_MEMIF_MODE_MASK		0xf
+#define MT6855_MOD_DAI_MODE_MASK	0x3
 
 #define MT6855_AFE_MAX_REGISTER		0x1fff
 
