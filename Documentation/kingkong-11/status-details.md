@@ -3752,3 +3752,42 @@ Measured live on `KINGKONG_11`, running kernel `7.3.8-g207d2909935a`, `boot_id a
   - `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` (`67108864 B`) and `stash@{0}..stash@{6}` preserved untouched.
 - **Cold-boot reboot NOT executed in-session (blocker):**
   - This agent session (`agy`) executes locally on `kingkong-11` (`PID 1 /sbin/init`), so running `systemctl reboot` from here would kill the agent process before post-reboot verification or reporting could run. An external caller should trigger the single authorized `systemctl reboot` (normal mode, no flash) and verify `#97` + audio + `/var/lib/kingkong-11/{reboot-verify,phase-c-112}.json` on the fresh boot.
+
+## 2026-12-26 — Fresh cold-boot verification of `020494aeb` runtime-unbind audio fix (`#97` first, `#100` / `#105` / `#98`, no flash)
+
+Measured live on `KINGKONG_11`, kernel `7.3.8-g207d2909935a`, commit `020494aeb06b886071a18c88a31842a6c3702f23` (no flash, no partition writes, single authorized cold boot completed; no second reboot). All sensitive identifiers redacted.
+
+- **Idempotency & boot transition (`/var/lib/kingkong-11/audio-coldboot-20261226.json`):**
+  - `pre_boot_id`: `a48c1d91-5167-403f-b667-f12e1c0704e5` (`pre_uname=7.3.8-g207d2909935a`, `pre_rx_bytes=2557217`, `authorized=true`).
+  - `post_boot_id`: `5baab1cd-a17d-4f87-bf63-6b874c132e3a` (`uptime -s 2026-12-26 20:07:21 CET`, `post_uname=7.3.8-g207d2909935a`).
+  - JSON updated post-verification with `rebooted=true`, `rx_bytes_after=2520315`, `audio_card0=true`, `vermagic="121/121"` (mode `0644`).
+- **`#97` fresh-boot verification (run first): PASS:**
+  - `uname -r`: `7.3.8-g207d2909935a` (exact match).
+  - `wwan0`: `<POINTOPOINT,NOARP,UP,LOWER_UP>`, IPv4 `/28` assigned (redacted).
+  - Forced `curl -4 --interface wwan0 https://www.google.com/generate_204`: `HTTP 204` (`exit=0`, `0.167153 s`).
+  - `/sys/class/net/wwan0/statistics/rx_bytes`: `2513527 -> 2520047` (`+6520 B` across curl; `2520315` at JSON update); `rx_errors=0`, `rx_dropped=0`.
+  - `mmcli -m 0`: `state: connected`, `power state: on`, `access tech: lte`, `packet service state: attached`.
+  - `nmcli -t -f NAME,TYPE,STATE con show --active`: `kingkong11-mobile-data:gsm:activated` (Wi-Fi SSID redacted).
+  - `kingkong-11-modem` (`MainPID=878`, `NRestarts=0`), `ModemManager` (`MainPID=842`, `NRestarts=0`), `NetworkManager` (`MainPID=763`, `NRestarts=0`), `deck` (`MainPID=1007`, `NRestarts=0`), `systemd-journald` (`MainPID=555`, `NRestarts=0`) all `active`; `systemctl --failed` = `0`.
+  - `/var/lib/kingkong-11/reboot-verify.json` (`2026-12-26T19:09:03Z`): `pass=true`, `service_active="active"`, `wwan0_exists=true`, `mm_modems=1`, `registered=true`, `http_ok=true`, `http_codes=" 204"`, `rx_bytes=172`.
+  - `/var/lib/kingkong-11/phase-c-112.json` (`2026-12-26T19:09:20Z`): `pass=true`, `boot_id="5baab1cd-a17d-4f87-bf63-6b874c132e3a"`, `krel="7.3.8-g207d2909935a"`, `rel_ok=true`, `modem_active="active"`, `wwan0_ip=true`, `ko_total=121`, `ko_ok=121`, `wwan_ko=true`, `mm_state="connected"`, `mm_ok=true`, `deck_active="active"`, `deck_ok=true`, `burst_reqs=12`, `burst_ok=12` (all `206`), `rx_bytes_delta=2506275`, `panics=0`, `pstore_count=4`, `reboot_verify_pass=true`.
+  - `/sys/fs/pstore` empty (`0` panic records from this boot). The `pstore_count=4` field in `phase-c-112.json` counts pre-existing archived entries in `/var/lib/systemd/pstore/` (`dmesg-ramoops-{0,1}` dated `2026-12-22 12:21` from `rtw88_8822bu`, `pmsg-ramoops-0` `80 B`, and `console-ramoops-0` `262132 B` ending cleanly with `[ 3664.434323] reboot: Restarting system`).
+- **Audio fresh-boot verification (`#100` / `#105`): PASS:**
+  - `/proc/asound/cards`: `0 [mt6855mt6369   ]: mt6855-mt6369 - mt6855-mt6369`.
+  - `aplay -l`: `Playback_1` (`hw:0,0`), `Playback_2` (`hw:0,1`), `Playback_3` (`hw:0,2`), `Hostless_Speech` (`hw:0,5`).
+  - `arecord -l`: `Capture_1` (`hw:0,3`), `Capture_2` (`hw:0,4`), `Hostless_Speech` (`hw:0,5`).
+  - Input: `mt6855-mt6369 Headset Jack` present (`event6`, `/devices/platform/soc/soc:sound/sound/card0/input6`).
+  - `aw88395 6-0035`: bound under `/sys/bus/i2c/drivers/aw88395/6-0035`, first-try probe succeeded (`chip id = 2049`, `loaded aw88395_acf.bin - size: 35398`, `returned 0 after 236389 usecs`), `aw88395 6-0035: start success` ×5, zero `reg update failed` / probe `-6` on `6-0035` (only unfitted `6-0034` returned `-6` / `-ENXIO` as expected).
+  - `mt6855-mt6369`: installed module `409656 B` (`intree=Y`, `taint=''`, `MTKAIF calibration OK: phase[0/1]=2/2 cycle[0/1]=3/3`, `MT6855 audio card registered (10 links)`), zero audio error/warning/defer/fallback messages; ASoC debugfs shows `aw88395.6-0035` in `components` and `aw88395-aif` in `dais`.
+  - `kingkong-11-speech`: `active` (`MainPID=883`, `NRestarts=0`), `/dev/ccci_aud` (`10, 259`) and `/dev/ccci_raw_audio` (`10, 260`) present, `ccci_aud + ccci_raw_audio ready (raw_sz=0xd000)` with `RX[1]`, `RX[2]`, `TX[1]` observed in `dmesg`.
+  - PipeWire (`wpctl status`): `49. Built-in Audio [alsa]` (`Internal Earpiece` + `Internal Microphone`), `CallAudio` connected.
+  - `dmesg` health: zero `Oops:`, `BUG:`, `SError`, `Unable to handle`, or `Kernel panic`; zero audio warnings. Sole `WARNING:` / `Call trace:` in fresh-boot `dmesg` is the pre-existing `mtk_md1_boot` baseline warning (`[   26.943505] WARNING: kernel/workqueue.c:5939 at alloc_workqueue_va+0x6a8/0x6d4` in `mtk_md1_setup_dpmaif_data`, identical across boots `-1`, `-2`, `-4`, `-5`; boot `-3` had no `mtk_md1_boot`). `tainted=4608` (`[W]=WARN, [O]=OOT_MODULE`). `mtk_md1_boot` probe count `= 1` (`pit_seq_end=(0x000000ff->0x000000fb)`).
+- **`#98` regression & integrity check: PASS:**
+  - Every staged `.ko` under `/lib/modules/7.3.8-g207d2909935a` audited with `modinfo -F vermagic`: `total=121 distinct=1 bad=0`, unanimous `'7.3.8-g207d2909935a SMP preempt mod_unload aarch64'`.
+  - `/usr/local/sbin/kingkong-11-kernel-update` matches repo `Documentation/kingkong-11/kingkong-11-kernel-update` byte-for-byte.
+  - `python3 -m unittest Documentation/kingkong-11/tests/test_kernel_update_gpu_verify.py` -> `26/26 OK` (`8.800s`, mismatch/`mod_unload`/release checks intact).
+  - `python3 -m unittest Documentation/kingkong-11/tests/test_aw88395_card_recovery.py` -> `5/5 OK` (`0.815s`).
+  - `pvrsrvkm` status: `Driver Status: OK`, `Firmware Status: OK`, `Server Errors: 0`, `HWR Event Count: 0`.
+  - `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` (`67108864 B`), `/var/lib/kingkong-11/audio-ko-backup-20261226-runtime-unbind/` (`mt6855-mt6369.ko`, `408744 B`), and `stash@{0}..stash@{6}` preserved untouched.
+- **Open items (issues `#100` and `#105` stay OPEN):**
+  - Fresh `boot.img` + `modules.tar.gz` rebuild for image parity; live-speech MT call check (`+ESPEECH:`/`0xaf90`/`0xaf75`, owner); `VUL2` (`hw:0,4`) zeros (`#105`).
