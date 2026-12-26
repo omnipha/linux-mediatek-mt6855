@@ -3534,3 +3534,45 @@ Measured live on `KINGKONG_11`, kernel `7.3.8-g207d2909935a`, boot `bc8b3d8c-685
   - Final state: `kingkong-11-modem`, `ModemManager`, `NetworkManager`, `kingkong-11-speech` all `active`; `systemctl --failed` = `0`; default routes `wlan0` metric `600`, `wwan0` metric `700`; `mmcli` `connected`/`lte`; `wwan0` `rx_errors=0`, `rx_dropped=0`, `tx_errors=0`.
   - `#98` non-regression: `/lib/modules/7.3.8-g207d2909935a` has `121/121` `.ko` with single unanimous vermagic `7.3.8-g207d2909935a SMP preempt mod_unload aarch64` (`0` bad); `pvrsrvkm_mt6855` + `mt6855_mfg_pwr` loaded; `keel`/`deck`/`rudder` active.
   - Preserved: `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` and `stash@{0}..stash@{6}` untouched. Owner-gated `#100`, `#111`, `#88`, `#114`, `#69`, `#103(4)` untouched.
+
+
+## 2026-12-26 — `#103` cold-boot acceptance of NM + `#104` real-PDP path
+
+Measured live on `KINGKONG_11`, kernel `7.3.8-g207d2909935a`, repo `6ac6bbc4c2f57532b5ee84a008ea002604a51842` (no daemon/kernel/module changes; `/usr/local/sbin/kingkong-11-modem` byte-identical to `Documentation/kingkong-11/kingkong-11-modem`; no flash, no partition writes, one authorized `systemctl reboot`). All IPs, APNs, PLMNs, LAC/CIDs, SSIDs, UUIDs, numbers, and identifiers redacted.
+
+- **Single reboot & clean startup:**
+  - Prior boot `-1` (`bc8b3d8c-685b-41fc-99f6-468fbe260c78`): clean `systemd-reboot.service` shutdown at `2026-12-26 19:05:02 CET` (`Journal stopped`, no panic).
+  - Fresh boot `0` (`a48c1d91-5167-403f-b667-f12e1c0704e5`, `uptime -s 2026-12-26 19:05:40 CET`): running `7.3.8-g207d2909935a`. Zero `Kernel panic`, `Oops:`, `BUG:`, or `Unable to handle` lines; single `WARNING: kernel/workqueue.c:5939 at alloc_workqueue_va+0x6a8/0x6d4` during `mtk_dpmaif_wq` setup (`mtk_md1_boot` probe). `/sys/fs/pstore` empty (4 archived files in `/var/lib/systemd/pstore/`, including initramfs-archived `console-ramoops-0` `262132 B` `1970-01-01` and `2026-12-22` `dmesg-ramoops-{0,1}`). `/var/lib/kingkong-11/kpoc-recovery.json` absent; `bootmode=0x0 OK`, no KPOC guard trip.
+  - Journald `512M` retention intact: `190.6M` disk usage, oldest boot `-21 ef23874fcd41450cbbaae07847400e16` (`2026-12-20 21:28:42 CET`).
+- **Cold-boot journal timeline (`#103`(3), zero manual commands between `19:05:40` and `19:07:25`):**
+  - `19:06:08`: `kingkong-11-modem[895]` started, `bootmode=0x0 OK`, mounted 4 modem partitions under `/mnt/vendor`, loaded `wwan`, `mtk_ccci_hs`, `mtk_dpmaif_{desc,plat,net,data}`, `mtk_md1_boot` (`DPMAIF v3 probe setup OK ... pit_seq_end=(0x000000ff->0x000000fb)`).
+  - `19:06:10`: `cmux READY dlcis_opened=7`. `19:06:19`: `active_ps=1 physical_slot=2` configured.
+  - `19:06:57`: `sms_storage_ready=True`, loaded `mtk_at_bridge`, exposed 3 ports via `mm-ready`.
+  - `19:06:58`: `PDP active aid=0 ifst=OK trans_id=100 if_id=0 has_ipv4=True has_dns=True rat=13 creg=1 cgreg=1 cereg=1` (landed directly on `if_id=0`).
+  - `19:07:03`: `ModemManager[859]` exposed `modem0` (`unknown -> disabled -> enabling`); `NetworkManager[771]` moved `ttyMTMD0` `unmanaged -> unavailable -> disconnected` and logged `policy: auto-activating connection 'kingkong11-mobile-data'`.
+  - `19:07:13` / `19:07:18`: transient MM warnings (`failed waiting for final state`, `port ttyMTMD0 timed out 2 consecutive times`), self-recovered without operator action.
+  - `19:07:20`: `modem0` `enabling -> enabled -> registered` (`home`, packet service `attached`).
+  - `19:07:21`–`19:07:22`: `bridge0 AT*ENAP=1 -> OK`, `bridge0 AT*E2IPCFG? -> OK (has_ipv4=True, dns_count=2)`, `modem0` `connecting -> connected`; NM applied IPv4 static config + 2 DNS servers on `ttyMTMD0`/`wwan0` -> `Activation: successful, device activated`.
+- **Cold-boot verification artifacts & pre-toggle probes:**
+  - `/var/lib/kingkong-11/reboot-verify.json` (`2026-12-26T18:07:23Z`): `pass=true`, `service_active="active"`, `wwan0_exists=true`, `mm_modems=1`, `registered=true`, `http_ok=true`, `http_codes=" 204"`, `rx_bytes=172`.
+  - `/var/lib/kingkong-11/phase-c-112.json` (`2026-12-26T18:07:40Z`): `pass=true`, `boot_id="a48c1d91-5167-403f-b667-f12e1c0704e5"`, `krel="7.3.8-g207d2909935a"`, `rel_ok=true`, `ko_total=121`, `ko_ok=121`, `wwan_ko=true`, `mm_state="connected"`, `deck_active="active"`, `burst_reqs=12`, `burst_ok=12` (`206`), `rx_bytes_delta=2506524`, `panics=0`, `pstore_count=4`, `reboot_verify_pass=true`.
+  - Pre-toggle forced probes (`curl -4 --interface wwan0 http://connectivitycheck.gstatic.com/generate_204`): probe 1 `HTTP 204`, `rx_bytes 2513515 -> 2513806` (`+291 B`); probe 2 `HTTP 204`, `rx_bytes 2513858 -> 2514149` (`+291 B`); `rx_errors=0`, `rx_dropped=0`, `tx_errors=0`, `tx_dropped=0`.
+- **`#103`(1) NM profile, routes, DNS:**
+  - `kingkong11-mobile-data` (`gsm`, `ttyMTMD0`, `ip-iface=wwan0`): `GENERAL.STATE=activated`, `connection.autoconnect=yes`, `ipv4.method=auto`, `ipv4.route-metric=700`, `ipv4.ignore-auto-dns=no`, `ipv4.never-default=no`; NM reports `IP4.ROUTE[1..2]` (`mt = 700`) and `IP4.DNS[1..2]`. `/etc/resolv.conf` starts with `# Generated by NetworkManager` (`5` nameserver lines). Default routes: `wlan0` metric `600` preferred over `wwan0` metric `700`.
+- **`#103`(2) 3 consecutive `nmcli con down/up kingkong11-mobile-data` cycles (PID `895` unchanged, `mtk_md1_boot` probes `= 1`, zero reloads):**
+  - Pre: `pdp_active=True`, `aid=0`, `trans_id=100`, `if_id=0`, `enap=True`, `nm=True`, `nm_err=False`, `+CGACT: 0,1`, `irq=1197`.
+  - Cycle 1: `down` `pdp_active=False`, `data_user_disabled=True`, `has_v4=False`, `+CGACT: 0,0` (`AT*ENAP=0 -> OK (PDP deactivated; enap_was=True, pdp_was=True)`); `up` `4.00 s`, recycled `201 -> 300` (`if_id=0`), `+CGACT: 0,1`, `dns=2`, 2× `HTTP 204` (`rx_bytes 2514201 -> 2514492 -> 2514835`, `+291/+343 B`, `rx_p +3/+4`, `tx_p +5/+6`), `rx_err=0`, `rx_drop=0`, `tx_err=0`, `tx_drop=0`, `irq 1197 -> 1214` (`+17`).
+  - Cycle 2: `down` `pdp_active=False`, `has_v4=False`, `+CGACT: 0,0`; `up` `4.00 s`, recycled `401 -> 500` (`if_id=0`), `+CGACT: 0,1`, `dns=2`, 2× `HTTP 204` (`rx_bytes 2514887 -> 2515178 -> 2515521`, `+291/+343 B`, `rx_p +3/+4`, `tx_p +5/+6`), `rx_err=0`, `rx_drop=0`, `tx_err=0`, `tx_drop=0`, `irq 1216 -> 1234` (`+18`).
+  - Cycle 3: `down` `pdp_active=False`, `has_v4=False`, `+CGACT: 0,0`; `up` `3.98 s`, recycled `601 -> 700` (`if_id=0`), `+CGACT: 0,1`, `dns=2`, 2× `HTTP 204` (`rx_bytes 2515573 -> 2515864 -> 2516207`, `+291/+343 B`, `rx_p +3/+4`, `tx_p +5/+6`), `rx_err=0`, `rx_drop=0`, `tx_err=0`, `tx_drop=0`, `irq 1236 -> 1254` (`+18`).
+  - DPMAIF error check: `mtk_md1_boot` only prints `DPMAIF RX/TXQ stats` on teardown (`rmmod`), which was avoided to preserve zero reloads; live `wwan0` counters remained `rx_errors=0`, `rx_dropped=0`, `tx_errors=0`, `tx_dropped=0`, and `journalctl -b -k` contained zero `dpmaif` error/drop/timeout/overflow/mismatch/hung/busy lines.
+- **Loud-fail path & host tests (`#103`(3)):**
+  - `Documentation/kingkong-11/kingkong-11-modem` `_periodic_health_check` (`NM_TAKEOVER_TIMEOUT_S=60.0`): sets `nm_takeover_error=True` and logs `ERROR: NetworkManager did not take over wwan0 within 60s of mm-ready` once if NM has not taken over after `mm-ready`.
+  - `python3 -m unittest Documentation/kingkong-11/tests/test_kingkong_11_modem.py Documentation/kingkong-11/tests/test_kingkong_11_speech.py -v`: **`38/38 OK` (`4.913 s`)** (including `test_nm_ownership_mbm_lifecycle_and_takeover_alarm` and `test_epdn_if_id_parsing_and_pdp_recycle_to_wwan0`).
+  - Note: running full `unittest discover` on the live phone reported 3 failures strictly in `test_modem_live_probe.py` mock-cycle tests because live `/dev/wwan0at0` and `/dev/wwan0mipc0` exist (`ports_after=(at=True,mipc=True)`), unrelated to `kingkong-11-modem` (`305/308` otherwise OK).
+- **Non-regression (`#98`, services, preservation):**
+  - `/lib/modules/7.3.8-g207d2909935a`: `121/121` `.ko` files with unanimous vermagic `7.3.8-g207d2909935a SMP preempt mod_unload aarch64` (`0` bad).
+  - `pvrsrvkm_mt6855` + `mt6855_mfg_pwr` loaded; `/proc/pvr/status`: `Driver Status: OK`, `Firmware Status: OK`, `Server Errors: 0`, `HWR Event Count: 0`.
+  - `kingkong-11-modem`, `kingkong-11-speech`, `ModemManager`, `NetworkManager`, `keel`, `/usr/libexec/deck` all active; `systemctl --failed` = `0`.
+  - Final `ctl.sock`: `state=running`, `bootmode=0x0`, `degraded=False`, `recovery_attempts=0`, `pdp_active=True`, `pdp_aid=0`, `pdp_trans_id=700`, `pdp_if_id=0`, `has_ipv4=True`, `dns_count=2`, `nm_connected=True`, `mbm_enap_active=True`, `nm_takeover_error=False`, `creg=1`, `cgreg=1`, `cereg=1`, `c5greg=1`, `wwan0_rx_bytes=2516259`, `wwan0_tx_bytes=43479`.
+  - `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` (`64M`) and `stash@{0}..stash@{6}` preserved untouched.
+  - `#103` stays **OPEN**: req(4) (Wi-Fi-off check after a KPOC recovery boot + inbound Telegram confirmation) remains owner-gated.
