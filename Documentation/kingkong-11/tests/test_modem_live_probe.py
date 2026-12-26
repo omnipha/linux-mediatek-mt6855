@@ -114,6 +114,9 @@ def _make_fake_env(
         + (2).to_bytes(4, "little")
     )
 
+    dev_dir = root / "dev"
+    dev_dir.mkdir(parents=True, exist_ok=True)
+
     paths = probe.SystemPaths(
         boot_id=boot_id,
         uptime=uptime,
@@ -125,6 +128,7 @@ def _make_fake_env(
         dt_dpmaif=dt_dpmaif,
         dt_mddriver=dt_md,
         dt_atag_boot=dt_atag_boot,
+        dev_dir=dev_dir,
     )
     return mod_dir, paths
 
@@ -1871,12 +1875,9 @@ class TestStaticAndSubprocessBoundaries(unittest.TestCase):
     def test_execute_live_cycle_tracks_q5_probe_and_leftover_ports(self) -> None:
         with tempfile.TemporaryDirectory() as td_raw:
             td = Path(td_raw)
-            mod_dir, base_paths = _make_fake_env(td, builtin_wwan=True)
-            dev_dir = td / "dev"
-            dev_dir.mkdir()
+            mod_dir, paths = _make_fake_env(td, builtin_wwan=True)
+            dev_dir = paths.dev_dir
             ev_dir = td / "ev"
-
-            paths = dataclasses.replace(base_paths, dev_dir=dev_dir)
             base_dmesg = "\n".join(
                 [
                     "HS3 verified: data0=0x0 ch=0 seq=0 assert=0 boot_ready_id=0x53000001",

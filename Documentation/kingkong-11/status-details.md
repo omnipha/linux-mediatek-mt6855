@@ -4039,3 +4039,28 @@ Measured on `KINGKONG_11`, running kernel `7.3.8-g207d2909935a`, `boot_id 5baab1
   - `wwan0` `UP`, forced `curl -4 --interface wwan0 https://www.google.com/generate_204` -> `204`, `rx_bytes` `6519 -> 13253` (`+6734 B`), `rx_errors=0`, `rx_dropped=0`.
   - Card `0 [mt6855mt6369]`; `kingkong-11-modem`, `kingkong-11-speech`, `ModemManager`, `NetworkManager`, `deck` (user) all `active`; `systemctl --failed` = `0`, user `--failed` = `0`; `/sys/fs/pstore/` empty (`sudo -n ls -la`).
   - `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` (`67108864 B`, `Dec 20 21:26`, `sudo -n ls -la`) and `stash@{0}..stash@{6}` preserved untouched.
+
+## 2026-12-26 — `#100` artifact-parity close-out & `test_modem_live_probe.py` `dev_dir` isolation
+
+Measured on `KINGKONG_11`, running kernel `7.3.8-g207d2909935a`, `boot_id 5baab1cd-a17d-4f87-bf63-6b874c132e3a`, base commit `c55294e7f59c2ef638f73280d42102802c840ffa` (`== origin/main`). Host-only change: no flash, no reboot, no device install, no write to `/lib/modules/`, no module reload, no service restart, no partition writes. Zero secrets, IMEI/IMSI/ICCID, serials, calibration, APN, PLMN, partition contents, IPs, or backup checksums included.
+
+- **Corrected artifact-parity criterion (supersedes the literal whole-file byte-identity note above):**
+  - Whole-file byte identity between rebuilt `out/dist/*.ko` (`build-kingkong11.sh`, `O=out`, relative paths) and installed live `/lib/modules/7.3.8-g207d2909935a/*.ko` is **not** required and cannot hold: the `6` live audio `.ko` modules were compiled in since-deleted scratch trees (`out-audio`, `/tmp/out-audio-mono1`), embedding different DWARF path strings, `.debug_line*` / `.debug_str` contents, `$d` mapping symbols, and `.note.gnu.build-id` hashes.
+  - The correct parity criterion is **section-level identity** across all non-debug code, data, rodata, and modinfo sections (`.text`, `.init.text`, `.exit.text`, `.rodata`, `.data`, `.bss`, `.modinfo`, `__ksymtab`, non-debug `.rela.*`, real ELF symbols, and disassembly). Live `.ko` files were not copied into `out/dist/`, and the rebuilt tarball was not installed onto `/lib/modules/`.
+  - Re-verified read-only against `out/dist/modules.tar.gz` (`39723247 B`, `2026-12-26 21:44:11 +0100`):
+    - `out/dist/SHA256SUMS`: `9/9 OK`; `kernel-release`: `7.3.8-g207d2909935a`; `/usr/local/sbin/kingkong-11-kernel-update` byte-identical to repo (`#98` gate preserved).
+    - Full vermagic audit: `117/117`, `distinct=1`, `no_mod_unload=0`, unanimous `'7.3.8-g207d2909935a SMP preempt mod_unload aarch64'`.
+    - Live comparison: `111/117` `.ko` files byte-identical; `6/6` audio `.ko` files (`snd-soc-mt6855-afe.ko`, `mt6855-mt6369.ko`, `snd-soc-aw88395-lib.ko`, `snd-soc-aw88395.ko`, `snd-soc-mt6369-accdet.ko`, `snd-soc-mt6369.ko`) have `non_debug_diffs=[]` across every non-debug ELF section (excluding `.shstrtab`, `.strtab`, `.symtab`, `.note.gnu.build-id`, `.debug_*`, `.rela.debug_*`, and `NOBITS`).
+  - Staged artifact parity for `#100` is closed; the remaining open item on `#100` is the owner live-speech call check (`+ESPEECH:`, `0xaf90`, `0xaf75`).
+- **`test_modem_live_probe.py` hermeticity fix (supersedes the `3` failures noted above):**
+  - Root cause confirmed by reproduction (`41/44`, `3` failures in `TestReversibleCycleOrchestration`: `test_builtin_wwan_observe_state_dedup_and_failure_gates`, `test_full_cycle_load_observe_reverse_unload_and_evidence_output`, `test_real_root_mode_hs3_only_mounts_preconditions_and_teardown`): `probe.SystemPaths.dev_dir` defaults to `/dev`, and `_make_fake_env()` omitted `dev_dir`, causing `probe_q5_ports` and teardown (`wwan0at0_present_after` / `wwan0mipc0_present_after`) to observe live `/dev/wwan0at0` and `/dev/wwan0mipc0` (`ports_after=(at=True,mipc=True)` -> `rc=1`).
+  - Fix in `Documentation/kingkong-11/tests/test_modem_live_probe.py` only (no production change to `kingkong-11-modem-probe`; default `dev_dir: Path = Path("/dev")` preserved): `_make_fake_env()` now creates `root / "dev"` and passes `dev_dir=dev_dir` to `probe.SystemPaths(...)`, and `test_execute_live_cycle_tracks_q5_probe_and_leftover_ports()` reuses `paths.dev_dir` instead of calling `mkdir()` a second time.
+  - Verification (`PYTHONDONTWRITEBYTECODE=1`):
+    - `python3 -m unittest -v Documentation/kingkong-11/tests/test_modem_live_probe.py`: **`44/44 OK`** (`0.565s`).
+    - Guarded hermeticity check (patching `Path.exists` and `os.open` to raise `AssertionError` on any `/dev/wwan*` path): **`44/44 OK`** (`0.549s`, zero live `/dev/wwan*` probes/opens).
+    - Full `python3 -m unittest discover -s Documentation/kingkong-11/tests -p 'test_*.py'`: **`313/313 OK`** (`69.755s`, `0` failures, `0` errors).
+- **Live device unchanged & green:**
+  - `boot_id`: `5baab1cd-a17d-4f87-bf63-6b874c132e3a`; kernel `7.3.8-g207d2909935a`; `sdc63` `sectors_written=0`.
+  - `wwan0`: `<POINTOPOINT,NOARP,UP,LOWER_UP>` (kernel `operstate` `unknown` as expected for point-to-point WWAN), forced `curl -4 --interface wwan0 https://www.google.com/generate_204` -> `204`, `rx_bytes 20549 -> 27067` (`+6518 B`), `rx_errors=0->0`, `rx_dropped=0->0`.
+  - Card `0 [mt6855mt6369]`; `kingkong-11-modem`, `kingkong-11-speech`, `ModemManager`, `NetworkManager`, `deck` (user) all `active`; `systemctl --failed` = `0`, user `--failed` = `0`; `/sys/fs/pstore/` empty.
+  - `/root/boot_a-rollback-7.3.8-g76551e4c9508.img` (`67108864 B`, `Dec 20 21:26`) and `stash@{0}..stash@{6}` (`7` stashes) preserved untouched.
