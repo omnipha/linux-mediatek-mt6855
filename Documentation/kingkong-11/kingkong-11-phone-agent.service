@@ -1,0 +1,24 @@
+[Unit]
+Description=Cubot KingKong 11 (MT6855) AI phone agent over local SIM/MD1 modem (#118)
+After=network-online.target kingkong-11-modem.service kingkong-11-speech.service ModemManager.service sound.target
+Wants=network-online.target kingkong-11-speech.service ModemManager.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+RuntimeDirectory=kingkong-11-phone-agent
+RuntimeDirectoryMode=0700
+# Optional env file: missing secrets/allowlist causes an explicit loud EX_CONFIG (78)
+# exit without restart loops or reboot loops.
+EnvironmentFile=-/etc/kingkong-11-phone-agent/env
+ExecStart=/usr/bin/node /usr/local/sbin/kingkong-11-phone-agent
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=78
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

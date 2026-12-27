@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""Event-driven ModemManager1 Voice D-Bus helper for kingkong-11-phone-agent.
+
+Communicates via newline-delimited JSON on stdin/stdout.
+Privacy invariant: never logs caller/callee phone numbers to stderr.
+The caller number is emitted solely on stdout to the owning daemon process
+for in-memory allowlist matching.
+"""
+
+from __future__ import annotations
+
+import json
+import signal
+import sys
+import threading
+from typing import Any
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+MM_BUS = "org.freedesktop.ModemManager1"
+MM_ROOT = "/org/freedesktop/ModemManager1"
+MM_VOICE_IFACE = "org.freedesktop.ModemManager1.Modem.Voice"
+MM_CALL_IFACE = "org.freedesktop.ModemManager1.Call"
+PROPS_IFACE = "org.freedesktop.DBus.Properties"
+OBJMGR_IFACE = "org.freedesktop.DBus.ObjectManager"
+
+_stdout_lock = threading.Lock()
+
+
+def emit(obj: dict[str, Any]) -> None:
+    line = json.dumps(obj, separators=(",", ":")) + "\n"
+    with _stdout_lock:
+        try:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        except BrokenPipeError:
+            raise SystemExit(0)
+
+
+def log_err(msg: str) -> None:
+    sys.stderr.write(f"[phone-agent-mm] {msg}\n")
+    sys.stderr.flush()
+
+
+class ModemVoiceWatcher:
+    def __init__(self, bus: Gio.DBusConnection, loop: GLib.MainLoop) -> None:
+        self.bus = bus
+        self.loop = loop
+        self.sub_ids: list[int] = []
+        self.mm_online = False
+
+    def start(self) -> None:
+        self.sub_ids.append(
+            self.bus.signal_subscribe(
+                "org.freedesktop.DBus",
+                "org.freedesktop.DBus",
+                "NameOwnerChanged",
+                "/org/freedesktop/DBus",
+                MM_BUS,
+                Gio.DBusSignalFlags.NONE,
+                self._on_name_owner_changed,
+            )
+        )
+        self.sub_ids.append(
+            self.bus.signal_subscribe(
+                MM_BUS,
+                MM_VOICE_IFACE,
+                "CallAdded",
+                None,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_call_added,
+            )
+        )
+        self.sub_ids.append(
+            self.bus.signal_subscribe(
+                MM_BUS,
+                MM_VOICE_IFACE,
+                "CallDeleted",
+                None,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_call_deleted,
+            )
+        )
+        self.sub_ids.append(
+            self.bus.signal_subscribe(
+                MM_BUS,
+                MM_CALL_IFACE,
+                "StateChanged",
+                None,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_call_state_changed,
+            )
+        )
+        self._check_initial_owner()
+
+    def _call_sync(
+        self,
+        path: str,
+        iface: str,
+        method: str,
+        params: GLib.Variant | None,
+        reply_type: GLib.VariantType | None,
+        timeout_ms: int = 5000,
+    ) -> GLib.Variant:
+        return self.bus.call_sync(
+            MM_BUS,
+            path,
+            iface,
+            method,
+            params,
+            reply_type,
+            Gio.DBusCallFlags.NONE,
+            timeout_ms,
+            None,
+        )
+
+    def _check_initial_owner(self) -> None:
+        try:
+            res = self.bus.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetNameOwner",
+                GLib.Variant("(s)", (MM_BUS,)),
+                GLib.VariantType("(s)"),
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+            owner = res.unpack()[0]
+            if owner:
+                self.mm_online = True
+                emit({"event": "mm_ready"})
+                self._sync_existing_calls()
+                return
+        except GLib.Error:
+            pass
+        self.mm_online = False
+        emit({"event": "mm_lost"})
+
+    def _read_call_props(self, path: str) -> dict[str, Any] | None:
+        try:
+            res = self._call_sync(
+                path,
+                PROPS_IFACE,
+                "GetAll",
+                GLib.Variant("(s)", (MM_CALL_IFACE,)),
+                GLib.VariantType("(a{sv})"),
+                3000,
+            )
+            props = res.unpack()[0]
+            return {
+                "path": path,
+                "state": int(props.get("State", 0)),
+                "state_reason": int(props.get("StateReason", 0)),
+                "direction": int(props.get("Direction", 0)),
+                "number": str(props.get("Number", "") or ""),
+            }
+        except GLib.Error as exc:
+            log_err(f"GetAll failed for {path}: {exc.message}")
+            return None
+
+    def _sync_existing_calls(self) -> None:
+        calls = self.list_calls()
+        for info in calls:
+            emit({"event": "call_added", **info})
+
+    def list_calls(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        try:
+            res = self._call_sync(
+                MM_ROOT,
+                OBJMGR_IFACE,
+                "GetManagedObjects",
+                None,
+                GLib.VariantType("(a{oa{sa{sv}}})"),
+                5000,
+            )
+            objs = res.unpack()[0]
+        except GLib.Error as exc:
+            log_err(f"GetManagedObjects failed: {exc.message}")
+            return out
+        for path, ifaces in objs.items():
+            if MM_CALL_IFACE not in ifaces:
+                continue
+            props = ifaces[MM_CALL_IFACE]
+            out.append(
+                {
+                    "path": path,
+                    "state": int(props.get("State", 0)),
+                    "state_reason": int(props.get("StateReason", 0)),
+                    "direction": int(props.get("Direction", 0)),
+                    "number": str(props.get("Number", "") or ""),
+                }
+            )
+        return out
+
+    def _on_name_owner_changed(
+        self,
+        _conn: Gio.DBusConnection,
+        _sender: str,
+        _path: str,
+        _iface: str,
+        _sig: str,
+        params: GLib.Variant,
+    ) -> None:
+        name, _old, new = params.unpack()
+        if name != MM_BUS:
+            return
+        if not new:
+            self.mm_online = False
+            emit({"event": "mm_lost"})
+        else:
+            self.mm_online = True
+            emit({"event": "mm_ready"})
+            self._sync_existing_calls()
+
+    def _on_call_added(
+        self,
+        _conn: Gio.DBusConnection,
+        _sender: str,
+        _path: str,
+        _iface: str,
+        _sig: str,
+        params: GLib.Variant,
+    ) -> None:
+        (call_path,) = params.unpack()
+        info = self._read_call_props(call_path)
+        if info is not None:
+            emit({"event": "call_added", **info})
+        else:
+            emit(
+                {
+                    "event": "call_added",
+                    "path": call_path,
+                    "state": 0,
+                    "state_reason": 0,
+                    "direction": 0,
+                    "number": "",
+                }
+            )
+
+    def _on_call_deleted(
+        self,
+        _conn: Gio.DBusConnection,
+        _sender: str,
+        _path: str,
+        _iface: str,
+        _sig: str,
+        params: GLib.Variant,
+    ) -> None:
+        (call_path,) = params.unpack()
+        emit({"event": "call_deleted", "path": call_path})
+
+    def _on_call_state_changed(
+        self,
+        _conn: Gio.DBusConnection,
+        _sender: str,
+        path: str,
+        _iface: str,
+        _sig: str,
+        params: GLib.Variant,
+    ) -> None:
+        old_st, new_st, reason = params.unpack()
+        info = self._read_call_props(path) if new_st in (1, 2, 3, 4) else None
+        payload: dict[str, Any] = {
+            "event": "call_state",
+            "path": path,
+            "old_state": int(old_st),
+            "state": int(new_st),
+            "state_reason": int(reason),
+        }
+        if info is not None:
+            payload["direction"] = info["direction"]
+            payload["number"] = info["number"]
+        emit(payload)
+
+    def _find_voice_modem(self) -> str | None:
+        try:
+            res = self._call_sync(
+                MM_ROOT,
+                OBJMGR_IFACE,
+                "GetManagedObjects",
+                None,
+                GLib.VariantType("(a{oa{sa{sv}}})"),
+                5000,
+            )
+            objs = res.unpack()[0]
+            for path, ifaces in objs.items():
+                if MM_VOICE_IFACE in ifaces:
+                    return path
+        except GLib.Error as exc:
+            log_err(f"find_voice_modem failed: {exc.message}")
+        return None
+
+    def handle_command(self, cmd: dict[str, Any]) -> bool:
+        req_id = cmd.get("id")
+        op = cmd.get("cmd")
+        try:
+            if op == "list":
+                emit({"event": "reply", "id": req_id, "ok": True, "calls": self.list_calls()})
+            elif op == "accept":
+                call_path = str(cmd["path"])
+                self._call_sync(call_path, MM_CALL_IFACE, "Accept", None, None, 10000)
+                emit({"event": "reply", "id": req_id, "ok": True})
+            elif op == "hangup":
+                call_path = str(cmd["path"])
+                self._call_sync(call_path, MM_CALL_IFACE, "Hangup", None, None, 10000)
+                emit({"event": "reply", "id": req_id, "ok": True})
+            elif op == "delete":
+                call_path = str(cmd["path"])
+                modem_path = self._find_voice_modem()
+                if not modem_path:
+                    raise RuntimeError("no Modem.Voice object found")
+                self._call_sync(
+                    modem_path,
+                    MM_VOICE_IFACE,
+                    "DeleteCall",
+                    GLib.Variant("(o)", (call_path,)),
+                    None,
+                    10000,
+                )
+                emit({"event": "reply", "id": req_id, "ok": True})
+            elif op == "ping":
+                emit({"event": "reply", "id": req_id, "ok": True, "mm_online": self.mm_online})
+            else:
+                emit({"event": "reply", "id": req_id, "ok": False, "error": f"unknown cmd: {op}"})
+        except Exception as exc:  # noqa: BLE001
+            emit({"event": "reply", "id": req_id, "ok": False, "error": str(exc)})
+        return False
+
+
+def stdin_reader(watcher: ModemVoiceWatcher, loop: GLib.MainLoop) -> None:
+    try:
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                cmd = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                emit({"event": "reply", "id": None, "ok": False, "error": f"bad json: {exc}"})
+                continue
+            GLib.idle_add(watcher.handle_command, cmd)
+    finally:
+        GLib.idle_add(loop.quit)
+
+
+def main() -> int:
+    loop = GLib.MainLoop()
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    except GLib.Error as exc:
+        log_err(f"system D-Bus connect failed: {exc.message}")
+        return 1
+
+    watcher = ModemVoiceWatcher(bus, loop)
+    watcher.start()
+
+    def _on_sig(_signum: int, _frame: Any) -> None:
+        GLib.idle_add(loop.quit)
+
+    signal.signal(signal.SIGTERM, _on_sig)
+    signal.signal(signal.SIGINT, _on_sig)
+
+    t = threading.Thread(target=stdin_reader, args=(watcher, loop), daemon=True)
+    t.start()
+    loop.run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
