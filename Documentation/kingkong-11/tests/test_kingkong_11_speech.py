@@ -327,6 +327,261 @@ int main(void)
 """
 
 
+P2W_GUARD_HARNESS_C = r"""
+#define main speech_daemon_main
+#include "kingkong-11-speech.c"
+#undef main
+
+#include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
+
+struct mock_md_state {
+	int fd;
+	atomic_int stop;
+	atomic_int wedged;
+	atomic_int p2w_active;
+	atomic_int tx_2f30;
+	atomic_int tx_2f31;
+	atomic_int tx_2f20;
+	atomic_int tx_2f21;
+	atomic_int last_2f30_p16;
+};
+
+static uint16_t parse_tx_msg_id(const uint8_t *buf, size_t len, uint16_t *p16)
+{
+	uint32_t w0, w1, w3;
+
+	assert(len >= SPH_MSG_MBX_LEN);
+	w0 = sph_get_le32(buf + 0);
+	w1 = sph_get_le32(buf + 4);
+	w3 = sph_get_le32(buf + 12);
+	if (w0 == 0xffffffffu) {
+		if (p16)
+			*p16 = (uint16_t)(w1 & 0xffffu);
+		return (uint16_t)((w1 >> 16) & 0xffffu);
+	}
+	if (p16)
+		*p16 = (uint16_t)(w3 & 0xffffu);
+	return (uint16_t)((w3 >> 16) & 0xffffu);
+}
+
+static void mock_md_send_ack(int fd, uint16_t msg_id, uint16_t p16)
+{
+	uint8_t pkt[SPH_MSG_MBX_LEN];
+
+	sph_pack_mailbox(pkt, msg_id, p16, 0u);
+	assert(write(fd, pkt, sizeof(pkt)) == (ssize_t)sizeof(pkt));
+}
+
+static void *mock_md_thread(void *arg)
+{
+	struct mock_md_state *md = arg;
+	uint8_t buf[SPH_MSG_MAX_PAYLOAD];
+
+	while (!atomic_load(&md->stop)) {
+		struct pollfd pfd = { .fd = md->fd, .events = POLLIN };
+		int prc = poll(&pfd, 1, 20);
+		ssize_t n;
+		uint16_t id, p16 = 0;
+
+		if (prc <= 0)
+			continue;
+		if (!(pfd.revents & POLLIN))
+			break;
+		n = read(md->fd, buf, sizeof(buf));
+		if (n <= 0)
+			break;
+		id = parse_tx_msg_id(buf, (size_t)n, &p16);
+		switch (id) {
+		case MSG_A2M_SPH_ON:
+			atomic_fetch_add(&md->tx_2f20, 1);
+			if (!atomic_load(&md->wedged))
+				mock_md_send_ack(md->fd, MSG_M2A_SPH_ON_ACK, 0);
+			break;
+		case MSG_A2M_SET_SPEECH_MODE:
+			if (!atomic_load(&md->wedged))
+				mock_md_send_ack(md->fd, MSG_M2A_SET_SPEECH_MODE_ACK, 0);
+			break;
+		case MSG_A2M_SET_UL_MUTE:
+			if (!atomic_load(&md->wedged))
+				mock_md_send_ack(md->fd, MSG_M2A_SET_UL_MUTE_ACK, 0);
+			break;
+		case MSG_A2M_SET_DL_MUTE:
+			if (!atomic_load(&md->wedged))
+				mock_md_send_ack(md->fd, MSG_M2A_SET_DL_MUTE_ACK, 0);
+			break;
+		case MSG_A2M_SET_ENH:
+			if (!atomic_load(&md->wedged))
+				mock_md_send_ack(md->fd, MSG_M2A_SET_ENH_ACK, 1);
+			break;
+		case MSG_A2M_PCM2WAY_ON:
+			atomic_fetch_add(&md->tx_2f30, 1);
+			atomic_store(&md->last_2f30_p16, p16);
+			if (atomic_load(&md->p2w_active)) {
+				/* Reproduce Dec 26 MD1 wedge on duplicate TX 0x2f30. */
+				atomic_store(&md->wedged, 1);
+			} else if (!atomic_load(&md->wedged)) {
+				atomic_store(&md->p2w_active, 1);
+				mock_md_send_ack(md->fd, MSG_M2A_PCM2WAY_ON_ACK, p16);
+			}
+			break;
+		case MSG_A2M_PCM2WAY_OFF:
+			atomic_fetch_add(&md->tx_2f31, 1);
+			if (!atomic_load(&md->wedged)) {
+				atomic_store(&md->p2w_active, 0);
+				mock_md_send_ack(md->fd, MSG_M2A_PCM2WAY_OFF_ACK, 0);
+			}
+			break;
+		case MSG_A2M_SPH_OFF:
+			atomic_fetch_add(&md->tx_2f21, 1);
+			if (!atomic_load(&md->wedged)) {
+				atomic_store(&md->p2w_active, 0);
+				mock_md_send_ack(md->fd, MSG_M2A_SPH_OFF_ACK, 0);
+			}
+			break;
+		default:
+			break;
+		}
+	}
+	return NULL;
+}
+
+static void read_ctl_line(int fd, char *out, size_t cap)
+{
+	size_t off = 0;
+
+	while (off + 1 < cap) {
+		char ch = 0;
+		ssize_t n = read(fd, &ch, 1);
+
+		assert(n == 1);
+		if (ch == '\n')
+			break;
+		out[off++] = ch;
+	}
+	out[off] = '\0';
+}
+
+int main(void)
+{
+	int aud_fds[2], ctl_fds[2];
+	struct mock_md_state md;
+	struct speech_ctx ctx;
+	pthread_t th;
+	char resp[1024];
+
+	assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, aud_fds) == 0);
+	assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ctl_fds) == 0);
+
+	memset(&md, 0, sizeof(md));
+	md.fd = aud_fds[1];
+	assert(pthread_create(&th, NULL, mock_md_thread, &md) == 0);
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.aud_fd = aud_fds[0];
+	ctx.raw_fd = -1;
+	ctx.listen_fd = -1;
+	ctx.ctl_fd = -1;
+	ctx.pcm_pb_fd = -1;
+	ctx.pcm_cp_fd = -1;
+	ctx.no_alsa = true;
+	ctx.no_mm = true;
+	ctx.verbose = true;
+	ctx.rate = 16000u;
+	ctx.route = ROUTE_NONE;
+	ctx.handset_vol = DEFAULT_HANDSET_VOL;
+	ctx.ul_gain = DEFAULT_UL_GAIN;
+	ctx.path = 2u;
+	ctx.sm.state = SPH_ST_READY;
+
+	/* Case 1: duplicate p2w(on=true) emits one TX 0x2f30 and does not wedge */
+	assert(cmd_sph_on(&ctx, false) == 0);
+	assert(ctx.sm.state == SPH_ST_ON);
+	assert(cmd_p2w_set(&ctx, true, true) == 0);
+	assert(ctx.sm.state == SPH_ST_P2W);
+	assert(ctx.p2w_wb == true);
+	assert(atomic_load(&md.tx_2f30) == 1);
+	assert(atomic_load(&md.last_2f30_p16) == SPH_P2W_FLAG_WB);
+
+	ctx.dl_gap.count = 7u;
+	ctx.ul_gap.count = 9u;
+	assert(cmd_p2w_set(&ctx, true, false) == 0);
+	assert(ctx.sm.state == SPH_ST_P2W);
+	assert(ctx.p2w_wb == true);
+	assert(ctx.dl_gap.count == 7u && ctx.ul_gap.count == 9u);
+	assert(ctx.sm.pending_ack_ap_id == 0u);
+	assert(atomic_load(&md.tx_2f30) == 1);
+	assert(atomic_load(&md.wedged) == 0);
+
+	/* Case 2: p2w(false) after p2w(true) emits TX 0x2f31 and clears state */
+	assert(cmd_p2w_set(&ctx, false, true) == 0);
+	assert(ctx.sm.state == SPH_ST_ON);
+	assert(atomic_load(&md.tx_2f31) == 1);
+	assert(atomic_load(&md.p2w_active) == 0);
+
+	/* Re-enabling P2W after a genuine p2w(false) transmits normally */
+	assert(cmd_p2w_set(&ctx, true, false) == 0);
+	assert(ctx.sm.state == SPH_ST_P2W);
+	assert(ctx.p2w_wb == false);
+	assert(atomic_load(&md.tx_2f30) == 2);
+	assert(atomic_load(&md.last_2f30_p16) == SPH_P2W_FLAG_NB);
+	assert(cmd_sph_off(&ctx) == 0);
+	assert(ctx.sm.state == SPH_ST_READY);
+	assert(atomic_load(&md.tx_2f31) == 2);
+	assert(atomic_load(&md.tx_2f21) == 1);
+
+	/* Case 3: sph_on(p2w=true) then CLI p2w(on=true) is a no-op success */
+	handle_ctl_line(&ctx, ctl_fds[0],
+			"{\"cmd\":\"sph_on\",\"rate\":16000,\"route\":\"none\",\"p2w\":true}");
+	read_ctl_line(ctl_fds[1], resp, sizeof(resp));
+	assert(strstr(resp, "\"ok\":true,\"rc\":0,\"state\":\"p2w\"") != NULL);
+	assert(atomic_load(&md.tx_2f30) == 3);
+	assert(atomic_load(&md.last_2f30_p16) == SPH_P2W_FLAG_WB);
+
+	handle_ctl_line(&ctx, ctl_fds[0],
+			"{\"cmd\":\"p2w\",\"on\":true,\"wb\":false,\"tone_hz\":1000,\"tone_amp\":12000}");
+	read_ctl_line(ctl_fds[1], resp, sizeof(resp));
+	assert(strstr(resp, "\"ok\":true,\"rc\":0,\"state\":\"p2w\"") != NULL);
+	assert(ctx.sm.state == SPH_ST_P2W);
+	assert(ctx.p2w_wb == true);
+	assert(ctx.tone_hz == 1000u && ctx.tone_amp == 12000u);
+	assert(atomic_load(&md.tx_2f30) == 3);
+	assert(atomic_load(&md.wedged) == 0);
+
+	/* Non-verbose duplicate p2w(on=true) stays silent at default log level */
+	ctx.verbose = false;
+	handle_ctl_line(&ctx, ctl_fds[0], "{\"cmd\":\"p2w\",\"on\":true}");
+	read_ctl_line(ctl_fds[1], resp, sizeof(resp));
+	assert(strstr(resp, "\"ok\":true,\"rc\":0,\"state\":\"p2w\"") != NULL);
+	assert(atomic_load(&md.tx_2f30) == 3);
+	assert(atomic_load(&md.wedged) == 0);
+
+	/* Genuine CLI p2w(false) and sph_off tear down cleanly */
+	handle_ctl_line(&ctx, ctl_fds[0], "{\"cmd\":\"p2w\",\"on\":false}");
+	read_ctl_line(ctl_fds[1], resp, sizeof(resp));
+	assert(strstr(resp, "\"ok\":true,\"rc\":0,\"state\":\"on\"") != NULL);
+	assert(atomic_load(&md.tx_2f31) == 3);
+
+	handle_ctl_line(&ctx, ctl_fds[0], "{\"cmd\":\"sph_off\"}");
+	read_ctl_line(ctl_fds[1], resp, sizeof(resp));
+	assert(strstr(resp, "\"ok\":true,\"rc\":0,\"state\":\"ready\"") != NULL);
+	assert(atomic_load(&md.tx_2f21) == 2);
+	assert(ctx.tone_hz == 0u);
+	assert(atomic_load(&md.wedged) == 0);
+
+	atomic_store(&md.stop, 1);
+	close(aud_fds[0]);
+	close(ctl_fds[0]);
+	close(ctl_fds[1]);
+	pthread_join(th, NULL);
+	close(aud_fds[1]);
+	puts("OK");
+	return 0;
+}
+"""
+
+
 class TestKingKong11Speech(unittest.TestCase):
     def test_c_protocol_and_shm_unit_harness(self):
         with tempfile.TemporaryDirectory() as td:
@@ -342,6 +597,34 @@ class TestKingKong11Speech(unittest.TestCase):
             )
             res = subprocess.run([str(bin_file)], check=True, text=True, capture_output=True)
             self.assertEqual(res.stdout.strip(), "OK")
+
+    def test_p2w_idempotency_guard_harness(self):
+        with tempfile.TemporaryDirectory() as td:
+            c_file = Path(td) / "p2w_harness.c"
+            bin_file = Path(td) / "p2w_harness"
+            c_file.write_text(P2W_GUARD_HARNESS_C, encoding="utf-8")
+            subprocess.run(
+                [
+                    "gcc", "-O2", "-Wall", "-Wextra", "-Werror",
+                    f"-I{SPEECH_DIR}", str(c_file), "-o", str(bin_file),
+                    "-lm", "-lsystemd", "-lpthread",
+                ],
+                check=True,
+            )
+            res = subprocess.run(
+                [str(bin_file)],
+                check=True,
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(res.stdout.strip(), "OK")
+            skip_lines = [
+                ln for ln in res.stderr.splitlines()
+                if "skipping duplicate TX 0x2f30" in ln
+            ]
+            # Emitted once per verbose redundant call (Cases 1 and 3); silent when verbose=false.
+            self.assertEqual(len(skip_lines), 2, res.stderr)
 
     def test_daemon_builds_cleanly_and_prints_help(self):
         with tempfile.TemporaryDirectory() as td:

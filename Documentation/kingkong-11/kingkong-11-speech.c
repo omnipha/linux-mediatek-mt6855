@@ -978,6 +978,14 @@ static int cmd_p2w_set(struct speech_ctx *ctx, bool on, bool wb)
 {
 	int rc;
 
+	if (on && ctx->sm.state == SPH_ST_P2W) {
+		if (ctx->verbose)
+			fprintf(stderr,
+				"[speech] p2w already active (wb=%d), skipping duplicate TX 0x%04x\n",
+				ctx->p2w_wb ? 1 : 0, MSG_A2M_PCM2WAY_ON);
+		return 0;
+	}
+
 	ctx->p2w_wb = wb;
 	if (on) {
 		uint16_t flag = wb ? SPH_P2W_FLAG_WB : SPH_P2W_FLAG_NB;
