@@ -1,0 +1,1127 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""Read-only acceptance report generator for MT6855 issue #119 soak tests.
+
+Reads the unattended soak-monitor log (plus optional state, boot-diag, journald
+retention, and pstore metadata) and emits a plain PASS / FAIL / INCONCLUSIVE
+verdict against the >= 48 h uninterrupted-uptime criterion.
+
+Repo-only tool: do NOT install into /usr/local/sbin or wire into systemd while
+an active soak is running. Strictly read-only: never writes files, never sends
+network traffic, never invokes systemctl mutating commands, never opens /dev/mem
+or protected partitions, and never emits full boot UUIDs, machine-ids, IPs,
+MACs, SSIDs, BSSIDs, IMEIs, IMSIs, ICCIDs, serials, APNs, PLMNs, phone numbers,
+partition contents, or checksums.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import statistics
+import subprocess
+import sys
+from typing import Callable
+
+DEFAULT_LOG_PATH = Path("/var/lib/kingkong-11/soak-monitor.log")
+DEFAULT_ALERT_PATH = Path("/var/lib/kingkong-11/soak-monitor-alerts.log")
+DEFAULT_STATE_PATH = Path("/var/lib/kingkong-11/soak-monitor-state.json")
+DEFAULT_BOOT_DIAG_LOG = Path("/var/lib/kingkong-11/boot-diag.log")
+DEFAULT_JOURNALD_CONF = Path("/etc/systemd/journald.conf.d/99-kingkong11-persistent.conf")
+DEFAULT_JOURNAL_DIR = Path("/var/log/journal")
+DEFAULT_PSTORE_FS_DIR = Path("/sys/fs/pstore")
+DEFAULT_PSTORE_SYSTEMD_DIR = Path("/var/lib/systemd/pstore")
+
+DEFAULT_MIN_HOURS = 48.0
+DEFAULT_EXPECTED_INTERVAL_S = 900.0
+DEFAULT_MAX_GAP_S = 1800.0
+DEFAULT_MAX_DRIFT_S = 120.0
+DEFAULT_JOURNAL_WARN_PCT = 80.0
+DEFAULT_JOURNAL_CRIT_PCT = 95.0
+DEFAULT_CMD_TIMEOUT_S = 5.0
+
+SIZE_UNITS = {
+    "": 1,
+    "B": 1,
+    "K": 1024,
+    "M": 1024**2,
+    "G": 1024**3,
+    "T": 1024**4,
+    "P": 1024**5,
+    "E": 1024**6,
+}
+SIZE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([BKMGTPE]?)(?:i?B)?\s*$", re.IGNORECASE)
+DISK_USAGE_RE = re.compile(r"take up\s+([0-9]+(?:\.[0-9]+)?\s*[BKMGTPE]?)", re.IGNORECASE)
+TOKEN_SAFE_RE = re.compile(r"[^A-Za-z0-9._:()-]")
+
+
+def read_text_safe(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def sanitize_token(raw: object, fallback: str = "na", max_len: int = 80) -> str:
+    if raw is None:
+        return fallback
+    s = str(raw).strip()
+    if not s:
+        return fallback
+    cleaned = TOKEN_SAFE_RE.sub("_", s)
+    return (cleaned[:max_len] or fallback)
+
+
+def sanitize_boot_id(raw: object) -> str:
+    if not isinstance(raw, str):
+        return "unknown"
+    head = raw.strip().split("-", 1)[0]
+    hex_only = re.sub(r"[^0-9a-fA-F]", "", head).lower()[:8]
+    return hex_only if hex_only else "unknown"
+
+
+def parse_utc_ts(raw: str | None) -> dt.datetime | None:
+    if not raw:
+        return None
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def fmt_utc(ts: dt.datetime | None) -> str | None:
+    if ts is None:
+        return None
+    return ts.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_int_safe(raw: str | None) -> int | None:
+    if raw is None or raw == "" or raw == "na":
+        return None
+    try:
+        return int(raw, 0)
+    except ValueError:
+        return None
+
+
+def parse_bool_safe(raw: str | None) -> bool | None:
+    if raw is None:
+        return None
+    low = raw.strip().lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    return None
+
+
+def parse_size_bytes(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    m = SIZE_RE.match(raw)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2).upper()
+    if unit not in SIZE_UNITS:
+        return None
+    return int(round(val * SIZE_UNITS[unit]))
+
+
+def hex_nonzero(raw: str | None) -> bool:
+    if raw is None or raw in ("", "na"):
+        return False
+    try:
+        return int(raw, 0) != 0
+    except ValueError:
+        return False
+
+
+def default_run_cmd(argv: list[str], timeout_s: float) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        return proc.returncode, proc.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return -1, ""
+
+
+def _parse_kv_tokens(tokens: list[str]) -> dict[str, str]:
+    kv: dict[str, str] = {}
+    for tok in tokens:
+        if "=" not in tok:
+            continue
+        k, v = tok.split("=", 1)
+        if k:
+            kv[k] = v
+    return kv
+
+
+def parse_soak_log_line(line: str) -> tuple[str, dict | None]:
+    """Classify and parse one line from soak-monitor.log.
+
+    Returns ("empty", None), ("sample", dict), ("alert", dict), or ("bad", None).
+    """
+    s = line.strip()
+    if not s:
+        return "empty", None
+
+    parts = s.split()
+    if parts[0] == "SOAK_ALERT":
+        kv = _parse_kv_tokens(parts[1:])
+        ts = parse_utc_ts(kv.get("ts_utc"))
+        if ts is None:
+            return "bad", None
+        raw_reasons = kv.get("reasons", "")
+        reasons = [
+            sanitize_token(r, "unknown")
+            for r in raw_reasons.split(",")
+            if r and r != "none"
+        ]
+        return "alert", {
+            "ts": ts,
+            "ts_utc": fmt_utc(ts),
+            "boot_id": sanitize_boot_id(kv.get("boot_id")),
+            "prev_boot_id": sanitize_boot_id(kv.get("prev_boot_id")) if kv.get("prev_boot_id") not in (None, "none", "na") else "none",
+            "uptime_s": parse_int_safe(kv.get("uptime_s")),
+            "reasons": reasons,
+        }
+
+    if not parts[0].startswith("ts_utc="):
+        return "bad", None
+
+    kv = _parse_kv_tokens(parts)
+    ts = parse_utc_ts(kv.get("ts_utc"))
+    if ts is None or "boot_id" not in kv:
+        return "bad", None
+
+    raw_reasons = kv.get("alert_reasons", "")
+    alert_reasons = [
+        sanitize_token(r, "unknown")
+        for r in raw_reasons.split(",")
+        if r and r != "none"
+    ]
+    alert_flag = parse_bool_safe(kv.get("alert"))
+    reset_flag = parse_bool_safe(kv.get("reset_detected"))
+    has_stage5_fields = any(
+        k in kv for k in ("wdt_sta", "wdt_live_sta", "wdt_nonrst2", "boot_diag_match")
+    )
+
+    sample = {
+        "ts": ts,
+        "ts_utc": fmt_utc(ts),
+        "boot_id": sanitize_boot_id(kv.get("boot_id")),
+        "prev_boot_id": (
+            "none"
+            if kv.get("prev_boot_id") in (None, "", "none")
+            else sanitize_boot_id(kv.get("prev_boot_id"))
+        ),
+        "uptime_s": parse_int_safe(kv.get("uptime_s")),
+        "wdt_bootstatus": parse_int_safe(kv.get("wdt_bootstatus")),
+        "wdt_sta": sanitize_token(kv.get("wdt_sta"), "na") if "wdt_sta" in kv else None,
+        "wdt_nonrst2": sanitize_token(kv.get("wdt_nonrst2"), "na") if "wdt_nonrst2" in kv else None,
+        "wdt_live_sta": sanitize_token(kv.get("wdt_live_sta"), "na") if "wdt_live_sta" in kv else None,
+        "wdt_state": sanitize_token(kv.get("wdt_state"), "na"),
+        "wdt_timeleft": parse_int_safe(kv.get("wdt_timeleft")),
+        "failed_units": parse_int_safe(kv.get("failed_units")),
+        "wwan0_rx_bytes": parse_int_safe(kv.get("wwan0_rx_bytes")),
+        "wwan0_tx_bytes": parse_int_safe(kv.get("wwan0_tx_bytes")),
+        "wwan0_rx_errors": parse_int_safe(kv.get("wwan0_rx_errors")),
+        "wwan0_tx_errors": parse_int_safe(kv.get("wwan0_tx_errors")),
+        "mm_ok": parse_bool_safe(kv.get("mm_ok")),
+        "mm_modems": parse_int_safe(kv.get("mm_modems")),
+        "mm_registered": parse_bool_safe(kv.get("mm_registered")),
+        "pstore_fs_count": parse_int_safe(kv.get("pstore_fs_count")),
+        "pstore_systemd_count": parse_int_safe(kv.get("pstore_systemd_count")),
+        "boot_diag_match": (
+            sanitize_token(kv.get("boot_diag_match"), "unknown")
+            if "boot_diag_match" in kv
+            else None
+        ),
+        "boot_diag_alerts": parse_int_safe(kv.get("boot_diag_alerts")),
+        "boot_diag_codes": (
+            sanitize_token(kv.get("boot_diag_codes"), "none")
+            if "boot_diag_codes" in kv
+            else None
+        ),
+        "boot_diag_prev_end": (
+            sanitize_token(kv.get("boot_diag_prev_end"), "na")
+            if "boot_diag_prev_end" in kv
+            else None
+        ),
+        "reset_detected": bool(reset_flag) if reset_flag is not None else False,
+        "alert": bool(alert_flag) if alert_flag is not None else bool(alert_reasons),
+        "alert_reasons": alert_reasons,
+        "schema_stage": 5 if has_stage5_fields else 4,
+    }
+    return "sample", sample
+
+
+def _in_window(
+    ts: dt.datetime,
+    since: dt.datetime | None,
+    until: dt.datetime | None,
+) -> bool:
+    if since is not None and ts < since:
+        return False
+    if until is not None and ts > until:
+        return False
+    return True
+
+
+def parse_journald_conf(path: Path) -> dict[str, str]:
+    text = read_text_safe(path)
+    if text is None:
+        return {}
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or s.startswith("["):
+            continue
+        if "=" in s:
+            k, v = s.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _dir_journal_stats(journal_dir: Path) -> tuple[int | None, int | None]:
+    """Return (bytes_used_estimate, unclean_tilde_count) or (None, None)."""
+    if not journal_dir.is_dir():
+        return None, None
+    total = 0
+    unclean = 0
+    saw_any = False
+    try:
+        for p in journal_dir.rglob("*"):
+            if not p.is_file():
+                continue
+            if p.name.endswith(".journal~"):
+                unclean += 1
+            if p.name.endswith(".journal") or p.name.endswith(".journal~"):
+                try:
+                    total += p.stat().st_size
+                    saw_any = True
+                except OSError:
+                    pass
+    except OSError:
+        return None, None
+    return (total if saw_any else 0), unclean
+
+
+def collect_journal_pressure(
+    conf_path: Path,
+    journal_dir: Path,
+    *,
+    warn_pct: float = DEFAULT_JOURNAL_WARN_PCT,
+    crit_pct: float = DEFAULT_JOURNAL_CRIT_PCT,
+    use_journalctl: bool = True,
+    run_cmd: Callable[[list[str], float], tuple[int, str]] = default_run_cmd,
+    timeout_s: float = DEFAULT_CMD_TIMEOUT_S,
+) -> dict:
+    conf = parse_journald_conf(conf_path)
+    max_use_raw = conf.get("SystemMaxUse")
+    keep_free_raw = conf.get("SystemKeepFree")
+    sync_raw = conf.get("SyncIntervalSec")
+    max_use_bytes = parse_size_bytes(max_use_raw)
+    keep_free_bytes = parse_size_bytes(keep_free_raw)
+
+    used_bytes: int | None = None
+    used_source = "unavailable"
+    if use_journalctl:
+        rc, out = run_cmd(["journalctl", "--disk-usage", "--no-pager"], timeout_s)
+        if rc == 0 and out:
+            m = DISK_USAGE_RE.search(out)
+            if m:
+                used_bytes = parse_size_bytes(m.group(1))
+                if used_bytes is not None:
+                    used_source = "journalctl"
+
+    dir_bytes, unclean_count = _dir_journal_stats(journal_dir)
+    if used_bytes is None and dir_bytes is not None:
+        used_bytes = dir_bytes
+        used_source = "dir_scan"
+
+    fs_avail_bytes: int | None = None
+    if journal_dir.is_dir():
+        try:
+            stv = os.statvfs(str(journal_dir))
+            fs_avail_bytes = int(stv.f_bavail * stv.f_frsize)
+        except OSError:
+            fs_avail_bytes = None
+
+    usage_pct: float | None = None
+    status = "unknown"
+    if used_bytes is not None and max_use_bytes is not None and max_use_bytes > 0:
+        usage_pct = round(used_bytes * 100.0 / max_use_bytes, 1)
+        if usage_pct >= crit_pct:
+            status = "crit"
+        elif usage_pct >= warn_pct:
+            status = "warn"
+        else:
+            status = "ok"
+
+    keep_free_ok: bool | None = None
+    if fs_avail_bytes is not None and keep_free_bytes is not None:
+        keep_free_ok = fs_avail_bytes >= keep_free_bytes
+
+    return {
+        "status": status,
+        "used_bytes": used_bytes,
+        "used_source": used_source,
+        "max_use_raw": sanitize_token(max_use_raw, "na") if max_use_raw else None,
+        "max_use_bytes": max_use_bytes,
+        "usage_pct": usage_pct,
+        "keep_free_raw": sanitize_token(keep_free_raw, "na") if keep_free_raw else None,
+        "keep_free_bytes": keep_free_bytes,
+        "fs_avail_bytes": fs_avail_bytes,
+        "keep_free_ok": keep_free_ok,
+        "sync_interval": sanitize_token(sync_raw, "na") if sync_raw else None,
+        "unclean_journal_files": unclean_count,
+    }
+
+
+def _count_dir_entries(path: Path) -> int | None:
+    if not path.is_dir():
+        return None
+    try:
+        return sum(1 for p in path.iterdir() if p.is_file() or p.is_symlink())
+    except OSError:
+        return None
+
+
+def _read_state_summary(path: Path) -> dict | None:
+    text = read_text_safe(path)
+    if not text:
+        return None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return {"error": "invalid_json"}
+    if not isinstance(data, dict):
+        return {"error": "invalid_json"}
+    return {
+        "ts_utc": sanitize_token(data.get("ts_utc"), "na") if isinstance(data.get("ts_utc"), str) else None,
+        "boot_id": sanitize_boot_id(data.get("boot_id")),
+        "pstore_fs_count": data.get("pstore_fs_count") if isinstance(data.get("pstore_fs_count"), int) else None,
+        "pstore_systemd_count": (
+            data.get("pstore_systemd_count") if isinstance(data.get("pstore_systemd_count"), int) else None
+        ),
+        "boot_diag_alerts": data.get("boot_diag_alerts") if isinstance(data.get("boot_diag_alerts"), int) else None,
+    }
+
+
+def _read_boot_diag_summary(path: Path) -> dict | None:
+    text = read_text_safe(path)
+    if not text:
+        return None
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    try:
+        rec = json.loads(lines[-1])
+    except json.JSONDecodeError:
+        return {"entry_count": len(lines), "error": "invalid_last_json"}
+    if not isinstance(rec, dict):
+        return {"entry_count": len(lines), "error": "invalid_last_json"}
+    alerts = rec.get("alerts") if isinstance(rec.get("alerts"), list) else []
+    prev = rec.get("prev_boot") if isinstance(rec.get("prev_boot"), dict) else {}
+    return {
+        "entry_count": len(lines),
+        "latest_ts_utc": sanitize_token(rec.get("ts_utc"), "na") if isinstance(rec.get("ts_utc"), str) else None,
+        "latest_ts": parse_utc_ts(rec.get("ts_utc")) if isinstance(rec.get("ts_utc"), str) else None,
+        "latest_boot_id": sanitize_boot_id(rec.get("boot_id")),
+        "latest_kernel": sanitize_token(rec.get("kernel"), "na") if isinstance(rec.get("kernel"), str) else None,
+        "latest_alerts_count": len(alerts),
+        "latest_alert_codes": [sanitize_token(a, "unknown").replace(",", "_") for a in alerts[:8]],
+        "latest_prev_boot_end": (
+            sanitize_token(prev.get("end_class"), "na") if isinstance(prev.get("end_class"), str) else None
+        ),
+    }
+
+
+def _compute_runs(samples: list[dict]) -> list[dict]:
+    runs: list[dict] = []
+    cur: dict | None = None
+    for s in samples:
+        bid = s["boot_id"]
+        up = s["uptime_s"]
+        valid_up = up if isinstance(up, int) and up >= 0 else None
+        if cur is None or cur["boot_id"] != bid:
+            cur = {
+                "boot_id": bid,
+                "sample_count": 1,
+                "first_ts": s["ts"],
+                "last_ts": s["ts"],
+                "first_uptime_s": valid_up,
+                "last_uptime_s": valid_up,
+                "min_uptime_s": valid_up,
+                "max_uptime_s": valid_up,
+            }
+            runs.append(cur)
+        else:
+            cur["sample_count"] += 1
+            cur["last_ts"] = s["ts"]
+            if valid_up is not None:
+                if cur["first_uptime_s"] is None:
+                    cur["first_uptime_s"] = valid_up
+                cur["last_uptime_s"] = valid_up
+                cur["min_uptime_s"] = valid_up if cur["min_uptime_s"] is None else min(cur["min_uptime_s"], valid_up)
+                cur["max_uptime_s"] = valid_up if cur["max_uptime_s"] is None else max(cur["max_uptime_s"], valid_up)
+
+    out = []
+    for r in runs:
+        wall_span_s = int((r["last_ts"] - r["first_ts"]).total_seconds())
+        out.append({
+            "boot_id": r["boot_id"],
+            "sample_count": r["sample_count"],
+            "first_ts_utc": fmt_utc(r["first_ts"]),
+            "last_ts_utc": fmt_utc(r["last_ts"]),
+            "first_uptime_s": r["first_uptime_s"],
+            "last_uptime_s": r["last_uptime_s"],
+            "min_uptime_s": r["min_uptime_s"],
+            "max_uptime_s": r["max_uptime_s"],
+            "wall_span_s": wall_span_s,
+            "wall_span_h": round(wall_span_s / 3600.0, 2),
+            "max_uptime_h": round(r["max_uptime_s"] / 3600.0, 2) if r["max_uptime_s"] is not None else None,
+        })
+    return out
+
+
+def _pick_longest_run(runs: list[dict]) -> dict | None:
+    valid = [r for r in runs if r["boot_id"] != "unknown"]
+    if not valid:
+        return None
+    return max(
+        valid,
+        key=lambda r: (
+            r["max_uptime_s"] if r["max_uptime_s"] is not None else -1,
+            r["wall_span_s"],
+            r["sample_count"],
+        ),
+    )
+
+
+def evaluate_soak_report(
+    *,
+    log_path: Path,
+    alert_path: Path | None = None,
+    state_path: Path | None = None,
+    boot_diag_log: Path | None = None,
+    journald_conf: Path | None = None,
+    journal_dir: Path | None = None,
+    pstore_fs_dir: Path | None = None,
+    pstore_systemd_dir: Path | None = None,
+    since: dt.datetime | None = None,
+    until: dt.datetime | None = None,
+    boot_id_filter: str | None = None,
+    min_hours: float = DEFAULT_MIN_HOURS,
+    expected_interval_s: float = DEFAULT_EXPECTED_INTERVAL_S,
+    max_gap_s: float = DEFAULT_MAX_GAP_S,
+    max_drift_s: float = DEFAULT_MAX_DRIFT_S,
+    journal_warn_pct: float = DEFAULT_JOURNAL_WARN_PCT,
+    journal_crit_pct: float = DEFAULT_JOURNAL_CRIT_PCT,
+    use_journalctl: bool = True,
+    include_extras: bool = True,
+    check_staleness: bool = False,
+    now: dt.datetime | None = None,
+    run_cmd: Callable[[list[str], float], tuple[int, str]] = default_run_cmd,
+) -> dict:
+    required_s = int(round(min_hours * 3600.0))
+    filtered = since is not None or until is not None or bool(boot_id_filter)
+    bid_filter = sanitize_boot_id(boot_id_filter) if boot_id_filter else None
+
+    fail_reasons: list[str] = []
+    inconclusive_reasons: list[str] = []
+    warnings: list[str] = []
+
+    raw_log = read_text_safe(log_path)
+    samples: list[dict] = []
+    inline_alerts: list[dict] = []
+    parse_errors = 0
+
+    if raw_log is None:
+        inconclusive_reasons.append("log_unreadable")
+    else:
+        for line in raw_log.splitlines():
+            kind, parsed = parse_soak_log_line(line)
+            if kind == "empty":
+                continue
+            if kind == "bad" or parsed is None:
+                parse_errors += 1
+                continue
+            if not _in_window(parsed["ts"], since, until):
+                continue
+            if bid_filter is not None and bid_filter != "unknown" and parsed["boot_id"] != bid_filter:
+                continue
+            if kind == "sample":
+                samples.append(parsed)
+            elif kind == "alert":
+                inline_alerts.append(parsed)
+
+    external_alerts: list[dict] = []
+    alert_file_present = False
+    if alert_path is not None:
+        raw_alerts = read_text_safe(alert_path)
+        if raw_alerts is not None:
+            alert_file_present = True
+            for line in raw_alerts.splitlines():
+                kind, parsed = parse_soak_log_line(line)
+                if kind == "alert" and parsed is not None:
+                    if not _in_window(parsed["ts"], since, until):
+                        continue
+                    if bid_filter is not None and bid_filter != "unknown" and parsed["boot_id"] != bid_filter:
+                        continue
+                    external_alerts.append(parsed)
+                elif kind == "bad":
+                    parse_errors += 1
+
+    # Detect out-of-order timestamps before sorting chronologically.
+    out_of_order_count = 0
+    for prev_s, cur_s in zip(samples, samples[1:]):
+        if cur_s["ts"] < prev_s["ts"]:
+            out_of_order_count += 1
+
+    ordered = sorted(samples, key=lambda s: s["ts"])
+    runs = _compute_runs(ordered)
+    longest_run = _pick_longest_run(runs)
+
+    distinct_boot_ids = sorted({s["boot_id"] for s in ordered})
+    distinct_valid_boot_ids = [b for b in distinct_boot_ids if b != "unknown"]
+    unknown_boot_id_count = sum(1 for s in ordered if s["boot_id"] == "unknown")
+    missing_uptime_count = sum(
+        1 for s in ordered if not isinstance(s["uptime_s"], int) or s["uptime_s"] < 0
+    )
+
+    reset_detected_count = sum(1 for s in ordered if s["reset_detected"])
+    alert_sample_count = sum(1 for s in ordered if s["alert"])
+    stage5_samples = sum(1 for s in ordered if s["schema_stage"] == 5)
+    stage4_samples = len(ordered) - stage5_samples
+
+    wdt_nonzero_count = 0
+    pstore_fs_nonzero_count = 0
+    pstore_systemd_increase_count = 0
+    boot_diag_alert_count = 0
+    boot_diag_stale_count = 0
+    boot_diag_prev_abrupt_count = 0
+    uptime_regression_count = 0
+    failed_units_max: int | None = None
+    mm_not_ok_count = 0
+    mm_unregistered_count = 0
+    alert_reason_set: set[str] = set()
+
+    prev_sys_pstore: int | None = None
+    for s in ordered:
+        for r in s["alert_reasons"]:
+            alert_reason_set.add(r)
+        if isinstance(s["wdt_bootstatus"], int) and s["wdt_bootstatus"] != 0:
+            wdt_nonzero_count += 1
+        elif hex_nonzero(s["wdt_sta"]) or hex_nonzero(s["wdt_live_sta"]):
+            wdt_nonzero_count += 1
+        if isinstance(s["pstore_fs_count"], int) and s["pstore_fs_count"] > 0:
+            pstore_fs_nonzero_count += 1
+        if isinstance(s["pstore_systemd_count"], int) and s["pstore_systemd_count"] >= 0:
+            if prev_sys_pstore is not None and s["pstore_systemd_count"] > prev_sys_pstore:
+                pstore_systemd_increase_count += 1
+            prev_sys_pstore = s["pstore_systemd_count"]
+        if isinstance(s["boot_diag_alerts"], int) and s["boot_diag_alerts"] > 0:
+            boot_diag_alert_count += 1
+        if s["boot_diag_match"] == "false":
+            boot_diag_stale_count += 1
+        if s["boot_diag_prev_end"] == "abrupt_end":
+            boot_diag_prev_abrupt_count += 1
+        if isinstance(s["failed_units"], int):
+            failed_units_max = s["failed_units"] if failed_units_max is None else max(failed_units_max, s["failed_units"])
+        if s["mm_ok"] is False:
+            mm_not_ok_count += 1
+        if s["mm_registered"] is False:
+            mm_unregistered_count += 1
+
+    # Gap, uptime regression, and clock-drift analysis.
+    gaps_s: list[float] = []
+    large_gaps: list[dict] = []
+    drift_warnings = 0
+    for prev_s, cur_s in zip(ordered, ordered[1:]):
+        gap = (cur_s["ts"] - prev_s["ts"]).total_seconds()
+        gaps_s.append(gap)
+        if gap > max_gap_s:
+            missed_est = max(1, int(round(gap / expected_interval_s)) - 1) if expected_interval_s > 0 else 0
+            large_gaps.append({
+                "from_ts_utc": prev_s["ts_utc"],
+                "to_ts_utc": cur_s["ts_utc"],
+                "gap_s": int(round(gap)),
+                "missed_samples_est": missed_est,
+            })
+        if (
+            prev_s["boot_id"] == cur_s["boot_id"]
+            and prev_s["boot_id"] != "unknown"
+            and isinstance(prev_s["uptime_s"], int) and prev_s["uptime_s"] >= 0
+            and isinstance(cur_s["uptime_s"], int) and cur_s["uptime_s"] >= 0
+        ):
+            du = cur_s["uptime_s"] - prev_s["uptime_s"]
+            if du < 0:
+                uptime_regression_count += 1
+            elif abs(du - gap) > max_drift_s:
+                drift_warnings += 1
+
+    # wwan0 counter summary (within longest run if single boot, else across ordered).
+    wwan_stats: dict[str, int | None] = {
+        "rx_bytes_first": None,
+        "rx_bytes_last": None,
+        "rx_bytes_delta": None,
+        "tx_bytes_first": None,
+        "tx_bytes_last": None,
+        "tx_bytes_delta": None,
+        "rx_errors_max": None,
+        "tx_errors_max": None,
+    }
+    rx_vals = [s["wwan0_rx_bytes"] for s in ordered if isinstance(s["wwan0_rx_bytes"], int) and s["wwan0_rx_bytes"] >= 0]
+    tx_vals = [s["wwan0_tx_bytes"] for s in ordered if isinstance(s["wwan0_tx_bytes"], int) and s["wwan0_tx_bytes"] >= 0]
+    rxe_vals = [s["wwan0_rx_errors"] for s in ordered if isinstance(s["wwan0_rx_errors"], int) and s["wwan0_rx_errors"] >= 0]
+    txe_vals = [s["wwan0_tx_errors"] for s in ordered if isinstance(s["wwan0_tx_errors"], int) and s["wwan0_tx_errors"] >= 0]
+    if rx_vals:
+        wwan_stats["rx_bytes_first"] = rx_vals[0]
+        wwan_stats["rx_bytes_last"] = rx_vals[-1]
+        wwan_stats["rx_bytes_delta"] = rx_vals[-1] - rx_vals[0]
+    if tx_vals:
+        wwan_stats["tx_bytes_first"] = tx_vals[0]
+        wwan_stats["tx_bytes_last"] = tx_vals[-1]
+        wwan_stats["tx_bytes_delta"] = tx_vals[-1] - tx_vals[0]
+    if rxe_vals:
+        wwan_stats["rx_errors_max"] = max(rxe_vals)
+    if txe_vals:
+        wwan_stats["tx_errors_max"] = max(txe_vals)
+
+    valid_uptimes = [s["uptime_s"] for s in ordered if isinstance(s["uptime_s"], int) and s["uptime_s"] >= 0]
+    min_uptime_s = min(valid_uptimes) if valid_uptimes else None
+    max_uptime_s = max(valid_uptimes) if valid_uptimes else None
+
+    first_ts_utc = ordered[0]["ts_utc"] if ordered else None
+    last_ts_utc = ordered[-1]["ts_utc"] if ordered else None
+
+    tail_age_s: int | None = None
+    if check_staleness and ordered:
+        ref_now = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+        tail_age_s = int(round((ref_now - ordered[-1]["ts"]).total_seconds()))
+        if tail_age_s > max_gap_s:
+            warnings.append(f"latest_sample_stale({tail_age_s}s)")
+
+    # Milestone projection from the longest uninterrupted run.
+    milestone_utc: str | None = None
+    remaining_s: int | None = None
+    boot_start_est_utc: str | None = None
+    if longest_run is not None and longest_run["max_uptime_s"] is not None:
+        last_dt = parse_utc_ts(longest_run["last_ts_utc"])
+        if last_dt is not None:
+            boot_start_dt = last_dt - dt.timedelta(seconds=longest_run["max_uptime_s"])
+            boot_start_est_utc = fmt_utc(boot_start_dt)
+            milestone_utc = fmt_utc(boot_start_dt + dt.timedelta(seconds=required_s))
+        remaining_s = max(0, required_s - longest_run["max_uptime_s"])
+
+    # Optional live/supplementary metadata.
+    extras: dict = {}
+    if include_extras:
+        state_info = _read_state_summary(state_path) if state_path is not None else None
+        diag_info = _read_boot_diag_summary(boot_diag_log) if boot_diag_log is not None else None
+        pstore_fs_live = _count_dir_entries(pstore_fs_dir) if pstore_fs_dir is not None else None
+        pstore_sys_live = _count_dir_entries(pstore_systemd_dir) if pstore_systemd_dir is not None else None
+        journal_info = (
+            collect_journal_pressure(
+                journald_conf,
+                journal_dir,
+                warn_pct=journal_warn_pct,
+                crit_pct=journal_crit_pct,
+                use_journalctl=use_journalctl,
+                run_cmd=run_cmd,
+            )
+            if journald_conf is not None and journal_dir is not None
+            else None
+        )
+        extras = {
+            "state": state_info,
+            "boot_diag": (
+                {k: v for k, v in diag_info.items() if k != "latest_ts"}
+                if isinstance(diag_info, dict)
+                else None
+            ),
+            "pstore_fs_live_count": pstore_fs_live,
+            "pstore_systemd_live_count": pstore_sys_live,
+            "journal_pressure": journal_info,
+        }
+
+        if not filtered:
+            if (
+                state_info is not None
+                and "error" not in state_info
+                and ordered
+                and state_info["boot_id"] != "unknown"
+                and ordered[-1]["boot_id"] != "unknown"
+                and state_info["boot_id"] != ordered[-1]["boot_id"]
+            ):
+                inconclusive_reasons.append("state_boot_id_mismatch")
+            if isinstance(pstore_fs_live, int) and pstore_fs_live > 0:
+                fail_reasons.append(f"live_pstore_fs_present({pstore_fs_live})")
+            if (
+                diag_info is not None
+                and "error" not in diag_info
+                and longest_run is not None
+            ):
+                if (
+                    diag_info["latest_boot_id"] == longest_run["boot_id"]
+                    and diag_info["latest_alerts_count"] > 0
+                ):
+                    fail_reasons.append(f"boot_diag_latest_alerts({diag_info['latest_alerts_count']})")
+                elif (
+                    ordered
+                    and diag_info["latest_boot_id"] != "unknown"
+                    and ordered[-1]["boot_id"] != "unknown"
+                    and diag_info["latest_boot_id"] != ordered[-1]["boot_id"]
+                ):
+                    if diag_info.get("latest_ts") is not None and diag_info["latest_ts"] > ordered[-1]["ts"]:
+                        fail_reasons.append("boot_diag_newer_boot")
+                    else:
+                        inconclusive_reasons.append("boot_diag_boot_id_mismatch")
+
+        if journal_info is not None:
+            if journal_info["status"] == "crit":
+                warnings.append(f"journal_disk_crit({journal_info['usage_pct']}%)")
+            elif journal_info["status"] == "warn":
+                warnings.append(f"journal_disk_warn({journal_info['usage_pct']}%)")
+            if journal_info["keep_free_ok"] is False:
+                warnings.append("journal_keep_free_low")
+
+    # Classify FAIL reasons.
+    if reset_detected_count > 0:
+        fail_reasons.append(f"reset_detected({reset_detected_count})")
+    if len(distinct_valid_boot_ids) > 1:
+        fail_reasons.append(f"multiple_boot_ids({len(distinct_valid_boot_ids)})")
+    if alert_sample_count > 0:
+        fail_reasons.append(f"alert_samples({alert_sample_count})")
+    if len(inline_alerts) > 0:
+        fail_reasons.append(f"inline_soak_alerts({len(inline_alerts)})")
+    if len(external_alerts) > 0:
+        fail_reasons.append(f"external_soak_alerts({len(external_alerts)})")
+    if uptime_regression_count > 0:
+        fail_reasons.append(f"uptime_regression({uptime_regression_count})")
+    if wdt_nonzero_count > 0:
+        fail_reasons.append(f"wdt_nonzero({wdt_nonzero_count})")
+    if pstore_fs_nonzero_count > 0:
+        fail_reasons.append(f"pstore_fs_nonzero({pstore_fs_nonzero_count})")
+    if pstore_systemd_increase_count > 0:
+        fail_reasons.append(f"pstore_systemd_increased({pstore_systemd_increase_count})")
+    if boot_diag_alert_count > 0:
+        fail_reasons.append(f"boot_diag_alerts({boot_diag_alert_count})")
+    if boot_diag_stale_count > 0:
+        fail_reasons.append(f"boot_diag_stale({boot_diag_stale_count})")
+
+    # Classify INCONCLUSIVE reasons.
+    if raw_log is not None and len(ordered) == 0:
+        inconclusive_reasons.append("no_samples_in_window")
+    elif raw_log is not None and len(ordered) < 2:
+        inconclusive_reasons.append("insufficient_samples")
+    if parse_errors > 0:
+        inconclusive_reasons.append(f"parse_errors({parse_errors})")
+    if unknown_boot_id_count > 0:
+        inconclusive_reasons.append(f"unknown_boot_id({unknown_boot_id_count})")
+    if missing_uptime_count > 0:
+        inconclusive_reasons.append(f"missing_uptime({missing_uptime_count})")
+    if out_of_order_count > 0:
+        inconclusive_reasons.append(f"timestamps_out_of_order({out_of_order_count})")
+    if large_gaps:
+        inconclusive_reasons.append(f"sample_gaps({len(large_gaps)})")
+    if longest_run is None or longest_run["max_uptime_s"] is None:
+        if raw_log is not None and ordered:
+            inconclusive_reasons.append("no_valid_boot_run")
+    elif longest_run["max_uptime_s"] < required_s:
+        inconclusive_reasons.append(
+            f"uptime_below_threshold({longest_run['max_uptime_s']}s<{required_s}s)"
+        )
+
+    # Non-fatal health warnings.
+    if (
+        longest_run is not None
+        and isinstance(longest_run["first_uptime_s"], int)
+        and longest_run["first_uptime_s"] > max_gap_s
+    ):
+        warnings.append(f"first_sample_late({longest_run['first_uptime_s']}s)")
+    if boot_diag_prev_abrupt_count > 0:
+        warnings.append(f"boot_diag_prev_boot_abrupt({boot_diag_prev_abrupt_count})")
+    if drift_warnings > 0:
+        warnings.append(f"uptime_wall_drift({drift_warnings})")
+    if isinstance(failed_units_max, int) and failed_units_max > 0:
+        warnings.append(f"failed_units_seen(max={failed_units_max})")
+    if mm_not_ok_count > 0:
+        warnings.append(f"mm_not_ok({mm_not_ok_count})")
+    if mm_unregistered_count > 0:
+        warnings.append(f"mm_unregistered({mm_unregistered_count})")
+    if (isinstance(wwan_stats["rx_errors_max"], int) and wwan_stats["rx_errors_max"] > 0) or (
+        isinstance(wwan_stats["tx_errors_max"], int) and wwan_stats["tx_errors_max"] > 0
+    ):
+        warnings.append("wwan0_errors_nonzero")
+    if external_alerts and len(external_alerts) > len(inline_alerts):
+        warnings.append("external_alerts_exceed_inline_log")
+
+    if fail_reasons:
+        verdict = "FAIL"
+    elif inconclusive_reasons:
+        verdict = "INCONCLUSIVE"
+    else:
+        verdict = "PASS"
+
+    gap_summary = {
+        "expected_interval_s": int(round(expected_interval_s)),
+        "max_allowed_gap_s": int(round(max_gap_s)),
+        "min_gap_s": int(round(min(gaps_s))) if gaps_s else None,
+        "median_gap_s": int(round(statistics.median(gaps_s))) if gaps_s else None,
+        "max_gap_s": int(round(max(gaps_s))) if gaps_s else None,
+        "large_gap_count": len(large_gaps),
+        "large_gaps": large_gaps,
+        "uptime_wall_drift_count": drift_warnings,
+        "tail_age_s": tail_age_s,
+    }
+
+    return {
+        "issue": 119,
+        "verdict": verdict,
+        "criterion_min_hours": min_hours,
+        "criterion_min_s": required_s,
+        "window": {
+            "since_utc": fmt_utc(since),
+            "until_utc": fmt_utc(until),
+            "boot_id_filter": bid_filter,
+            "filtered": filtered,
+        },
+        "log_readable": raw_log is not None,
+        "alert_file_present": alert_file_present,
+        "sample_count": len(ordered),
+        "schema_coverage": {
+            "stage4_samples": stage4_samples,
+            "stage5_samples": stage5_samples,
+        },
+        "parse_errors": parse_errors,
+        "out_of_order_count": out_of_order_count,
+        "first_ts_utc": first_ts_utc,
+        "last_ts_utc": last_ts_utc,
+        "min_uptime_s": min_uptime_s,
+        "max_uptime_s": max_uptime_s,
+        "distinct_boot_ids": distinct_boot_ids,
+        "runs": runs,
+        "longest_run": longest_run,
+        "boot_start_est_utc": boot_start_est_utc,
+        "milestone_utc": milestone_utc,
+        "remaining_s": remaining_s,
+        "counts": {
+            "reset_detected": reset_detected_count,
+            "alert_samples": alert_sample_count,
+            "inline_alert_lines": len(inline_alerts),
+            "external_alert_lines": len(external_alerts),
+            "uptime_regressions": uptime_regression_count,
+            "wdt_nonzero": wdt_nonzero_count,
+            "pstore_fs_nonzero": pstore_fs_nonzero_count,
+            "pstore_systemd_increases": pstore_systemd_increase_count,
+            "boot_diag_alerts": boot_diag_alert_count,
+            "boot_diag_stale": boot_diag_stale_count,
+            "boot_diag_prev_abrupt": boot_diag_prev_abrupt_count,
+            "failed_units_max": failed_units_max,
+            "mm_not_ok": mm_not_ok_count,
+            "mm_unregistered": mm_unregistered_count,
+        },
+        "alert_reasons_seen": sorted(alert_reason_set),
+        "wwan0": wwan_stats,
+        "gaps": gap_summary,
+        "extras": extras,
+        "fail_reasons": fail_reasons,
+        "inconclusive_reasons": inconclusive_reasons,
+        "warnings": warnings,
+    }
+
+
+def format_human_report(report: dict) -> str:
+    lr = report["longest_run"]
+    counts = report["counts"]
+    gaps = report["gaps"]
+    wwan = report["wwan0"]
+    sc = report["schema_coverage"]
+    lines = [
+        f"#119 soak acceptance report (criterion: >= {report['criterion_min_hours']:g} h uninterrupted boot_id)",
+        f"verdict: {report['verdict']}",
+        f"window: since={report['window']['since_utc'] or 'start'} until={report['window']['until_utc'] or 'end'}"
+        + (f" boot_id={report['window']['boot_id_filter']}" if report["window"]["boot_id_filter"] else ""),
+        f"samples: {report['sample_count']} (stage4={sc['stage4_samples']}, stage5={sc['stage5_samples']}, parse_errors={report['parse_errors']}, out_of_order={report['out_of_order_count']})",
+        f"timestamps: first={report['first_ts_utc'] or 'na'} last={report['last_ts_utc'] or 'na'}",
+        f"uptime_s: min={report['min_uptime_s'] if report['min_uptime_s'] is not None else 'na'} max={report['max_uptime_s'] if report['max_uptime_s'] is not None else 'na'}",
+        f"distinct_boot_ids: {len(report['distinct_boot_ids'])} ({','.join(report['distinct_boot_ids']) if report['distinct_boot_ids'] else 'none'})",
+    ]
+    if lr is not None:
+        lines.append(
+            f"longest_run: boot_id={lr['boot_id']} samples={lr['sample_count']}"
+            f" max_uptime_s={lr['max_uptime_s']} ({lr['max_uptime_h']}h)"
+            f" wall_span_s={lr['wall_span_s']} ({lr['wall_span_h']}h)"
+            f" range={lr['first_ts_utc']}..{lr['last_ts_utc']}"
+        )
+    else:
+        lines.append("longest_run: none")
+    if report["milestone_utc"] is not None:
+        rem_h = round(report["remaining_s"] / 3600.0, 2) if report["remaining_s"] is not None else 0.0
+        lines.append(
+            f"milestone: boot_start_est={report['boot_start_est_utc']} target={report['milestone_utc']}"
+            f" remaining={report['remaining_s']}s ({rem_h}h)"
+        )
+    lines.append(
+        f"resets_alerts: reset_detected={counts['reset_detected']} alert_samples={counts['alert_samples']}"
+        f" inline_alerts={counts['inline_alert_lines']} external_alerts={counts['external_alert_lines']}"
+        f" wdt_nonzero={counts['wdt_nonzero']} pstore_fs_nonzero={counts['pstore_fs_nonzero']}"
+        f" pstore_systemd_inc={counts['pstore_systemd_increases']}"
+        f" boot_diag_alerts={counts['boot_diag_alerts']} boot_diag_stale={counts['boot_diag_stale']}"
+        f" uptime_regressions={counts['uptime_regressions']}"
+    )
+    if report["alert_reasons_seen"]:
+        lines.append(f"alert_reasons_seen: {','.join(report['alert_reasons_seen'])}")
+    lines.append(
+        f"gaps: min={gaps['min_gap_s'] if gaps['min_gap_s'] is not None else 'na'}s"
+        f" median={gaps['median_gap_s'] if gaps['median_gap_s'] is not None else 'na'}s"
+        f" max={gaps['max_gap_s'] if gaps['max_gap_s'] is not None else 'na'}s"
+        f" allowed={gaps['max_allowed_gap_s']}s large={gaps['large_gap_count']}"
+        f" drift={gaps['uptime_wall_drift_count']}"
+    )
+    for g in gaps["large_gaps"]:
+        lines.append(
+            f"  gap: {g['from_ts_utc']} -> {g['to_ts_utc']} ({g['gap_s']}s, missed_est={g['missed_samples_est']})"
+        )
+    lines.append(
+        f"health: failed_units_max={counts['failed_units_max']} mm_not_ok={counts['mm_not_ok']}"
+        f" mm_unregistered={counts['mm_unregistered']}"
+        f" wwan0_rx={wwan['rx_bytes_first']}->{wwan['rx_bytes_last']} (delta={wwan['rx_bytes_delta']})"
+        f" wwan0_tx={wwan['tx_bytes_first']}->{wwan['tx_bytes_last']} (delta={wwan['tx_bytes_delta']})"
+        f" wwan0_errs=rx:{wwan['rx_errors_max']},tx:{wwan['tx_errors_max']}"
+    )
+
+    extras = report.get("extras") or {}
+    if extras:
+        st = extras.get("state")
+        if isinstance(st, dict):
+            lines.append(
+                f"state: boot_id={st.get('boot_id', 'err')} ts={st.get('ts_utc', 'na')}"
+                f" pstore_fs={st.get('pstore_fs_count')} pstore_systemd={st.get('pstore_systemd_count')}"
+                f" boot_diag_alerts={st.get('boot_diag_alerts')}"
+            )
+        bd = extras.get("boot_diag")
+        if isinstance(bd, dict):
+            lines.append(
+                f"boot_diag: entries={bd.get('entry_count')} latest_boot={bd.get('latest_boot_id', 'err')}"
+                f" alerts={bd.get('latest_alerts_count')} prev_end={bd.get('latest_prev_boot_end')}"
+            )
+        if extras.get("pstore_fs_live_count") is not None or extras.get("pstore_systemd_live_count") is not None:
+            lines.append(
+                f"pstore_live: fs={extras.get('pstore_fs_live_count')}"
+                f" systemd={extras.get('pstore_systemd_live_count')}"
+            )
+        jp = extras.get("journal_pressure")
+        if isinstance(jp, dict):
+            used_mib = round(jp["used_bytes"] / (1024**2), 1) if jp["used_bytes"] is not None else "na"
+            lines.append(
+                f"journal_pressure: status={jp['status']} used={used_mib}MiB/{jp['max_use_raw'] or 'na'}"
+                f" ({jp['usage_pct'] if jp['usage_pct'] is not None else 'na'}%)"
+                f" source={jp['used_source']} unclean={jp['unclean_journal_files']}"
+                f" keep_free_ok={jp['keep_free_ok']} sync={jp['sync_interval'] or 'na'}"
+            )
+
+    lines.append(f"fail_reasons: {','.join(report['fail_reasons']) if report['fail_reasons'] else 'none'}")
+    lines.append(
+        f"inconclusive_reasons: {','.join(report['inconclusive_reasons']) if report['inconclusive_reasons'] else 'none'}"
+    )
+    lines.append(f"warnings: {','.join(report['warnings']) if report['warnings'] else 'none'}")
+    return "\n".join(lines)
+
+
+def _parse_ts_arg(raw: str) -> dt.datetime:
+    parsed = parse_utc_ts(raw)
+    if parsed is None:
+        raise argparse.ArgumentTypeError(f"invalid ISO-8601 timestamp: {raw}")
+    return parsed
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Read-only #119 soak acceptance report generator (never writes device state)."
+    )
+    p.add_argument("--log-path", type=Path, default=DEFAULT_LOG_PATH)
+    p.add_argument("--alert-path", type=Path, default=DEFAULT_ALERT_PATH)
+    p.add_argument("--state-path", type=Path, default=DEFAULT_STATE_PATH)
+    p.add_argument("--boot-diag-log", type=Path, default=DEFAULT_BOOT_DIAG_LOG)
+    p.add_argument("--journald-conf", type=Path, default=DEFAULT_JOURNALD_CONF)
+    p.add_argument("--journal-dir", type=Path, default=DEFAULT_JOURNAL_DIR)
+    p.add_argument("--pstore-fs-dir", type=Path, default=DEFAULT_PSTORE_FS_DIR)
+    p.add_argument("--pstore-systemd-dir", type=Path, default=DEFAULT_PSTORE_SYSTEMD_DIR)
+    p.add_argument("--since", type=_parse_ts_arg, default=None, help="Inclusive ISO-8601 UTC start.")
+    p.add_argument("--until", type=_parse_ts_arg, default=None, help="Inclusive ISO-8601 UTC end.")
+    p.add_argument("--boot-id", type=str, default=None, help="Filter samples to an 8-char boot_id prefix.")
+    p.add_argument("--min-hours", type=float, default=DEFAULT_MIN_HOURS)
+    p.add_argument("--expected-interval-s", type=float, default=DEFAULT_EXPECTED_INTERVAL_S)
+    p.add_argument("--max-gap-s", type=float, default=DEFAULT_MAX_GAP_S)
+    p.add_argument("--max-drift-s", type=float, default=DEFAULT_MAX_DRIFT_S)
+    p.add_argument("--journal-warn-pct", type=float, default=DEFAULT_JOURNAL_WARN_PCT)
+    p.add_argument("--journal-crit-pct", type=float, default=DEFAULT_JOURNAL_CRIT_PCT)
+    p.add_argument("--no-journalctl", action="store_true")
+    p.add_argument("--no-extras", action="store_true")
+    p.add_argument("--check-staleness", action="store_true")
+    p.add_argument("--dry-run", action="store_true", help="Explicit read-only mode (default behavior).")
+    p.add_argument("--json", action="store_true", dest="as_json")
+    p.add_argument("--exit-code", action="store_true", help="Exit 0=PASS, 1=FAIL, 2=INCONCLUSIVE.")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    report = evaluate_soak_report(
+        log_path=args.log_path,
+        alert_path=args.alert_path,
+        state_path=None if args.no_extras else args.state_path,
+        boot_diag_log=None if args.no_extras else args.boot_diag_log,
+        journald_conf=None if args.no_extras else args.journald_conf,
+        journal_dir=None if args.no_extras else args.journal_dir,
+        pstore_fs_dir=None if args.no_extras else args.pstore_fs_dir,
+        pstore_systemd_dir=None if args.no_extras else args.pstore_systemd_dir,
+        since=args.since,
+        until=args.until,
+        boot_id_filter=args.boot_id,
+        min_hours=args.min_hours,
+        expected_interval_s=args.expected_interval_s,
+        max_gap_s=args.max_gap_s,
+        max_drift_s=args.max_drift_s,
+        journal_warn_pct=args.journal_warn_pct,
+        journal_crit_pct=args.journal_crit_pct,
+        use_journalctl=not args.no_journalctl,
+        include_extras=not args.no_extras,
+        check_staleness=args.check_staleness,
+    )
+    if args.as_json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(format_human_report(report))
+    if args.exit_code:
+        if report["verdict"] == "PASS":
+            return 0
+        if report["verdict"] == "FAIL":
+            return 1
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
