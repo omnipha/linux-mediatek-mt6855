@@ -28,6 +28,7 @@ OUT_MOD_DIR="${OUT_MOD_DIR:-${OUT_DIR}/wifi-modules}"
 SCRATCH="${SCRATCH:-/tmp/mt6855-wifi-build}"
 JOBS="${JOBS:-$(nproc)}"
 WLAN_DBG_LEVEL="${WLAN_DBG_LEVEL:-0x03}"
+WLAN_QUIET_RX_REPLAY="${WLAN_QUIET_RX_REPLAY:-1}"
 WMT_GPS_SUPPORT="${WMT_GPS_SUPPORT:-0}"
 WMT_FM_SUPPORT="${WMT_FM_SUPPORT:-0}"
 BUILD_WLAN="${BUILD_WLAN:-1}"
@@ -142,6 +143,42 @@ sed -i "s|/work/wifi_port|${SCRATCH}/wifi_port|g" \
 	"${SCRATCH}/wifi_port/wmt_drv/Kbuild" \
 	"${SCRATCH}/wifi_port/wmt_chrdev_wifi/Kbuild" \
 	"${SCRATCH}/wifi_port/wlan_gen4m/Makefile"
+
+patch_wlan_quiet_rx_replay() {
+	local que_mgt="$1"
+	local old='DBGLOG_LIMITED(QM, WARN, "Drop BC replay packet!\n");'
+	local new='DBGLOG_LIMITED(QM, TRACE, "Drop BC replay packet!\n");'
+	[ -f "${que_mgt}" ] || {
+		echo "ERROR: missing ${que_mgt} for WLAN_QUIET_RX_REPLAY patch" >&2
+		exit 1
+	}
+	grep -qF "${old}" "${que_mgt}" || {
+		echo "ERROR: expected qmHandleRxReplay WARN log line not found in ${que_mgt}" >&2
+		exit 1
+	}
+	python3 - "${que_mgt}" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+old = r'DBGLOG_LIMITED(QM, WARN, "Drop BC replay packet!\n");'
+new = r'DBGLOG_LIMITED(QM, TRACE, "Drop BC replay packet!\n");'
+text = path.read_text(encoding="utf-8", errors="replace")
+count = text.count(old)
+if count != 1:
+    sys.exit(f"ERROR: expected exactly 1 qmHandleRxReplay WARN line in {path}, found {count}")
+path.write_text(text.replace(old, new, 1), encoding="utf-8")
+PY
+	grep -qF "${new}" "${que_mgt}" || {
+		echo "ERROR: failed to verify WLAN_QUIET_RX_REPLAY patch in ${que_mgt}" >&2
+		exit 1
+	}
+}
+
+if [ "${WLAN_QUIET_RX_REPLAY}" = "1" ]; then
+	echo "== Demoting qmHandleRxReplay drop log WARN->TRACE in staged wlan_gen4m (#119) =="
+	patch_wlan_quiet_rx_replay "${SCRATCH}/wifi_port/wlan_gen4m/nic/que_mgt.c"
+fi
 
 if [ "${WMT_GPS_SUPPORT}" = "1" ]; then
 	echo "== Enabling CFG_FUNC_GPS_SUPPORT=1 (CFG_FUNC_GPSL5_SUPPORT=0) in wmt_drv =="

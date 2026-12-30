@@ -312,6 +312,184 @@ class TestBuildScriptStaging(unittest.TestCase):
             kk11.verify_gpu_modules(str(tar_path))
         self.assertIn("pvrsrvkm_mt6855.ko missing", str(ctx.exception))
 
+    # --- stage 7 (#119) next-cycle change set tests -----------------------
+
+    def _extract_shell_func(self, path: Path, name: str) -> str:
+        text = path.read_text(encoding="utf-8")
+        m = re.search(rf"^{re.escape(name)}\(\) \{{.*?^\}}", text, re.M | re.S)
+        self.assertIsNotNone(m, f"{name}() not found in {path}")
+        return m.group(0)
+
+    def test_ramoops_cmdline_dedup_ecc_and_validator(self):
+        """#119 stage 7: DEFAULT_CMDLINE has no duplicate ramoops.* keys, sets
+        ftrace_size=0/max_reason=4/ecc=1, and validate_cmdline_ramoops rejects bad inputs."""
+        text = BUILD_SCRIPT.read_text(encoding="utf-8")
+        m_cmd = re.search(r'^DEFAULT_CMDLINE="([^"]+)"$', text, re.M)
+        self.assertIsNotNone(m_cmd, "DEFAULT_CMDLINE not found")
+        default_cmd = m_cmd.group(1)
+
+        tokens = default_cmd.split()
+        ramoops_kv = {}
+        for tok in tokens:
+            if tok.startswith("ramoops.") and "=" in tok:
+                k, v = tok.split("=", 1)
+                self.assertNotIn(k, ramoops_kv, f"duplicate {k} in DEFAULT_CMDLINE")
+                ramoops_kv[k] = v
+
+        # mem_address/mem_size are supplied by stock vendor_boot_a; do not duplicate them.
+        self.assertNotIn("ramoops.mem_address", ramoops_kv)
+        self.assertNotIn("ramoops.mem_size", ramoops_kv)
+        self.assertEqual(ramoops_kv.get("ramoops.record_size"), "0x10000")
+        self.assertEqual(ramoops_kv.get("ramoops.console_size"), "0x80000")
+        self.assertEqual(ramoops_kv.get("ramoops.pmsg_size"), "0x20000")
+        self.assertEqual(ramoops_kv.get("ramoops.ftrace_size"), "0")
+        self.assertEqual(ramoops_kv.get("ramoops.max_reason"), "4")
+        self.assertEqual(ramoops_kv.get("ramoops.ecc"), "1")
+        self.assertIn('validate_cmdline_ramoops "${CMDLINE}"', text)
+
+        harness = self.root / "ramoops_harness.sh"
+        harness.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            + self._extract_shell_func(BUILD_SCRIPT, "validate_cmdline_ramoops")
+            + '\nvalidate_cmdline_ramoops "$1" "$2"\n',
+            encoding="utf-8",
+        )
+        os.chmod(harness, 0o755)
+        defconfig = REPO_ROOT / "arch/arm64/configs/omnipha_mt6855_defconfig"
+        res_ok = subprocess.run(
+            ["bash", str(harness), default_cmd + " root=PARTLABEL=linux", str(defconfig)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+
+        cfg_no_ftrace = self.root / "cfg_no_ft"
+        cfg_no_ftrace.write_text("CONFIG_PSTORE_RAM=y\n# CONFIG_PSTORE_FTRACE is not set\n", encoding="utf-8")
+        cfg_with_ftrace = self.root / "cfg_ft"
+        cfg_with_ftrace.write_text("CONFIG_PSTORE_RAM=y\nCONFIG_PSTORE_FTRACE=y\n", encoding="utf-8")
+        cfg_no_ram = self.root / "cfg_no_ram"
+        cfg_no_ram.write_text("CONFIG_PSTORE=y\n", encoding="utf-8")
+
+        bad_cases = [
+            ("dup_key", "ramoops.ecc=1 ramoops.ecc=1 ramoops.record_size=0x10000", cfg_no_ftrace),
+            ("non_pow2", "ramoops.record_size=0x10000 ramoops.console_size=0x30000", cfg_no_ftrace),
+            ("ftrace_off", "ramoops.record_size=0x10000 ramoops.ftrace_size=0x10000", cfg_no_ftrace),
+            ("bad_ecc_val", "ramoops.record_size=0x10000 ramoops.ecc=2", cfg_no_ftrace),
+            ("ecc_no_ram", "ramoops.record_size=0x10000 ramoops.ecc=1", cfg_no_ram),
+            ("bad_reason", "ramoops.record_size=0x10000 ramoops.max_reason=6", cfg_no_ftrace),
+            ("too_few_zones", "ramoops.record_size=0x10000 ramoops.console_size=0x80000 ramoops.pmsg_size=0x50000", cfg_no_ftrace),
+            ("overflow_mem", "ramoops.console_size=0x80000 ramoops.pmsg_size=0x80000", cfg_no_ftrace),
+        ]
+        for label, cmd, cfg in bad_cases:
+            res = subprocess.run(["bash", str(harness), cmd, str(cfg)], capture_output=True, text=True, check=False)
+            self.assertNotEqual(res.returncode, 0, f"expected failure for {label}")
+            self.assertIn("ERROR:", res.stderr, f"expected ERROR for {label}")
+
+        # ftrace_size > 0 passes only when CONFIG_PSTORE_FTRACE=y and budget fits.
+        res_ft = subprocess.run(
+            ["bash", str(harness),
+             "ramoops.record_size=0x10000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x20000 ramoops.ftrace_size=0x20000 ramoops.max_reason=4 ramoops.ecc=1",
+             str(cfg_with_ftrace)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res_ft.returncode, 0, res_ft.stderr)
+
+    def test_dts_ramoops_aligned_and_not_duplicated_in_bootargs(self):
+        """#119 stage 7: chosen/bootargs must not duplicate ramoops@48090000."""
+        dts_path = REPO_ROOT / "arch/arm64/boot/dts/mediatek/mt6855-cubot-kingkong-11.dts"
+        dts = dts_path.read_text(encoding="utf-8")
+        m_bootargs = re.search(r'bootargs\s*=\s*"([^"]*)";', dts)
+        self.assertIsNotNone(m_bootargs)
+        self.assertNotIn("ramoops.", m_bootargs.group(1))
+        m_node = re.search(r"ramoops@48090000\s*\{(.*?)\n\t\t\};", dts, re.S)
+        self.assertIsNotNone(m_node)
+        node = m_node.group(1)
+        self.assertIn("record-size = <0x00010000>;", node)
+        self.assertIn("console-size = <0x00080000>;", node)
+        self.assertIn("pmsg-size = <0x00020000>;", node)
+        self.assertIn("ftrace-size = <0x0>;", node)
+        self.assertIn("max-reason = <4>;", node)
+        self.assertIn("ecc-size = <16>;", node)
+
+    def test_journald_next_proposal_dropin_and_headroom(self):
+        """#119 stage 7: proposed journald drop-in relieves 91.6% pressure and documents restart gate."""
+        import configparser
+        import importlib.machinery
+        import importlib.util
+
+        prop = REPO_ROOT / "Documentation/kingkong-11/journald-persistent-next.conf"
+        text = prop.read_text(encoding="utf-8")
+        self.assertIn("NOT installed", text)
+        self.assertIn("systemctl restart systemd-journald", text)
+        self.assertIn("91.6%", text)
+
+        cp = configparser.ConfigParser()
+        cp.optionxform = str
+        cp.read_string(text)
+        j = cp["Journal"]
+        self.assertEqual(j["Storage"], "persistent")
+        self.assertEqual(j["SystemMaxUse"], "2G")
+        self.assertEqual(j["SystemKeepFree"], "4G")
+        self.assertEqual(j["RuntimeMaxUse"], "64M")
+        self.assertEqual(j["SyncIntervalSec"], "5s")
+
+        # Validate live 469.2 MiB drops well below soak-report warn threshold (80%).
+        report_path = REPO_ROOT / "Documentation/kingkong-11/kingkong-11-soak-report"
+        loader = importlib.machinery.SourceFileLoader("kk11_soak_rep_cfg", str(report_path))
+        spec = importlib.util.spec_from_loader("kk11_soak_rep_cfg", loader)
+        rep_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(rep_mod)
+        max_bytes = rep_mod.parse_size_bytes(j["SystemMaxUse"])
+        used_bytes = rep_mod.parse_size_bytes("469.2M")
+        self.assertLess(used_bytes * 100.0 / max_bytes, 30.0)
+
+    def test_wifi_builder_quiet_rx_replay_patch_helper(self):
+        """#119 stage 7: patch_wlan_quiet_rx_replay demotes exact WARN line to TRACE and fails loudly otherwise."""
+        text = WIFI_BUILDER.read_text(encoding="utf-8")
+        self.assertIn('WLAN_QUIET_RX_REPLAY="${WLAN_QUIET_RX_REPLAY:-1}"', text)
+        self.assertIn("patch_wlan_quiet_rx_replay", text)
+
+        harness = self.root / "wifi_patch_harness.sh"
+        harness.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            + self._extract_shell_func(WIFI_BUILDER, "patch_wlan_quiet_rx_replay")
+            + '\npatch_wlan_quiet_rx_replay "$1"\n',
+            encoding="utf-8",
+        )
+        os.chmod(harness, 0o755)
+
+        good = self.root / "que_mgt_ok.c"
+        good.write_text(
+            'if (qmRxDetectReplay(a, b)) {\n'
+            '\tDBGLOG_LIMITED(QM, WARN, "Drop BC replay packet!\\n");\n'
+            '\treturn TRUE;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        res = subprocess.run(["bash", str(harness), str(good)], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        patched = good.read_text(encoding="utf-8")
+        self.assertIn('DBGLOG_LIMITED(QM, TRACE, "Drop BC replay packet!\\n");', patched)
+        self.assertIn("return TRUE;", patched)
+        self.assertNotIn('DBGLOG_LIMITED(QM, WARN, "Drop BC replay packet!\\n");', patched)
+
+        # Missing file, missing line, and duplicate line must all fail loudly.
+        missing_line = self.root / "que_mgt_missing.c"
+        missing_line.write_text("return TRUE;\n", encoding="utf-8")
+        dup_line = self.root / "que_mgt_dup.c"
+        dup_line.write_text(
+            'DBGLOG_LIMITED(QM, WARN, "Drop BC replay packet!\\n");\n'
+            'DBGLOG_LIMITED(QM, WARN, "Drop BC replay packet!\\n");\n',
+            encoding="utf-8",
+        )
+        for label, target in (
+            ("missing_file", self.root / "nope.c"),
+            ("missing_line", missing_line),
+            ("dup_line", dup_line),
+        ):
+            r = subprocess.run(["bash", str(harness), str(target)], capture_output=True, text=True, check=False)
+            self.assertNotEqual(r.returncode, 0, f"expected failure for {label}")
+            self.assertIn("ERROR:", r.stderr, f"expected ERROR for {label}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -55,9 +55,16 @@ AVB_KEY="${AVB_KEY:-}"
 # and early MMIO access triggers a synchronous SError before console/USB init.
 # mtk_wdt.timeout=600 arms the 10-minute watchdog safety net when /dev/watchdog is opened.
 # ramoops at 0x48090000 (0xe0000) matches Preloader's warm-reset-preserved pstore mblock.
+# Stock vendor_boot_a always prepends ramoops.mem_address=0x48090000, ramoops.mem_size=0xe0000,
+# ramoops.console_size=0x40000, and ramoops.pmsg_size=0x10000. Do not duplicate mem_address/
+# mem_size here; console_size=0x80000 and pmsg_size=0x20000 intentionally override stale
+# vendor_boot_a values (last-wins in kernel/params.c) while leaving vendor_boot_a untouched.
 # Partition 0xe0000 = 4x64KiB compressed dmesg records + 512KiB console + 128KiB pmsg;
-# max_reason=4 (KMSG_DUMP_SHUTDOWN) records panic, oops, emerg, and shutdown/restart.
-DEFAULT_CMDLINE="rdinit=/init.omnipha console=ttyS0,921600n8 console=ttyGS0,115200n8 console=tty0 fbcon=font:TER16x32 loglevel=7 ignore_loglevel printk.time=1 clk_ignore_unused pd_ignore_unused panic=10 oops=panic mtk_wdt.timeout=600 ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000 ramoops.record_size=0x10000 ramoops.console_size=0x80000 ramoops.pmsg_size=0x20000 ramoops.ftrace_size=0 ramoops.max_reason=4"
+# ftrace_size=0 while CONFIG_PSTORE_FTRACE is disabled; max_reason=4 (KMSG_DUMP_SHUTDOWN)
+# records panic, oops, emerg, and shutdown/restart. ecc=1 (16 B RS8 per 128 B block) protects
+# marginal warm-reset DRAM retention dips (~11.1% overhead); it cannot survive full power loss.
+# On the first boot after changing ecc 0->1, ramoops cleanly zaps the prior ecc=0 buffer.
+DEFAULT_CMDLINE="rdinit=/init.omnipha console=ttyS0,921600n8 console=ttyGS0,115200n8 console=tty0 fbcon=font:TER16x32 loglevel=7 ignore_loglevel printk.time=1 clk_ignore_unused pd_ignore_unused panic=10 oops=panic mtk_wdt.timeout=600 ramoops.record_size=0x10000 ramoops.console_size=0x80000 ramoops.pmsg_size=0x20000 ramoops.ftrace_size=0 ramoops.max_reason=4 ramoops.ecc=1"
 CMDLINE="${CMDLINE:-${DEFAULT_CMDLINE}}"
 
 TMP_DIR=""
@@ -201,6 +208,110 @@ validate_cmdline_root() {
 	fi
 }
 
+validate_cmdline_ramoops() {
+	local cmdline="$1"
+	local cfg_path="${2:-}"
+	python3 - "${cmdline}" "${cfg_path}" <<'PY'
+import sys
+
+cmdline = sys.argv[1]
+cfg_path = sys.argv[2]
+
+STOCK_MEM_SIZE = 0xE0000
+HDR_SIZE = 12  # sizeof(struct persistent_ram_buffer) = sig + start + size
+ECC_BLOCK_SIZE = 128
+
+vals = {}
+counts = {}
+for tok in cmdline.split():
+    if tok.startswith("ramoops.") and "=" in tok:
+        key, val = tok.split("=", 1)
+        counts[key] = counts.get(key, 0) + 1
+        vals[key] = val
+
+dups = sorted(k for k, c in counts.items() if c > 1)
+if dups:
+    sys.exit(f"ERROR: duplicate ramoops.* keys in boot.img cmdline: {', '.join(dups)}")
+
+def parse_int(key, default=None):
+    if key not in vals:
+        return default
+    try:
+        return int(vals[key], 0)
+    except ValueError:
+        sys.exit(f"ERROR: invalid integer for {key}={vals[key]!r}")
+
+def is_pow2_or_zero(n):
+    return n == 0 or (n > 0 and (n & (n - 1)) == 0)
+
+mem_addr = parse_int("ramoops.mem_address")
+if mem_addr is not None and mem_addr <= 0:
+    sys.exit(f"ERROR: invalid ramoops.mem_address={vals['ramoops.mem_address']!r}")
+
+mem_size = parse_int("ramoops.mem_size", STOCK_MEM_SIZE)
+if mem_size <= 0:
+    sys.exit(f"ERROR: invalid ramoops.mem_size={mem_size}")
+
+rec_sz = parse_int("ramoops.record_size", 0)
+con_sz = parse_int("ramoops.console_size", 0)
+pmsg_sz = parse_int("ramoops.pmsg_size", 0)
+ft_sz = parse_int("ramoops.ftrace_size", 0)
+max_reason = parse_int("ramoops.max_reason")
+ecc_raw = parse_int("ramoops.ecc", 0)
+
+for name, sz in (
+    ("ramoops.record_size", rec_sz),
+    ("ramoops.console_size", con_sz),
+    ("ramoops.pmsg_size", pmsg_sz),
+    ("ramoops.ftrace_size", ft_sz),
+):
+    if not is_pow2_or_zero(sz):
+        sys.exit(f"ERROR: {name}=0x{sz:x} must be 0 or a power of two")
+
+if max_reason is not None and not (1 <= max_reason <= 5):
+    sys.exit(f"ERROR: ramoops.max_reason={max_reason} out of range 1..5")
+
+if ecc_raw < 0 or (ecc_raw not in (0, 1) and not (8 <= ecc_raw < ECC_BLOCK_SIZE)):
+    sys.exit(f"ERROR: ramoops.ecc={ecc_raw} must be 0, 1 (16B), or 8..{ECC_BLOCK_SIZE - 1}")
+ecc_size = 16 if ecc_raw == 1 else ecc_raw
+
+cfg_on = set()
+if cfg_path:
+    try:
+        with open(cfg_path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if s.endswith("=y") or s.endswith("=m"):
+                    cfg_on.add(s.split("=", 1)[0])
+    except OSError:
+        pass
+    if ft_sz > 0 and "CONFIG_PSTORE_FTRACE" not in cfg_on:
+        sys.exit(f"ERROR: ramoops.ftrace_size=0x{ft_sz:x} requires CONFIG_PSTORE_FTRACE in {cfg_path}")
+    if ecc_size > 0 and cfg_on and "CONFIG_PSTORE_RAM" not in cfg_on:
+        sys.exit(f"ERROR: ramoops.ecc={ecc_raw} requires CONFIG_PSTORE_RAM in {cfg_path}")
+
+fixed = con_sz + pmsg_sz + ft_sz
+if fixed >= mem_size:
+    sys.exit(f"ERROR: ramoops console+pmsg+ftrace (0x{fixed:x}) >= mem_size (0x{mem_size:x})")
+dump_mem = mem_size - fixed
+if rec_sz > 0:
+    zones = dump_mem // rec_sz
+    if zones < 2:
+        sys.exit(f"ERROR: ramoops yields only {zones} dmesg zone(s) (need >= 2)")
+if ecc_size > 0:
+    for name, sz in (("record", rec_sz), ("console", con_sz), ("pmsg", pmsg_sz), ("ftrace", ft_sz)):
+        if sz == 0:
+            continue
+        buf_sz = sz - HDR_SIZE
+        if buf_sz <= ecc_size:
+            sys.exit(f"ERROR: ramoops {name} zone 0x{sz:x} too small for ecc={ecc_size}")
+        ecc_blocks = (buf_sz - ecc_size + (ECC_BLOCK_SIZE + ecc_size) - 1) // (ECC_BLOCK_SIZE + ecc_size)
+        ecc_total = (ecc_blocks + 1) * ecc_size
+        if ecc_total >= buf_sz:
+            sys.exit(f"ERROR: ramoops {name} ECC overhead {ecc_total} >= buffer {buf_sz}")
+PY
+}
+
 if [ "${ROOT_FLAG_SEEN}" -ne 1 ]; then
 	echo "ERROR: --root is required (e.g. --root PARTLABEL=linux); refusing to build boot.img without a real rootfs" >&2
 	exit 1
@@ -208,6 +319,13 @@ fi
 validate_root_spec "${ROOT_SPEC}"
 CMDLINE="${CMDLINE} root=${ROOT_SPEC} rootfstype=${ROOT_FSTYPE} rw rootwait"
 validate_cmdline_root "${CMDLINE}"
+RAMOOPS_CFG_CHECK=""
+if [ -f "${OUT_DIR}/.config" ]; then
+	RAMOOPS_CFG_CHECK="${OUT_DIR}/.config"
+elif [ -f "${REPO_ROOT}/arch/arm64/configs/${DEFCONFIG}" ]; then
+	RAMOOPS_CFG_CHECK="${REPO_ROOT}/arch/arm64/configs/${DEFCONFIG}"
+fi
+validate_cmdline_ramoops "${CMDLINE}" "${RAMOOPS_CFG_CHECK}"
 
 require_tools() {
 	local missing=0
