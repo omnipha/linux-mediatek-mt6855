@@ -10,7 +10,7 @@
 
 ✅ works · 🟡 partial · ⚪ not fitted / no driver · 🔴 blocked
 
-One unit, kernel `7.3.8-g207d2909935a` live (cold boot `255ae19e`, booted 2026-12-26 22:08 CET; earlier `5baab1cd` / `a48c1d91` / `7.3.8-ge66c25f6df57` / `7.3.8-g0bf195b54792` / `7.3.8-00053-g726a153aa19a`). Details in the linked docs.
+One unit, kernel `7.3.8-g7422c739310e` live (clean reboot `c0ec119f`, booted 2026-12-30 08:16 CET; earlier `314ebb27` / `255ae19e` / `7.3.8-g207d2909935a` / `5baab1cd` / `a48c1d91` / `7.3.8-ge66c25f6df57` / `7.3.8-g0bf195b54792` / `7.3.8-00053-g726a153aa19a`). Details in the linked docs.
 
 [⬅ Overview](../../README.md) · [Measurements](status-details.md) · [Issues](https://github.com/omnipha/linux-mediatek-mt6855/issues)
 
@@ -27,7 +27,7 @@ One unit, kernel `7.3.8-g207d2909935a` live (cold boot `255ae19e`, booted 2026-1
 | ✅ | Rootfs | Debian `forky` ext4 208 GiB, `deck` `NRestarts=0` | |
 | 🟡 | Journald | Persistent `SystemMaxUse=512M` + `SystemKeepFree=4G` ([journald-persistent.conf](journald-persistent.conf)), verified on `7.3.8-g207d2909935a` / `a48c1d91`: `190.6M / 512M` (`321.3M` free, `38` files, `155G` `/` free), `22` boots kept (`-21` oldest, `2026-12-20 21:28`), boot `0` early kernel+daemon intact (`6423` / `4708` lines; [status-details.md](status-details.md)) | Pre-fix `2026-12-20 18:12` logs unrecoverable (old `128M` cap); reset cause unproven |
 | ✅ | Agent runtime | `node v24.24.0`, cold-boot WLAN SSH, `apt`, 12 h soak healthy | |
-| 🟡 | Boot stability | Active `#119` on `7.3.8-g207d2909935a`: 5 unsolicited reboots (`2026-12-27..30`, `5.7–22.6 h`); 4/5 (`-5..-2`) wrote `dmesg-ramoops-0/1` (`-4..-2` overwritten by `systemd-pstore`), `-2` panicked `pmif_spmi_read_cmd+0x170` SEA `0x96000010` + CPU5 `keel` `SError` `0xbe000011` (`cmd=0xc4001c35` = `MT6363_LDO_VUFS12_HW_LP_MODE`), `-5` logged `SWINF_IDLE` `-110`; `-1→0` (`44 s`) empty `pstore`. Root-cause candidate `mt6855-mfg-pwr` lockless `SWINF_2` MMIO fixed repo-side (+ `spmi-mtk-pmif` retry/lock/diag, `ramoops.max_reason=4`, live `boot-diag` + `pstore-archive` enabled); `#81` `mtk-smi.c` fix also repo-side | #119: build/flash/verify ≥48 h uptime (top priority); #81: boot new kernel image (20 cold boots + camera capture) |
+| 🟡 | Boot stability | `#119` fix `7.3.8-g7422c739310e` (`7422c7393`) live on `c0ec119f` (`2026-12-30 08:16 CET`), soak started: `0` panics/SErrors, empty `pstore`, `bootstatus=0`, `117/117` `.ko` `mod_unload`, `ramoops.max_reason=4`, `PMIF ready`, modem/GPU/`deck` OK ([status-details.md](status-details.md)). Prior `7.3.8-g207d2909935a` had 5 unsolicited reboots (`2026-12-27..30`, `5.7–22.6 h`, `-2` `pmif_spmi_read_cmd` SEA + `SError`); `#81` `mtk-smi.c` fix also in image | #119: ≥48 h uptime soak (top priority); #81: 20 cold boots + camera capture |
 | ✅ | Thermal | 21 LVTS zones, 3 cooling devices, closed-loop clamp verified | |
 | ✅ | Watchdog | `mtk_wdt` 60 s (`31 s` HW, 15 s RR kicker), `WDT_STA`/`WDT_NONRST_REG` debugfs + `bootstatus`, `ddr_rsv=1` (`WDT_NONRST_REG2[3:0]=0x6` DDR-reserve handshake + initramfs `expdb` consumption) retains `ramoops`/`pstore` (`console-ramoops-0` `262,132 B` + `pmsg-ramoops-0` `80 B`, archived by `systemd-pstore`), panic (`0x40002000`) & 31 s bite (`0x48002000`) → clean boot, 12 h soak + `190 s`/`240 s` captures `0` reboots (`#71`, `#72`, `#75` closed; [WATCHDOG.md](WATCHDOG.md)) | |
 
