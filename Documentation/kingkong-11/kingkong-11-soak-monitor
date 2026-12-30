@@ -38,6 +38,7 @@ DEFAULT_LOCK_PATH = Path("/var/lib/kingkong-11/soak-monitor.lock")
 DEFAULT_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 DEFAULT_UPTIME_PATH = Path("/proc/uptime")
 DEFAULT_WDT_DIR = Path("/sys/class/watchdog/watchdog0")
+DEFAULT_WDT_DEBUGFS_PATH = Path("/sys/kernel/debug/mtk-wdt/status")
 DEFAULT_WWAN_DIR = Path("/sys/class/net/wwan0")
 DEFAULT_PSTORE_FS_DIR = Path("/sys/fs/pstore")
 DEFAULT_PSTORE_SYSTEMD_DIR = Path("/var/lib/systemd/pstore")
@@ -93,12 +94,33 @@ def read_uptime_s(path: Path) -> int:
         return -1
 
 
-def read_watchdog(wdt_dir: Path) -> dict[str, int | str | None]:
-    return {
+def read_watchdog(wdt_dir: Path, wdt_debugfs_path: Path | None = None) -> dict[str, int | str | None]:
+    out: dict[str, int | str | None] = {
         "wdt_bootstatus": parse_int_safe(read_text_safe(wdt_dir / "bootstatus")),
         "wdt_state": sanitize_token(read_text_safe(wdt_dir / "state")),
         "wdt_timeleft": parse_int_safe(read_text_safe(wdt_dir / "timeleft")),
+        "wdt_sta": "na",
+        "wdt_nonrst": "na",
+        "wdt_nonrst2": "na",
+        "wdt_live_sta": "na",
     }
+    if wdt_debugfs_path is not None:
+        dbg_text = read_text_safe(wdt_debugfs_path)
+        if dbg_text:
+            mapping = {
+                "boot_wdt_sta": "wdt_sta",
+                "boot_nonrst_reg": "wdt_nonrst",
+                "boot_nonrst_reg2": "wdt_nonrst2",
+                "live_wdt_sta": "wdt_live_sta",
+            }
+            for line in dbg_text.splitlines():
+                if ":" not in line:
+                    continue
+                k, v = line.split(":", 1)
+                dest = mapping.get(k.strip())
+                if dest:
+                    out[dest] = sanitize_token(v.strip(), "na")
+    return out
 
 
 def read_wwan(wwan_dir: Path) -> dict[str, int | str]:
@@ -142,10 +164,23 @@ def count_dir_entries(path: Path) -> tuple[int, int]:
     return len(entries), max_mtime
 
 
-def read_latest_boot_diag_alerts(path: Path) -> int:
+def _boot_id_prefix_from_str(raw: str | None) -> str:
+    if not raw:
+        return "unknown"
+    prefix = re.sub(r"[^0-9a-fA-F]", "", raw.split("-", 1)[0])[:8].lower()
+    return prefix if prefix else "unknown"
+
+
+def read_latest_boot_diag(path: Path, cur_boot_id: str) -> dict[str, int | str]:
+    empty: dict[str, int | str] = {
+        "boot_diag_alerts": -1,
+        "boot_diag_codes": "none",
+        "boot_diag_match": "unknown",
+        "boot_diag_prev_end": "na",
+    }
     text = read_text_safe(path)
     if not text:
-        return -1
+        return empty
     for line in reversed(text.splitlines()):
         line = line.strip()
         if not line:
@@ -153,12 +188,35 @@ def read_latest_boot_diag_alerts(path: Path) -> int:
         try:
             rec = json.loads(line)
         except json.JSONDecodeError:
-            return -1
+            return empty
+        if not isinstance(rec, dict):
+            return empty
         alerts = rec.get("alerts")
-        if isinstance(alerts, list):
-            return len(alerts)
-        return -1
-    return -1
+        if not isinstance(alerts, list):
+            return empty
+        codes = [sanitize_token(str(a), "unknown").replace(",", "_") for a in alerts[:8]]
+        if len(alerts) > 8:
+            codes.append(f"plus_{len(alerts) - 8}")
+        diag_bid = _boot_id_prefix_from_str(rec.get("boot_id") if isinstance(rec.get("boot_id"), str) else None)
+        if diag_bid == "unknown" or cur_boot_id == "unknown":
+            match = "unknown"
+        else:
+            match = "true" if diag_bid == cur_boot_id else "false"
+        prev = rec.get("prev_boot")
+        prev_end = "na"
+        if isinstance(prev, dict) and isinstance(prev.get("end_class"), str):
+            prev_end = sanitize_token(prev.get("end_class"), "na")
+        return {
+            "boot_diag_alerts": len(alerts),
+            "boot_diag_codes": ",".join(codes) if codes else "none",
+            "boot_diag_match": match,
+            "boot_diag_prev_end": prev_end,
+        }
+    return empty
+
+
+def read_latest_boot_diag_alerts(path: Path) -> int:
+    return int(read_latest_boot_diag(path, "unknown")["boot_diag_alerts"])
 
 
 def parse_gdbus_int(output: str) -> int | None:
@@ -306,6 +364,15 @@ def load_prev_state(path: Path) -> dict | None:
     return data
 
 
+def _hex_nonzero(raw: object) -> bool:
+    if not isinstance(raw, str) or raw in ("", "na"):
+        return False
+    try:
+        return int(raw, 0) != 0
+    except ValueError:
+        return False
+
+
 def evaluate_sample(sample: dict, prev_state: dict | None) -> tuple[bool, list[str]]:
     """Compute reset_detected and loud-failure alert reasons."""
     prev_boot = prev_state.get("boot_id") if isinstance(prev_state, dict) else None
@@ -350,6 +417,17 @@ def evaluate_sample(sample: dict, prev_state: dict | None) -> tuple[bool, list[s
     if isinstance(bootstatus, int) and bootstatus != 0:
         reasons.append(f"wdt_bootstatus_nonzero({bootstatus})")
 
+    wdt_sta = sample.get("wdt_sta")
+    if _hex_nonzero(wdt_sta):
+        reasons.append(f"wdt_sta_nonzero({wdt_sta})")
+
+    wdt_live_sta = sample.get("wdt_live_sta")
+    if _hex_nonzero(wdt_live_sta):
+        reasons.append(f"wdt_live_sta_nonzero({wdt_live_sta})")
+
+    if sample.get("boot_diag_match") == "false":
+        reasons.append("boot_diag_stale")
+
     boot_diag_alerts = sample.get("boot_diag_alerts")
     if isinstance(boot_diag_alerts, int) and boot_diag_alerts > 0:
         reasons.append(f"boot_diag_alerts({boot_diag_alerts})")
@@ -373,6 +451,9 @@ def format_sample_line(sample: dict) -> str:
         f" boot_id={sample['boot_id']}"
         f" uptime_s={sample['uptime_s']}"
         f" wdt_bootstatus={_fmt_opt_int(sample['wdt_bootstatus'])}"
+        f" wdt_sta={sample.get('wdt_sta', 'na')}"
+        f" wdt_nonrst2={sample.get('wdt_nonrst2', 'na')}"
+        f" wdt_live_sta={sample.get('wdt_live_sta', 'na')}"
         f" wdt_state={sample['wdt_state']}"
         f" wdt_timeleft={_fmt_opt_int(sample['wdt_timeleft'])}"
         f" failed_units={sample['failed_units']}"
@@ -388,7 +469,10 @@ def format_sample_line(sample: dict) -> str:
         f" mm_registered={_fmt_bool(bool(sample['mm_registered']))}"
         f" pstore_fs_count={sample['pstore_fs_count']}"
         f" pstore_systemd_count={sample['pstore_systemd_count']}"
+        f" boot_diag_match={sample.get('boot_diag_match', 'unknown')}"
         f" boot_diag_alerts={sample['boot_diag_alerts']}"
+        f" boot_diag_codes={sample.get('boot_diag_codes', 'none')}"
+        f" boot_diag_prev_end={sample.get('boot_diag_prev_end', 'na')}"
         f" prev_boot_id={sample['prev_boot_id']}"
         f" reset_detected={_fmt_bool(bool(sample['reset_detected']))}"
         f" alert={_fmt_bool(bool(reasons))}"
@@ -405,9 +489,15 @@ def format_alert_line(sample: dict) -> str:
         f" uptime_s={sample['uptime_s']}"
         f" reasons={reasons}"
         f" wdt_bootstatus={_fmt_opt_int(sample['wdt_bootstatus'])}"
+        f" wdt_sta={sample.get('wdt_sta', 'na')}"
+        f" wdt_nonrst2={sample.get('wdt_nonrst2', 'na')}"
+        f" wdt_live_sta={sample.get('wdt_live_sta', 'na')}"
         f" pstore_fs_count={sample['pstore_fs_count']}"
         f" pstore_systemd_count={sample['pstore_systemd_count']}"
+        f" boot_diag_match={sample.get('boot_diag_match', 'unknown')}"
         f" boot_diag_alerts={sample['boot_diag_alerts']}"
+        f" boot_diag_codes={sample.get('boot_diag_codes', 'none')}"
+        f" boot_diag_prev_end={sample.get('boot_diag_prev_end', 'na')}"
     )
 
 
@@ -459,20 +549,21 @@ def collect_sample(
     run_cmd: Callable[[list[str], float], tuple[int, str]] = default_run_cmd,
 ) -> dict:
     ts = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+    cur_boot_id = read_boot_id_prefix(args.boot_id_path)
     pstore_fs_count, _ = count_dir_entries(args.pstore_fs_dir)
     pstore_sys_count, pstore_sys_max_mtime = count_dir_entries(args.pstore_systemd_dir)
 
     sample: dict = {
         "ts_utc": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "boot_id": read_boot_id_prefix(args.boot_id_path),
+        "boot_id": cur_boot_id,
         "uptime_s": read_uptime_s(args.uptime_path),
         "failed_units": read_failed_units_count(run_cmd, args.cmd_timeout_s),
         "pstore_fs_count": pstore_fs_count,
         "pstore_systemd_count": pstore_sys_count,
         "pstore_systemd_max_mtime_s": pstore_sys_max_mtime,
-        "boot_diag_alerts": read_latest_boot_diag_alerts(args.boot_diag_log),
     }
-    sample.update(read_watchdog(args.wdt_dir))
+    sample.update(read_latest_boot_diag(args.boot_diag_log, cur_boot_id))
+    sample.update(read_watchdog(args.wdt_dir, args.wdt_debugfs_path))
     sample.update(read_wwan(args.wwan_dir))
     sample.update(read_modem_status(run_cmd, args.cmd_timeout_s))
     return sample
@@ -535,6 +626,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--boot-id-path", type=Path, default=DEFAULT_BOOT_ID_PATH)
     p.add_argument("--uptime-path", type=Path, default=DEFAULT_UPTIME_PATH)
     p.add_argument("--wdt-dir", type=Path, default=DEFAULT_WDT_DIR)
+    p.add_argument("--wdt-debugfs-path", type=Path, default=DEFAULT_WDT_DEBUGFS_PATH)
     p.add_argument("--wwan-dir", type=Path, default=DEFAULT_WWAN_DIR)
     p.add_argument("--pstore-fs-dir", type=Path, default=DEFAULT_PSTORE_FS_DIR)
     p.add_argument("--pstore-systemd-dir", type=Path, default=DEFAULT_PSTORE_SYSTEMD_DIR)

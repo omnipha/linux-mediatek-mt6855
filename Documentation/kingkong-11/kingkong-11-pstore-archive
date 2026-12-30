@@ -20,15 +20,20 @@ import shutil
 import sys
 
 DEFAULT_PSTORE_DIR = Path("/sys/fs/pstore")
+DEFAULT_RUN_PSTORE_DIR = Path("/run/pstore")
 DEFAULT_ARCHIVE_DIR = Path("/var/lib/kingkong-11/pstore-archive")
 DEFAULT_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 DEFAULT_MAX_ARCHIVES = 32
 DEFAULT_MAX_TOTAL_BYTES = 64 * 1024 * 1024
 
 SUMMARY_RE = re.compile(
-    r"(Internal error:|SError|Kernel panic|Oops#|Panic#|Emerg#|Shutdown#|"
-    r"pc :|lr :|Workqueue:|Comm:|Call trace:|pmif_spmi|SWINF_IDLE|SWINF_WFVLDCLR)"
+    r"(Internal error:|synchronous external abort|Unable to handle|SError|"
+    r"Kernel panic|Oops#|Panic#|Emergency#|Emerg#|Shutdown#|BUG:|"
+    r"pc :|lr :|Workqueue:|Comm:|Call [Tt]race:|pmif_spmi|pmif_diag|"
+    r"SWINF_IDLE|SWINF_WFVLDCLR|mtk-wdt|Restarting system|Power down|Rebooting)"
 )
+DMESG_REASON_RE = re.compile(r"^(Panic|Oops|Emergency|Emerg|Shutdown)#\d+")
+CRASH_REASONS = frozenset({"Panic", "Oops", "Emergency", "Emerg"})
 
 
 def read_boot_id(path: Path) -> str:
@@ -65,6 +70,9 @@ def summarize_entry(path: Path, max_lines: int = 16) -> dict:
     lines = text.splitlines()
     if lines:
         info["first_line"] = lines[0][:200]
+        m = DMESG_REASON_RE.match(lines[0].strip())
+        if m and path.name.startswith("dmesg-ramoops"):
+            info["dmesg_reason"] = m.group(1)
     hits = [ln[:200] for ln in lines if SUMMARY_RE.search(ln)]
     if len(hits) > max_lines:
         hits = hits[-max_lines:]
@@ -101,6 +109,26 @@ def prune_archives(archive_dir: Path, max_archives: int, max_total_bytes: int) -
     return removed
 
 
+def _find_pstore_entries(pstore_dir: Path, run_pstore_dir: Path | None) -> tuple[list[Path], str]:
+    if pstore_dir.is_dir():
+        entries = sorted(p for p in pstore_dir.iterdir() if p.is_file())
+        if entries:
+            return entries, "sysfs"
+        reason = "empty"
+    else:
+        reason = "pstore_dir_missing"
+    if run_pstore_dir is not None and run_pstore_dir.is_dir():
+        # Initramfs copies live /sys/fs/pstore/* entries to /run/pstore/ before
+        # switch_root; ignore live-dmesg.txt and root-mount.log.
+        fallback = sorted(
+            p for p in run_pstore_dir.iterdir()
+            if p.is_file() and "-ramoops-" in p.name
+        )
+        if fallback:
+            return fallback, "run_fallback"
+    return [], reason
+
+
 def archive_pstore(
     pstore_dir: Path,
     archive_dir: Path,
@@ -108,16 +136,14 @@ def archive_pstore(
     max_archives: int = DEFAULT_MAX_ARCHIVES,
     max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
     now: dt.datetime | None = None,
+    run_pstore_dir: Path | None = None,
 ) -> dict:
     ts = (now or dt.datetime.now(dt.timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
     boot_id = read_boot_id(boot_id_path)
 
-    if not pstore_dir.is_dir():
-        return {"boot_id": boot_id, "ts_utc": ts, "archived": False, "reason": "pstore_dir_missing", "entries": []}
-
-    entries = sorted(p for p in pstore_dir.iterdir() if p.is_file())
+    entries, source = _find_pstore_entries(pstore_dir, run_pstore_dir)
     if not entries:
-        return {"boot_id": boot_id, "ts_utc": ts, "archived": False, "reason": "empty", "entries": []}
+        return {"boot_id": boot_id, "ts_utc": ts, "archived": False, "reason": source, "entries": []}
 
     archive_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(archive_dir, 0o700)
@@ -133,6 +159,7 @@ def archive_pstore(
     manifest_entries = []
     sha_lines = []
     has_dmesg = False
+    dmesg_reasons: list[str] = []
 
     for src in entries:
         dst = dest / src.name
@@ -145,6 +172,12 @@ def archive_pstore(
         sha_lines.append(f"{digest}  {src.name}")
         if src.name.startswith("dmesg-ramoops"):
             has_dmesg = True
+            reason = meta.get("dmesg_reason")
+            if isinstance(reason, str) and reason not in dmesg_reasons:
+                dmesg_reasons.append(reason)
+
+    has_crash_dmesg = any(r in CRASH_REASONS for r in dmesg_reasons)
+    has_shutdown_dmesg = "Shutdown" in dmesg_reasons
 
     (dest / "SHA256SUMS").write_text("\n".join(sha_lines) + "\n", encoding="ascii")
     os.chmod(dest / "SHA256SUMS", 0o600)
@@ -154,7 +187,11 @@ def archive_pstore(
         "ts_utc": ts,
         "archived": True,
         "dest": str(dest),
+        "pstore_source": source,
         "has_dmesg": has_dmesg,
+        "has_crash_dmesg": has_crash_dmesg,
+        "has_shutdown_dmesg": has_shutdown_dmesg,
+        "dmesg_reasons": dmesg_reasons,
         "entries": manifest_entries,
     }
     manifest_path = dest / "manifest.json"
@@ -170,6 +207,7 @@ def archive_pstore(
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Archive /sys/fs/pstore entries per boot without overwriting.")
     p.add_argument("--pstore-dir", type=Path, default=DEFAULT_PSTORE_DIR)
+    p.add_argument("--run-pstore-dir", type=Path, default=DEFAULT_RUN_PSTORE_DIR)
     p.add_argument("--archive-dir", type=Path, default=DEFAULT_ARCHIVE_DIR)
     p.add_argument("--boot-id-path", type=Path, default=DEFAULT_BOOT_ID_PATH)
     p.add_argument("--max-archives", type=int, default=DEFAULT_MAX_ARCHIVES)
@@ -185,14 +223,22 @@ def main(argv: list[str] | None = None) -> int:
         boot_id_path=args.boot_id_path,
         max_archives=args.max_archives,
         max_total_bytes=args.max_total_bytes,
+        run_pstore_dir=args.run_pstore_dir,
     )
     if not result["archived"]:
         print(f"kingkong-11-pstore-archive: no live pstore entries ({result['reason']}) boot_id={result['boot_id']}")
         return 0
 
     names = ",".join(f"{e['name']}({e['size']}B)" for e in result["entries"])
-    level = "ALERT" if result.get("has_dmesg") else "INFO"
-    print(f"kingkong-11-pstore-archive: {level} archived {names} -> {result['dest']}")
+    is_crash = bool(result.get("has_crash_dmesg")) or (
+        bool(result.get("has_dmesg")) and not bool(result.get("has_shutdown_dmesg"))
+    )
+    level = "ALERT" if is_crash else "INFO"
+    reasons = ",".join(result.get("dmesg_reasons") or []) or "none"
+    print(
+        f"kingkong-11-pstore-archive: {level} source={result.get('pstore_source', 'sysfs')}"
+        f" reasons={reasons} archived {names} -> {result['dest']}"
+    )
     for entry in result["entries"]:
         if entry["first_line"]:
             print(f"kingkong-11-pstore-archive: {entry['name']} head: {entry['first_line']}")

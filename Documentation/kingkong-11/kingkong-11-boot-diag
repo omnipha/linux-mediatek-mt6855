@@ -22,6 +22,7 @@ from pathlib import Path
 import platform
 import re
 import struct
+import subprocess
 import sys
 
 DEFAULT_LOG_PATH = Path("/var/lib/kingkong-11/boot-diag.log")
@@ -34,8 +35,32 @@ DEFAULT_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 DEFAULT_UPTIME_PATH = Path("/proc/uptime")
 DEFAULT_EXPDB_PATH = Path("/dev/disk/by-partlabel/expdb")
 DEFAULT_JOURNALD_CONF = Path("/etc/systemd/journald.conf.d/99-kingkong11-persistent.conf")
+DEFAULT_JOURNAL_DIR = Path("/var/log/journal")
 DEFAULT_GPU_STATE_PATH = Path("/sys/kernel/mt6855_gpu/power_state")
+DEFAULT_PSTORE_FS_DIR = Path("/sys/fs/pstore")
+DEFAULT_PSTORE_SYSTEMD_DIR = Path("/var/lib/systemd/pstore")
+DEFAULT_RAMOOPS_PARAMS_DIR = Path("/sys/module/ramoops/parameters")
+DEFAULT_PSTORE_PARAMS_DIR = Path("/sys/module/pstore/parameters")
 DEFAULT_MAX_LOG_LINES = 256
+DEFAULT_CMD_TIMEOUT_S = 5.0
+
+# Linux UAPI watchdog flags (include/uapi/linux/watchdog.h)
+WDIOF_OVERHEAT = 0x0001
+WDIOF_CARDRESET = 0x0020
+
+# MediaTek TOPRGU WDT_STA bits (drivers/watchdog/mtk_wdt.c)
+WDT_STA_BITS = (
+    (1 << 31, "HW_WDT_RST"),
+    (1 << 30, "SW_WDT_RST"),
+    (1 << 29, "IRQ_WDT_RST"),
+    ((1 << 18) | (1 << 16), "THERMAL_RST"),
+)
+WDT_NONRST2_MODES = {
+    0x0: "normal",
+    0x2: "recovery",
+    0x3: "bootloader",
+    0x6: "ddr_reserve",
+}
 
 MT6855_PMIF_BASE = 0x1C804000
 MT6855_SPMIMST_BASE = 0x1C801000
@@ -98,6 +123,31 @@ def read_text_safe(path: Path) -> str | None:
         return None
 
 
+def _decode_wdt_sta(raw: str | None) -> list[str]:
+    if not isinstance(raw, str):
+        return []
+    try:
+        val = int(raw, 0)
+    except ValueError:
+        return []
+    return [name for mask, name in WDT_STA_BITS if val & mask]
+
+
+def _decode_bootstatus(raw: str | None) -> list[str]:
+    if not isinstance(raw, str):
+        return []
+    try:
+        val = int(raw, 0)
+    except ValueError:
+        return []
+    flags = []
+    if val & WDIOF_OVERHEAT:
+        flags.append("WDIOF_OVERHEAT")
+    if val & WDIOF_CARDRESET:
+        flags.append("WDIOF_CARDRESET")
+    return flags
+
+
 def parse_wdt_status(path: Path) -> dict:
     text = read_text_safe(path)
     if text is None:
@@ -111,11 +161,25 @@ def parse_wdt_status(path: Path) -> dict:
         v = v.strip()
         if k:
             out[k] = v
+    if "boot_wdt_sta" in out:
+        out["boot_wdt_sta_flags"] = _decode_wdt_sta(out["boot_wdt_sta"])
+    if "live_wdt_sta" in out:
+        out["live_wdt_sta_flags"] = _decode_wdt_sta(out["live_wdt_sta"])
+    if "bootstatus" in out:
+        out["bootstatus_flags"] = _decode_bootstatus(out["bootstatus"])
     if "boot_nonrst_reg2" in out:
         try:
             n2 = int(out["boot_nonrst_reg2"], 16)
-            out["boot_nonrst_reg2_bit27"] = int(bool(n2 & (1 << 27)))
-            out["boot_nonrst_reg2_mode_nibble"] = f"0x{n2 & 0xf:x}"
+            bit27 = int(bool(n2 & (1 << 27)))
+            mode_nibble = n2 & 0xF
+            out["boot_nonrst_reg2_bit27"] = bit27
+            out["boot_nonrst_reg2_bit27_note"] = (
+                "set_wdt_bite_or_mtk_wdt_restart"
+                if bit27
+                else "clear_psci_or_panic_or_abrupt_or_cold"
+            )
+            out["boot_nonrst_reg2_mode_nibble"] = f"0x{mode_nibble:x}"
+            out["boot_nonrst_reg2_mode_note"] = WDT_NONRST2_MODES.get(mode_nibble, "unknown")
         except ValueError:
             pass
     return out
@@ -127,14 +191,19 @@ def parse_cmdline_diag(path: Path) -> dict:
         return {"error": f"unreadable:{path}", "tokens": [], "androidboot_bootreason": None}
     tokens = []
     bootreason = None
+    ramoops_counts: dict[str, int] = {}
     for tok in text.strip().split():
         if tok.startswith(CMDLINE_KEEP_PREFIXES):
             tokens.append(tok)
+        if tok.startswith("ramoops.") and "=" in tok:
+            key = tok.split("=", 1)[0]
+            ramoops_counts[key] = ramoops_counts.get(key, 0) + 1
         if tok.startswith("androidboot.bootreason="):
             bootreason = tok.split("=", 1)[1]
     return {
         "tokens": tokens,
         "androidboot_bootreason": bootreason,
+        "cmdline_duplicate_ramoops": any(v > 1 for v in ramoops_counts.values()),
         "bootreason_note": (
             "present_in_cmdline" if bootreason is not None
             else "absent_stock_lk_consumes_pl_boot_reason"
@@ -160,10 +229,17 @@ def parse_dt_chosen(chosen_dir: Path) -> dict:
     except OSError as exc:
         out["atag_boot"] = {"error": str(exc)}
 
-    for name in ("mrdump,ddr_rsv", "aee,enable"):
+    for name in ("mrdump,ddr_rsv", "aee,enable", "mrdump,lk"):
         p = chosen_dir / name
         try:
             out[name] = p.read_bytes().rstrip(b"\x00").decode("ascii", errors="replace")
+        except OSError:
+            out[name] = None
+    # Non-identifying boot-evidence metadata only (skip chipid/devinfo/masp/kaslr-seed).
+    for name in ("mrdump,cblock", "log_store", "ram_console"):
+        p = chosen_dir / name
+        try:
+            out[name] = p.read_bytes().hex()
         except OSError:
             out[name] = None
     return out
@@ -181,6 +257,33 @@ def read_expdb_header(path: Path) -> dict:
         return {"error": str(exc)}
 
 
+def _decode_mt6363_bytes(byte_map: dict[int, int]) -> tuple[dict, dict]:
+    """Decode only datasheet/driver-confirmed MT6363 header fields; keep rest raw."""
+    confirmed: dict = {}
+    if 0x0008 in byte_map and 0x0009 in byte_map:
+        confirmed["swcid"] = f"0x{(byte_map[0x0009] << 8) | byte_map[0x0008]:04x}"
+    if 0x000A in byte_map and 0x000B in byte_map:
+        confirmed["hwcid"] = f"0x{(byte_map[0x000B] << 8) | byte_map[0x000A]:04x}"
+    if 0x001E in byte_map:
+        ts = byte_map[0x001E]
+        confirmed["topstatus"] = f"0x{ts:02x}"
+        # Verified in beryl-mainline-linux drivers/mt6363_keys/mt6363_keys.c
+        confirmed["topstatus_bits"] = {
+            "pwrkey_deb_bit1": int(bool(ts & (1 << 1))),
+            "chrdet_deb_bit2": int(bool(ts & (1 << 2))),
+            "homekey_deb_bit3": int(bool(ts & (1 << 3))),
+            "homekey2_deb_bit4": int(bool(ts & (1 << 4))),
+            "note": "key bits active-low (0=pressed)",
+        }
+    confirmed_addrs = {0x0008, 0x0009, 0x000A, 0x000B, 0x001E}
+    unconfirmed_nonzero = {
+        f"0x{addr:04x}": f"0x{val:02x}"
+        for addr, val in sorted(byte_map.items())
+        if addr not in confirmed_addrs and val != 0
+    }
+    return confirmed, unconfirmed_nonzero
+
+
 def read_mt6363_raw(path: Path) -> dict:
     """Read bounded raw register ranges from MT6363 regmap 0-04 only."""
     # Defense-in-depth: refuse MT6685 (0-09), whose unbounded dump triggers hard reset.
@@ -191,6 +294,7 @@ def read_mt6363_raw(path: Path) -> dict:
         "note": "raw MT6363 header bytes; PONSTS/POFFSTS bit mapping unconfirmed without datasheet",
         "ranges": {},
     }
+    byte_map: dict[int, int] = {}
     try:
         with path.open("rb") as f:
             for label, start, end in MT6363_RAW_RANGES:
@@ -201,9 +305,18 @@ def read_mt6363_raw(path: Path) -> dict:
                     if ": " not in line:
                         continue
                     reg_s, val_s = line.split(": ", 1)
-                    if reg_s.strip() and val_s.strip():
-                        vals.append(f"{val_s.strip()}")
+                    reg_s = reg_s.strip()
+                    val_s = val_s.strip()
+                    if reg_s and val_s:
+                        vals.append(val_s)
+                        try:
+                            byte_map[int(reg_s, 16)] = int(val_s, 16)
+                        except ValueError:
+                            pass
                 out["ranges"][label] = "".join(vals)
+        confirmed, unconfirmed_nz = _decode_mt6363_bytes(byte_map)
+        out["decoded_confirmed"] = confirmed
+        out["unconfirmed_nonzero"] = unconfirmed_nz
     except OSError as exc:
         out["error"] = str(exc)
     return out
@@ -236,6 +349,89 @@ def read_mmio_block_ro(base: int, regs: tuple[tuple[str, int], ...], mpu_range: 
     return out
 
 
+def default_run_cmd(argv: list[str], timeout_s: float) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        return proc.returncode, proc.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return -1, ""
+
+
+def _read_param_dir(path: Path) -> dict:
+    if not path.is_dir():
+        return {"available": False}
+    out: dict = {"available": True}
+    for entry in sorted(path.iterdir()):
+        if not entry.is_file():
+            continue
+        raw = read_text_safe(entry)
+        if raw is None:
+            continue
+        val = raw.strip()
+        if re.fullmatch(r"-?\d+", val):
+            out[entry.name] = int(val)
+        else:
+            out[entry.name] = val
+    return out
+
+
+def read_ramoops_pstore_params(ramoops_dir: Path, pstore_dir: Path) -> dict:
+    ramoops = _read_param_dir(ramoops_dir)
+    pstore = _read_param_dir(pstore_dir)
+    if ramoops.get("available"):
+        try:
+            mem_sz = int(ramoops.get("mem_size", 0))
+            con_sz = int(ramoops.get("console_size", 0))
+            pmsg_sz = int(ramoops.get("pmsg_size", 0))
+            ft_sz = int(ramoops.get("ftrace_size", 0))
+            rec_sz = int(ramoops.get("record_size", 0))
+            if rec_sz > 0 and mem_sz >= con_sz + pmsg_sz + ft_sz:
+                ramoops["dmesg_zone_count"] = (mem_sz - con_sz - pmsg_sz - ft_sz) // rec_sz
+        except (TypeError, ValueError):
+            pass
+    return {"ramoops": ramoops, "pstore": pstore}
+
+
+def _list_pstore_dir(path: Path) -> dict:
+    if not path.is_dir():
+        return {"available": False, "count": -1, "entries": []}
+    entries = []
+    try:
+        items = sorted(p for p in path.iterdir() if p.is_file() or p.is_symlink())
+    except OSError:
+        return {"available": False, "count": -1, "entries": []}
+    for p in items:
+        try:
+            st = p.stat()
+            entries.append({"name": p.name, "size": st.st_size, "mtime_s": int(st.st_mtime)})
+        except OSError:
+            entries.append({"name": p.name, "size": -1, "mtime_s": -1})
+    return {"available": True, "count": len(entries), "entries": entries}
+
+
+def read_pstore_live(pstore_fs_dir: Path, pstore_systemd_dir: Path) -> dict:
+    return {
+        "fs": _list_pstore_dir(pstore_fs_dir),
+        "systemd": _list_pstore_dir(pstore_systemd_dir),
+    }
+
+
+def _count_unclean_journals(journal_dir: Path) -> int:
+    if not journal_dir.is_dir():
+        return -1
+    try:
+        return sum(1 for _ in journal_dir.rglob("*.journal~"))
+    except OSError:
+        return -1
+
+
 def parse_journald_conf(path: Path) -> dict:
     text = read_text_safe(path)
     if text is None:
@@ -251,6 +447,119 @@ def parse_journald_conf(path: Path) -> dict:
     return out
 
 
+def read_journal_retention(
+    conf_path: Path,
+    journal_dir: Path,
+    *,
+    use_journalctl: bool = True,
+    run_cmd=default_run_cmd,
+    timeout_s: float = DEFAULT_CMD_TIMEOUT_S,
+) -> dict:
+    out = parse_journald_conf(conf_path)
+    out["unclean_journal_files"] = _count_unclean_journals(journal_dir)
+    if use_journalctl:
+        rc, txt = run_cmd(["journalctl", "--disk-usage", "--no-pager"], timeout_s)
+        if rc == 0 and txt.strip():
+            m = re.search(r"take up\s+([0-9.]+[KMGTP]?)", txt)
+            if m:
+                out["disk_usage"] = m.group(1)
+    return out
+
+
+PREV_BOOT_FAULT_PATTERNS = (
+    ("swinf_idle", re.compile(r"SWINF_IDLE")),
+    ("swinf_wfvldclr", re.compile(r"SWINF_WFVLDCLR")),
+    ("topstatus_err", re.compile(r"failed to read TOPSTATUS")),
+    ("serror", re.compile(r"SError")),
+    ("sea", re.compile(r"synchronous external abort", re.IGNORECASE)),
+    ("internal_error", re.compile(r"Internal error:")),
+    ("kernel_panic", re.compile(r"Kernel panic")),
+    ("oops", re.compile(r"\bOops:")),
+    ("bug", re.compile(r"\bBUG:")),
+    ("pmif_spmi", re.compile(r"pmif_spmi")),
+    ("pmif_diag", re.compile(r"pmif_diag")),
+)
+PREV_BOOT_GREP = (
+    "SWINF_IDLE|SWINF_WFVLDCLR|failed to read TOPSTATUS|SError|"
+    "synchronous external abort|Internal error:|Kernel panic|Oops:|BUG:|"
+    "pmif_spmi|pmif_diag"
+)
+ISO_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2})")
+
+
+def read_prev_boot_summary(
+    *,
+    use_journalctl: bool = True,
+    run_cmd=default_run_cmd,
+    timeout_s: float = DEFAULT_CMD_TIMEOUT_S,
+) -> dict:
+    """Summarize boot -1 from journald without storing raw lines or full UUIDs."""
+    if not use_journalctl:
+        return {"available": False, "end_class": "unknown", "clean_shutdown": None, "reason": "skipped"}
+
+    out: dict = {
+        "available": False,
+        "boot_id_prefix": None,
+        "first_entry": None,
+        "last_entry": None,
+        "last_entry_iso": None,
+        "clean_shutdown": None,
+        "end_class": "unknown",
+        "fault_counts": {},
+    }
+
+    rc_list, txt_list = run_cmd(["journalctl", "--list-boots", "--no-pager", "-q"], timeout_s)
+    if rc_list == 0:
+        for ln in txt_list.splitlines():
+            parts = ln.strip().split()
+            if len(parts) >= 2 and parts[0] == "-1":
+                bid = re.sub(r"[^0-9a-fA-F]", "", parts[1]).lower()
+                out["boot_id_prefix"] = bid[:8] if bid else None
+                out["available"] = True
+                ts_matches = re.findall(r"\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+\S+", ln)
+                if len(ts_matches) >= 2:
+                    out["first_entry"] = ts_matches[0]
+                    out["last_entry"] = ts_matches[-1]
+                break
+
+    if not out["available"]:
+        out["reason"] = "prev_boot_not_in_journal"
+        return out
+
+    rc_tail, txt_tail = run_cmd(
+        ["journalctl", "-b", "-1", "-n", "40", "--no-pager", "-q", "-o", "short-iso"],
+        timeout_s,
+    )
+    if rc_tail == 0 and txt_tail.strip():
+        tail_lines = [ln for ln in txt_tail.splitlines() if ln.strip()]
+        if tail_lines:
+            m_iso = ISO_TS_RE.match(tail_lines[-1])
+            if m_iso:
+                out["last_entry_iso"] = m_iso.group(1)
+        clean = any("Journal stopped" in ln for ln in tail_lines)
+        out["clean_shutdown"] = clean
+        out["end_class"] = "clean_shutdown" if clean else "abrupt_end"
+
+    rc_flt, txt_flt = run_cmd(
+        ["journalctl", "-b", "-1", "-k", "--no-pager", "-q", f"--grep={PREV_BOOT_GREP}"],
+        timeout_s,
+    )
+    if rc_flt == 0 and txt_flt:
+        counts: dict[str, int] = {}
+        for ln in txt_flt.splitlines():
+            if "fserror_init" in ln or "initcall " in ln or "calling  " in ln:
+                continue
+            for key, pat in PREV_BOOT_FAULT_PATTERNS:
+                if pat.search(ln):
+                    counts[key] = counts.get(key, 0) + 1
+        out["fault_counts"] = counts
+    elif rc_flt == 1:
+        out["fault_counts"] = {}
+    else:
+        out["fault_scan_rc"] = rc_flt
+    return out
+
+
 def parse_gpu_state(path: Path) -> dict:
     text = read_text_safe(path)
     if text is None:
@@ -263,31 +572,102 @@ def parse_gpu_state(path: Path) -> dict:
     return out
 
 
+ARCHIVE_TS_RE = re.compile(r"(\d{8}T\d{4,6})Z?")
+
+
+def _archive_ts_key(dirname: str, manifest: dict | None) -> str:
+    if isinstance(manifest, dict):
+        ts_utc = manifest.get("ts_utc")
+        if isinstance(ts_utc, str):
+            norm = re.sub(r"[^0-9T]", "", ts_utc)
+            if re.fullmatch(r"\d{8}T\d{6}", norm):
+                return norm + "Z"
+    m = ARCHIVE_TS_RE.search(dirname)
+    if m:
+        raw = m.group(1)
+        if len(raw) == 13:  # YYYYMMDDTHHMM
+            raw += "00"
+        return raw + "Z"
+    return ""
+
+
+def _load_manifest(arch_dir: Path) -> dict | None:
+    manifest_text = read_text_safe(arch_dir / "manifest.json")
+    if not manifest_text:
+        return None
+    try:
+        data = json.loads(manifest_text)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _dir_matches_boot_id(arch_dir: Path, manifest: dict | None, boot_id: str) -> bool:
+    if not boot_id or boot_id == "unknown":
+        return False
+    if manifest and manifest.get("boot_id") == boot_id:
+        return True
+    name = arch_dir.name
+    return name.startswith(boot_id + "-") or name.endswith("-" + boot_id)
+
+
 def latest_pstore_archive(archive_dir: Path, boot_id: str) -> dict:
     if not archive_dir.is_dir():
         return {"count": 0, "latest": None, "current_boot_archived": False}
-    dirs = sorted((p for p in archive_dir.iterdir() if p.is_dir()), key=lambda p: p.name)
+    dirs = [p for p in archive_dir.iterdir() if p.is_dir()]
     if not dirs:
         return {"count": 0, "latest": None, "current_boot_archived": False}
-    latest = dirs[-1]
-    manifest_text = read_text_safe(latest / "manifest.json")
-    manifest = None
-    if manifest_text:
+
+    records = []
+    cur_match = None
+    for d in dirs:
+        manifest = _load_manifest(d)
+        ts_key = _archive_ts_key(d.name, manifest)
         try:
-            manifest = json.loads(manifest_text)
-        except json.JSONDecodeError:
-            manifest = None
-    current_boot_archived = bool(manifest and manifest.get("boot_id") == boot_id)
+            mtime = d.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        sort_key = (1 if ts_key else 0, ts_key, mtime, d.name)
+        item = (sort_key, d, manifest)
+        records.append(item)
+        if _dir_matches_boot_id(d, manifest, boot_id):
+            if cur_match is None or sort_key > cur_match[0]:
+                cur_match = item
+
+    records.sort(key=lambda r: r[0])
+    _, latest, latest_manifest = records[-1]
+    selected_dir, selected_manifest = (cur_match[1], cur_match[2]) if cur_match else (latest, latest_manifest)
+
+    dmesg_files = []
+    try:
+        dmesg_files = sorted(p.name for p in selected_dir.iterdir() if p.is_file() and p.name.startswith("dmesg-ramoops"))
+    except OSError:
+        pass
+
     summary = {
-        "count": len(dirs),
+        "count": len(records),
         "latest": latest.name,
-        "current_boot_archived": current_boot_archived,
-        "has_dmesg": bool(manifest and manifest.get("has_dmesg")),
+        "latest_ts_key": records[-1][0][1] or None,
+        "current_boot_archived": cur_match is not None,
+        "legacy_no_manifest": selected_manifest is None,
+        "has_dmesg": bool(selected_manifest and selected_manifest.get("has_dmesg")) or bool(dmesg_files and cur_match is not None),
+        "has_crash_dmesg": bool(selected_manifest and selected_manifest.get("has_crash_dmesg")),
+        "has_shutdown_dmesg": bool(selected_manifest and selected_manifest.get("has_shutdown_dmesg")),
+        "dmesg_reasons": list(selected_manifest.get("dmesg_reasons") or []) if selected_manifest else [],
+        "latest_has_dmesg_files": bool(dmesg_files),
     }
-    if manifest:
+    if cur_match is not None:
+        summary["current_boot_dir"] = cur_match[1].name
+    if selected_manifest:
+        summary["pstore_source"] = selected_manifest.get("pstore_source", "sysfs")
         summary["entries"] = [
-            {"name": e.get("name"), "size": e.get("size"), "first_line": e.get("first_line", "")}
-            for e in manifest.get("entries", [])
+            {
+                "name": e.get("name"),
+                "size": e.get("size"),
+                "dmesg_reason": e.get("dmesg_reason"),
+                "first_line": e.get("first_line", ""),
+            }
+            for e in selected_manifest.get("entries", [])
         ]
     return summary
 
@@ -310,7 +690,7 @@ def append_jsonl_bounded(log_path: Path, record: dict, max_lines: int) -> None:
     os.replace(tmp, log_path)
 
 
-def collect_diag(args: argparse.Namespace) -> dict:
+def collect_diag(args: argparse.Namespace, *, run_cmd=default_run_cmd) -> dict:
     boot_id = (read_text_safe(args.boot_id_path) or "unknown").strip()
     uptime_s = None
     up_txt = read_text_safe(args.uptime_path)
@@ -320,6 +700,7 @@ def collect_diag(args: argparse.Namespace) -> dict:
         except (ValueError, IndexError):
             uptime_s = None
 
+    use_jctl = not getattr(args, "no_journalctl", False)
     rec = {
         "ts_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "boot_id": boot_id,
@@ -330,7 +711,15 @@ def collect_diag(args: argparse.Namespace) -> dict:
         "lk_dt": parse_dt_chosen(args.dt_chosen_dir),
         "expdb_offset0": read_expdb_header(args.expdb_path),
         "pmic_mt6363_raw": read_mt6363_raw(args.regmap_mt6363_path),
-        "journald": parse_journald_conf(args.journald_conf),
+        "journald": read_journal_retention(
+            args.journald_conf,
+            args.journal_dir,
+            use_journalctl=use_jctl,
+            run_cmd=run_cmd,
+        ),
+        "prev_boot": read_prev_boot_summary(use_journalctl=use_jctl, run_cmd=run_cmd),
+        "ramoops_pstore": read_ramoops_pstore_params(args.ramoops_params_dir, args.pstore_params_dir),
+        "pstore_live": read_pstore_live(args.pstore_fs_dir, args.pstore_systemd_dir),
         "gpu_power_state": parse_gpu_state(args.gpu_state_path),
         "pstore_archive": latest_pstore_archive(args.archive_dir, boot_id),
     }
@@ -346,7 +735,7 @@ def collect_diag(args: argparse.Namespace) -> dict:
 def has_alert_flags(rec: dict) -> list[str]:
     alerts = []
     wdt = rec.get("mtk_wdt", {})
-    for key in ("boot_wdt_sta", "boot_nonrst_reg", "bootstatus"):
+    for key in ("boot_wdt_sta", "boot_nonrst_reg", "bootstatus", "live_wdt_sta"):
         val = wdt.get(key)
         if isinstance(val, str) and val.startswith("0x"):
             try:
@@ -354,9 +743,28 @@ def has_alert_flags(rec: dict) -> list[str]:
                     alerts.append(f"{key}={val}")
             except ValueError:
                 pass
+    if rec.get("expdb_offset0", {}).get("has_aee0dead") is True:
+        alerts.append("expdb_aee0dead_unconsumed")
+    pstore_fs = rec.get("pstore_live", {}).get("fs", {})
+    if isinstance(pstore_fs.get("count"), int) and pstore_fs["count"] > 0:
+        alerts.append("pstore_fs_unarchived")
+
+    prev = rec.get("prev_boot", {})
+    if prev.get("end_class") == "abrupt_end":
+        alerts.append("prev_boot_abrupt")
+    for fkey, fcnt in sorted((prev.get("fault_counts") or {}).items()):
+        if isinstance(fcnt, int) and fcnt > 0:
+            alerts.append(f"prev_boot_fault:{fkey}={fcnt}")
+
     pa = rec.get("pstore_archive", {})
-    if pa.get("current_boot_archived") and pa.get("has_dmesg"):
-        alerts.append("pstore_dmesg_archived")
+    if pa.get("current_boot_archived"):
+        if pa.get("has_crash_dmesg"):
+            alerts.append("pstore_crash_dmesg_archived")
+        elif pa.get("has_dmesg") and not pa.get("has_shutdown_dmesg"):
+            alerts.append("pstore_dmesg_archived")
+        elif pa.get("has_shutdown_dmesg") and prev.get("clean_shutdown") is not True:
+            alerts.append("pstore_unexpected_shutdown_dmesg")
+
     pmif = rec.get("pmif_regs", {})
     for key in ("IRQ_FLAG_0", "IRQ_FLAG_1", "IRQ_FLAG_2", "IRQ_FLAG_3", "IRQ_FLAG_4", "WDT_FLAG_0", "WDT_FLAG_1"):
         val = pmif.get(key)
@@ -383,8 +791,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--uptime-path", type=Path, default=DEFAULT_UPTIME_PATH)
     p.add_argument("--expdb-path", type=Path, default=DEFAULT_EXPDB_PATH)
     p.add_argument("--journald-conf", type=Path, default=DEFAULT_JOURNALD_CONF)
+    p.add_argument("--journal-dir", type=Path, default=DEFAULT_JOURNAL_DIR)
+    p.add_argument("--pstore-fs-dir", type=Path, default=DEFAULT_PSTORE_FS_DIR)
+    p.add_argument("--pstore-systemd-dir", type=Path, default=DEFAULT_PSTORE_SYSTEMD_DIR)
+    p.add_argument("--ramoops-params-dir", type=Path, default=DEFAULT_RAMOOPS_PARAMS_DIR)
+    p.add_argument("--pstore-params-dir", type=Path, default=DEFAULT_PSTORE_PARAMS_DIR)
     p.add_argument("--gpu-state-path", type=Path, default=DEFAULT_GPU_STATE_PATH)
     p.add_argument("--max-log-lines", type=int, default=DEFAULT_MAX_LOG_LINES)
+    p.add_argument("--no-journalctl", action="store_true")
     p.add_argument("--no-devmem", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     return p.parse_args(argv)
@@ -403,20 +817,29 @@ def main(argv: list[str] | None = None) -> int:
     atag = rec["lk_dt"].get("atag_boot", {})
     pa = rec["pstore_archive"]
     pmif = rec["pmif_regs"]
+    prev = rec["prev_boot"]
+    rp = rec["ramoops_pstore"].get("ramoops", {})
+    pmic_dec = rec["pmic_mt6363_raw"].get("decoded_confirmed", {})
     level = "ALERT" if alerts else "INFO"
+    reasons = ",".join(pa.get("dmesg_reasons") or []) or "none"
     print(
         "kingkong-11-boot-diag: "
         f"{level} boot_id={rec['boot_id']} kernel={rec['kernel']} "
-        f"wdt_sta={wdt.get('boot_wdt_sta')} nonrst={wdt.get('boot_nonrst_reg')} "
+        f"prev_boot={prev.get('boot_id_prefix')} prev_boot_end={prev.get('end_class')} "
+        f"wdt_sta={wdt.get('boot_wdt_sta')} wdt_live_sta={wdt.get('live_wdt_sta')} "
+        f"nonrst={wdt.get('boot_nonrst_reg')} "
         f"nonrst2={wdt.get('boot_nonrst_reg2')} bit27={wdt.get('boot_nonrst_reg2_bit27')} "
         f"bootstatus={wdt.get('bootstatus')} "
         f"bootmode={atag.get('bootmode')} boottype={atag.get('boottype')} "
         f"lk_bootreason={rec['cmdline'].get('androidboot_bootreason')} "
         f"ddr_rsv={rec['lk_dt'].get('mrdump,ddr_rsv')} "
         f"expdb0={rec['expdb_offset0'].get('magic_le32')} "
+        f"mt6363_topstatus={pmic_dec.get('topstatus')} "
         f"pmif_swinf2={pmif.get('SWINF_2_STA')} "
-        f"pstore_cur={pa.get('current_boot_archived')} pstore_latest={pa.get('latest')} "
-        f"journald_max={rec['journald'].get('SystemMaxUse')} sync={rec['journald'].get('SyncIntervalSec')} "
+        f"ramoops_max_reason={rp.get('max_reason')} ramoops_zones={rp.get('dmesg_zone_count')} "
+        f"pstore_cur={pa.get('current_boot_archived')} pstore_reasons={reasons} pstore_latest={pa.get('latest')} "
+        f"journald_max={rec['journald'].get('SystemMaxUse')} journal_used={rec['journald'].get('disk_usage')} "
+        f"journal_unclean={rec['journald'].get('unclean_journal_files')} sync={rec['journald'].get('SyncIntervalSec')} "
         f"alerts={','.join(alerts) if alerts else 'none'}"
     )
     print(f"kingkong-11-boot-diag: mt6363_raw={json.dumps(rec['pmic_mt6363_raw'].get('ranges', {}), sort_keys=True)}")
