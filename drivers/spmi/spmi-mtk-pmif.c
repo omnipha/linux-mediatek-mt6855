@@ -320,10 +320,48 @@ static bool pmif_is_fsm_vldclr(struct pmif *arb, struct pmif_bus *pbus)
 	return GET_SWINF(reg_rdata) == SWINF_WFVLDCLR;
 }
 
+struct pmif_diag {
+	u32 sta;
+	u32 irq_flag[5];
+	u32 wdt_flag[2];
+	u32 spmi_mst_dbg;
+	u32 spmi_dec_dbg;
+};
+
+static void pmif_capture_diag_locked(struct pmif *arb, struct pmif_bus *pbus,
+				     struct pmif_diag *d)
+{
+	int i;
+
+	d->sta = pmif_readl(arb, pbus, arb->chan.ch_sta);
+	for (i = 0; i < 5; i++)
+		d->irq_flag[i] = pmif_readl(arb, pbus, PMIF_IRQ_FLAG_0 + i * 3);
+	d->wdt_flag[0] = pmif_readl(arb, pbus, PMIF_WDT_FLAG_0);
+	d->wdt_flag[1] = pmif_readl(arb, pbus, PMIF_WDT_FLAG_1);
+	d->spmi_mst_dbg = mtk_spmi_readl(arb, pbus, SPMI_MST_DBG);
+	d->spmi_dec_dbg = arb->data->spmi_ver >= 2 ?
+		mtk_spmi_readl(arb, pbus, SPMI_DEC_DBG) : 0;
+}
+
+static void pmif_log_diag(struct device *dev, const char *ctx, u8 opc, u8 sid,
+			  u16 addr, size_t len, const struct pmif_diag *d)
+{
+	dev_err_ratelimited(dev,
+			    "%s (opc=0x%02x sid=%u addr=0x%04x len=%zu sta=0x%08x "
+			    "irq=0x%x/%x/%x/%x/%x wdt=0x%x/%x mst_dbg=0x%08x dec_dbg=0x%08x)\n",
+			    ctx, opc, sid, addr, len, d->sta,
+			    d->irq_flag[0], d->irq_flag[1], d->irq_flag[2],
+			    d->irq_flag[3], d->irq_flag[4],
+			    d->wdt_flag[0], d->wdt_flag[1],
+			    d->spmi_mst_dbg, d->spmi_dec_dbg);
+}
+
 static int pmif_arb_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid)
 {
 	struct pmif_bus *pbus = spmi_controller_get_drvdata(ctrl);
 	struct pmif *arb = to_mtk_pmif(ctrl);
+	struct pmif_diag diag;
+	unsigned long flags;
 	u32 rdata, cmd;
 	int ret;
 
@@ -333,12 +371,19 @@ static int pmif_arb_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid)
 
 	cmd = opc - SPMI_CMD_RESET;
 
+	raw_spin_lock_irqsave(&pbus->lock, flags);
 	mtk_spmi_writel(arb, pbus, (cmd << 0x4) | sid, SPMI_OP_ST_CTRL);
 	ret = readl_poll_timeout_atomic(pbus->spmimst_base + arb->data->spmimst_regs[SPMI_OP_ST_STA],
 					rdata, (rdata & SPMI_OP_ST_BUSY) == SPMI_OP_ST_BUSY,
 					PMIF_DELAY_US, PMIF_TIMEOUT_US);
 	if (ret < 0)
+		pmif_capture_diag_locked(arb, pbus, &diag);
+	raw_spin_unlock_irqrestore(&pbus->lock, flags);
+
+	if (ret < 0) {
 		dev_err(&ctrl->dev, "timeout, err = %d\n", ret);
+		pmif_log_diag(&ctrl->dev, "pmif_arb_cmd timeout", opc, sid, 0, 0, &diag);
+	}
 
 	return ret;
 }
@@ -348,9 +393,11 @@ static int pmif_spmi_read_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid,
 {
 	struct pmif_bus *pbus = spmi_controller_get_drvdata(ctrl);
 	struct pmif *arb = to_mtk_pmif(ctrl);
+	struct pmif_diag diag;
 	struct ch_reg *inf_reg;
 	int ret;
 	u8 retry = 0;
+	u8 raw_opc = opc;
 	u32 data, cmd;
 	unsigned long flags;
 
@@ -360,7 +407,7 @@ static int pmif_spmi_read_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid,
 		return -EINVAL;
 	}
 
-	if (len > 4) {
+	if (!len || len > 4) {
 		dev_err(&ctrl->dev, "pmif supports 1..4 bytes per trans, but:%zu requested", len);
 		return -EINVAL;
 	}
@@ -379,16 +426,34 @@ static int pmif_spmi_read_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid,
 					data, GET_SWINF(data) == SWINF_IDLE,
 					PMIF_DELAY_US, PMIF_TIMEOUT_US);
 	if (ret < 0) {
+		pmif_capture_diag_locked(arb, pbus, &diag);
 		/* set channel ready if the data has transferred */
-		if (pmif_is_fsm_vldclr(arb, pbus))
+		if (GET_SWINF(diag.sta) == SWINF_WFVLDCLR)
 			pmif_writel(arb, pbus, 1, inf_reg->ch_rdy);
 		raw_spin_unlock_irqrestore(&pbus->lock, flags);
-		dev_err(&ctrl->dev, "failed to wait for SWINF_IDLE\n");
+		pmif_log_diag(&ctrl->dev, "failed to wait for SWINF_IDLE",
+			      raw_opc, sid, addr, len, &diag);
 		return ret;
 	}
 
 	cmd = (opc << 30) | (sid << 24) | ((len - 1) << 16) | addr;
 	do {
+		/*
+		 * Before retrying after a timeout or SWINFERR, clear any
+		 * latched WFVLDCLR and wait for SWINF_IDLE so we never push a
+		 * second command onto a busy SWINF FSM.
+		 */
+		if (retry > 0) {
+			if (pmif_is_fsm_vldclr(arb, pbus))
+				pmif_writel(arb, pbus, 1, inf_reg->ch_rdy);
+			if (readl_poll_timeout_atomic(pbus->base + arb->data->regs[inf_reg->ch_sta],
+						      data, GET_SWINF(data) == SWINF_IDLE,
+						      PMIF_DELAY_US, PMIF_TIMEOUT_US / 2) < 0) {
+				ret = -ETIMEDOUT;
+				break;
+			}
+		}
+
 		/* Send the command. */
 		pmif_writel(arb, pbus, cmd, inf_reg->ch_send);
 
@@ -417,8 +482,12 @@ static int pmif_spmi_read_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid,
 	} while (++retry < 3);
 
 	if (ret < 0) {
+		pmif_capture_diag_locked(arb, pbus, &diag);
+		if (GET_SWINF(diag.sta) == SWINF_WFVLDCLR)
+			pmif_writel(arb, pbus, 1, inf_reg->ch_rdy);
 		raw_spin_unlock_irqrestore(&pbus->lock, flags);
-		dev_err(&ctrl->dev, "failed to wait for SWINF_WFVLDCLR\n");
+		pmif_log_diag(&ctrl->dev, "failed to wait for SWINF_WFVLDCLR",
+			      raw_opc, sid, addr, len, &diag);
 		return ret;
 	}
 
@@ -436,9 +505,11 @@ static int pmif_spmi_write_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid,
 {
 	struct pmif_bus *pbus = spmi_controller_get_drvdata(ctrl);
 	struct pmif *arb = to_mtk_pmif(ctrl);
+	struct pmif_diag diag;
 	struct ch_reg *inf_reg;
 	int ret;
-	u32 data, wdata, cmd;
+	u8 raw_opc = opc;
+	u32 data, wdata = 0, cmd;
 	unsigned long flags;
 
 	/* Check for argument validation. */
@@ -447,7 +518,7 @@ static int pmif_spmi_write_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid,
 		return -EINVAL;
 	}
 
-	if (len > 4) {
+	if (!len || len > 4) {
 		dev_err(&ctrl->dev, "pmif supports 1..4 bytes per trans, but:%zu requested", len);
 
 		return -EINVAL;
@@ -473,11 +544,13 @@ static int pmif_spmi_write_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid,
 					data, GET_SWINF(data) == SWINF_IDLE,
 					PMIF_DELAY_US, PMIF_TIMEOUT_US);
 	if (ret < 0) {
+		pmif_capture_diag_locked(arb, pbus, &diag);
 		/* set channel ready if the data has transferred */
-		if (pmif_is_fsm_vldclr(arb, pbus))
+		if (GET_SWINF(diag.sta) == SWINF_WFVLDCLR)
 			pmif_writel(arb, pbus, 1, inf_reg->ch_rdy);
 		raw_spin_unlock_irqrestore(&pbus->lock, flags);
-		dev_err(&ctrl->dev, "failed to wait for SWINF_IDLE\n");
+		pmif_log_diag(&ctrl->dev, "failed to wait for SWINF_IDLE",
+			      raw_opc, sid, addr, len, &diag);
 		return ret;
 	}
 
@@ -799,6 +872,27 @@ static int mtk_spmi_bus_probe(struct platform_device *pdev,
 	dev_set_name(&ctrl->dev, "spmi-%d", bus_id);
 
 	raw_spin_lock_init(&pbus->lock);
+
+	{
+		struct pmif_diag diag;
+		struct pmif *arb = platform_get_drvdata(pdev);
+
+		pmif_capture_diag_locked(arb, pbus, &diag);
+		if (diag.irq_flag[0] || diag.irq_flag[1] || diag.irq_flag[2] ||
+		    diag.irq_flag[3] || diag.irq_flag[4] ||
+		    diag.wdt_flag[0] || diag.wdt_flag[1])
+			dev_warn(&pdev->dev,
+				 "PMIF flags set at probe (sta=0x%08x irq=0x%x/%x/%x/%x/%x wdt=0x%x/%x mst_dbg=0x%08x dec_dbg=0x%08x)\n",
+				 diag.sta, diag.irq_flag[0], diag.irq_flag[1],
+				 diag.irq_flag[2], diag.irq_flag[3], diag.irq_flag[4],
+				 diag.wdt_flag[0], diag.wdt_flag[1],
+				 diag.spmi_mst_dbg, diag.spmi_dec_dbg);
+		else
+			dev_info(&pdev->dev,
+				 "PMIF ready (chan=%u sta=0x%08x mst_dbg=0x%08x dec_dbg=0x%08x)\n",
+				 arb->data->soc_chan, diag.sta,
+				 diag.spmi_mst_dbg, diag.spmi_dec_dbg);
+	}
 
 	err = spmi_controller_add(ctrl);
 	if (err)

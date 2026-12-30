@@ -1,0 +1,15 @@
+[Unit]
+Description=Log MT6855 boot reason, mtk-wdt, PMIC, PMIF, and pstore diagnostics (#119)
+After=local-fs.target kingkong-11-pstore-archive.service systemd-pstore.service systemd-journal-flush.service
+Wants=kingkong-11-pstore-archive.service
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kingkong-11-boot-diag
+RemainAfterExit=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

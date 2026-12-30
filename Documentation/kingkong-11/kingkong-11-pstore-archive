@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""Per-boot non-overwriting pstore archive for Cubot KingKong 11 (MT6855).
+
+systemd-pstore moves /sys/fs/pstore/{console,dmesg}-ramoops-* to flat filenames
+under /var/lib/systemd/pstore/, silently overwriting previous crash dumps on the
+next reboot (issue #119 lost boots -5, -4, and -3 that way). Running this
+before systemd-pstore.service copies every live pstore entry into a unique
+boot-id + timestamp directory with SHA-256 checksums and logs a crash summary.
+"""
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+
+DEFAULT_PSTORE_DIR = Path("/sys/fs/pstore")
+DEFAULT_ARCHIVE_DIR = Path("/var/lib/kingkong-11/pstore-archive")
+DEFAULT_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+DEFAULT_MAX_ARCHIVES = 32
+DEFAULT_MAX_TOTAL_BYTES = 64 * 1024 * 1024
+
+SUMMARY_RE = re.compile(
+    r"(Internal error:|SError|Kernel panic|Oops#|Panic#|Emerg#|Shutdown#|"
+    r"pc :|lr :|Workqueue:|Comm:|Call trace:|pmif_spmi|SWINF_IDLE|SWINF_WFVLDCLR)"
+)
+
+
+def read_boot_id(path: Path) -> str:
+    try:
+        val = path.read_text(encoding="ascii", errors="replace").strip()
+        if val:
+            return re.sub(r"[^A-Za-z0-9_-]", "", val)
+    except OSError:
+        pass
+    return "unknown-boot"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def summarize_entry(path: Path, max_lines: int = 16) -> dict:
+    info = {
+        "name": path.name,
+        "size": path.stat().st_size,
+        "first_line": "",
+        "highlights": [],
+    }
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        info["error"] = str(exc)
+        return info
+
+    lines = text.splitlines()
+    if lines:
+        info["first_line"] = lines[0][:200]
+    hits = [ln[:200] for ln in lines if SUMMARY_RE.search(ln)]
+    if len(hits) > max_lines:
+        hits = hits[-max_lines:]
+    info["highlights"] = hits
+    return info
+
+
+def prune_archives(archive_dir: Path, max_archives: int, max_total_bytes: int) -> list:
+    if not archive_dir.is_dir():
+        return []
+    dirs = [p for p in archive_dir.iterdir() if p.is_dir()]
+    # Oldest first by directory name (timestamp suffix or mtime fallback).
+    dirs.sort(key=lambda p: (p.stat().st_mtime, p.name))
+
+    def dir_size(d: Path) -> int:
+        total = 0
+        for f in d.rglob("*"):
+            if f.is_file():
+                try:
+                    total += f.stat().st_size
+                except OSError:
+                    pass
+        return total
+
+    sizes = {d: dir_size(d) for d in dirs}
+    total_bytes = sum(sizes.values())
+    removed = []
+
+    while dirs and (len(dirs) > max_archives or total_bytes > max_total_bytes):
+        victim = dirs.pop(0)
+        total_bytes -= sizes.get(victim, 0)
+        shutil.rmtree(victim, ignore_errors=True)
+        removed.append(victim.name)
+    return removed
+
+
+def archive_pstore(
+    pstore_dir: Path,
+    archive_dir: Path,
+    boot_id_path: Path,
+    max_archives: int = DEFAULT_MAX_ARCHIVES,
+    max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
+    now: dt.datetime | None = None,
+) -> dict:
+    ts = (now or dt.datetime.now(dt.timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
+    boot_id = read_boot_id(boot_id_path)
+
+    if not pstore_dir.is_dir():
+        return {"boot_id": boot_id, "ts_utc": ts, "archived": False, "reason": "pstore_dir_missing", "entries": []}
+
+    entries = sorted(p for p in pstore_dir.iterdir() if p.is_file())
+    if not entries:
+        return {"boot_id": boot_id, "ts_utc": ts, "archived": False, "reason": "empty", "entries": []}
+
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(archive_dir, 0o700)
+
+    dest = archive_dir / f"{ts}-{boot_id}"
+    suffix = 1
+    while dest.exists():
+        dest = archive_dir / f"{ts}-{boot_id}-{suffix}"
+        suffix += 1
+    dest.mkdir(parents=True, exist_ok=False)
+    os.chmod(dest, 0o700)
+
+    manifest_entries = []
+    sha_lines = []
+    has_dmesg = False
+
+    for src in entries:
+        dst = dest / src.name
+        shutil.copy2(src, dst)
+        os.chmod(dst, 0o600)
+        digest = sha256_file(dst)
+        meta = summarize_entry(dst)
+        meta["sha256"] = digest
+        manifest_entries.append(meta)
+        sha_lines.append(f"{digest}  {src.name}")
+        if src.name.startswith("dmesg-ramoops"):
+            has_dmesg = True
+
+    (dest / "SHA256SUMS").write_text("\n".join(sha_lines) + "\n", encoding="ascii")
+    os.chmod(dest / "SHA256SUMS", 0o600)
+
+    manifest = {
+        "boot_id": boot_id,
+        "ts_utc": ts,
+        "archived": True,
+        "dest": str(dest),
+        "has_dmesg": has_dmesg,
+        "entries": manifest_entries,
+    }
+    manifest_path = dest / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.chmod(manifest_path, 0o600)
+
+    removed = prune_archives(archive_dir, max_archives, max_total_bytes)
+    if removed:
+        manifest["pruned"] = removed
+    return manifest
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Archive /sys/fs/pstore entries per boot without overwriting.")
+    p.add_argument("--pstore-dir", type=Path, default=DEFAULT_PSTORE_DIR)
+    p.add_argument("--archive-dir", type=Path, default=DEFAULT_ARCHIVE_DIR)
+    p.add_argument("--boot-id-path", type=Path, default=DEFAULT_BOOT_ID_PATH)
+    p.add_argument("--max-archives", type=int, default=DEFAULT_MAX_ARCHIVES)
+    p.add_argument("--max-total-bytes", type=int, default=DEFAULT_MAX_TOTAL_BYTES)
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    result = archive_pstore(
+        pstore_dir=args.pstore_dir,
+        archive_dir=args.archive_dir,
+        boot_id_path=args.boot_id_path,
+        max_archives=args.max_archives,
+        max_total_bytes=args.max_total_bytes,
+    )
+    if not result["archived"]:
+        print(f"kingkong-11-pstore-archive: no live pstore entries ({result['reason']}) boot_id={result['boot_id']}")
+        return 0
+
+    names = ",".join(f"{e['name']}({e['size']}B)" for e in result["entries"])
+    level = "ALERT" if result.get("has_dmesg") else "INFO"
+    print(f"kingkong-11-pstore-archive: {level} archived {names} -> {result['dest']}")
+    for entry in result["entries"]:
+        if entry["first_line"]:
+            print(f"kingkong-11-pstore-archive: {entry['name']} head: {entry['first_line']}")
+        for hl in entry["highlights"]:
+            print(f"kingkong-11-pstore-archive: {entry['name']} hit: {hl}")
+    if result.get("pruned"):
+        print(f"kingkong-11-pstore-archive: pruned old archives: {','.join(result['pruned'])}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

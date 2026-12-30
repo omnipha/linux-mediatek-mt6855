@@ -24,19 +24,9 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/soc/mediatek/mt6855-mfg-pwr.h>
+#include <linux/spmi.h>
 #include <linux/sysfs.h>
 #include <linux/thermal.h>
-
-#define MT6855_PMIF_BASE		0x1c804000UL
-#define MT6855_PMIF_SIZE		0x1000UL
-#define PMIF_SWINF_2_ACC		0x0880
-#define PMIF_SWINF_2_WDATA		0x0884
-#define PMIF_SWINF_2_RDATA		0x0894
-#define PMIF_SWINF_2_VLD_CLR		0x08a4
-#define PMIF_SWINF_2_STA		0x08a8
-#define PMIF_SWINF_IDLE			0x0
-#define PMIF_SWINF_WFVLDCLR		0x6
-#define PMIF_CMD_EXT_REG_LONG		3U
 
 #define MT6363_SID			4U
 #define MT6363_RG_BUCK0_EN		0x0240U
@@ -211,7 +201,8 @@ module_param(use_gpueb, bool, 0444);
 MODULE_PARM_DESC(use_gpueb, "Use GPUEB RV33 mailbox IPI for full voltage+clock DVFS (default true)");
 
 struct mt6855_mfg_state {
-	void __iomem *pmif;
+	struct spmi_device *mt6363_sdev;
+	struct spmi_device *mt6369_sdev;
 	void __iomem *sleep;
 	void __iomem *infra;
 	void __iomem *rpc;
@@ -246,63 +237,50 @@ static struct mt6855_mfg_state g_mfg = {
 	.governor = MT6855_GPU_GOV_ONDEMAND,
 };
 
-static int mt6855_pmif_wait_idle(void __iomem *pmif)
+static struct spmi_device *mt6855_find_spmi_pmic(const char *compat)
 {
-	u32 sta;
-	int i;
+	struct device_node *np __free(device_node) =
+		of_find_compatible_node(NULL, NULL, compat);
 
-	for (i = 0; i < 1000; i++) {
-		sta = readl(pmif + PMIF_SWINF_2_STA);
-		switch ((sta >> 1) & 0x7) {
-		case PMIF_SWINF_WFVLDCLR:
-			writel(1, pmif + PMIF_SWINF_2_VLD_CLR);
-			break;
-		case PMIF_SWINF_IDLE:
-			return 0;
-		default:
-			break;
-		}
-		udelay(10);
-	}
-	return -ETIMEDOUT;
+	if (!np)
+		return NULL;
+
+	return spmi_find_device_by_of_node(np);
 }
 
-static int mt6855_spmi_read8(void __iomem *pmif, u8 sid, u16 addr, u8 *val)
+static struct spmi_device *mt6855_spmi_dev_for_sid(u8 sid)
 {
-	u32 sta, cmd;
-	int ret;
-
-	ret = mt6855_pmif_wait_idle(pmif);
-	if (ret)
-		return ret;
-
-	cmd = (PMIF_CMD_EXT_REG_LONG << 30) | ((u32)sid << 24) | addr;
-	writel(cmd, pmif + PMIF_SWINF_2_ACC);
-
-	ret = readl_poll_timeout(pmif + PMIF_SWINF_2_STA, sta,
-				 ((sta >> 1) & 0x7) == PMIF_SWINF_WFVLDCLR,
-				 10, 10000);
-	if (ret)
-		return ret;
-
-	*val = readl(pmif + PMIF_SWINF_2_RDATA) & 0xff;
-	writel(1, pmif + PMIF_SWINF_2_VLD_CLR);
-	return 0;
+	if (sid == MT6363_SID)
+		return g_mfg.mt6363_sdev;
+	if (sid == MT6369_SID)
+		return g_mfg.mt6369_sdev;
+	return NULL;
 }
 
-static int mt6855_spmi_write8(void __iomem *pmif, u8 sid, u16 addr, u8 val)
+static int mt6855_spmi_read8(u8 sid, u16 addr, u8 *val)
 {
-	u32 cmd;
-	int ret;
+	struct spmi_device *sdev = mt6855_spmi_dev_for_sid(sid);
 
-	ret = mt6855_pmif_wait_idle(pmif);
-	if (ret)
-		return ret;
+	if (!sdev)
+		return -ENODEV;
 
-	writel(val, pmif + PMIF_SWINF_2_WDATA);
-	cmd = (PMIF_CMD_EXT_REG_LONG << 30) | BIT(29) | ((u32)sid << 24) | addr;
-	writel(cmd, pmif + PMIF_SWINF_2_ACC);
-	return mt6855_pmif_wait_idle(pmif);
+	/*
+	 * Route through the SPMI core so spmi-mtk-pmif serializes SWINF_2
+	 * with pbus->lock (raw_spin_lock_irqsave). Direct ioremap() access
+	 * raced with mt6363-keys / UFS runtime PM and triggered SEA + SError
+	 * panics (issues #113, #119).
+	 */
+	return spmi_ext_register_readl(sdev, addr, val, 1);
+}
+
+static int mt6855_spmi_write8(u8 sid, u16 addr, u8 val)
+{
+	struct spmi_device *sdev = mt6855_spmi_dev_for_sid(sid);
+
+	if (!sdev)
+		return -ENODEV;
+
+	return spmi_ext_register_writel(sdev, addr, &val, 1);
 }
 
 static u32 mt6855_calc_pcw(unsigned int freq_khz, u8 posdiv)
@@ -391,7 +369,7 @@ static int mt6855_set_vgpu_locked(unsigned int target_10uv)
 	unsigned int diff;
 	int ret;
 
-	ret = mt6855_spmi_write8(g_mfg.pmif, MT6363_SID,
+	ret = mt6855_spmi_write8(MT6363_SID,
 				 MT6363_RG_VBUCK5_VOSEL, vosel);
 	if (ret)
 		return ret;
@@ -417,14 +395,14 @@ static int mt6855_set_vsram_locked(unsigned int target_10uv)
 	if (new_sel > MT6369_VSRAM_MASK)
 		new_sel = MT6369_VSRAM_MASK;
 
-	ret = mt6855_spmi_read8(g_mfg.pmif, MT6369_SID,
+	ret = mt6855_spmi_read8(MT6369_SID,
 				MT6369_RG_VSRAM_CORE_VOSEL, &old_reg);
 	if (ret)
 		return ret;
 
 	new_reg = (old_reg & ~MT6369_VSRAM_MASK) | new_sel;
 	if (new_reg != old_reg) {
-		ret = mt6855_spmi_write8(g_mfg.pmif, MT6369_SID,
+		ret = mt6855_spmi_write8(MT6369_SID,
 					 MT6369_RG_VSRAM_CORE_VOSEL, new_reg);
 		if (ret)
 			return ret;
@@ -663,11 +641,11 @@ static int mt6855_mfg_power_on_locked(bool verbose)
 			u32 rx_opp[8] = {};
 
 			mt6855_gpueb_ipi_locked(tx_opp, rx_opp);
-			mt6855_spmi_read8(g_mfg.pmif, MT6363_SID, MT6363_RG_VBUCK5_VOSEL, &vosel);
-			mt6855_spmi_read8(g_mfg.pmif, MT6369_SID, MT6369_RG_VSRAM_CORE_VOSEL, &vsram_reg);
-			g_mfg.cur_vgpu_10uv = vosel * VGPU_STEP_10UV;
-			g_mfg.cur_vsram_10uv = MT6369_VSRAM_MIN_10UV +
-					       (vsram_reg & MT6369_VSRAM_MASK) * MT6369_VSRAM_STEP_10UV;
+			if (!mt6855_spmi_read8(MT6363_SID, MT6363_RG_VBUCK5_VOSEL, &vosel))
+				g_mfg.cur_vgpu_10uv = vosel * VGPU_STEP_10UV;
+			if (!mt6855_spmi_read8(MT6369_SID, MT6369_RG_VSRAM_CORE_VOSEL, &vsram_reg))
+				g_mfg.cur_vsram_10uv = MT6369_VSRAM_MIN_10UV +
+						       (vsram_reg & MT6369_VSRAM_MASK) * MT6369_VSRAM_STEP_10UV;
 			g_mfg.cur_freq_khz = mt6855_decode_mfgpll_khz(readl(g_mfg.pll + MFGPLL_CON1));
 			g_mfg.hw_powered = true;
 			g_mfg.power_on_count++;
@@ -691,11 +669,11 @@ static int mt6855_mfg_power_on_locked(bool verbose)
 	}
 
 	/* Step 0: Read current PMIC voltages, set VSRAM/VGPU for cur_opp, enable VBUCK5 */
-	ret = mt6855_spmi_read8(g_mfg.pmif, MT6363_SID, MT6363_RG_BUCK0_EN, &buck_en);
+	ret = mt6855_spmi_read8(MT6363_SID, MT6363_RG_BUCK0_EN, &buck_en);
 	if (!ret)
-		ret = mt6855_spmi_read8(g_mfg.pmif, MT6363_SID, MT6363_RG_VBUCK5_VOSEL, &vosel);
+		ret = mt6855_spmi_read8(MT6363_SID, MT6363_RG_VBUCK5_VOSEL, &vosel);
 	if (!ret)
-		ret = mt6855_spmi_read8(g_mfg.pmif, MT6369_SID, MT6369_RG_VSRAM_CORE_VOSEL, &vsram_reg);
+		ret = mt6855_spmi_read8(MT6369_SID, MT6369_RG_VSRAM_CORE_VOSEL, &vsram_reg);
 	if (ret) {
 		pr_err("mt6855-mfg-pwr: SPMI read failed: %d\n", ret);
 		return ret;
@@ -719,7 +697,7 @@ static int mt6855_mfg_power_on_locked(bool verbose)
 	}
 
 	if (!(buck_en & MT6363_VBUCK5_EN_BIT)) {
-		ret = mt6855_spmi_write8(g_mfg.pmif, MT6363_SID,
+		ret = mt6855_spmi_write8(MT6363_SID,
 					 MT6363_RG_BUCK0_EN_SET,
 					 MT6363_VBUCK5_EN_BIT);
 		if (ret) {
@@ -915,7 +893,7 @@ static int mt6855_mfg_power_off_locked(bool verbose)
 		pr_warn("mt6855-mfg-pwr: MFG1 power-off returned %d\n", ret);
 
 	/* 6. Disable MT6363 VBUCK5 */
-	ret = mt6855_spmi_write8(g_mfg.pmif, MT6363_SID,
+	ret = mt6855_spmi_write8(MT6363_SID,
 				 MT6363_RG_BUCK0_EN_CLR,
 				 MT6363_VBUCK5_EN_BIT);
 	if (ret)
@@ -990,11 +968,11 @@ int mt6855_mfg_set_opp(int oppidx)
 
 		ret = mt6855_gpueb_ipi_locked(tx, rx);
 		if (!ret && (int)rx[2] == 0) {
-			mt6855_spmi_read8(g_mfg.pmif, MT6363_SID, MT6363_RG_VBUCK5_VOSEL, &vosel);
-			mt6855_spmi_read8(g_mfg.pmif, MT6369_SID, MT6369_RG_VSRAM_CORE_VOSEL, &vsram_reg);
-			g_mfg.cur_vgpu_10uv = vosel * VGPU_STEP_10UV;
-			g_mfg.cur_vsram_10uv = MT6369_VSRAM_MIN_10UV +
-					       (vsram_reg & MT6369_VSRAM_MASK) * MT6369_VSRAM_STEP_10UV;
+			if (!mt6855_spmi_read8(MT6363_SID, MT6363_RG_VBUCK5_VOSEL, &vosel))
+				g_mfg.cur_vgpu_10uv = vosel * VGPU_STEP_10UV;
+			if (!mt6855_spmi_read8(MT6369_SID, MT6369_RG_VSRAM_CORE_VOSEL, &vsram_reg))
+				g_mfg.cur_vsram_10uv = MT6369_VSRAM_MIN_10UV +
+						       (vsram_reg & MT6369_VSRAM_MASK) * MT6369_VSRAM_STEP_10UV;
 			g_mfg.cur_freq_khz = mt6855_decode_mfgpll_khz(readl(g_mfg.pll + MFGPLL_CON1));
 			g_mfg.cur_opp = oppidx;
 			g_mfg.dvfs_count++;
@@ -1309,9 +1287,9 @@ static ssize_t power_state_show(struct kobject *kobj, struct kobj_attribute *att
 	ssize_t len;
 
 	mutex_lock(&g_mfg.lock);
-	mt6855_spmi_read8(g_mfg.pmif, MT6363_SID, MT6363_RG_BUCK0_EN, &buck_en);
-	mt6855_spmi_read8(g_mfg.pmif, MT6363_SID, MT6363_RG_VBUCK5_VOSEL, &vosel);
-	mt6855_spmi_read8(g_mfg.pmif, MT6369_SID, MT6369_RG_VSRAM_CORE_VOSEL, &vsram_reg);
+	mt6855_spmi_read8(MT6363_SID, MT6363_RG_BUCK0_EN, &buck_en);
+	mt6855_spmi_read8(MT6363_SID, MT6363_RG_VBUCK5_VOSEL, &vosel);
+	mt6855_spmi_read8(MT6369_SID, MT6369_RG_VSRAM_CORE_VOSEL, &vsram_reg);
 	mfg1 = readl(g_mfg.sleep + SLEEP_MFG1_PWR_CON);
 	mfg2 = readl(g_mfg.sleep + SLEEP_MFG2_PWR_CON);
 	f30 = readl(g_mfg.sleep + SLEEP_PWR_STA_MFG);
@@ -1434,7 +1412,15 @@ static int __init mt6855_mfg_pwr_init(void)
 	if (init_opp < 0 || init_opp >= (int)MT6855_GPU_OPP_NUM)
 		init_opp = MT6855_GPU_DEFAULT_OPP;
 
-	g_mfg.pmif = ioremap(MT6855_PMIF_BASE, MT6855_PMIF_SIZE);
+	g_mfg.mt6363_sdev = mt6855_find_spmi_pmic("mediatek,mt6363");
+	g_mfg.mt6369_sdev = mt6855_find_spmi_pmic("mediatek,mt6369");
+	if (!g_mfg.mt6363_sdev || !g_mfg.mt6369_sdev) {
+		pr_err("mt6855-mfg-pwr: missing SPMI PMIC device (mt6363=%p mt6369=%p)\n",
+		       g_mfg.mt6363_sdev, g_mfg.mt6369_sdev);
+		ret = -ENODEV;
+		goto err_unmap;
+	}
+
 	g_mfg.sleep = ioremap(MT6855_SLEEP_BASE, MT6855_SLEEP_SIZE);
 	g_mfg.infra = ioremap(MT6855_INFRACFG_AO_BASE, MT6855_INFRACFG_AO_SIZE);
 	g_mfg.rpc = ioremap(MT6855_MFG_RPC_BASE, MT6855_MFG_RPC_SIZE);
@@ -1442,7 +1428,7 @@ static int __init mt6855_mfg_pwr_init(void)
 	g_mfg.top = ioremap(MT6855_MFG_TOP_BASE, MT6855_MFG_TOP_SIZE);
 	g_mfg.eb_sram = ioremap(MT6855_GPUEB_MBOX_SRAM_BASE, MT6855_GPUEB_MBOX_SRAM_SIZE);
 	g_mfg.eb_irq = ioremap(MT6855_GPUEB_MBOX_IRQ_BASE, MT6855_GPUEB_MBOX_IRQ_SIZE);
-	if (!g_mfg.pmif || !g_mfg.sleep || !g_mfg.infra ||
+	if (!g_mfg.sleep || !g_mfg.infra ||
 	    !g_mfg.rpc || !g_mfg.pll || !g_mfg.top) {
 		ret = -ENOMEM;
 		goto err_unmap;
@@ -1505,8 +1491,14 @@ err_unmap:
 		iounmap(g_mfg.infra);
 	if (g_mfg.sleep)
 		iounmap(g_mfg.sleep);
-	if (g_mfg.pmif)
-		iounmap(g_mfg.pmif);
+	if (g_mfg.mt6369_sdev) {
+		put_device(&g_mfg.mt6369_sdev->dev);
+		g_mfg.mt6369_sdev = NULL;
+	}
+	if (g_mfg.mt6363_sdev) {
+		put_device(&g_mfg.mt6363_sdev->dev);
+		g_mfg.mt6363_sdev = NULL;
+	}
 	return ret;
 }
 
@@ -1532,8 +1524,14 @@ static void __exit mt6855_mfg_pwr_exit(void)
 		iounmap(g_mfg.infra);
 	if (g_mfg.sleep)
 		iounmap(g_mfg.sleep);
-	if (g_mfg.pmif)
-		iounmap(g_mfg.pmif);
+	if (g_mfg.mt6369_sdev) {
+		put_device(&g_mfg.mt6369_sdev->dev);
+		g_mfg.mt6369_sdev = NULL;
+	}
+	if (g_mfg.mt6363_sdev) {
+		put_device(&g_mfg.mt6363_sdev->dev);
+		g_mfg.mt6363_sdev = NULL;
+	}
 	pr_info("mt6855-mfg-pwr: unloaded\n");
 }
 

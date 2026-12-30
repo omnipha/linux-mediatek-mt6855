@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""Per-boot reset, watchdog, PMIC, PMIF, and pstore diagnostic logger (#119).
+
+Records a single persistent JSONL entry to /var/lib/kingkong-11/boot-diag.log
+and emits a concise summary to stdout/journald on every boot so abrupt resets
+leave an attributed hardware/software trail.
+
+Safety:
+- Never writes to MMIO, PMIC regmap, or expdb.
+- Reads MT6363 regmap 0-04 only over fixed bounded ranges (0x0000..0x003f,
+  0x0130..0x014f). Never opens regmap 0-09 (MT6685 unbounded dump resets PMIC).
+- Never logs MAC/IP addresses, serials, IMEIs, or Wi-Fi credentials.
+"""
+
+import argparse
+import datetime as dt
+import json
+import mmap
+import os
+from pathlib import Path
+import platform
+import re
+import struct
+import sys
+
+DEFAULT_LOG_PATH = Path("/var/lib/kingkong-11/boot-diag.log")
+DEFAULT_ARCHIVE_DIR = Path("/var/lib/kingkong-11/pstore-archive")
+DEFAULT_WDT_STATUS_PATH = Path("/sys/kernel/debug/mtk-wdt/status")
+DEFAULT_DT_CHOSEN_DIR = Path("/proc/device-tree/chosen")
+DEFAULT_REGMAP_MT6363_PATH = Path("/sys/kernel/debug/regmap/0-04/registers")
+DEFAULT_CMDLINE_PATH = Path("/proc/cmdline")
+DEFAULT_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+DEFAULT_UPTIME_PATH = Path("/proc/uptime")
+DEFAULT_EXPDB_PATH = Path("/dev/disk/by-partlabel/expdb")
+DEFAULT_JOURNALD_CONF = Path("/etc/systemd/journald.conf.d/99-kingkong11-persistent.conf")
+DEFAULT_GPU_STATE_PATH = Path("/sys/kernel/mt6855_gpu/power_state")
+DEFAULT_MAX_LOG_LINES = 256
+
+MT6855_PMIF_BASE = 0x1C804000
+MT6855_SPMIMST_BASE = 0x1C801000
+PMIF_READ_REGS = (
+    ("INIT_DONE", 0x0000),
+    ("INF_EN", 0x0024),
+    ("ARB_EN", 0x0150),
+    ("CMDISSUE_EN", 0x03B8),
+    ("TIMER_CTRL", 0x03E4),
+    ("SPI_MODE_CTRL", 0x0408),
+    ("IRQ_EVENT_EN_0", 0x0420),
+    ("IRQ_FLAG_0", 0x0428),
+    ("IRQ_EVENT_EN_1", 0x0430),
+    ("IRQ_FLAG_1", 0x0438),
+    ("IRQ_EVENT_EN_2", 0x0440),
+    ("IRQ_FLAG_2", 0x0448),
+    ("IRQ_EVENT_EN_3", 0x0450),
+    ("IRQ_FLAG_3", 0x0458),
+    ("IRQ_EVENT_EN_4", 0x0460),
+    ("IRQ_FLAG_4", 0x0468),
+    ("WDT_EVENT_EN_0", 0x0474),
+    ("WDT_FLAG_0", 0x0478),
+    ("WDT_EVENT_EN_1", 0x047C),
+    ("WDT_FLAG_1", 0x0480),
+    ("SWINF_0_STA", 0x0828),
+    ("SWINF_1_STA", 0x0868),
+    ("SWINF_2_STA", 0x08A8),
+    ("SWINF_3_STA", 0x08E8),
+)
+SPMIMST_READ_REGS = (
+    ("OP_ST_STA", 0x0008),
+    ("REC_CTRL", 0x0040),
+    ("REC0", 0x0044),
+    ("REC1", 0x0048),
+    ("REC2", 0x004C),
+    ("REC3", 0x0050),
+    ("REC4", 0x0054),
+    ("REC_CMD_DEC", 0x005C),
+    ("DEC_DBG", 0x00F8),
+    ("MST_DBG", 0x00FC),
+)
+MT6363_RAW_RANGES = (
+    ("0x0000_0x003f", 0x0000, 0x0040),
+    ("0x0130_0x014f", 0x0130, 0x0150),
+)
+CMDLINE_KEEP_PREFIXES = (
+    "ramoops.",
+    "panic=",
+    "oops=",
+    "mtk_wdt.",
+    "androidboot.bootreason=",
+)
+REGMAP_LINE_BYTES = 9  # "0000: 00\n"
+
+
+def read_text_safe(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def parse_wdt_status(path: Path) -> dict:
+    text = read_text_safe(path)
+    if text is None:
+        return {"error": f"unreadable:{path}"}
+    out = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        k = k.strip()
+        v = v.strip()
+        if k:
+            out[k] = v
+    if "boot_nonrst_reg2" in out:
+        try:
+            n2 = int(out["boot_nonrst_reg2"], 16)
+            out["boot_nonrst_reg2_bit27"] = int(bool(n2 & (1 << 27)))
+            out["boot_nonrst_reg2_mode_nibble"] = f"0x{n2 & 0xf:x}"
+        except ValueError:
+            pass
+    return out
+
+
+def parse_cmdline_diag(path: Path) -> dict:
+    text = read_text_safe(path)
+    if text is None:
+        return {"error": f"unreadable:{path}", "tokens": [], "androidboot_bootreason": None}
+    tokens = []
+    bootreason = None
+    for tok in text.strip().split():
+        if tok.startswith(CMDLINE_KEEP_PREFIXES):
+            tokens.append(tok)
+        if tok.startswith("androidboot.bootreason="):
+            bootreason = tok.split("=", 1)[1]
+    return {
+        "tokens": tokens,
+        "androidboot_bootreason": bootreason,
+        "bootreason_note": (
+            "present_in_cmdline" if bootreason is not None
+            else "absent_stock_lk_consumes_pl_boot_reason"
+        ),
+    }
+
+
+def parse_dt_chosen(chosen_dir: Path) -> dict:
+    out = {}
+    atag_path = chosen_dir / "atag,boot"
+    try:
+        data = atag_path.read_bytes()
+        if len(data) == 16:
+            size, tag, bootmode, boottype = struct.unpack("<4I", data)
+            out["atag_boot"] = {
+                "size": f"0x{size:x}",
+                "tag": f"0x{tag:08x}",
+                "bootmode": f"0x{bootmode:x}",
+                "boottype": f"0x{boottype:x}",
+            }
+        else:
+            out["atag_boot"] = {"len": len(data), "hex": data.hex()}
+    except OSError as exc:
+        out["atag_boot"] = {"error": str(exc)}
+
+    for name in ("mrdump,ddr_rsv", "aee,enable"):
+        p = chosen_dir / name
+        try:
+            out[name] = p.read_bytes().rstrip(b"\x00").decode("ascii", errors="replace")
+        except OSError:
+            out[name] = None
+    return out
+
+
+def read_expdb_header(path: Path) -> dict:
+    try:
+        with path.open("rb") as f:
+            hdr = f.read(4)
+        if len(hdr) == 4:
+            magic = struct.unpack("<I", hdr)[0]
+            return {"magic_le32": f"0x{magic:08x}", "has_aee0dead": magic == 0xAEE0DEAD}
+        return {"error": f"short_read:{len(hdr)}"}
+    except OSError as exc:
+        return {"error": str(exc)}
+
+
+def read_mt6363_raw(path: Path) -> dict:
+    """Read bounded raw register ranges from MT6363 regmap 0-04 only."""
+    # Defense-in-depth: refuse MT6685 (0-09), whose unbounded dump triggers hard reset.
+    if "0-09" in str(path):
+        return {"error": "refused_unsafe_0_09"}
+    out = {
+        "source": str(path),
+        "note": "raw MT6363 header bytes; PONSTS/POFFSTS bit mapping unconfirmed without datasheet",
+        "ranges": {},
+    }
+    try:
+        with path.open("rb") as f:
+            for label, start, end in MT6363_RAW_RANGES:
+                f.seek(start * REGMAP_LINE_BYTES)
+                chunk = f.read((end - start) * REGMAP_LINE_BYTES).decode("ascii", errors="replace")
+                vals = []
+                for line in chunk.splitlines():
+                    if ": " not in line:
+                        continue
+                    reg_s, val_s = line.split(": ", 1)
+                    if reg_s.strip() and val_s.strip():
+                        vals.append(f"{val_s.strip()}")
+                out["ranges"][label] = "".join(vals)
+    except OSError as exc:
+        out["error"] = str(exc)
+    return out
+
+
+def read_mmio_block_ro(base: int, regs: tuple[tuple[str, int], ...], mpu_range: tuple[int, int] | None = None) -> dict:
+    fd = -1
+    mm = None
+    out = {}
+    try:
+        fd = os.open("/dev/mem", os.O_RDONLY | os.O_SYNC)
+        mm = mmap.mmap(fd, 0x1000, mmap.MAP_SHARED, mmap.PROT_READ, offset=base)
+        for name, off in regs:
+            val = struct.unpack_from("<I", mm, off)[0]
+            out[name] = f"0x{val:08x}"
+        if mpu_range is not None:
+            nonzero = {}
+            for off in range(mpu_range[0], mpu_range[1], 4):
+                val = struct.unpack_from("<I", mm, off)[0]
+                if val:
+                    nonzero[f"0x{off:04x}"] = f"0x{val:08x}"
+            out["mpu_nonzero"] = nonzero
+    except OSError as exc:
+        out["error"] = str(exc)
+    finally:
+        if mm is not None:
+            mm.close()
+        if fd >= 0:
+            os.close(fd)
+    return out
+
+
+def parse_journald_conf(path: Path) -> dict:
+    text = read_text_safe(path)
+    if text is None:
+        return {"error": f"unreadable:{path}"}
+    out = {}
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or s.startswith("["):
+            continue
+        if "=" in s:
+            k, v = s.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def parse_gpu_state(path: Path) -> dict:
+    text = read_text_safe(path)
+    if text is None:
+        return {"available": False}
+    out = {"available": True}
+    for key in ("gpueb_alive", "hw_powered", "power_on_count", "power_off_count", "dvfs_count"):
+        m = re.search(rf"^{key}:\s*(\d+)", text, re.MULTILINE)
+        if m:
+            out[key] = int(m.group(1))
+    return out
+
+
+def latest_pstore_archive(archive_dir: Path, boot_id: str) -> dict:
+    if not archive_dir.is_dir():
+        return {"count": 0, "latest": None, "current_boot_archived": False}
+    dirs = sorted((p for p in archive_dir.iterdir() if p.is_dir()), key=lambda p: p.name)
+    if not dirs:
+        return {"count": 0, "latest": None, "current_boot_archived": False}
+    latest = dirs[-1]
+    manifest_text = read_text_safe(latest / "manifest.json")
+    manifest = None
+    if manifest_text:
+        try:
+            manifest = json.loads(manifest_text)
+        except json.JSONDecodeError:
+            manifest = None
+    current_boot_archived = bool(manifest and manifest.get("boot_id") == boot_id)
+    summary = {
+        "count": len(dirs),
+        "latest": latest.name,
+        "current_boot_archived": current_boot_archived,
+        "has_dmesg": bool(manifest and manifest.get("has_dmesg")),
+    }
+    if manifest:
+        summary["entries"] = [
+            {"name": e.get("name"), "size": e.get("size"), "first_line": e.get("first_line", "")}
+            for e in manifest.get("entries", [])
+        ]
+    return summary
+
+
+def append_jsonl_bounded(log_path: Path, record: dict, max_lines: int) -> None:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    existing = []
+    if log_path.exists():
+        existing = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    existing.append(json.dumps(record, sort_keys=True))
+    if len(existing) > max_lines:
+        existing = existing[-max_lines:]
+    tmp = log_path.with_suffix(log_path.suffix + ".tmp")
+    payload = "\n".join(existing) + "\n"
+    with tmp.open("w", encoding="utf-8") as f:
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, log_path)
+
+
+def collect_diag(args: argparse.Namespace) -> dict:
+    boot_id = (read_text_safe(args.boot_id_path) or "unknown").strip()
+    uptime_s = None
+    up_txt = read_text_safe(args.uptime_path)
+    if up_txt:
+        try:
+            uptime_s = float(up_txt.split()[0])
+        except (ValueError, IndexError):
+            uptime_s = None
+
+    rec = {
+        "ts_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "boot_id": boot_id,
+        "kernel": platform.release(),
+        "uptime_s": uptime_s,
+        "mtk_wdt": parse_wdt_status(args.wdt_status_path),
+        "cmdline": parse_cmdline_diag(args.cmdline_path),
+        "lk_dt": parse_dt_chosen(args.dt_chosen_dir),
+        "expdb_offset0": read_expdb_header(args.expdb_path),
+        "pmic_mt6363_raw": read_mt6363_raw(args.regmap_mt6363_path),
+        "journald": parse_journald_conf(args.journald_conf),
+        "gpu_power_state": parse_gpu_state(args.gpu_state_path),
+        "pstore_archive": latest_pstore_archive(args.archive_dir, boot_id),
+    }
+    if args.no_devmem:
+        rec["pmif_regs"] = {"skipped": True}
+        rec["spmimst_regs"] = {"skipped": True}
+    else:
+        rec["pmif_regs"] = read_mmio_block_ro(MT6855_PMIF_BASE, PMIF_READ_REGS, (0x0900, 0x0940))
+        rec["spmimst_regs"] = read_mmio_block_ro(MT6855_SPMIMST_BASE, SPMIMST_READ_REGS)
+    return rec
+
+
+def has_alert_flags(rec: dict) -> list[str]:
+    alerts = []
+    wdt = rec.get("mtk_wdt", {})
+    for key in ("boot_wdt_sta", "boot_nonrst_reg", "bootstatus"):
+        val = wdt.get(key)
+        if isinstance(val, str) and val.startswith("0x"):
+            try:
+                if int(val, 16) != 0:
+                    alerts.append(f"{key}={val}")
+            except ValueError:
+                pass
+    pa = rec.get("pstore_archive", {})
+    if pa.get("current_boot_archived") and pa.get("has_dmesg"):
+        alerts.append("pstore_dmesg_archived")
+    pmif = rec.get("pmif_regs", {})
+    for key in ("IRQ_FLAG_0", "IRQ_FLAG_1", "IRQ_FLAG_2", "IRQ_FLAG_3", "IRQ_FLAG_4", "WDT_FLAG_0", "WDT_FLAG_1"):
+        val = pmif.get(key)
+        if isinstance(val, str) and val.startswith("0x"):
+            try:
+                if int(val, 16) != 0:
+                    alerts.append(f"pmif_{key}={val}")
+            except ValueError:
+                pass
+    if pmif.get("mpu_nonzero"):
+        alerts.append("pmif_mpu_nonzero")
+    return alerts
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Log MT6855 boot/reset/PMIC/PMIF diagnostics persistently.")
+    p.add_argument("--log-path", type=Path, default=DEFAULT_LOG_PATH)
+    p.add_argument("--archive-dir", type=Path, default=DEFAULT_ARCHIVE_DIR)
+    p.add_argument("--wdt-status-path", type=Path, default=DEFAULT_WDT_STATUS_PATH)
+    p.add_argument("--dt-chosen-dir", type=Path, default=DEFAULT_DT_CHOSEN_DIR)
+    p.add_argument("--regmap-mt6363-path", type=Path, default=DEFAULT_REGMAP_MT6363_PATH)
+    p.add_argument("--cmdline-path", type=Path, default=DEFAULT_CMDLINE_PATH)
+    p.add_argument("--boot-id-path", type=Path, default=DEFAULT_BOOT_ID_PATH)
+    p.add_argument("--uptime-path", type=Path, default=DEFAULT_UPTIME_PATH)
+    p.add_argument("--expdb-path", type=Path, default=DEFAULT_EXPDB_PATH)
+    p.add_argument("--journald-conf", type=Path, default=DEFAULT_JOURNALD_CONF)
+    p.add_argument("--gpu-state-path", type=Path, default=DEFAULT_GPU_STATE_PATH)
+    p.add_argument("--max-log-lines", type=int, default=DEFAULT_MAX_LOG_LINES)
+    p.add_argument("--no-devmem", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    rec = collect_diag(args)
+    alerts = has_alert_flags(rec)
+    rec["alerts"] = alerts
+
+    if not args.dry_run:
+        append_jsonl_bounded(args.log_path, rec, args.max_log_lines)
+
+    wdt = rec["mtk_wdt"]
+    atag = rec["lk_dt"].get("atag_boot", {})
+    pa = rec["pstore_archive"]
+    pmif = rec["pmif_regs"]
+    level = "ALERT" if alerts else "INFO"
+    print(
+        "kingkong-11-boot-diag: "
+        f"{level} boot_id={rec['boot_id']} kernel={rec['kernel']} "
+        f"wdt_sta={wdt.get('boot_wdt_sta')} nonrst={wdt.get('boot_nonrst_reg')} "
+        f"nonrst2={wdt.get('boot_nonrst_reg2')} bit27={wdt.get('boot_nonrst_reg2_bit27')} "
+        f"bootstatus={wdt.get('bootstatus')} "
+        f"bootmode={atag.get('bootmode')} boottype={atag.get('boottype')} "
+        f"lk_bootreason={rec['cmdline'].get('androidboot_bootreason')} "
+        f"ddr_rsv={rec['lk_dt'].get('mrdump,ddr_rsv')} "
+        f"expdb0={rec['expdb_offset0'].get('magic_le32')} "
+        f"pmif_swinf2={pmif.get('SWINF_2_STA')} "
+        f"pstore_cur={pa.get('current_boot_archived')} pstore_latest={pa.get('latest')} "
+        f"journald_max={rec['journald'].get('SystemMaxUse')} sync={rec['journald'].get('SyncIntervalSec')} "
+        f"alerts={','.join(alerts) if alerts else 'none'}"
+    )
+    print(f"kingkong-11-boot-diag: mt6363_raw={json.dumps(rec['pmic_mt6363_raw'].get('ranges', {}), sort_keys=True)}")
+    if not args.dry_run:
+        print(f"kingkong-11-boot-diag: appended -> {args.log_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

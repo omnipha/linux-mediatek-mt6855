@@ -55,7 +55,9 @@ AVB_KEY="${AVB_KEY:-}"
 # and early MMIO access triggers a synchronous SError before console/USB init.
 # mtk_wdt.timeout=600 arms the 10-minute watchdog safety net when /dev/watchdog is opened.
 # ramoops at 0x48090000 (0xe0000) matches Preloader's warm-reset-preserved pstore mblock.
-DEFAULT_CMDLINE="rdinit=/init.omnipha console=ttyS0,921600n8 console=ttyGS0,115200n8 console=tty0 fbcon=font:TER16x32 loglevel=7 ignore_loglevel printk.time=1 clk_ignore_unused pd_ignore_unused panic=10 oops=panic mtk_wdt.timeout=600 ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000 ramoops.record_size=0x10000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x80000 ramoops.ftrace_size=0 ramoops.max_reason=2"
+# Partition 0xe0000 = 4x64KiB compressed dmesg records + 512KiB console + 128KiB pmsg;
+# max_reason=4 (KMSG_DUMP_SHUTDOWN) records panic, oops, emerg, and shutdown/restart.
+DEFAULT_CMDLINE="rdinit=/init.omnipha console=ttyS0,921600n8 console=ttyGS0,115200n8 console=tty0 fbcon=font:TER16x32 loglevel=7 ignore_loglevel printk.time=1 clk_ignore_unused pd_ignore_unused panic=10 oops=panic mtk_wdt.timeout=600 ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000 ramoops.record_size=0x10000 ramoops.console_size=0x80000 ramoops.pmsg_size=0x20000 ramoops.ftrace_size=0 ramoops.max_reason=4"
 CMDLINE="${CMDLINE:-${DEFAULT_CMDLINE}}"
 
 TMP_DIR=""
@@ -530,7 +532,14 @@ dump_pstore_content() {
 			[ -f "$f" ] || continue
 			found=1
 			echo ">>> BEGIN $f <<<"
-			cat "$f" 2>/dev/null || true
+			if [ "$out" = "/dev/kmsg" ]; then
+				# /dev/kmsg drops single writes >1024 B; emit bounded tail lines.
+				tail -n 120 "$f" 2>/dev/null | cut -c1-800 | while IFS= read -r ln; do
+					printf 'pstore: %s\n' "$ln"
+				done || true
+			else
+				cat "$f" 2>/dev/null || true
+			fi
 			echo ""
 			echo ">>> END $f <<<"
 		done
@@ -538,6 +547,10 @@ dump_pstore_content() {
 	}
 	if [ -z "$out" ] || [ "$out" = "-" ]; then
 		_emit_pstore
+	elif [ "$out" = "/dev/kmsg" ]; then
+		_emit_pstore | while IFS= read -r ln; do
+			printf '%s\n' "$ln" > /dev/kmsg 2>/dev/null || true
+		done
 	else
 		_emit_pstore > "$out" 2>/dev/null || true
 	fi

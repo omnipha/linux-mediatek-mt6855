@@ -1,0 +1,17 @@
+[Unit]
+Description=Archive /sys/fs/pstore entries per boot before systemd-pstore overwrites them (#119)
+DefaultDependencies=no
+After=local-fs.target modprobe@efi_pstore.service
+Before=systemd-pstore.service sysinit.target shutdown.target
+Wants=modprobe@efi_pstore.service
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kingkong-11-pstore-archive
+RemainAfterExit=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=sysinit.target
