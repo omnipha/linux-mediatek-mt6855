@@ -1,0 +1,908 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""Read-only next-cycle pre-flight gate for Cubot KingKong 11 (MT6855, #119).
+
+Run before an owner-approved flash window to catch #98 vermagic/mod_unload
+mismatches, missing/unreadable rollback dumps for the currently running release,
+duplicate/invalid ramoops cmdline parameters, or DTS/cmdline drift — without
+booting, flashing, loading modules, restarting services, or writing any files.
+
+Repo-only tool: do NOT install into /usr/local/sbin or /etc/systemd while an
+active soak is running. Strictly read-only: never writes files (not even temp
+files), never invokes flashers, never loads/unloads kernel modules, never
+mutates systemd units/timers, never opens /dev/mem or protected partitions, and
+never computes or prints checksums, full boot UUIDs, machine-ids, IPs, MACs,
+SSIDs, BSSIDs, IMEIs, IMSIs, ICCIDs, serials, APNs, PLMNs, or phone numbers.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+REPO_ROOT_DEFAULT = Path(__file__).resolve().parents[2]
+SCRIPT_DIR = Path(__file__).resolve().parent
+KERNEL_UPDATE_DEFAULT = SCRIPT_DIR / "kingkong-11-kernel-update"
+BUILD_SCRIPT_DEFAULT = REPO_ROOT_DEFAULT / "build-kingkong11.sh"
+DTS_DEFAULT = (
+    REPO_ROOT_DEFAULT / "arch/arm64/boot/dts/mediatek/mt6855-cubot-kingkong-11.dts"
+)
+DEFCONFIG_DEFAULT = REPO_ROOT_DEFAULT / "arch/arm64/configs/omnipha_mt6855_defconfig"
+
+REQUIRED_RAMOOPS_KEYS = (
+    "ramoops.record_size",
+    "ramoops.console_size",
+    "ramoops.pmsg_size",
+    "ramoops.ftrace_size",
+    "ramoops.max_reason",
+    "ramoops.ecc",
+)
+# Supplied by untouched stock vendor_boot_a; do not duplicate in boot.img cmdline.
+FORBIDDEN_BOOT_CMDLINE_RAMOOPS_KEYS = (
+    "ramoops.mem_address",
+    "ramoops.mem_size",
+)
+REQUIRED_BUILD_HELPERS = (
+    "module_vermagic_full",
+    "verify_module_vermagic",
+    "expected_vermagic",
+    "pack_modules_tar",
+    "validate_cmdline_ramoops",
+    "validate_cmdline_root",
+)
+BOOT_PARTITION_SIZE = 64 * 1024 * 1024
+BOOT_MAGIC = b"ANDROID!"
+CMD_TIMEOUT_S = 30.0
+
+
+def load_kernel_update_module(path: Path = KERNEL_UPDATE_DEFAULT):
+    """Load kingkong-11-kernel-update helpers without modifying sys.bytecode."""
+    loader = importlib.machinery.SourceFileLoader("kk11_kernel_update_gate", str(path))
+    spec = importlib.util.spec_from_loader("kk11_kernel_update_gate", loader)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load helper module: {path}")
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def extract_shell_func(script_text: str, name: str, script_path: Path) -> str:
+    """Extract a top-level POSIX/bash function definition from build-kingkong11.sh."""
+    m = re.search(rf"^{re.escape(name)}\(\) \{{.*?^\}}", script_text, re.M | re.S)
+    if not m:
+        raise ValueError(f"{name}() not found in {script_path}")
+    return m.group(0)
+
+
+def extract_default_cmdline(script_text: str, script_path: Path) -> str:
+    """Read DEFAULT_CMDLINE="..." from build-kingkong11.sh."""
+    m = re.search(r'^DEFAULT_CMDLINE="([^"]+)"$', script_text, re.M)
+    if not m:
+        raise ValueError(f"DEFAULT_CMDLINE not found in {script_path}")
+    return m.group(1)
+
+
+def run_bash_snippet(snippet: str, args: list[str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Execute an in-memory bash snippet with stdin detached (zero temp files)."""
+    argv = ["bash", "-c", snippet, "kk11-preflight-gate"]
+    if args:
+        argv.extend(args)
+    return subprocess.run(
+        argv,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=CMD_TIMEOUT_S,
+        check=False,
+    )
+
+
+def check_build_script_helpers(build_script: Path) -> tuple[bool, str, dict]:
+    """Verify build-kingkong11.sh exposes and wires the required #98/#119 helpers."""
+    if not build_script.is_file():
+        return False, f"build script missing: {build_script}", {}
+    text = build_script.read_text(encoding="utf-8", errors="replace")
+    missing: list[str] = []
+    funcs: dict[str, str] = {}
+    for name in REQUIRED_BUILD_HELPERS:
+        try:
+            funcs[name] = extract_shell_func(text, name, build_script)
+        except ValueError:
+            missing.append(name)
+    if missing:
+        return (
+            False,
+            f"missing helper function(s) in {build_script.name}: {', '.join(missing)}",
+            {"missing": missing},
+        )
+
+    pack_body = funcs["pack_modules_tar"]
+    contract_gaps: list[str] = []
+    if 'verify_module_vermagic "${modroot}/kernel/drivers/soc/mediatek/mt6855-mfg-pwr.ko"' not in pack_body:
+        contract_gaps.append("pack_modules_tar missing mt6855-mfg-pwr.ko verify_module_vermagic")
+    if 'verify_module_vermagic "${modroot}/extra/pvrsrvkm_mt6855.ko"' not in pack_body:
+        contract_gaps.append("pack_modules_tar missing pvrsrvkm_mt6855.ko verify_module_vermagic")
+    if 'rglob("*.ko")' not in pack_body:
+        contract_gaps.append("pack_modules_tar missing full *.ko vermagic loop")
+    if 'validate_cmdline_ramoops "${CMDLINE}"' not in text:
+        contract_gaps.append("build script does not invoke validate_cmdline_ramoops")
+    if contract_gaps:
+        return False, "; ".join(contract_gaps), {"contract_gaps": contract_gaps}
+
+    return (
+        True,
+        f"verified {len(REQUIRED_BUILD_HELPERS)}/{len(REQUIRED_BUILD_HELPERS)} helpers in {build_script.name}",
+        {"helpers": list(REQUIRED_BUILD_HELPERS)},
+    )
+
+
+def resolve_expected_vermagic(
+    build_script_text: str,
+    build_script: Path,
+    out_dir: Path,
+    target_krel: str,
+    explicit_vermagic: str | None,
+) -> tuple[str | None, str, str | None]:
+    """Return (expected_vermagic, source, error_reason).
+
+    If out_dir metadata exists and matches target_krel, invokes build-kingkong11.sh's
+    expected_vermagic() directly so stale autoconf.h vs .config fails loudly.
+    """
+    if explicit_vermagic is not None:
+        vm = explicit_vermagic.strip()
+        if not vm:
+            return None, "--expected-vermagic", "--expected-vermagic must not be empty"
+        if "mod_unload" not in vm.split():
+            return None, "--expected-vermagic", f"--expected-vermagic '{vm}' missing mod_unload"
+        return vm, "--expected-vermagic", None
+
+    rel_path = out_dir / "include/config/kernel.release"
+    cfg_path = out_dir / ".config"
+    hdr_path = out_dir / "include/generated/autoconf.h"
+    if rel_path.is_file() and cfg_path.is_file() and hdr_path.is_file():
+        try:
+            out_krel = rel_path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            out_krel = ""
+        if out_krel and (not target_krel or out_krel == target_krel):
+            fn = extract_shell_func(build_script_text, "expected_vermagic", build_script)
+            snippet = f'set -euo pipefail\nOUT_DIR="$1"\n{fn}\nexpected_vermagic\n'
+            res = run_bash_snippet(snippet, [str(out_dir)])
+            if res.returncode != 0:
+                err = (res.stderr or res.stdout).strip() or "expected_vermagic failed"
+                return None, f"{out_dir} (expected_vermagic)", err
+            vm = res.stdout.strip()
+            if not vm or "mod_unload" not in vm.split():
+                return (
+                    None,
+                    f"{out_dir} (expected_vermagic)",
+                    f"expected_vermagic returned invalid value '{vm}' (missing mod_unload)",
+                )
+            return vm, f"{out_dir} (expected_vermagic)", None
+
+    return None, "unanimous-staged", None
+
+
+def check_modules_tar(
+    tar_path: Path,
+    kk11,
+    expected_release: str,
+    expected_vermagic: str | None,
+    vermagic_source: str,
+) -> tuple[bool, str, dict]:
+    """Validate every .ko in modules.tar.gz in memory (zero extraction, zero writes)."""
+    if not tar_path.is_file():
+        return False, f"modules tarball missing: {tar_path}", {}
+    try:
+        all_mods = kk11.collect_tar_modules(str(tar_path))
+    except Exception as exc:  # noqa: BLE001 - surface tarball corruption loudly
+        return False, f"failed to read modules tarball {tar_path}: {exc}", {}
+    if not all_mods:
+        return False, f"{tar_path}: no lib/modules/<release>/*.ko entries found", {}
+
+    krels = sorted(all_mods)
+    if len(krels) != 1:
+        return (
+            False,
+            f"{tar_path}: expected 1 kernel release, found {len(krels)}: {', '.join(krels)}",
+            {"releases": krels},
+        )
+    krel = krels[0]
+    if expected_release and krel != expected_release:
+        return (
+            False,
+            f"{tar_path}: release '{krel}' != expected '{expected_release}'",
+            {"release": krel, "expected_release": expected_release},
+        )
+
+    ko_list = all_mods[krel]
+    problems, unanimous = kk11._check_module_entries(krel, ko_list, str(tar_path))
+    if expected_vermagic:
+        for rel, vm_full in ko_list:
+            if vm_full != expected_vermagic:
+                problems.append(
+                    f"{rel}: vermagic '{vm_full}' != expected '{expected_vermagic}' ({vermagic_source})"
+                )
+    if problems:
+        return (
+            False,
+            f"modules tarball vermagic gate failed (#98): {'; '.join(problems[:5])}"
+            + (f" (+{len(problems) - 5} more)" if len(problems) > 5 else ""),
+            {"release": krel, "ko_count": len(ko_list), "problem_count": len(problems)},
+        )
+
+    return (
+        True,
+        f"{len(ko_list)}/{len(ko_list)} .ko in {tar_path.name} match '{unanimous}' "
+        f"(mod_unload present, required GPU modules present, src={vermagic_source})",
+        {"release": krel, "ko_count": len(ko_list), "vermagic": unanimous, "source": vermagic_source},
+    )
+
+
+def _resolve_modules_dir_target(modules_dir: Path, target_krel: str) -> tuple[Path | None, str, str | None]:
+    """Resolve either /lib/modules/<krel> directly or /lib/modules + <krel>."""
+    if not modules_dir.is_dir():
+        return None, "", f"modules directory missing: {modules_dir}"
+    if target_krel and (modules_dir / target_krel).is_dir():
+        return modules_dir / target_krel, target_krel, None
+    is_single_release = (
+        (modules_dir / "kernel").is_dir()
+        or (modules_dir / "extra").is_dir()
+        or any(p.is_file() for p in modules_dir.glob("*.ko"))
+    )
+    if is_single_release:
+        return modules_dir, modules_dir.name, None
+    if target_krel:
+        return None, target_krel, f"staged modules directory missing: {modules_dir / target_krel}"
+    return None, "", f"no .ko files found under {modules_dir}"
+
+
+def check_modules_dir(
+    modules_dir: Path,
+    build_script_text: str,
+    build_script: Path,
+    kk11,
+    target_krel: str,
+    expected_vermagic: str | None,
+    vermagic_source: str,
+) -> tuple[bool, str, dict]:
+    """Verify every staged .ko under modules_dir reusing build-kingkong11.sh's verify_module_vermagic()."""
+    modroot, krel, err = _resolve_modules_dir_target(modules_dir, target_krel)
+    if err or modroot is None:
+        return False, err or f"invalid modules dir: {modules_dir}", {}
+
+    kos = sorted(p for p in modroot.rglob("*.ko") if p.is_file())
+    if not kos:
+        return False, f"no .ko files found under {modroot}", {"release": krel}
+
+    # Follow pack_modules_tar's required GPU module contract (#98).
+    by_base = {p.name: p for p in kos}
+    missing_req = [req for req in kk11.REQUIRED_MODULES if req not in by_base]
+    if missing_req:
+        return (
+            False,
+            f"{modroot}: missing required GPU module(s): {', '.join(missing_req)} (#98)",
+            {"release": krel, "missing_required": missing_req},
+        )
+
+    # First run unanimous release + mod_unload check using kernel-update helper.
+    entries = [(str(p.relative_to(modroot)), kk11.module_vermagic_full(p.read_bytes())) for p in kos]
+    effective_krel = target_krel or krel
+    problems, unanimous = kk11._check_module_entries(effective_krel, entries, str(modroot))
+    if problems:
+        return (
+            False,
+            f"staged tree vermagic gate failed (#98): {'; '.join(problems[:5])}"
+            + (f" (+{len(problems) - 5} more)" if len(problems) > 5 else ""),
+            {"release": effective_krel, "ko_count": len(kos), "problem_count": len(problems)},
+        )
+
+    want_vm = expected_vermagic or unanimous
+    if "mod_unload" not in want_vm.split():
+        return False, f"expected vermagic '{want_vm}' missing mod_unload (#98)", {}
+
+    # Reuse build-kingkong11.sh's exact module_vermagic_full + verify_module_vermagic helpers.
+    fn_full = extract_shell_func(build_script_text, "module_vermagic_full", build_script)
+    fn_verify = extract_shell_func(build_script_text, "verify_module_vermagic", build_script)
+    snippet = (
+        "set -euo pipefail\n"
+        f"{fn_full}\n"
+        f"{fn_verify}\n"
+        'expected="$1"\n'
+        "shift\n"
+        'for ko in "$@"; do\n'
+        '    verify_module_vermagic "${ko}" "${expected}"\n'
+        "done\n"
+    )
+    res = run_bash_snippet(snippet, [want_vm, *(str(p) for p in kos)])
+    if res.returncode != 0:
+        msg = (res.stderr or res.stdout).strip() or "verify_module_vermagic failed"
+        return False, msg, {"release": effective_krel, "ko_count": len(kos)}
+
+    return (
+        True,
+        f"{len(kos)}/{len(kos)} .ko in {modroot} verified via build-kingkong11.sh "
+        f"verify_module_vermagic ('{want_vm}', mod_unload present, src={vermagic_source})",
+        {"release": effective_krel, "ko_count": len(kos), "vermagic": want_vm, "source": vermagic_source},
+    )
+
+
+def rollback_filename_pattern(slot: str, running_release: str) -> re.Pattern[str]:
+    """Match boot_<slot>-rollback-[prefix-]<running_release>[-suffix].img.
+
+    Rejects a trailing -dirty suffix unless running_release itself ends with -dirty.
+    """
+    if running_release.endswith("-dirty"):
+        suffix = r"(?:-[^.]+)?"
+    else:
+        suffix = r"(?:-(?!dirty(?:[.-]|$))[^.]+)?"
+    return re.compile(
+        rf"^boot_{re.escape(slot)}-rollback-(?:.*-)?{re.escape(running_release)}{suffix}\.img$"
+    )
+
+
+def check_rollback_image(
+    rollback_dir: Path,
+    running_release: str,
+    slot: str,
+    kk11,
+) -> tuple[bool, str, dict]:
+    """Check presence and readability of a rollback image for running_release.
+
+    Reports present/absent only and NEVER computes or prints checksums.
+    """
+    if not running_release:
+        return False, "running kernel release is empty", {"status": "absent"}
+    try:
+        entries = sorted(os.listdir(rollback_dir))
+    except PermissionError:
+        return (
+            False,
+            f"cannot inspect {rollback_dir} (PermissionError; run read-only with sudo -n)",
+            {"status": "unreadable", "slot": slot, "running_release": running_release},
+        )
+    except OSError as exc:
+        return (
+            False,
+            f"cannot inspect {rollback_dir} ({type(exc).__name__})",
+            {"status": "absent", "slot": slot, "running_release": running_release},
+        )
+
+    pat = rollback_filename_pattern(slot, running_release)
+    matches = [rollback_dir / name for name in entries if pat.match(name)]
+    if not matches:
+        return (
+            False,
+            f"absent: no readable boot_{slot}-rollback-*.img for running release "
+            f"'{running_release}' in {rollback_dir}",
+            {"status": "absent", "slot": slot, "running_release": running_release},
+        )
+
+    unreadable = 0
+    empty = 0
+    bad_header = 0
+    for cand in matches:
+        try:
+            st = cand.stat()
+        except OSError:
+            unreadable += 1
+            continue
+        if not os.path.isfile(cand):
+            unreadable += 1
+            continue
+        if st.st_size <= 0:
+            empty += 1
+            continue
+        try:
+            with open(cand, "rb") as fh:
+                head = fh.read(min(st.st_size, 4096))
+        except OSError:
+            unreadable += 1
+            continue
+        if not head:
+            empty += 1
+            continue
+        # For full 64 MiB boot partition dumps, confirm ANDROID! v4 header and release.
+        if st.st_size == BOOT_PARTITION_SIZE:
+            if len(head) < 8 or head[:8] != BOOT_MAGIC:
+                bad_header += 1
+                continue
+            try:
+                emb_rel = kk11.extract_boot_kernel_release(str(cand))
+            except Exception:  # noqa: BLE001 - reject corrupt/mismatched dump loudly
+                bad_header += 1
+                continue
+            if emb_rel != running_release:
+                bad_header += 1
+                continue
+        return (
+            True,
+            f"present: readable boot_{slot}-rollback-*.img found for running release "
+            f"'{running_release}' (checksums omitted)",
+            {"status": "present", "slot": slot, "running_release": running_release},
+        )
+
+    reasons = []
+    if unreadable:
+        reasons.append(f"unreadable={unreadable}")
+    if empty:
+        reasons.append(f"empty={empty}")
+    if bad_header:
+        reasons.append(f"header_or_release_mismatch={bad_header}")
+    return (
+        False,
+        f"absent: matching boot_{slot}-rollback-*.img for '{running_release}' failed "
+        f"readability/header check ({', '.join(reasons)}; checksums omitted)",
+        {"status": "absent", "slot": slot, "running_release": running_release},
+    )
+
+
+def validate_single_ramoops_keyset(cmdline: str, label: str) -> tuple[bool, str, dict]:
+    """Ensure exactly one stage-7 ramoops.* key set with zero duplicates."""
+    counts: dict[str, int] = {}
+    vals: dict[str, str] = {}
+    malformed: list[str] = []
+    for tok in cmdline.split():
+        if not tok.startswith("ramoops."):
+            continue
+        if "=" not in tok:
+            malformed.append(tok)
+            continue
+        key, val = tok.split("=", 1)
+        counts[key] = counts.get(key, 0) + 1
+        vals[key] = val
+
+    if malformed:
+        return (
+            False,
+            f"{label}: malformed ramoops token(s) without '=': {', '.join(malformed)}",
+            {"malformed": malformed},
+        )
+    dups = sorted(k for k, c in counts.items() if c > 1)
+    if dups:
+        return (
+            False,
+            f"{label}: duplicate ramoops.* key(s): {', '.join(dups)}",
+            {"duplicates": dups},
+        )
+    redundant = [k for k in FORBIDDEN_BOOT_CMDLINE_RAMOOPS_KEYS if k in counts]
+    if redundant:
+        return (
+            False,
+            f"{label}: redundant vendor_boot_a key(s) present in boot.img cmdline: "
+            f"{', '.join(redundant)}",
+            {"redundant": redundant},
+        )
+    missing = [k for k in REQUIRED_RAMOOPS_KEYS if k not in counts]
+    if missing:
+        return (
+            False,
+            f"{label}: missing required ramoops.* key(s): {', '.join(missing)}",
+            {"missing": missing},
+        )
+    try:
+        ecc_val = int(vals["ramoops.ecc"], 0)
+    except ValueError:
+        return False, f"{label}: invalid ramoops.ecc={vals['ramoops.ecc']!r}", {}
+    if ecc_val <= 0:
+        return (
+            False,
+            f"{label}: ramoops.ecc={vals['ramoops.ecc']} disables ECC (expected ecc=1)",
+            {"ecc": vals["ramoops.ecc"]},
+        )
+
+    return (
+        True,
+        f"{label}: single ramoops.* key set ({len(counts)} keys, 0 duplicates, "
+        f"ecc={vals['ramoops.ecc']}, ftrace_size={vals['ramoops.ftrace_size']})",
+        {"key_count": len(counts), "keys": sorted(counts)},
+    )
+
+
+def run_build_cmdline_validators(
+    cmdline: str,
+    cfg_path: Path,
+    build_script_text: str,
+    build_script: Path,
+    label: str,
+) -> tuple[bool, str]:
+    """Run build-kingkong11.sh's validate_cmdline_root + validate_cmdline_ramoops in memory."""
+    fn_root = extract_shell_func(build_script_text, "validate_cmdline_root", build_script)
+    fn_ramoops = extract_shell_func(build_script_text, "validate_cmdline_ramoops", build_script)
+    snippet = (
+        "set -euo pipefail\n"
+        f"{fn_root}\n"
+        f"{fn_ramoops}\n"
+        'validate_cmdline_root "$1"\n'
+        'validate_cmdline_ramoops "$1" "$2"\n'
+    )
+    res = run_bash_snippet(snippet, [cmdline, str(cfg_path) if cfg_path.is_file() else ""])
+    if res.returncode != 0:
+        msg = (res.stderr or res.stdout).strip() or "validate_cmdline_ramoops failed"
+        return False, f"{label}: {msg}"
+    return True, f"{label}: validate_cmdline_root and validate_cmdline_ramoops passed"
+
+
+def check_cmdline_ramoops(
+    build_script_text: str,
+    build_script: Path,
+    cfg_path: Path,
+    root_spec: str,
+    root_fstype: str,
+    cmdline_override: str | None,
+) -> tuple[bool, str, dict]:
+    """Validate the produced boot.img cmdline without booting."""
+    if cmdline_override is not None:
+        cmdline = cmdline_override
+        label = "--cmdline"
+    else:
+        default_cmd = extract_default_cmdline(build_script_text, build_script)
+        cmdline = f"{default_cmd} root={root_spec} rootfstype={root_fstype} rw rootwait"
+        label = "DEFAULT_CMDLINE"
+
+    ok_val, msg_val = run_build_cmdline_validators(
+        cmdline, cfg_path, build_script_text, build_script, label
+    )
+    if not ok_val:
+        return False, msg_val, {"source": label}
+    ok_set, msg_set, details = validate_single_ramoops_keyset(cmdline, label)
+    details["source"] = label
+    if not ok_set:
+        return False, msg_set, details
+    return True, msg_set, details
+
+
+def check_boot_img_gate(
+    boot_img: Path,
+    build_script_text: str,
+    build_script: Path,
+    cfg_path: Path,
+    kk11,
+    expected_release: str,
+) -> tuple[bool, str, dict]:
+    """Read ANDROID! v4 header of boot.img without booting; check cmdline, AVB, release."""
+    if not boot_img.is_file():
+        return False, f"boot.img missing: {boot_img}", {}
+    try:
+        cmdline = kk11.validate_boot_v4_avb(str(boot_img), require_panic=True)
+        boot_krel = kk11.extract_boot_kernel_release(str(boot_img))
+    except Exception as exc:  # noqa: BLE001 - report bad boot.img loudly
+        return False, f"{boot_img}: {exc}", {}
+
+    if expected_release and boot_krel != expected_release:
+        return (
+            False,
+            f"{boot_img}: embedded release '{boot_krel}' != expected '{expected_release}'",
+            {"boot_release": boot_krel, "expected_release": expected_release},
+        )
+    ok_val, msg_val = run_build_cmdline_validators(
+        cmdline, cfg_path, build_script_text, build_script, boot_img.name
+    )
+    if not ok_val:
+        return False, msg_val, {"boot_release": boot_krel}
+    ok_set, msg_set, details = validate_single_ramoops_keyset(cmdline, boot_img.name)
+    details["boot_release"] = boot_krel
+    if not ok_set:
+        return False, msg_set, details
+    return (
+        True,
+        f"{boot_img.name}: AVB v4 valid, release='{boot_krel}', {msg_set.split(': ', 1)[1]}",
+        details,
+    )
+
+
+def _parse_dts_u32(node_text: str, prop: str) -> int | None:
+    m = re.search(rf"\b{re.escape(prop)}\s*=\s*<([^>]+)>;", node_text)
+    if not m:
+        return None
+    parts = m.group(1).split()
+    if len(parts) != 1:
+        return None
+    try:
+        return int(parts[0], 0)
+    except ValueError:
+        return None
+
+
+def check_dts_ramoops(dts_path: Path) -> tuple[bool, str, dict]:
+    """Ensure DTS chosen/bootargs has no ramoops.* and ramoops@48090000 matches stage 7."""
+    if not dts_path.is_file():
+        return False, f"DTS missing: {dts_path}", {}
+    text = dts_path.read_text(encoding="utf-8", errors="replace")
+    m_bootargs = re.search(r'bootargs\s*=\s*"([^"]*)";', text)
+    if not m_bootargs:
+        return False, f"{dts_path.name}: chosen/bootargs not found", {}
+    dup_toks = [t for t in m_bootargs.group(1).split() if t.startswith("ramoops.")]
+    if dup_toks:
+        return (
+            False,
+            f"{dts_path.name}: chosen/bootargs duplicates ramoops key(s): {', '.join(dup_toks)}",
+            {"bootargs_ramoops": dup_toks},
+        )
+    m_node = re.search(r"ramoops@48090000\s*\{(.*?)\n\t\t\};", text, re.S)
+    if not m_node:
+        return False, f"{dts_path.name}: ramoops@48090000 node not found", {}
+    node = m_node.group(1)
+    expected_props = {
+        "record-size": 0x10000,
+        "console-size": 0x80000,
+        "pmsg-size": 0x20000,
+        "ftrace-size": 0x0,
+        "max-reason": 4,
+        "ecc-size": 16,
+    }
+    mismatches: list[str] = []
+    for prop, want in expected_props.items():
+        got = _parse_dts_u32(node, prop)
+        if got != want:
+            mismatches.append(f"{prop}={got!r} (want {hex(want) if want >= 16 else want})")
+    if mismatches:
+        return (
+            False,
+            f"{dts_path.name}: ramoops@48090000 mismatch: {', '.join(mismatches)}",
+            {"mismatches": mismatches},
+        )
+    return (
+        True,
+        f"{dts_path.name}: chosen/bootargs clean, ramoops@48090000 aligned (ecc-size=16, max-reason=4)",
+        {"props": expected_props},
+    )
+
+
+def resolve_expected_release_str(
+    explicit: str | None,
+    dist_dir: Path,
+) -> tuple[str, str]:
+    if explicit is not None:
+        return explicit.strip(), "--expected-release"
+    krel_file = dist_dir / "kernel-release"
+    if krel_file.is_file():
+        rel = krel_file.read_text(encoding="utf-8", errors="replace").strip()
+        if rel:
+            return rel, str(krel_file)
+    return "", ""
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="kingkong-11-preflight-gate",
+        description=(
+            "Read-only next-cycle pre-flight gate for Cubot KingKong 11 (MT6855, #119). "
+            "Performs no writes, no flashing, no module loads, and no service changes."
+        ),
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Explicit read-only check mode (default behavior; zero writes/flashes/reloads).",
+    )
+    p.add_argument("--repo-root", type=Path, default=REPO_ROOT_DEFAULT)
+    p.add_argument("--build-script", type=Path, default=None)
+    p.add_argument("--dts", type=Path, default=None)
+    p.add_argument("--config", type=Path, default=None)
+    p.add_argument("--out-dir", type=Path, default=None)
+    p.add_argument("--dist-dir", type=Path, default=None)
+    p.add_argument("--boot-img", type=Path, default=None)
+    p.add_argument(
+        "--no-boot-img",
+        action="store_true",
+        help="Skip validating boot.img (still validates build-script DEFAULT_CMDLINE + DTS).",
+    )
+    p.add_argument("--modules-tar", type=Path, default=None)
+    p.add_argument("--modules-dir", type=Path, default=None)
+    p.add_argument("--expected-release", default=None)
+    p.add_argument("--expected-vermagic", default=None)
+    p.add_argument("--running-release", default=None)
+    p.add_argument("--rollback-dir", type=Path, default=Path("/root"))
+    p.add_argument("--slot", choices=("a", "b"), default="a")
+    p.add_argument("--root", dest="root_spec", default="PARTLABEL=linux")
+    p.add_argument("--rootfstype", default="ext4")
+    p.add_argument("--cmdline", dest="cmdline_override", default=None)
+    p.add_argument("--json", action="store_true", help="Emit structured JSON report.")
+    return p
+
+
+def evaluate_gates(args: argparse.Namespace) -> dict:
+    repo_root = args.repo_root.resolve()
+    build_script = (args.build_script or (repo_root / "build-kingkong11.sh")).resolve()
+    dts_path = (
+        args.dts
+        or (repo_root / "arch/arm64/boot/dts/mediatek/mt6855-cubot-kingkong-11.dts")
+    ).resolve()
+    out_dir = (args.out_dir or (repo_root / "out")).resolve()
+    dist_dir = (args.dist_dir or (out_dir / "dist")).resolve()
+    cfg_path = (
+        args.config
+        or (
+            out_dir / ".config"
+            if (out_dir / ".config").is_file()
+            else repo_root / "arch/arm64/configs/omnipha_mt6855_defconfig"
+        )
+    ).resolve()
+    running_release = (
+        args.running_release if args.running_release is not None else os.uname().release
+    ).strip()
+
+    kk11 = load_kernel_update_module()
+    results: list[dict] = []
+
+    def record(name: str, ok: bool, detail: str, meta: dict | None = None) -> None:
+        results.append(
+            {
+                "gate": name,
+                "status": "PASS" if ok else "FAIL",
+                "detail": detail,
+                "meta": meta or {},
+            }
+        )
+
+    ok_helpers, msg_helpers, meta_helpers = check_build_script_helpers(build_script)
+    record("build_script_helpers", ok_helpers, msg_helpers, meta_helpers)
+
+    if not build_script.is_file():
+        build_script_text = ""
+    else:
+        build_script_text = build_script.read_text(encoding="utf-8", errors="replace")
+
+    explicit_dist = args.dist_dir is not None
+    expected_rel, expected_rel_src = "", ""
+    if args.expected_release is not None:
+        expected_rel, expected_rel_src = resolve_expected_release_str(
+            args.expected_release, dist_dir
+        )
+    elif explicit_dist or (
+        args.modules_tar is None and args.boot_img is None and args.modules_dir is None
+    ):
+        expected_rel, expected_rel_src = resolve_expected_release_str(None, dist_dir)
+    elif args.modules_tar is not None:
+        expected_rel, expected_rel_src = resolve_expected_release_str(
+            None, args.modules_tar.resolve().parent
+        )
+    elif args.boot_img is not None:
+        expected_rel, expected_rel_src = resolve_expected_release_str(
+            None, args.boot_img.resolve().parent
+        )
+
+    # Determine vermagic expectation before checking tar/dir.
+    vm_expected: str | None = None
+    vm_source = "unanimous-staged"
+    vm_err: str | None = None
+    if ok_helpers:
+        vm_expected, vm_source, vm_err = resolve_expected_vermagic(
+            build_script_text, build_script, out_dir, expected_rel, args.expected_vermagic
+        )
+        if vm_err:
+            vm_source = "unanimous-staged (expected_vermagic failed)"
+    elif args.expected_vermagic is not None:
+        vm_expected = args.expected_vermagic.strip()
+        vm_source = "--expected-vermagic"
+
+    # Module checks: check --modules-tar when given, when --dist-dir is explicit,
+    # or when --modules-dir is not specified (default dist_dir/modules.tar.gz).
+    check_tar_path: Path | None = args.modules_tar
+    if check_tar_path is None and (explicit_dist or args.modules_dir is None):
+        check_tar_path = dist_dir / "modules.tar.gz"
+
+    tar_krel = ""
+    if vm_err:
+        record("expected_vermagic", False, vm_err, {"source": vm_source})
+    if check_tar_path is not None:
+        ok_tar, msg_tar, meta_tar = check_modules_tar(
+            check_tar_path, kk11, expected_rel, vm_expected, vm_source
+        )
+        tar_krel = str(meta_tar.get("release", ""))
+        record("modules_tar", ok_tar, msg_tar, meta_tar)
+
+    if args.modules_dir is not None:
+        if not ok_helpers:
+            record(
+                "modules_dir",
+                False,
+                "cannot run build-kingkong11.sh verify_module_vermagic (build_script_helpers failed)",
+            )
+        else:
+            dir_krel = expected_rel or tar_krel or running_release
+            ok_dir, msg_dir, meta_dir = check_modules_dir(
+                args.modules_dir,
+                build_script_text,
+                build_script,
+                kk11,
+                dir_krel,
+                vm_expected,
+                vm_source,
+            )
+            record("modules_dir", ok_dir, msg_dir, meta_dir)
+
+    ok_rb, msg_rb, meta_rb = check_rollback_image(
+        args.rollback_dir, running_release, args.slot, kk11
+    )
+    record("rollback_image", ok_rb, msg_rb, meta_rb)
+
+    if not ok_helpers:
+        record(
+            "cmdline_ramoops",
+            False,
+            "cannot run validate_cmdline_ramoops (build_script_helpers failed)",
+        )
+    else:
+        ok_cmd, msg_cmd, meta_cmd = check_cmdline_ramoops(
+            build_script_text,
+            build_script,
+            cfg_path,
+            args.root_spec,
+            args.rootfstype,
+            args.cmdline_override,
+        )
+        record("cmdline_ramoops", ok_cmd, msg_cmd, meta_cmd)
+
+    if not args.no_boot_img:
+        boot_img = args.boot_img if args.boot_img is not None else (dist_dir / "boot.img")
+        if not ok_helpers:
+            record(
+                "boot_img",
+                False,
+                "cannot validate boot.img cmdline (build_script_helpers failed)",
+            )
+        else:
+            boot_expect_rel = expected_rel or tar_krel
+            ok_boot, msg_boot, meta_boot = check_boot_img_gate(
+                boot_img,
+                build_script_text,
+                build_script,
+                cfg_path,
+                kk11,
+                boot_expect_rel,
+            )
+            record("boot_img", ok_boot, msg_boot, meta_boot)
+
+    ok_dts, msg_dts, meta_dts = check_dts_ramoops(dts_path)
+    record("dts_ramoops", ok_dts, msg_dts, meta_dts)
+
+    failed = [r["gate"] for r in results if r["status"] != "PASS"]
+    return {
+        "mode": "dry-run" if args.dry_run else "read-only",
+        "result": "PASS" if not failed else "FAIL",
+        "running_release": running_release,
+        "expected_release": expected_rel or None,
+        "expected_release_source": expected_rel_src or None,
+        "slot": args.slot,
+        "failed_gates": failed,
+        "gates": results,
+    }
+
+
+def format_text_report(report: dict) -> str:
+    lines = [
+        f"mode={report['mode']} slot={report['slot']} "
+        f"running_release={report['running_release']} "
+        f"expected_release={report['expected_release'] or 'auto'}"
+    ]
+    for item in report["gates"]:
+        lines.append(f"{item['status']} {item['gate']}: {item['detail']}")
+    failed = report["failed_gates"]
+    if failed:
+        lines.append(f"PREFLIGHT_RESULT=FAIL failed_gates={','.join(failed)}")
+    else:
+        lines.append("PREFLIGHT_RESULT=PASS failed_gates=none")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    report = evaluate_gates(args)
+    if args.json:
+        sys.stdout.write(json.dumps(report, indent=2, sort_keys=False) + "\n")
+    else:
+        sys.stdout.write(format_text_report(report))
+    return 0 if report["result"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

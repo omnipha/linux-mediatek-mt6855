@@ -4373,3 +4373,79 @@ Read-only evidence audit on `KINGKONG_11` (`mb017`, live soak on `7.3.8-g7422c73
 - DTS preprocess + `dtc` compile to `/tmp` (deleted after): `chosen/bootargs` free of `ramoops.*`; `ramoops@48090000` compiled cleanly with `record-size=<0x10000>`, `console-size=<0x80000>`, `pmsg-size=<0x20000>`, `ftrace-size=<0x00>`, `max-reason=<0x04>`, `ecc-size=<0x10>`.
 - Single-object compile check (`nic/que_mgt.o` only, scratch `/tmp/kk11-qm-obj-check.*` deleted after, read-only against `out/`, `out/dist/` timestamps untouched): patched line `10017` `DBGLOG_LIMITED(QM, TRACE, "Drop BC replay packet!\n");` compiled cleanly (`1.1M` ELF64 `aarch64`, `qmHandleRxReplay` symbol present, `"Drop BC replay packet"` count `= 1`, zero `.ko` built/installed/loaded).
 - Host unit tests (`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v Documentation/kingkong-11/tests/test_build_script_staging.py Documentation/kingkong-11/tests/test_kingkong_11_boot_diag.py Documentation/kingkong-11/tests/test_kingkong_11_soak_monitor.py Documentation/kingkong-11/tests/test_kingkong_11_soak_report.py Documentation/kingkong-11/tests/test_rootfs_sync.py`): **`46/46` OK** (`2.848s`; `17` build-staging incl. `4` new Stage-7 tests + `10` boot-diag/pstore-archive + `8` soak-monitor + `8` soak-report + `3` rootfs-sync).
+
+## 2026-12-30 — `#119` stage 8: read-only live soak check & repo-only next-cycle pre-flight gate (no flash, no reboot)
+
+Read-only device verification on `KINGKONG_11` (`mb017`, live soak on `7.3.8-g7422c739310e`, boot `c0ec119f`, soak start `2026-12-30T07:16:32Z`, earliest `>= 48 h` milestone `2027-01-01T07:16:32Z`) plus a repo-only pre-flight gate script and host test suite under `Documentation/kingkong-11/`. No flash, no reboot, no kernel/module build or install into `/lib/modules`, no module load/unload, no service/timer restart/enable/disable, no writes to `/usr/local/sbin`, `/etc/systemd`, or live soak paths, and no access to `nvdata`, `protect_f`, `protect_s`, `md1img_a`, or `nvcfg` occurred. `stash@{0}..stash@{10}` and all `/root/boot_a-rollback-*.img` files remain untouched. No SSID/BSSID/MAC/IP/IMEI/IMSI/ICCID/serial/APN/PLMN/phone numbers, partition contents, backup checksums, or full boot UUIDs are recorded.
+
+### 1. Read-only live soak check (`2026-12-30T08:35:50Z`)
+
+- **Verdict:** **Soak is still clean** (`5/5` monitor samples clean, `0` resets, `0` alerts, `0` new `pstore` entries, `0` failed units).
+- `boot_id`: `c0ec119f` (8-char prefix)
+- Running kernel: `7.3.8-g7422c739310e`
+- Uptime: `4758.03 s` (`1.32 h`; idle `36743.30 s`)
+- `wwan0`: `rx_bytes=2507313`, `rx_errors=0`, `rx_dropped=0`, `tx_bytes=37452` (idle since `07:43:51Z` while `wlan0` metric `600` < `wwan0` metric `700`)
+- `systemctl --failed`: `0`
+- Active states: `kingkong-11-modem=active`, `kingkong-11-speech=active`, `ModemManager=active`, `NetworkManager=active`, `deck=active`, `kingkong-11-soak-monitor.timer=active`
+- `pstore`: `/sys/fs/pstore` empty (`0` entries); `/var/lib/systemd/pstore` unchanged (`3` entries from boot `-3` `416ba9a0`, `2026-12-29 23:05`: `console-ramoops-0` `262132 B`, `dmesg-ramoops-0` `109190 B`, `dmesg-ramoops-1` `109184 B`); `/var/lib/kingkong-11/pstore-archive` unchanged (`416ba9a0<redacted>T2205Z`). No new `pstore` entries.
+- `soak-monitor.log` (`5` lines total; `soak-monitor-alerts.log` absent):
+  - `2026-12-30T07:28:33Z` `uptime_s=720` `wdt_bootstatus=0` `failed_units=0` `wwan0_rx_bytes=2507089` `wwan0_rx_errors=0` `mm_registered=true` `pstore_fs_count=0` `pstore_systemd_count=3` `boot_diag_alerts=0` `reset_detected=false` `alert=false`
+  - `2026-12-30T07:43:51Z` `uptime_s=1638` `wdt_bootstatus=0` `failed_units=0` `wwan0_rx_bytes=2507313` `wwan0_rx_errors=0` `mm_registered=true` `pstore_fs_count=0` `pstore_systemd_count=3` `boot_diag_alerts=0` `reset_detected=false` `alert=false`
+  - `2026-12-30T07:58:52Z` `uptime_s=2539` `wdt_bootstatus=0` `failed_units=0` `wwan0_rx_bytes=2507313` `wwan0_rx_errors=0` `mm_registered=true` `pstore_fs_count=0` `pstore_systemd_count=3` `boot_diag_alerts=0` `reset_detected=false` `alert=false`
+  - `2026-12-30T08:14:22Z` `uptime_s=3469` `wdt_bootstatus=0` `wdt_sta=0x00000000` `wdt_nonrst2=0x40002000` `wdt_live_sta=0x00000000` `failed_units=0` `wwan0_rx_bytes=2507313` `wwan0_rx_errors=0` `mm_registered=true` `pstore_fs_count=0` `pstore_systemd_count=3` `boot_diag_match=true` `boot_diag_alerts=0` `reset_detected=false` `alert=false`
+  - `2026-12-30T08:29:52Z` `uptime_s=4399` `wdt_bootstatus=0` `wdt_sta=0x00000000` `wdt_nonrst2=0x40002000` `wdt_live_sta=0x00000000` `failed_units=0` `wwan0_rx_bytes=2507313` `wwan0_rx_errors=0` `mm_registered=true` `pstore_fs_count=0` `pstore_systemd_count=3` `boot_diag_match=true` `boot_diag_alerts=0` `reset_detected=false` `alert=false`
+
+### 2. Repo-only next-cycle pre-flight gate (`Documentation/kingkong-11/kingkong-11-preflight-gate`)
+
+Strictly read-only Python CLI (never installed into `/usr/local/sbin` or `/etc/systemd`). Performs zero file writes (including zero temp files — runs extracted `build-kingkong11.sh` shell functions in memory via `bash -c`), zero flashing, zero module loads/unloads, zero service/timer changes, and never computes or prints checksums.
+
+Checks enforced (exits `1` with explicit `FAIL <gate>: <reason>` on any failed gate; `0` only when all gates pass):
+
+1. `build_script_helpers`: verifies `build-kingkong11.sh` defines `module_vermagic_full`, `verify_module_vermagic`, `expected_vermagic`, `pack_modules_tar`, `validate_cmdline_ramoops`, and `validate_cmdline_root`; verifies `pack_modules_tar` invokes `verify_module_vermagic` for `mt6855-mfg-pwr.ko` and `pvrsrvkm_mt6855.ko` plus loops all `*.ko`; verifies `validate_cmdline_ramoops` is wired.
+2. `expected_vermagic` (when `out/` metadata matches the target release or `--expected-vermagic` is passed): invokes `build-kingkong11.sh`'s `expected_vermagic()` to fail loudly on stale `autoconf.h` vs `.config` (`#98`).
+3. `modules_tar` (`--modules-tar`, or `<dist-dir>/modules.tar.gz` when `--dist-dir` is explicit or `--modules-dir` is omitted): reuses `kingkong-11-kernel-update`'s in-memory `collect_tar_modules()` and `_check_module_entries()` (zero extraction) to verify a single release matching `--expected-release` / `kernel-release`, required GPU modules (`mt6855-mfg-pwr.ko`, `pvrsrvkm_mt6855.ko`), `mod_unload`, and unanimous full vermagic (`#98`).
+4. `modules_dir` (`--modules-dir`, accepting either `/lib/modules/<krel>` or `/lib/modules` without falling through to sibling releases): invokes `build-kingkong11.sh`'s extracted `module_vermagic_full()` and `verify_module_vermagic()` verbatim in memory against every `.ko` file (`#98`).
+5. `rollback_image`: checks `--rollback-dir` (default `/root`, slot `a` or `b`) for a readable `boot_<slot>-rollback-*.img` matching the currently running release (rejects `-dirty` mismatch unless running release ends with `-dirty`, prefix collisions, empty files, `PermissionError`, and full 64 MiB images whose `ANDROID!` v4 header/release does not match). Reports `present` / `absent` only (never prints checksums).
+6. `cmdline_ramoops`: invokes `build-kingkong11.sh`'s extracted `validate_cmdline_root()` and `validate_cmdline_ramoops()` in memory on `DEFAULT_CMDLINE` (plus `--root` / `--rootfstype` `rw rootwait`, or `--cmdline`), and enforces exactly one stage-7 `ramoops.*` key set (`record_size`, `console_size`, `pmsg_size`, `ftrace_size`, `max_reason`, `ecc`), zero duplicates, zero valueless tokens, `ecc > 0`, and no redundant `ramoops.mem_address`/`ramoops.mem_size` in `boot.img` cmdline (stock `vendor_boot_a` supplies them).
+7. `boot_img` (unless `--no-boot-img`): reads `boot.img` without booting (`validate_boot_v4_avb` + `extract_boot_kernel_release`), confirms embedded release matches target/tarball release, and runs the same `validate_cmdline_root` + `validate_cmdline_ramoops` + single `ramoops.*` key-set checks on the embedded `boot.img` cmdline.
+8. `dts_ramoops`: confirms `chosen/bootargs` in `mt6855-cubot-kingkong-11.dts` carries zero `ramoops.*` keys and `ramoops@48090000` aligns (`record-size=0x10000`, `console-size=0x80000`, `pmsg-size=0x20000`, `ftrace-size=0x0`, `max-reason=4`, `ecc-size=16`).
+
+### 3. Invocation at the next owner-approved flash window
+
+Do **not** flash until after the `>= 48 h` soak window (`>= 2027-01-01T07:16:32Z`) or an owner decision. Once a rollback dump of the running release exists in `/root` and the next-cycle `out/dist-*` bundle is built:
+
+```sh
+# Read-only pre-flight gate before flashing (exits 0 only if all gates PASS)
+sudo -n env PYTHONDONTWRITEBYTECODE=1 \
+  python3 Documentation/kingkong-11/kingkong-11-preflight-gate \
+  --dry-run \
+  --dist-dir out/dist-<next> \
+  --modules-dir /lib/modules/<next-if-already-staged>
+
+# Optional JSON output; omit --modules-dir when staging happens during OTA install
+sudo -n env PYTHONDONTWRITEBYTECODE=1 \
+  python3 Documentation/kingkong-11/kingkong-11-preflight-gate \
+  --dry-run --json --dist-dir out/dist-<next>
+```
+
+### 4. Coverage of the four stage-7 next-cycle items
+
+| Stage-7 next-cycle item | Covered by `kingkong-11-preflight-gate`? | Notes |
+|---|---|---|
+| 1. `ramoops` cmdline dedup + `ftrace_size=0` + `ramoops.ecc=1` + `validate_cmdline_ramoops()` (`build-kingkong11.sh` + DTS) | **Yes (full)** | `build_script_helpers`, `cmdline_ramoops`, `boot_img`, and `dts_ramoops` verify dedup, single key set, `ecc > 0`, `validate_cmdline_ramoops()`, and DTS alignment without booting. Still gated on **flash + reboot**. |
+| 2. `Documentation/kingkong-11/journald-persistent-next.conf` | **No** | Post-soak `systemd-journald` drop-in proposal (NOT installed); requires owner sign-off on `SyncIntervalSec` + `systemd-journald` restart. |
+| 3. `scripts/build-mt6855-wifi.sh` `WLAN_QUIET_RX_REPLAY=1` `patch_wlan_quiet_rx_replay()` | **Partial** | Vermagic/`mod_unload` of staged Wi-Fi `.ko` (incl. `wlan_drv_gen4m_6855.ko`) is enforced by `modules_tar` / `modules_dir`; applying the source patch itself remains inside `build-mt6855-wifi.sh` and requires **module rebuild + module reload / reboot**. |
+| 4. MT6363 `PONSTS`/`POFFSTS` decode & LK `bootreason`/`WDT_STA` | **No (deferred)** | Needs vendor datasheet (`PONSTS`/`POFFSTS`) and owner/debug window (LK UART or post-soak RO `log_store`/`mrdump`). |
+
+### 5. Live read-only dry-run results & host tests
+
+- **Dry-run 1 (`sudo -n`, `--dry-run --dist-dir out/dist-7422c7393 --modules-dir /lib/modules/7.3.8-g7422c739310e`):** `exit_code=1`, `PREFLIGHT_RESULT=FAIL failed_gates=rollback_image,boot_img`:
+  - `PASS build_script_helpers` (`6/6` helpers)
+  - `PASS modules_tar` (`117/117` `.ko` in `out/dist-7422c7393/modules.tar.gz` match `7.3.8-g7422c739310e SMP preempt mod_unload aarch64`, `src=out (expected_vermagic)`)
+  - `PASS modules_dir` (`117/117` `.ko` in `/lib/modules/7.3.8-g7422c739310e` via `build-kingkong11.sh` `verify_module_vermagic`)
+  - `FAIL rollback_image` (`absent: no readable boot_a-rollback-*.img for running release '7.3.8-g7422c739310e' in /root` — real missing rollback caught before any next-cycle flash)
+  - `PASS cmdline_ramoops` (`DEFAULT_CMDLINE`: single `ramoops.*` key set, `6` keys, `0` duplicates, `ecc=1`, `ftrace_size=0`)
+  - `FAIL boot_img` (`redundant vendor_boot_a key(s) present in boot.img cmdline: ramoops.mem_address, ramoops.mem_size` — real pre-stage-7 `boot.img` caught)
+  - `PASS dts_ramoops` (`chosen/bootargs` clean, `ramoops@48090000` aligned)
+- **Dry-run 2 (unprivileged, `--dry-run --no-boot-img --modules-dir /lib/modules/7.3.8-g7422c739310e`):** `exit_code=1`, `PREFLIGHT_RESULT=FAIL failed_gates=rollback_image` (`PermissionError` inspecting `/root`; `build_script_helpers`, `modules_dir` `117/117`, `cmdline_ramoops`, `dts_ramoops` all `PASS`; no stale `out/dist/kernel-release` leak).
+- **Host unit tests:** `Documentation/kingkong-11/tests/test_kingkong_11_preflight_gate.py` (`8/8 OK`, `8.943s`), `Documentation/kingkong-11/tests/test_build_script_staging.py` (`17/17 OK`), `Documentation/kingkong-11/tests/test_kernel_update_gpu_verify.py` (`26/26 OK`) — **`51/51 OK`** total (see stage-8 verification command output).
