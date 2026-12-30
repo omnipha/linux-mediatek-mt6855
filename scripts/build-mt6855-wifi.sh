@@ -28,10 +28,21 @@ OUT_MOD_DIR="${OUT_MOD_DIR:-${OUT_DIR}/wifi-modules}"
 SCRATCH="${SCRATCH:-/tmp/mt6855-wifi-build}"
 JOBS="${JOBS:-$(nproc)}"
 WLAN_DBG_LEVEL="${WLAN_DBG_LEVEL:-0x03}"
+# Source-only / gated next-cycle patch (Documentation/kingkong-11/wlan-quiet-rx-replay.diff).
+# Activating it on the device requires rebuilding wlan_drv_gen4m_6855.ko and an
+# owner-approved flash/reload window; WITH_WIFI_MODULES=0 by default in build-kingkong11.sh.
 WLAN_QUIET_RX_REPLAY="${WLAN_QUIET_RX_REPLAY:-1}"
 WMT_GPS_SUPPORT="${WMT_GPS_SUPPORT:-0}"
 WMT_FM_SUPPORT="${WMT_FM_SUPPORT:-0}"
 BUILD_WLAN="${BUILD_WLAN:-1}"
+
+case "${WLAN_QUIET_RX_REPLAY}" in
+	0|1) ;;
+	*)
+		echo "ERROR: WLAN_QUIET_RX_REPLAY must be 0 or 1 (got '${WLAN_QUIET_RX_REPLAY}')" >&2
+		exit 1
+		;;
+esac
 
 [ -d "${BERYL_DIR}/drivers/wmt_drv" ] || {
 	echo "ERROR: beryl WiFi sources not found under ${BERYL_DIR}/drivers" >&2

@@ -526,6 +526,148 @@ class TestBuildScriptStaging(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, f"expected failure for {label}")
             self.assertIn("ERROR:", r.stderr, f"expected ERROR for {label}")
 
+    # --- stage 10 (#119) gated WLAN diff & next-cycle runbook tests -------
+
+    def test_wifi_quiet_rx_replay_diff_and_flag_validation(self):
+        """#119 stage 10: repo-versioned wlan-quiet-rx-replay.diff matches
+        patch_wlan_quiet_rx_replay() with zero fuzz, and invalid flag values fail loudly."""
+        diff_path = REPO_ROOT / "Documentation/kingkong-11/wlan-quiet-rx-replay.diff"
+        self.assertTrue(diff_path.is_file(), f"missing {diff_path}")
+        diff_text = diff_path.read_text(encoding="utf-8")
+        self.assertIn("SOURCE-ONLY / GATED", diff_text)
+        self.assertIn("OWNER-APPROVED flash", diff_text)
+        self.assertIn("WLAN_QUIET_RX_REPLAY=0", diff_text)
+        self.assertIn("0x17:0x13", diff_text)
+        self.assertIn('--- a/drivers/wlan_gen4m/nic/que_mgt.c', diff_text)
+        self.assertIn('-		DBGLOG_LIMITED(QM, WARN, "Drop BC replay packet!\\n");', diff_text)
+        self.assertIn('+		DBGLOG_LIMITED(QM, TRACE, "Drop BC replay packet!\\n");', diff_text)
+        diff_body = diff_text.split("--- a/", 1)[1]
+        self.assertNotIn("hs20.c", diff_body)
+        self.assertNotIn("Drop Gratuitous ARP", diff_body)
+        self.assertNotIn("Mark NULL the Packet", diff_body)
+
+        # scripts/build-mt6855-wifi.sh must reject invalid WLAN_QUIET_RX_REPLAY values.
+        wifi_text = WIFI_BUILDER.read_text(encoding="utf-8")
+        self.assertIn("Documentation/kingkong-11/wlan-quiet-rx-replay.diff", wifi_text)
+        for bad_val in ("2", "yes", "true"):
+            env = os.environ.copy()
+            env["WLAN_QUIET_RX_REPLAY"] = bad_val
+            res = subprocess.run(
+                ["bash", str(WIFI_BUILDER)],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0, f"expected rejection for {bad_val!r}")
+            self.assertIn("ERROR: WLAN_QUIET_RX_REPLAY must be 0 or 1", res.stderr)
+
+        # WLAN_QUIET_RX_REPLAY=0 must leave que_mgt.c untouched.
+        guard_m = re.search(
+            r'^if \[ "\$\{WLAN_QUIET_RX_REPLAY\}" = "1" \]; then.*?^fi$',
+            wifi_text,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(guard_m)
+        guard_harness = self.root / "wifi_guard.sh"
+        guard_harness.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            'SCRATCH="$1"\n'
+            + self._extract_shell_func(WIFI_BUILDER, "patch_wlan_quiet_rx_replay")
+            + "\n"
+            + guard_m.group(0)
+            + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(guard_harness, 0o755)
+        staged = self.root / "scratch-zero"
+        qm = staged / "wifi_port/wlan_gen4m/nic/que_mgt.c"
+        qm.parent.mkdir(parents=True)
+        orig_snippet = (
+            '\t\tprDetRplyInfo->arReplayPNInfo[ucKeyID].auPN[5]);\n'
+            '\tif (qmRxDetectReplay(pucPN,\n'
+            '\t\t\tprDetRplyInfo->arReplayPNInfo[ucKeyID].auPN)) {\n'
+            '\t\tDBGLOG_LIMITED(QM, WARN, "Drop BC replay packet!\\n");\n'
+            '\t\treturn TRUE;\n'
+            '\t}\n\n'
+        )
+        qm.write_text(orig_snippet, encoding="utf-8")
+        env0 = os.environ.copy()
+        env0["WLAN_QUIET_RX_REPLAY"] = "0"
+        res0 = subprocess.run(
+            ["bash", str(guard_harness), str(staged)],
+            env=env0,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res0.returncode, 0, res0.stderr)
+        self.assertEqual(qm.read_text(encoding="utf-8"), orig_snippet)
+
+        # Against real read-only beryl source (when present), diff and helper must match byte-for-byte.
+        beryl_qm = Path.home() / "github_repos/beryl-mainline-linux/drivers/wlan_gen4m/nic/que_mgt.c"
+        if beryl_qm.is_file() and shutil.which("patch"):
+            copy_diff = self.root / "que_mgt.diff.c"
+            copy_fn = self.root / "que_mgt.fn.c"
+            shutil.copyfile(beryl_qm, copy_diff)
+            shutil.copyfile(beryl_qm, copy_fn)
+            patch_body = "".join(
+                ln for ln in diff_text.splitlines(keepends=True) if not ln.startswith("#")
+            )
+            p_res = subprocess.run(
+                ["patch", "--fuzz=0", "--quiet", str(copy_diff)],
+                input=patch_body,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(p_res.returncode, 0, p_res.stdout + p_res.stderr)
+            fn_harness = self.root / "wifi_fn_only.sh"
+            fn_harness.write_text(
+                "#!/usr/bin/env bash\nset -euo pipefail\n"
+                + self._extract_shell_func(WIFI_BUILDER, "patch_wlan_quiet_rx_replay")
+                + '\npatch_wlan_quiet_rx_replay "$1"\n',
+                encoding="utf-8",
+            )
+            os.chmod(fn_harness, 0o755)
+            f_res = subprocess.run(
+                ["bash", str(fn_harness), str(copy_fn)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(f_res.returncode, 0, f_res.stderr)
+            self.assertEqual(copy_diff.read_bytes(), copy_fn.read_bytes())
+
+    def test_issue119_next_cycle_runbook_contract(self):
+        """#119 stage 10: runbook documents bundle, preconditions, separate owner
+        approval for flash and reboot, single flash command without --reboot,
+        post-flash checks, rollback path, and zero checksums/raw dd writes."""
+        runbook = REPO_ROOT / "Documentation/kingkong-11/ISSUE-119-NEXT-CYCLE-RUNBOOK.md"
+        self.assertTrue(runbook.is_file(), f"missing {runbook}")
+        text = runbook.read_text(encoding="utf-8")
+        self.assertIn("out/dist-next-119-stage10/", text)
+        self.assertIn("OWNER APPROVAL REQUIRED", text)
+        self.assertIn("SEPARATE OWNER APPROVAL REQUIRED", text)
+        self.assertIn("PREFLIGHT_RESULT=PASS failed_gates=none", text)
+        self.assertIn("/usr/local/sbin/kingkong-11-kernel-update", text)
+        self.assertIn("/root/boot_a-rollback-7.3.8-g7422c739310e.img", text)
+        self.assertIn("/var/backups/kingkong11-ota/boot_a.prev.img", text)
+        self.assertIn("wlan-quiet-rx-replay.diff", text)
+        self.assertIn("journald-persistent-next.conf", text)
+        self.assertIn("mtk-wdt/status", text)
+        self.assertIn("kingkong-11-soak-report --dry-run", text)
+        flash_block = re.search(
+            r"## 3\. Single flash command.*?```sh\n(.*?)```", text, re.S
+        ).group(1)
+        self.assertNotIn("--reboot", flash_block)
+        self.assertNotRegex(text, r"\b[0-9a-f]{64}\b")
+        self.assertNotIn("dd if=", text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

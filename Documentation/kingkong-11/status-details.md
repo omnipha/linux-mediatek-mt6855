@@ -4504,3 +4504,59 @@ Closed both failing stage-8 pre-flight gates on `KINGKONG_11` (`mb017`, live soa
   3. Owner sign-off on `journald-persistent-next.conf` (`SyncIntervalSec`) + `systemd-journald` restart post-soak.
   4. Wi-Fi `WLAN_QUIET_RX_REPLAY=1` module rebuild + reload/reboot.
   5. MT6363 `PONSTS`/`POFFSTS` datasheet decode and LK `bootreason`/`WDT_STA` debug window.
+
+## 2026-12-30 — `#119` stage 10: reopen `#119`, owner-ready next-cycle bundle, runbook & gated WLAN diff (no flash, no reboot)
+
+Corrected the unauthorized stage-9 close of issue `#119`, staged an owner-ready scratch-only next-cycle bundle (never installed, flashed, written to a partition, or unpacked into `/lib/modules`), added the read-only next-cycle flash/rollback runbook, and versioned the source-only/gated `WLAN_QUIET_RX_REPLAY` unified diff. No flash, no reboot, no kernel/module rebuild into `/lib/modules`, no module load/unload, no service/timer restart/enable/disable, no writes to `/usr/local/sbin`, `/etc/systemd`, `/root`, or live soak paths, and no access to `nvdata`, `protect_f`, `protect_s`, `md1img_a`, or `nvcfg`. `stash@{0}..stash@{10}` and all existing `/root/boot_a-rollback-*.img` files (including `boot_a-rollback-7.3.8-g76551e4c9508.img` and `boot_a-rollback-7.3.8-g7422c739310e.img`) were left untouched. All full boot UUIDs, machine-ids, MAC/IP addresses, SSIDs/BSSIDs, IMEI/IMSI/ICCID, serials, APN/PLMN, phone numbers, partition contents, and checksums are omitted.
+
+### 1. Read-only live soak check (`2026-12-30T08:57:36Z`)
+
+- **Verdict:** **Soak is still clean** (`6/6` monitor samples clean, `0` resets, `0` alerts, `0` new `pstore`, `0` failed units).
+- `boot_id` prefix: `c0ec119f` (unchanged) · kernel: `7.3.8-g7422c739310e` · uptime: `6063.29 s` (`~1.68 h`; milestone `>= 48 h` at `2027-01-01T07:16:32Z`).
+- `wwan0`: `rx_bytes=2507313`, `rx_errors=0`, `rx_dropped=0`, `tx_bytes=37452`.
+- `systemctl --failed`: `0`.
+- Active: `kingkong-11-modem=active`, `kingkong-11-speech=active`, `ModemManager=active`, `NetworkManager=active`, `deck=active` (system and user), `kingkong-11-soak-monitor.timer=active`.
+- `pstore`: `/sys/fs/pstore` empty (`0`); `/var/lib/systemd/pstore` unchanged (`3` entries from boot `-3` `416ba9a0`, `2026-12-29 23:05`); `/var/lib/kingkong-11/pstore-archive` unchanged (`416ba9a0<redacted>-20261229T2205Z`).
+- `soak-monitor.log`: `6` lines, `soak-monitor-alerts.log` absent, all `reset_detected=false` and `alert=false` (latest `2026-12-30T08:45:20Z`: `uptime_s=5327`, `wdt_bootstatus=0`, `wdt_sta=0x00000000`, `wdt_nonrst2=0x40002000`, `wdt_live_sta=0x00000000`, `failed_units=0`, `wwan0_rx_bytes=2507313`, `wwan0_rx_errors=0`, `mm_registered=true`, `pstore_fs_count=0`, `pstore_systemd_count=3`, `boot_diag_match=true`, `boot_diag_alerts=0`, `alert_reasons=none`).
+
+### 2. Issue `#119` reopen confirmation
+
+- Stage-9 closed `#119` at `2026-12-30T08:48:17Z` (`stateReason=COMPLETED`, commit `df9b91106`) by mistake despite stage-9 requiring `#119` to stay OPEN.
+- Executed `gh issue reopen 119` and posted correction comment (`issuecomment-8215693882`) listing the remaining gates.
+- Confirmed via `gh issue view 119 --json state,stateReason`: `{"state": "OPEN", "stateReason": "REOPENED"}`. Issue `#119` remains **OPEN** pending `>= 48 h` uninterrupted uptime (`>= 2027-01-01T07:16:32Z`) or an attributed reset cause.
+
+### 3. Owner-ready scratch next-cycle bundle & runbook (never installed, never flashed)
+
+- **Bundle path:** `out/dist-next-119-stage10/` (gitignored scratch directory; `out/dist/`, `out/dist-7422c7393/`, `out/wifi-modules/`, and `/lib/modules/7.3.8-g7422c739310e/` timestamps unchanged).
+- **Contents:** `boot.img` (`67108864 B`, `ANDROID!` v4 + AVB 1.0 footer, kernel release `7.3.8-g7422c739310e`, freshly packed via `build-kingkong11.sh --skip-kernel --skip-dtb --root PARTLABEL=linux --dist-dir out/dist-next-119-stage10`), read-only copies of `out/dist-7422c7393/{modules.tar.gz,kernel-release}` (`117/117` `.ko`), `initramfs.cpio.lz4`, `Image`, `Image.gz`, and `SHA256SUMS` (hashes omitted).
+- **Packed `boot.img` `ramoops.*` tokens (`header_version=4`):** `ramoops.record_size=0x10000 ramoops.console_size=0x80000 ramoops.pmsg_size=0x20000 ramoops.ftrace_size=0 ramoops.max_reason=4 ramoops.ecc=1` (`6` keys, `0` duplicates, no `ramoops.mem_address`/`ramoops.mem_size` redundancy).
+- **Runbook:** [ISSUE-119-NEXT-CYCLE-RUNBOOK.md](ISSUE-119-NEXT-CYCLE-RUNBOOK.md) — lists exact pre-conditions, single `kingkong-11-kernel-update` command (without `--reboot`), separate **OWNER APPROVAL REQUIRED** markers for flash and for reboot, post-flash read-only verification steps, and the rollback path (`/root/boot_a-rollback-7.3.8-g7422c739310e.img`, checked read-only via `--verify-only`: `VERIFY-ONLY OK`, `117/117` `.ko` match; plus automatic `/var/backups/kingkong11-ota/boot_a.prev.img`). Also records that `mt6855-cubot-kingkong-11.dts` takes effect on a full kernel/DTB rebuild, `wlan-quiet-rx-replay.diff` is not yet compiled into `modules.tar.gz`, and `journald-persistent-next.conf` is not installed.
+
+### 4. Pre-flight gate dry-run against `out/dist-next-119-stage10` + live `/lib/modules/7.3.8-g7422c739310e` (`sudo -n`, read-only)
+
+| Gate | Result | Detail |
+|---|---|---|
+| `build_script_helpers` | `PASS` | `7/7` helpers in `build-kingkong11.sh` |
+| `modules_tar` | `PASS` | `117/117` `.ko` in `modules.tar.gz` match `7.3.8-g7422c739310e SMP preempt mod_unload aarch64` (`src=out (expected_vermagic)`) |
+| `modules_dir` | `PASS` | `117/117` `.ko` in `/lib/modules/7.3.8-g7422c739310e` verified via `verify_module_vermagic` (`mod_unload` present) |
+| `rollback_image` | `PASS` | `present`: readable `boot_a-rollback-*.img` for `7.3.8-g7422c739310e` (checksums omitted) |
+| `cmdline_ramoops` | `PASS` | `DEFAULT_CMDLINE`: single `ramoops.*` key set (`6` keys, `0` duplicates, `ecc=1`, `ftrace_size=0`) |
+| `boot_img` | `PASS` | `boot.img`: AVB v4 valid, release `7.3.8-g7422c739310e`, single `ramoops.*` key set (`6` keys, `0` duplicates, `ecc=1`, `ftrace_size=0`) |
+| `dts_ramoops` | `PASS` | `mt6855-cubot-kingkong-11.dts`: `chosen/bootargs` clean, `ramoops@48090000` aligned (`ecc-size=16`, `max-reason=4`) |
+| **Overall** | **`PREFLIGHT_RESULT=PASS failed_gates=none`** | `exit_code=0` |
+
+### 5. Source-only, gated Wi-Fi `WLAN_QUIET_RX_REPLAY` patch
+
+- Added repo-versioned unified diff [wlan-quiet-rx-replay.diff](wlan-quiet-rx-replay.diff) (dual `GPL-2.0 OR BSD-3-Clause`, explicitly marked **SOURCE-ONLY / GATED**, not built into `/lib/modules`, not loaded/reloaded, requires owner-approved flash/maintenance window to rebuild `wlan_drv_gen4m_6855.ko`).
+- Hardened `scripts/build-mt6855-wifi.sh` to validate `WLAN_QUIET_RX_REPLAY` strictly accepts only `0` or `1` (rejecting e.g. `2`, `yes`, `true` loudly with `ERROR:`) and cross-reference `wlan-quiet-rx-replay.diff`.
+- Scratch-only proof against read-only `~/github_repos/beryl-mainline-linux/drivers/wlan_gen4m/nic/que_mgt.c` (deleted after): `patch --fuzz=0` with `wlan-quiet-rx-replay.diff` matches `patch_wlan_quiet_rx_replay()` byte-for-byte (`DIFF_MATCHES_PATCH_HELPER=OK`); single-object compile of `nic/que_mgt.o` succeeded (`1095608 B`, ELF 64-bit LSB relocatable `aarch64`, `qmHandleRxReplay` present, `TRACE` replay count `= 1`, `WARN` replay count `= 0`, `SCRATCH_KO_COUNT=0`).
+
+### 6. Host unit tests & remaining gates
+
+- Host unit tests (`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v`): `test_kingkong_11_preflight_gate.py` (`9/9 OK`, incl. new `test_bundle_with_sha256sums_passes_silently_without_leaking_hashes`), `test_build_script_staging.py` (`20/20 OK`, incl. new `test_wifi_quiet_rx_replay_diff_and_flag_validation` and `test_issue119_next_cycle_runbook_contract`), `test_kernel_update_gpu_verify.py` (`26/26 OK`) — **`55/55 OK`** (`21.806s`).
+- Remaining gates (issue `#119` stays **OPEN**):
+  1. Live soak `>= 48 h` uninterrupted uptime (`>= 2027-01-01T07:16:32Z`) or an attributed reset cause.
+  2. Owner-approved flash + separate reboot window for `out/dist-next-119-stage10` (`ramoops` dedup + `ecc=1`, [ISSUE-119-NEXT-CYCLE-RUNBOOK.md](ISSUE-119-NEXT-CYCLE-RUNBOOK.md)).
+  3. Owner sign-off on `journald-persistent-next.conf` (`SyncIntervalSec`) + `systemd-journald` restart post-soak.
+  4. Wi-Fi `WLAN_QUIET_RX_REPLAY=1` module rebuild + reload/reboot (owner flash window, [wlan-quiet-rx-replay.diff](wlan-quiet-rx-replay.diff)).
+  5. MT6363 `PONSTS`/`POFFSTS` datasheet decode and LK `bootreason`/`WDT_STA` debug window.

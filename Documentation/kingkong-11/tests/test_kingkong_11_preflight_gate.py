@@ -603,6 +603,39 @@ class TestPreflightGate(unittest.TestCase):
         self.assertIn("FAIL build_script_helpers:", res_weak.stdout)
         self.assertIn("pack_boot_img", res_weak.stdout)
 
+    def test_bundle_with_sha256sums_passes_silently_without_leaking_hashes(self):
+        """#119 stage 10: staged bundle layout (incl. SHA256SUMS) passes all 7
+        gates with zero writes and never echoes checksums."""
+        _, _, mod_parent = self._make_passing_fixture()
+        default_cmd = gate.extract_default_cmdline(
+            BUILD_SCRIPT.read_text(encoding="utf-8"), BUILD_SCRIPT
+        )
+        _write_fake_boot_v4_avb(
+            self.dist / "boot.img",
+            self.next_krel,
+            f"{default_cmd} root=PARTLABEL=linux rootfstype=ext4 rw rootwait",
+        )
+        dummy_hash = "0" * 64
+        (self.dist / "SHA256SUMS").write_text(
+            f"{dummy_hash}  boot.img\n{dummy_hash}  modules.tar.gz\n",
+            encoding="utf-8",
+        )
+        before = _snapshot_tree(self.root)
+        res = self._run_cli([
+            "--dry-run",
+            "--dist-dir", str(self.dist),
+            "--out-dir", str(self.out_dir),
+            "--modules-dir", str(mod_parent),
+            "--rollback-dir", str(self.rollback_dir),
+            "--running-release", self.running_krel,
+            "--slot", "a",
+        ])
+        after = _snapshot_tree(self.root)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(before, after)
+        self.assertIn("PREFLIGHT_RESULT=PASS failed_gates=none", res.stdout)
+        self.assertIsNone(HEX64_RE.search(res.stdout))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

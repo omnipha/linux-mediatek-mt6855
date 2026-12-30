@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+#
+# Issue #119 (stage 10) — Source-only, GATED next-cycle Wi-Fi log-spam patch.
+#
+# STATUS: SOURCE-ONLY / GATED.
+#   - NOT built into /lib/modules.
+#   - NOT loaded, NOT reloaded, NO reboot performed.
+#   - Vendor source lives read-only outside this repo at:
+#       ~/github_repos/beryl-mainline-linux/drivers/wlan_gen4m/nic/que_mgt.c
+#   - Applied only into the scratch staging tree by scripts/build-mt6855-wifi.sh
+#     (patch_wlan_quiet_rx_replay()) when WLAN_QUIET_RX_REPLAY=1.
+#   - Activating this change on the phone requires an OWNER-APPROVED flash /
+#     maintenance window: rebuild the Wi-Fi module stack with
+#     scripts/build-mt6855-wifi.sh against the target kernel tree, repackage
+#     modules.tar.gz, and reload/reboot in that window.
+#
+# Effect:
+#   Demotes the qmHandleRxReplay broadcast replay drop log from WARN to TRACE.
+#   At default CFG_DEFAULT_DBG_LEVEL=0x03 (DBG_QM_IDX 0x17: 0x03), TRACE is
+#   masked off while genuine QM ERROR/WARN messages stay enabled and the
+#   replay packet drop ("return TRUE;") remains unchanged.
+#
+# Rollback / runtime toggle:
+#   - Build-time opt-out: WLAN_QUIET_RX_REPLAY=0 scripts/build-mt6855-wifi.sh
+#   - Runtime re-enable without rebuilding: /proc/net/wlan/dbgLevel (0x17:0x13)
+#
+# Unpatched follow-up contributors (separate scope, not modified here):
+#   - mgmt/hs20.c:373 ("Drop Gratuitous ARP", kalPrint)
+#   - nic/que_mgt.c:3817 ("Mark NULL the Packet for Dropped Packet %u")
+--- a/drivers/wlan_gen4m/nic/que_mgt.c
++++ b/drivers/wlan_gen4m/nic/que_mgt.c
+@@ -10014,7 +10014,7 @@
+ 		prDetRplyInfo->arReplayPNInfo[ucKeyID].auPN[5]);
+ 	if (qmRxDetectReplay(pucPN,
+ 			prDetRplyInfo->arReplayPNInfo[ucKeyID].auPN)) {
+-		DBGLOG_LIMITED(QM, WARN, "Drop BC replay packet!\n");
++		DBGLOG_LIMITED(QM, TRACE, "Drop BC replay packet!\n");
+ 		return TRUE;
+ 	}
+ 
