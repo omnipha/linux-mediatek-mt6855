@@ -130,6 +130,19 @@ class TestRootfsSyncIsolated(unittest.TestCase):
         self.assertEqual(_sha256(staged_getty), _sha256(GETTY_SCRIPT))
         self.assertEqual(_sha256(staged_sync), _sha256(SYNC_SCRIPT))
 
+        # #119 stage 12: staged journald drop-in matches journald-persistent-next.conf.
+        jd = self.root / "etc/systemd/journald.conf.d/99-kingkong11-persistent.conf"
+        self.assertEqual(stat.S_IMODE(os.lstat(jd).st_mode), 0o644)
+        jd_text = jd.read_text(encoding="utf-8")
+        for expected_line in (
+            "Storage=persistent",
+            "SystemMaxUse=2G",
+            "SystemKeepFree=4G",
+            "RuntimeMaxUse=64M",
+            "SyncIntervalSec=5s",
+        ):
+            self.assertIn(expected_line, jd_text)
+
     def test_stages_strict_gpu_init_and_unit(self):
         """Issue #98: strict gpu-init + unit staged, deck Requires it."""
         res = self._run_sync()

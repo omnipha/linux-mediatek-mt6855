@@ -749,6 +749,62 @@ class TestBuildScriptStaging(unittest.TestCase):
         self.assertNotRegex(text, r"\b[0-9a-f]{64}\b")
         self.assertNotIn("dd if=", text)
 
+    def test_issue119_post_soak_maintenance_runbook_contract(self):
+        """#119 stage 12: section 8 defines separate owner-approved steps
+        (a) journald -> (b) optional WLAN reload -> (c) boot_a flash -> (d) reboot,
+        each with approval, verification, and rollback, plus hand-off command."""
+        import configparser
+
+        runbook = REPO_ROOT / "Documentation/kingkong-11/ISSUE-119-NEXT-CYCLE-RUNBOOK.md"
+        text = runbook.read_text(encoding="utf-8")
+        self.assertIn("## 8. Post-soak maintenance sequence", text)
+        sec8 = text.split("## 8. Post-soak maintenance sequence", 1)[1]
+
+        markers = [
+            "### 8.0 One-command soak-milestone hand-off",
+            "### Step (a): `journald` drop-in install + `systemd-journald` restart",
+            "### Step (b): Optional standalone `wlan_drv_gen4m_6855.ko` swap + module reload",
+            "### Step (c): `boot_a` flash of the stage-11 bundle",
+            "### Step (d): Separate reboot decision",
+        ]
+        positions = [sec8.index(m) for m in markers]
+        self.assertEqual(positions, sorted(positions), "steps must be ordered (a)->(b)->(c)->(d)")
+
+        # Every step (a)-(d) must state its own approval, verification, and rollback.
+        for idx, heading in enumerate(markers[1:], start=1):
+            start = sec8.index(heading)
+            end = sec8.index(markers[idx + 1]) if idx + 1 < len(markers) else len(sec8)
+            chunk = sec8[start:end]
+            self.assertIn("**Approval requirement:**", chunk, heading)
+            self.assertIn("SEPARATE OWNER APPROVAL REQUIRED", chunk, heading)
+            self.assertIn("**Verification command:**", chunk, heading)
+            self.assertIn("**Rollback:**", chunk, heading)
+
+        # Specific guardrails.
+        self.assertIn("--with-preflight", sec8)
+        self.assertIn("--target-milestone-utc 2027-01-01T07:16:32Z", sec8)
+        self.assertIn("Non-Wi-Fi fallback", sec8)
+        self.assertIn("modules.tar.gz", sec8)
+        self.assertIn("99-kingkong11-persistent.conf.pre-stage12", sec8)
+        self.assertIn("journald_dropin", text)
+
+        # In-repo kingkong-11-rootfs-sync heredoc must match journald-persistent-next.conf.
+        prop = REPO_ROOT / "Documentation/kingkong-11/journald-persistent-next.conf"
+        sync = REPO_ROOT / "Documentation/kingkong-11/kingkong-11-rootfs-sync"
+        m = re.search(
+            r'^cat > "\$\{ROOT\}/etc/systemd/journald\.conf\.d/99-kingkong11-persistent\.conf" <<\'EOF\'\n(.*?)\nEOF$',
+            sync.read_text(encoding="utf-8"),
+            re.M | re.S,
+        )
+        self.assertIsNotNone(m, "journald heredoc missing in kingkong-11-rootfs-sync")
+        cp_prop = configparser.ConfigParser()
+        cp_prop.optionxform = str
+        cp_prop.read_string(prop.read_text(encoding="utf-8"))
+        cp_sync = configparser.ConfigParser()
+        cp_sync.optionxform = str
+        cp_sync.read_string(m.group(1))
+        self.assertEqual(dict(cp_prop["Journal"]), dict(cp_sync["Journal"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

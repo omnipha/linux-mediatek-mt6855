@@ -4,8 +4,20 @@
 
 Run before an owner-approved flash window to catch #98 vermagic/mod_unload
 mismatches, missing/unreadable rollback dumps for the currently running release,
-duplicate/invalid ramoops cmdline parameters, or DTS/cmdline drift — without
-booting, flashing, loading modules, restarting services, or writing any files.
+duplicate/invalid ramoops cmdline parameters, DTS/cmdline drift, or journald
+drop-in parity/consistency drift — without booting, flashing, loading modules,
+restarting services, or writing any files.
+
+The journald_dropin gate reports one of three explicit states:
+  - PASS: repo journald-persistent.conf matches installed drop-in (no
+    overriding sibling *.conf), and journald-persistent-next.conf matches
+    kingkong-11-rootfs-sync.
+  - MISSING_INSTALLED: installed drop-in is absent (non-fatal on host/CI),
+    while repo journald-persistent.conf is valid and
+    journald-persistent-next.conf matches kingkong-11-rootfs-sync.
+  - FAIL: any repo/installed directive mismatch, next-vs-rootfs-sync mismatch,
+    missing/duplicate/malformed config or heredoc, overriding sibling *.conf,
+    or unreadable installed drop-in.
 
 Repo-only tool: do NOT install into /usr/local/sbin or /etc/systemd while an
 active soak is running. Strictly read-only: never writes files (not even temp
@@ -61,6 +73,23 @@ REQUIRED_BUILD_HELPERS = (
 BOOT_PARTITION_SIZE = 64 * 1024 * 1024
 BOOT_MAGIC = b"ANDROID!"
 CMD_TIMEOUT_S = 30.0
+JOURNALD_REPO_CONF_REL = Path("Documentation/kingkong-11/journald-persistent.conf")
+JOURNALD_NEXT_CONF_REL = Path("Documentation/kingkong-11/journald-persistent-next.conf")
+JOURNALD_ROOTFS_SYNC_REL = Path("Documentation/kingkong-11/kingkong-11-rootfs-sync")
+JOURNALD_INSTALLED_CONF_DEFAULT = Path(
+    "/etc/systemd/journald.conf.d/99-kingkong11-persistent.conf"
+)
+REQUIRED_JOURNALD_KEYS = (
+    "Storage",
+    "SystemMaxUse",
+    "SystemKeepFree",
+    "RuntimeMaxUse",
+    "SyncIntervalSec",
+)
+ROOTFS_SYNC_JOURNALD_HEREDOC_RE = re.compile(
+    r'^cat > "\$\{ROOT\}/etc/systemd/journald\.conf\.d/99-kingkong11-persistent\.conf" <<\'EOF\'\n(.*?)\nEOF$',
+    re.M | re.S,
+)
 
 
 def load_kernel_update_module(path: Path = KERNEL_UPDATE_DEFAULT):
@@ -676,6 +705,315 @@ def resolve_expected_release_str(
     return "", ""
 
 
+def parse_journald_directives(
+    text: str, label: str, *, require_journal_section: bool = True
+) -> tuple[dict[str, str] | None, str | None]:
+    """Strictly parse [Journal] key=value directives (comments/blanks ignored)."""
+    section: str | None = None
+    saw_journal = False
+    directives: dict[str, str] = {}
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        s = raw.strip()
+        if not s or s.startswith("#") or s.startswith(";"):
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            section = s[1:-1].strip()
+            if section != "Journal":
+                return None, f"{label}:{lineno}: unexpected section [{section}] (expected [Journal])"
+            saw_journal = True
+            continue
+        if section != "Journal":
+            return None, f"{label}:{lineno}: directive outside [Journal] section"
+        if "=" not in s:
+            return None, f"{label}:{lineno}: malformed directive without '='"
+        key, val = s.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key or not val:
+            return None, f"{label}:{lineno}: empty key or value in [Journal] directive"
+        if key in directives:
+            return None, f"{label}:{lineno}: duplicate [Journal] key '{key}'"
+        directives[key] = val
+    if require_journal_section and not saw_journal:
+        return None, f"{label}: missing [Journal] section"
+    return directives, None
+
+
+def _diff_directives(
+    left: dict[str, str],
+    right: dict[str, str],
+    left_label: str,
+    right_label: str,
+) -> list[str]:
+    diffs: list[str] = []
+    for key in sorted(set(left) | set(right)):
+        if key not in left:
+            diffs.append(f"{key}({left_label}=<absent> != {right_label}={right[key]})")
+        elif key not in right:
+            diffs.append(f"{key}({left_label}={left[key]} != {right_label}=<absent>)")
+        elif left[key] != right[key]:
+            diffs.append(f"{key}({left_label}={left[key]} != {right_label}={right[key]})")
+    return diffs
+
+
+def _validate_required_journald_keys(
+    directives: dict[str, str], label: str
+) -> str | None:
+    missing = [k for k in REQUIRED_JOURNALD_KEYS if k not in directives]
+    if missing:
+        return f"{label}: missing required directive(s): {', '.join(missing)}"
+    if directives["Storage"] != "persistent":
+        return f"{label}: Storage={directives['Storage']!r} (expected 'persistent')"
+    return None
+
+
+def extract_rootfs_sync_journald_conf(
+    script_text: str, script_path: Path
+) -> tuple[str | None, str | None]:
+    """Extract the single 99-kingkong11-persistent.conf heredoc from rootfs-sync."""
+    matches = ROOTFS_SYNC_JOURNALD_HEREDOC_RE.findall(script_text)
+    if len(matches) == 0:
+        return (
+            None,
+            f"{script_path.name}: 99-kingkong11-persistent.conf heredoc not found",
+        )
+    if len(matches) > 1:
+        return (
+            None,
+            f"{script_path.name}: expected 1 99-kingkong11-persistent.conf heredoc, found {len(matches)}",
+        )
+    return matches[0], None
+
+
+def _check_journald_sibling_overrides(
+    installed_conf: Path, managed_keys: set[str]
+) -> tuple[list[str], str | None]:
+    """Detect later-sorting *.conf siblings that override managed [Journal] keys."""
+    parent = installed_conf.parent
+    try:
+        names = sorted(os.listdir(parent))
+    except OSError as exc:
+        return [], f"cannot inspect {parent} ({type(exc).__name__})"
+
+    overrides: list[str] = []
+    for name in names:
+        if not name.endswith(".conf") or name == installed_conf.name or name < installed_conf.name:
+            continue
+        sib = parent / name
+        try:
+            sib_text = sib.read_text(encoding="utf-8", errors="replace")
+        except PermissionError:
+            return [], f"cannot read sibling drop-in {name} (PermissionError)"
+        except OSError as exc:
+            return [], f"cannot read sibling drop-in {name} ({type(exc).__name__})"
+        sib_dirs, sib_err = parse_journald_directives(
+            sib_text, name, require_journal_section=False
+        )
+        if sib_err or sib_dirs is None:
+            overrides.append(f"{name}(parse_error)")
+            continue
+        hit_keys = sorted(managed_keys & set(sib_dirs))
+        if hit_keys:
+            overrides.append(f"{name}({','.join(hit_keys)})")
+    return overrides, None
+
+
+def check_journald_dropin_gate(
+    repo_conf: Path,
+    next_conf: Path,
+    rootfs_sync: Path,
+    installed_conf: Path,
+) -> tuple[str, str, dict]:
+    """Read-only parity and consistency gate for the journald drop-in chain.
+
+    Checks:
+      1. journald-persistent-next.conf vs kingkong-11-rootfs-sync heredoc.
+      2. journald-persistent.conf vs installed 99-kingkong11-persistent.conf
+         (plus later-sorting sibling override detection).
+    Returns (status, detail, meta) with status in PASS / MISSING_INSTALLED / FAIL.
+    """
+    meta: dict = {
+        "installed_state": "unknown",
+        "pending_next_diff": [],
+        "next_vs_rootfs_sync": "unchecked",
+        "repo_vs_installed": "unchecked",
+    }
+
+    loaded_texts: dict[str, str] = {}
+    parsed: dict[str, dict[str, str]] = {}
+    for key, path, label in (
+        ("repo", repo_conf, repo_conf.name),
+        ("next", next_conf, next_conf.name),
+    ):
+        if not path.is_file():
+            return "FAIL", f"missing journald config: {path}", meta
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return "FAIL", f"unreadable journald config {label} ({type(exc).__name__})", meta
+        dirs, err = parse_journald_directives(text, label)
+        if err or dirs is None:
+            return "FAIL", err or f"failed parsing {label}", meta
+        req_err = _validate_required_journald_keys(dirs, label)
+        if req_err:
+            return "FAIL", req_err, meta
+        loaded_texts[key] = text
+        parsed[key] = dirs
+
+    if not rootfs_sync.is_file():
+        return "FAIL", f"missing rootfs-sync script: {rootfs_sync}", meta
+    try:
+        sync_text = rootfs_sync.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return "FAIL", f"unreadable rootfs-sync ({type(exc).__name__})", meta
+    heredoc_text, hd_err = extract_rootfs_sync_journald_conf(sync_text, rootfs_sync)
+    if hd_err or heredoc_text is None:
+        return "FAIL", hd_err or "failed extracting rootfs-sync journald heredoc", meta
+    sync_dirs, sync_err = parse_journald_directives(
+        heredoc_text, f"{rootfs_sync.name}:99-kingkong11-persistent.conf"
+    )
+    if sync_err or sync_dirs is None:
+        return "FAIL", sync_err or "failed parsing rootfs-sync journald heredoc", meta
+    req_err = _validate_required_journald_keys(
+        sync_dirs, f"{rootfs_sync.name}:99-kingkong11-persistent.conf"
+    )
+    if req_err:
+        return "FAIL", req_err, meta
+
+    next_sync_diffs = _diff_directives(
+        parsed["next"], sync_dirs, "next", "rootfs_sync"
+    )
+    if next_sync_diffs:
+        meta["next_vs_rootfs_sync"] = "diverged"
+        meta["next_vs_rootfs_sync_diffs"] = next_sync_diffs
+        return (
+            "FAIL",
+            f"journald-persistent-next.conf vs {rootfs_sync.name} mismatch: "
+            f"{'; '.join(next_sync_diffs)}",
+            meta,
+        )
+    meta["next_vs_rootfs_sync"] = "match"
+
+    pending_diffs = _diff_directives(
+        parsed["repo"], parsed["next"], "repo", "next"
+    )
+    meta["pending_next_diff"] = pending_diffs
+    pending_desc = (
+        "; ".join(pending_diffs) if pending_diffs else "none"
+    )
+
+    # Check installed drop-in without crashing when absent.
+    try:
+        is_link = os.path.islink(installed_conf)
+        st = os.stat(installed_conf)
+    except FileNotFoundError:
+        if os.path.islink(installed_conf):
+            meta["installed_state"] = "broken_symlink"
+            return (
+                "FAIL",
+                f"installed journald drop-in is a broken symlink: {installed_conf}",
+                meta,
+            )
+        meta["installed_state"] = "absent"
+        meta["repo_vs_installed"] = "installed_absent"
+        return (
+            "MISSING_INSTALLED",
+            f"installed_absent: {installed_conf} not installed; "
+            f"{repo_conf.name} valid ({len(parsed['repo'])} directives); "
+            f"{next_conf.name} == {rootfs_sync.name} ({len(sync_dirs)} directives); "
+            f"pending_next_diff={pending_desc}",
+            meta,
+        )
+    except PermissionError:
+        meta["installed_state"] = "unreadable"
+        return (
+            "FAIL",
+            f"cannot inspect installed journald drop-in {installed_conf} (PermissionError)",
+            meta,
+        )
+    except OSError as exc:
+        meta["installed_state"] = "error"
+        return (
+            "FAIL",
+            f"cannot inspect installed journald drop-in {installed_conf} ({type(exc).__name__})",
+            meta,
+        )
+
+    if not os.path.isfile(installed_conf):
+        meta["installed_state"] = "not_regular_file"
+        return (
+            "FAIL",
+            f"installed journald drop-in is not a regular file: {installed_conf}",
+            meta,
+        )
+    del is_link, st
+
+    try:
+        inst_text = installed_conf.read_text(encoding="utf-8", errors="replace")
+    except PermissionError:
+        meta["installed_state"] = "unreadable"
+        return (
+            "FAIL",
+            f"cannot read installed journald drop-in {installed_conf} (PermissionError)",
+            meta,
+        )
+    except OSError as exc:
+        meta["installed_state"] = "error"
+        return (
+            "FAIL",
+            f"cannot read installed journald drop-in {installed_conf} ({type(exc).__name__})",
+            meta,
+        )
+    meta["installed_state"] = "present"
+
+    inst_dirs, inst_err = parse_journald_directives(inst_text, installed_conf.name)
+    if inst_err or inst_dirs is None:
+        return "FAIL", inst_err or f"failed parsing {installed_conf.name}", meta
+    req_err = _validate_required_journald_keys(inst_dirs, installed_conf.name)
+    if req_err:
+        return "FAIL", req_err, meta
+
+    repo_inst_diffs = _diff_directives(
+        parsed["repo"], inst_dirs, "repo", "installed"
+    )
+    if repo_inst_diffs:
+        meta["repo_vs_installed"] = "diverged"
+        meta["repo_vs_installed_diffs"] = repo_inst_diffs
+        return (
+            "FAIL",
+            f"{repo_conf.name} vs installed {installed_conf.name} mismatch: "
+            f"{'; '.join(repo_inst_diffs)}",
+            meta,
+        )
+    meta["repo_vs_installed"] = "match"
+
+    overrides, sib_err = _check_journald_sibling_overrides(
+        installed_conf, set(parsed["repo"]) | set(REQUIRED_JOURNALD_KEYS)
+    )
+    if sib_err:
+        return "FAIL", sib_err, meta
+    if overrides:
+        meta["sibling_overrides"] = overrides
+        return (
+            "FAIL",
+            f"later-sorting journald drop-in(s) override managed key(s): "
+            f"{', '.join(overrides)}",
+            meta,
+        )
+
+    byte_identical = loaded_texts["repo"] == inst_text
+    meta["repo_installed_byte_identical"] = byte_identical
+    meta["directive_count"] = len(parsed["repo"])
+    return (
+        "PASS",
+        f"{repo_conf.name} == installed {installed_conf.name} "
+        f"({len(parsed['repo'])} directives, byte_identical={byte_identical}, "
+        f"0 overrides); {next_conf.name} == {rootfs_sync.name} "
+        f"({len(sync_dirs)} directives); pending_next_diff={pending_desc}",
+        meta,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="kingkong-11-preflight-gate",
@@ -711,6 +1049,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--root", dest="root_spec", default="PARTLABEL=linux")
     p.add_argument("--rootfstype", default="ext4")
     p.add_argument("--cmdline", dest="cmdline_override", default=None)
+    p.add_argument(
+        "--journald-repo-conf",
+        type=Path,
+        default=None,
+        help="Path to repo journald-persistent.conf.",
+    )
+    p.add_argument(
+        "--journald-next-conf",
+        type=Path,
+        default=None,
+        help="Path to repo journald-persistent-next.conf proposal.",
+    )
+    p.add_argument(
+        "--journald-rootfs-sync",
+        type=Path,
+        default=None,
+        help="Path to repo kingkong-11-rootfs-sync.",
+    )
+    p.add_argument(
+        "--journald-installed-conf",
+        type=Path,
+        default=JOURNALD_INSTALLED_CONF_DEFAULT,
+        help="Path to installed /etc/systemd/journald.conf.d/99-kingkong11-persistent.conf.",
+    )
     p.add_argument("--json", action="store_true", help="Emit structured JSON report.")
     return p
 
@@ -739,15 +1101,18 @@ def evaluate_gates(args: argparse.Namespace) -> dict:
     kk11 = load_kernel_update_module()
     results: list[dict] = []
 
-    def record(name: str, ok: bool, detail: str, meta: dict | None = None) -> None:
+    def record_status(name: str, status: str, detail: str, meta: dict | None = None) -> None:
         results.append(
             {
                 "gate": name,
-                "status": "PASS" if ok else "FAIL",
+                "status": status,
                 "detail": detail,
                 "meta": meta or {},
             }
         )
+
+    def record(name: str, ok: bool, detail: str, meta: dict | None = None) -> None:
+        record_status(name, "PASS" if ok else "FAIL", detail, meta)
 
     ok_helpers, msg_helpers, meta_helpers = check_build_script_helpers(build_script)
     record("build_script_helpers", ok_helpers, msg_helpers, meta_helpers)
@@ -871,7 +1236,17 @@ def evaluate_gates(args: argparse.Namespace) -> dict:
     ok_dts, msg_dts, meta_dts = check_dts_ramoops(dts_path)
     record("dts_ramoops", ok_dts, msg_dts, meta_dts)
 
-    failed = [r["gate"] for r in results if r["status"] != "PASS"]
+    jd_repo_conf = (args.journald_repo_conf or (repo_root / JOURNALD_REPO_CONF_REL)).resolve()
+    jd_next_conf = (args.journald_next_conf or (repo_root / JOURNALD_NEXT_CONF_REL)).resolve()
+    jd_rootfs_sync = (args.journald_rootfs_sync or (repo_root / JOURNALD_ROOTFS_SYNC_REL)).resolve()
+    jd_installed_conf = args.journald_installed_conf
+    jd_status, jd_detail, jd_meta = check_journald_dropin_gate(
+        jd_repo_conf, jd_next_conf, jd_rootfs_sync, jd_installed_conf
+    )
+    record_status("journald_dropin", jd_status, jd_detail, jd_meta)
+
+    failed = [r["gate"] for r in results if r["status"] == "FAIL"]
+    absent = [r["gate"] for r in results if r["status"] == "MISSING_INSTALLED"]
     return {
         "mode": "dry-run" if args.dry_run else "read-only",
         "result": "PASS" if not failed else "FAIL",
@@ -880,6 +1255,7 @@ def evaluate_gates(args: argparse.Namespace) -> dict:
         "expected_release_source": expected_rel_src or None,
         "slot": args.slot,
         "failed_gates": failed,
+        "absent_gates": absent,
         "gates": results,
     }
 
@@ -892,6 +1268,9 @@ def format_text_report(report: dict) -> str:
     ]
     for item in report["gates"]:
         lines.append(f"{item['status']} {item['gate']}: {item['detail']}")
+    absent = report.get("absent_gates") or []
+    if absent:
+        lines.append(f"INFO absent_gates={','.join(absent)} (non-fatal; documented state)")
     failed = report["failed_gates"]
     if failed:
         lines.append(f"PREFLIGHT_RESULT=FAIL failed_gates={','.join(failed)}")

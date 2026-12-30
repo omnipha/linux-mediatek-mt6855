@@ -437,6 +437,112 @@ class SoakReportTests(unittest.TestCase):
             # Verify --dry-run wrote zero files next to the log.
             self.assertEqual(sorted(p.name for p in t.iterdir()), ["soak-monitor.log"])
 
+    def test_handoff_verdict_milestone_reset_attributed_and_preflight(self):
+        """#119 stage 12: hand-off combines soak verdict (PASS/INCONCLUSIVE/
+        RESET_ATTRIBUTED), target milestone check, and pre-flight gate result."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            start = dt.datetime(2026, 12, 30, 7, 28, 33, tzinfo=dt.timezone.utc)
+            log_48h = t / "soak-48h.log"
+            log_48h.write_text("\n".join(make_clean_series(start, "c0ec119f", 193)) + "\n")
+            milestone = dt.datetime(2027, 1, 1, 7, 16, 32, tzinfo=dt.timezone.utc)
+
+            # Synthetic fake preflight gate module returning configurable result.
+            def write_fake_gate(name: str, result: str) -> Path:
+                p = t / name
+                p.write_text(
+                    "import argparse\n"
+                    "def build_parser():\n"
+                    "    p = argparse.ArgumentParser()\n"
+                    "    p.add_argument('--dry-run', action='store_true')\n"
+                    "    p.add_argument('--slot', default='a')\n"
+                    "    return p\n"
+                    "def evaluate_gates(args):\n"
+                    f"    return {{'result': {result!r}, 'failed_gates': [] if {result!r} == 'PASS' else ['journald_dropin'], "
+                    f"'gates': [{{'gate': 'journald_dropin', 'status': {result!r}, 'detail': 'synthetic'}}]}}\n",
+                    encoding="utf-8",
+                )
+                return p
+
+            pass_gate = write_fake_gate("gate_pass.py", "PASS")
+            fail_gate = write_fake_gate("gate_fail.py", "FAIL")
+
+            # Before milestone: even 48h samples cannot claim PASS yet.
+            r_early = rep.evaluate_soak_report(log_path=log_48h, include_extras=False)
+            rep.attach_handoff_verdict(
+                r_early,
+                target_milestone_utc=milestone,
+                with_preflight=True,
+                preflight_gate_path=pass_gate,
+                now=dt.datetime(2026, 12, 30, 10, 0, 0, tzinfo=dt.timezone.utc),
+            )
+            self.assertEqual(r_early["verdict"], "INCONCLUSIVE")
+            self.assertEqual(r_early["handoff"]["soak_outcome"], "INCONCLUSIVE")
+            self.assertFalse(r_early["handoff"]["milestone_reached"])
+            self.assertFalse(r_early["handoff"]["ready_for_owner_window"])
+            self.assertIn("before_milestone_utc(2027-01-01T07:16:32Z)", r_early["inconclusive_reasons"])
+
+            # At/after milestone with clean 48h + passing preflight: PASS and ready.
+            r_pass = rep.evaluate_soak_report(log_path=log_48h, include_extras=False)
+            rep.attach_handoff_verdict(
+                r_pass,
+                target_milestone_utc=milestone,
+                with_preflight=True,
+                preflight_gate_path=pass_gate,
+                now=milestone,
+            )
+            self.assertEqual(r_pass["verdict"], "PASS")
+            self.assertEqual(r_pass["handoff"]["soak_outcome"], "PASS")
+            self.assertTrue(r_pass["handoff"]["milestone_reached"])
+            self.assertTrue(r_pass["handoff"]["ready_for_owner_window"])
+            txt_pass = rep.format_human_report(r_pass)
+            self.assertIn("handoff_soak_outcome: PASS", txt_pass)
+            self.assertIn("handoff_preflight_result: PASS failed_gates=none", txt_pass)
+            self.assertIn("handoff_ready_for_owner_window: True", txt_pass)
+
+            # At/after milestone with failing preflight: not ready.
+            r_pf_fail = rep.evaluate_soak_report(log_path=log_48h, include_extras=False)
+            rep.attach_handoff_verdict(
+                r_pf_fail,
+                target_milestone_utc=milestone,
+                with_preflight=True,
+                preflight_gate_path=fail_gate,
+                now=milestone,
+            )
+            self.assertEqual(r_pf_fail["handoff"]["soak_outcome"], "PASS")
+            self.assertFalse(r_pf_fail["handoff"]["ready_for_owner_window"])
+
+            # Attributed reset BEFORE milestone still yields RESET_ATTRIBUTED and ready.
+            log_rst = t / "soak-rst.log"
+            rst_lines = make_clean_series(start, "aaaa1111", 2)
+            rst_lines.append(
+                fmt_sample(
+                    start + dt.timedelta(seconds=1800),
+                    "bbbb2222",
+                    90,
+                    prev_boot_id="aaaa1111",
+                    reset_detected=True,
+                    alert=True,
+                    alert_reasons="reset_detected,wdt_sta_nonzero",
+                    wdt_bootstatus=32,
+                    wdt_sta="0x80000000",
+                    pstore_fs_count=1,
+                )
+            )
+            log_rst.write_text("\n".join(rst_lines) + "\n")
+            r_rst = rep.evaluate_soak_report(log_path=log_rst, include_extras=False)
+            rep.attach_handoff_verdict(
+                r_rst,
+                target_milestone_utc=milestone,
+                with_preflight=True,
+                preflight_gate_path=pass_gate,
+                now=dt.datetime(2026, 12, 30, 12, 0, 0, tzinfo=dt.timezone.utc),
+            )
+            self.assertEqual(r_rst["verdict"], "FAIL")
+            self.assertEqual(r_rst["handoff"]["soak_outcome"], "RESET_ATTRIBUTED")
+            self.assertIn("reset_detected(1)", r_rst["handoff"]["attribution_codes"])
+            self.assertTrue(r_rst["handoff"]["ready_for_owner_window"])
+
 
 if __name__ == "__main__":
     unittest.main()

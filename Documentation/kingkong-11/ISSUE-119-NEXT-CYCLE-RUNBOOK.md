@@ -17,7 +17,7 @@
 - **Scope note:**
   - `mt6855-cubot-kingkong-11.dts` cleanup (`chosen/bootargs` + `ramoops@48090000` `ecc-size=<16>`) takes effect on a full kernel/DTB rebuild; Android boot header v4 does not embed a DTB in `boot.img`. The `boot.img` cmdline already applies the deduped `ramoops.*` key set and `ramoops.ecc=1` via `kernel/params.c` last-wins on boot (cleanly zapping the prior `ecc=0` buffer on the first boot).
   - `Documentation/kingkong-11/wlan-quiet-rx-replay.diff` (`WLAN_QUIET_RX_REPLAY=1`) **is built and vermagic-verified** in `out/dist-next-119-stage11/wifi-modules-stage11/wlan_drv_gen4m_6855.ko`, but is intentionally **NOT** packed inside `modules.tar.gz`, **NOT** installed into `/lib/modules`, and **NOT** loaded.
-  - `Documentation/kingkong-11/journald-persistent-next.conf` is **NOT** installed into `/etc/systemd/journald.conf.d/`; applying it requires owner sign-off on `SyncIntervalSec` and a post-soak `systemd-journald` restart.
+  - `Documentation/kingkong-11/journald-persistent-next.conf` is **NOT** installed into `/etc/systemd/journald.conf.d/` (live remains `SystemMaxUse=512M`, byte-identical to `Documentation/kingkong-11/journald-persistent.conf`). As of `#119` stage 12, `Documentation/kingkong-11/kingkong-11-rootfs-sync` carries the matching `SystemMaxUse=2G` heredoc **in-repo only** — do **not** run `kingkong-11-rootfs-sync` against `/` during the active soak. Applying the drop-in requires owner sign-off on `SystemMaxUse=2G` / `SyncIntervalSec=5s` and a post-soak `systemd-journald` restart (see section 8 step (a)).
 
 ## 2. Pre-conditions (all read-only, must hold before flash)
 
@@ -28,7 +28,7 @@
 3. **Active rollback dump present for the running release (`7.3.8-g7422c739310e`):**
    - `/root/boot_a-rollback-7.3.8-g7422c739310e.img` (`67108864 B`, mode `600`, `ANDROID!` v4, release `7.3.8-g7422c739310e`; checksums omitted).
    - Confirm pre-existing `/root/boot_a-rollback-*.img` files remain untouched.
-4. **Pre-flight gate dry-run exits `0` (`PREFLIGHT_RESULT=PASS failed_gates=none`):**
+4. **Pre-flight gate dry-run exits `0` (`PREFLIGHT_RESULT=PASS failed_gates=none`, `8/8` incl. `journald_dropin`):**
    ```sh
    sudo -n env PYTHONDONTWRITEBYTECODE=1 python3 Documentation/kingkong-11/kingkong-11-preflight-gate \
      --dry-run \
@@ -38,7 +38,7 @@
      --rollback-dir /root \
      --slot a
    ```
-   (Do **not** pass `wifi-modules-stage11/` as `--modules-dir`: that Wi-Fi-only directory intentionally omits the required GPU modules `mt6855-mfg-pwr.ko` and `pvrsrvkm_mt6855.ko`, so `modules_dir` fails loudly as expected.)
+   (Do **not** pass `wifi-modules-stage11/` as `--modules-dir`: that Wi-Fi-only directory intentionally omits the required GPU modules `mt6855-mfg-pwr.ko` and `pvrsrvkm_mt6855.ko`, so `modules_dir` fails loudly as expected. On a host/CI tree where `/etc/systemd/journald.conf.d/99-kingkong11-persistent.conf` is absent, `journald_dropin` reports the explicit non-fatal state `MISSING_INSTALLED` instead of crashing, while still enforcing `journald-persistent-next.conf` vs `kingkong-11-rootfs-sync` consistency.)
 5. **Bundle manifest integrity:** `(cd out/dist-next-119-stage11 && sha256sum -c SHA256SUMS)` exits `0` (`12/12` `OK`, incl. `wifi-modules-stage11/*.ko`; do not paste raw hashes into logs or docs).
 6. **Updater integrity:** `/usr/local/sbin/kingkong-11-kernel-update` matches `Documentation/kingkong-11/kingkong-11-kernel-update` (`diff -q`).
 7. **Power & connectivity:** battery adequately charged or external power connected; WLAN SSH shell open (plus non-Wi-Fi fallback such as `usb0` or local console before any standalone WLAN module reload); no background process holding `/dev/watchdog0` outside `kingkong-11-watchdog.service` (the updater stops and re-arms it automatically).
@@ -159,3 +159,116 @@ If Linux is unreachable after a bad flash, recover out-of-band via the Preloader
 ## 7. Gated Wi-Fi patch rebuild reference
 
 `Documentation/kingkong-11/wlan-quiet-rx-replay.diff` (`WLAN_QUIET_RX_REPLAY=1`) is already built and vermagic-verified in `out/dist-next-119-stage11/wifi-modules-stage11/` (scratch-only, never installed or loaded). To rebuild from scratch against a future kernel tree, run `scripts/build-mt6855-wifi.sh` with `WLAN_QUIET_RX_REPLAY=1` (opt-out: `WLAN_QUIET_RX_REPLAY=0`; runtime toggle without rebuilding: `/proc/net/wlan/dbgLevel` `0x17:0x13`).
+
+## 8. Post-soak maintenance sequence (separate owner approvals)
+
+> **DO NOT execute any step below during the active `#119` soak.** Each step requires its **own separate explicit owner approval**, must be executed in order `(a) -> (b) -> (c) -> (d)`, and must be verified before requesting approval for the next step. Never combine steps into a single unattended script and never pass `--reboot` to the updater.
+
+### 8.0 One-command soak-milestone hand-off (read-only, no service/timer installed)
+
+At or after `2027-01-01T07:16:32Z` (or earlier if an attributed reset fires), generate the combined soak verdict (`PASS` / `INCONCLUSIVE` / `RESET_ATTRIBUTED`) and `8/8` pre-flight gate result in one read-only command:
+
+```sh
+sudo -n env PYTHONDONTWRITEBYTECODE=1 python3 Documentation/kingkong-11/kingkong-11-soak-report \
+  --dry-run \
+  --with-preflight \
+  --target-milestone-utc 2027-01-01T07:16:32Z \
+  --preflight-dist-dir out/dist-next-119-stage11 \
+  --preflight-out-dir out \
+  --preflight-modules-dir /lib/modules/7.3.8-g7422c739310e \
+  --preflight-rollback-dir /root \
+  --preflight-slot a
+```
+
+Add `--json` for machine parsing or `--exit-code` (`0=PASS`, `1=FAIL`/`RESET_ATTRIBUTED`/preflight-`FAIL`, `2=INCONCLUSIVE`). Proceed to step `(a)` only after reviewing `handoff_soak_outcome`, `handoff_preflight_result`, and `handoff_ready_for_owner_window=True`.
+
+### Step (a): `journald` drop-in install + `systemd-journald` restart
+
+- **Approval requirement:** **SEPARATE OWNER APPROVAL REQUIRED** for `SystemMaxUse=2G` / `SyncIntervalSec=5s` (UFS write wear) **and** restarting `systemd-journald`.
+- **Apply commands:**
+  ```sh
+  # OWNER APPROVAL REQUIRED: back up live drop-in, install SystemMaxUse=2G, restart journald
+  sudo install -d -m 0700 /var/backups/kingkong11-ota && \
+  sudo cp -a /etc/systemd/journald.conf.d/99-kingkong11-persistent.conf \
+    /var/backups/kingkong11-ota/99-kingkong11-persistent.conf.pre-stage12 && \
+  awk '/99-kingkong11-persistent\.conf" <<'\''EOF'\''/{f=1; next} f && /^EOF$/{exit} f{print}' \
+    Documentation/kingkong-11/kingkong-11-rootfs-sync \
+    > Documentation/kingkong-11/journald-persistent.conf && \
+  sudo install -m 0644 Documentation/kingkong-11/journald-persistent.conf \
+    /etc/systemd/journald.conf.d/99-kingkong11-persistent.conf && \
+  sudo systemctl restart systemd-journald
+  ```
+- **Verification command:**
+  ```sh
+  systemctl is-active systemd-journald && \
+  sudo -n env PYTHONDONTWRITEBYTECODE=1 python3 Documentation/kingkong-11/kingkong-11-soak-report --dry-run | grep '^journal_pressure:' && \
+  sudo -n env PYTHONDONTWRITEBYTECODE=1 python3 Documentation/kingkong-11/kingkong-11-preflight-gate \
+    --dry-run \
+    --dist-dir out/dist-next-119-stage11 \
+    --out-dir out \
+    --modules-dir /lib/modules/7.3.8-g7422c739310e \
+    --rollback-dir /root \
+    --slot a | grep 'journald_dropin:'
+  # Expect journal_pressure status=ok (~22.9% of 2G) and PASS journald_dropin with pending_next_diff=none.
+  ```
+- **Rollback:**
+  ```sh
+  # OWNER APPROVAL REQUIRED: restore 512M drop-in and restart systemd-journald
+  sudo install -m 0644 /var/backups/kingkong11-ota/99-kingkong11-persistent.conf.pre-stage12 \
+    /etc/systemd/journald.conf.d/99-kingkong11-persistent.conf && \
+  cp -a /var/backups/kingkong11-ota/99-kingkong11-persistent.conf.pre-stage12 \
+    Documentation/kingkong-11/journald-persistent.conf && \
+  sudo systemctl restart systemd-journald
+  ```
+  (Note: keep `kingkong-11-rootfs-sync` aligned with `journald-persistent-next.conf` in-repo if rolling back only temporarily, or revert both in git if abandoning `SystemMaxUse=2G`.)
+
+### Step (b): Optional standalone `wlan_drv_gen4m_6855.ko` swap + module reload
+
+- **Requirement:** **Non-Wi-Fi fallback access (`usb0` SSH or local console) MUST be open and verified** before unloading `wlan_6855_axi` (which drops live Wi-Fi; `hci_mtk_stp` also declares `softdep pre: wlan_drv_gen4m_6855`). Skip this step if you prefer loading the module during step `(d)`'s reboot instead.
+- **Approval requirement:** **SEPARATE OWNER APPROVAL REQUIRED** for swapping `/lib/modules/7.3.8-g7422c739310e/extra/wlan_drv_gen4m_6855.ko` (section `3b`) **and** for the live module reload (section `4` Option B).
+- **Apply commands:** run section `3b` first, then (with non-Wi-Fi fallback open) run section `4` Option B (`sudo nmcli radio wifi off && sudo modprobe -r wlan_6855_axi && sudo modprobe wlan_drv_gen4m_6855 && sudo nmcli radio wifi on`).
+- **Verification command:**
+  ```sh
+  strings /lib/modules/7.3.8-g7422c739310e/extra/wlan_drv_gen4m_6855.ko | grep 'Drop BC replay packet' && \
+  cat /proc/net/wlan/dbgLevel | grep -i 'QM' && \
+  nmcli -f DEVICE,TYPE,STATE dev status && \
+  sudo -n env PYTHONDONTWRITEBYTECODE=1 python3 Documentation/kingkong-11/kingkong-11-preflight-gate \
+    --dry-run --dist-dir out/dist-next-119-stage11 --out-dir out \
+    --modules-dir /lib/modules/7.3.8-g7422c739310e --rollback-dir /root --slot a | grep 'modules_dir:'
+  # Expect 1x "(QM TRACE)", 0x "(QM WARN)", QM 0x17: 0x03, wlan0 connected, PASS modules_dir (117/117).
+  ```
+- **Rollback:**
+  ```sh
+  # OWNER APPROVAL REQUIRED (over non-Wi-Fi fallback): restore pre-stage11 module and reload
+  sudo install -m 0644 /var/backups/kingkong11-ota/wlan_drv_gen4m_6855.ko.pre-stage11 \
+    /lib/modules/7.3.8-g7422c739310e/extra/wlan_drv_gen4m_6855.ko && \
+  sudo depmod -a 7.3.8-g7422c739310e && \
+  sudo nmcli radio wifi off && \
+  sudo modprobe -r wlan_6855_axi && \
+  sudo modprobe wlan_drv_gen4m_6855 && \
+  sudo nmcli radio wifi on
+  ```
+  (Runtime logging toggle without replacing the module: write `0x17:0x13` to `/proc/net/wlan/dbgLevel`.)
+
+### Step (c): `boot_a` flash of the stage-11 bundle
+
+- **Approval requirement:** **SEPARATE OWNER APPROVAL REQUIRED** before running the section `3` `kingkong-11-kernel-update` write to `PARTLABEL=boot_a` (without `--reboot`).
+- **Important step `(b)` interaction:** `out/dist-next-119-stage11/modules.tar.gz` intentionally carries the **pre-patch** `wlan_drv_gen4m_6855.ko`. If step `(b)` ran earlier and you want to keep the quiet-RX-replay module across the upcoming reboot, re-run section `3b` (stage only, no reload needed) **after** section `3` and **before** step `(d)`'s reboot.
+- **Apply command:** run the exact section `3` command (no `--reboot`).
+- **Verification command:**
+  ```sh
+  sudo -n /usr/local/sbin/kingkong-11-kernel-update \
+    --verify-only \
+    --boot /home/user/github_repos/linux-mediatek-mt6855/out/dist-next-119-stage11/boot.img \
+    --modules-root /lib/modules \
+    --slot a && \
+  sudo -n ls -la /var/backups/kingkong11-ota/boot_a.prev.img
+  # Expect "VERIFY-ONLY OK" and readable boot_a.prev.img (do not print checksums).
+  ```
+- **Rollback:** follow section `6` verbatim (restore `/root/boot_a-rollback-7.3.8-g7422c739310e.img`, preferred, or `/var/backups/kingkong11-ota/boot_a.prev.img` via `kingkong-11-kernel-update` without `--reboot`; separate owner approval for the restore flash and for any reboot).
+
+### Step (d): Separate reboot decision
+
+- **Approval requirement:** **SEPARATE OWNER APPROVAL REQUIRED** for `sudo systemctl reboot` (section `4` Option A).
+- **Verification command:** execute all read-only checks in section `5` (`boot_id`, `uname -r`, `/proc/cmdline` single 6-key `ramoops.*` tail with `ecc=1`, `dmesg`, `/sys/fs/pstore`, `mtk-wdt/status`, `systemctl --failed`, core services, `wwan0`, `kingkong-11-soak-report --dry-run`, `117/117` `.ko` + `/proc/pvr/status`, and the `Drop BC replay packet` check if stage-11 Wi-Fi is staged).
+- **Rollback:** if the reboot regresses or fails to stabilise, follow section `6` to restore `/root/boot_a-rollback-7.3.8-g7422c739310e.img` (in-OS if Linux is reachable, or out-of-band via Preloader `0e8d:2000` / Antumbra if unreachable), then reboot with separate owner approval. Never relock the bootloader and never touch calibration or modem partitions.

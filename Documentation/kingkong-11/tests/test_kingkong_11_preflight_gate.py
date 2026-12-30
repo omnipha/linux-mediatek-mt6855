@@ -634,7 +634,157 @@ class TestPreflightGate(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(before, after)
         self.assertIn("PREFLIGHT_RESULT=PASS failed_gates=none", res.stdout)
+        self.assertIn("PASS journald_dropin:", res.stdout)
         self.assertIsNone(HEX64_RE.search(res.stdout))
+
+    def _make_journald_fixture(
+        self,
+        *,
+        repo_max: str = "512M",
+        next_max: str = "2G",
+        sync_max: str = "2G",
+        installed_max: str | None = "512M",
+        sync_extra_heredoc: bool = False,
+    ) -> dict[str, Path]:
+        jd_dir = self.root / "jd-fixture"
+        jd_dir.mkdir(exist_ok=True)
+        etc_dir = jd_dir / "etc-journald"
+        etc_dir.mkdir(exist_ok=True)
+
+        def conf_text(max_use: str) -> str:
+            return (
+                "# test drop-in\n"
+                "[Journal]\n"
+                "Storage=persistent\n"
+                f"SystemMaxUse={max_use}\n"
+                "SystemKeepFree=4G\n"
+                "RuntimeMaxUse=64M\n"
+                "SyncIntervalSec=5s\n"
+            )
+
+        repo_conf = jd_dir / "journald-persistent.conf"
+        repo_conf.write_text(conf_text(repo_max), encoding="utf-8")
+        next_conf = jd_dir / "journald-persistent-next.conf"
+        next_conf.write_text(conf_text(next_max), encoding="utf-8")
+
+        block = (
+            'cat > "${ROOT}/etc/systemd/journald.conf.d/99-kingkong11-persistent.conf" <<\'EOF\'\n'
+            + conf_text(sync_max)
+            + "EOF\n"
+        )
+        rootfs_sync = jd_dir / "kingkong-11-rootfs-sync"
+        rootfs_sync.write_text(
+            "#!/bin/sh\n" + block + (block if sync_extra_heredoc else ""),
+            encoding="utf-8",
+        )
+        installed_conf = etc_dir / "99-kingkong11-persistent.conf"
+        if installed_max is not None:
+            installed_conf.write_text(conf_text(installed_max), encoding="utf-8")
+        elif installed_conf.exists():
+            installed_conf.unlink()
+        return {
+            "repo": repo_conf,
+            "next": next_conf,
+            "sync": rootfs_sync,
+            "installed": installed_conf,
+            "etc_dir": etc_dir,
+        }
+
+    def test_journald_dropin_gate_pass_absent_and_divergent_fixtures(self):
+        """#119 stage 12: journald_dropin checks repo/installed parity and
+        next/rootfs-sync consistency, reports MISSING_INSTALLED cleanly when
+        absent, fails loudly on divergence/override/unreadable, and never writes."""
+        _, _, mod_parent = self._make_passing_fixture()
+
+        def base_args(fx: dict[str, Path]) -> list[str]:
+            return [
+                "--dry-run",
+                "--dist-dir", str(self.dist),
+                "--out-dir", str(self.out_dir),
+                "--modules-dir", str(mod_parent),
+                "--rollback-dir", str(self.rollback_dir),
+                "--running-release", self.running_krel,
+                "--journald-repo-conf", str(fx["repo"]),
+                "--journald-next-conf", str(fx["next"]),
+                "--journald-rootfs-sync", str(fx["sync"]),
+                "--journald-installed-conf", str(fx["installed"]),
+            ]
+
+        # 1. Passing parity with pending SystemMaxUse 512M->2G noted, zero writes.
+        fx_ok = self._make_journald_fixture()
+        before = _snapshot_tree(self.root)
+        res_ok = self._run_cli(base_args(fx_ok))
+        after = _snapshot_tree(self.root)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+        self.assertEqual(before, after, "dry-run must never write")
+        self.assertIn("PASS journald_dropin:", res_ok.stdout)
+        self.assertIn("pending_next_diff=SystemMaxUse(repo=512M != next=2G)", res_ok.stdout)
+        self.assertIn("PREFLIGHT_RESULT=PASS failed_gates=none", res_ok.stdout)
+
+        # 2. Absent installed drop-in yields explicit MISSING_INSTALLED (non-fatal).
+        fx_absent = self._make_journald_fixture(installed_max=None)
+        res_abs = self._run_cli([*base_args(fx_absent), "--json"])
+        self.assertEqual(res_abs.returncode, 0, res_abs.stdout + res_abs.stderr)
+        payload = json.loads(res_abs.stdout)
+        self.assertEqual(payload["result"], "PASS")
+        self.assertEqual(payload["failed_gates"], [])
+        self.assertEqual(payload["absent_gates"], ["journald_dropin"])
+        jd = next(g for g in payload["gates"] if g["gate"] == "journald_dropin")
+        self.assertEqual(jd["status"], "MISSING_INSTALLED")
+        self.assertEqual(jd["meta"]["installed_state"], "absent")
+        self.assertIn("installed_absent:", jd["detail"])
+
+        # 3. Divergent installed drop-in fails loudly with exact directive name.
+        fx_div_inst = self._make_journald_fixture(installed_max="128M")
+        res_di = self._run_cli(base_args(fx_div_inst))
+        self.assertNotEqual(res_di.returncode, 0)
+        self.assertIn("FAIL journald_dropin:", res_di.stdout)
+        self.assertIn("SystemMaxUse(repo=512M != installed=128M)", res_di.stdout)
+        self.assertIn("PREFLIGHT_RESULT=FAIL failed_gates=journald_dropin", res_di.stdout)
+
+        # 4. Divergent next-conf vs rootfs-sync fails loudly even if installed is absent.
+        fx_div_sync = self._make_journald_fixture(sync_max="512M", installed_max=None)
+        res_ds = self._run_cli(base_args(fx_div_sync))
+        self.assertNotEqual(res_ds.returncode, 0)
+        self.assertIn("FAIL journald_dropin:", res_ds.stdout)
+        self.assertIn("SystemMaxUse(next=2G != rootfs_sync=512M)", res_ds.stdout)
+        self.assertIn("PREFLIGHT_RESULT=FAIL failed_gates=journald_dropin", res_ds.stdout)
+
+        # 5. Duplicate heredoc in rootfs-sync fails loudly.
+        fx_dup = self._make_journald_fixture(sync_extra_heredoc=True)
+        res_dup = self._run_cli(base_args(fx_dup))
+        self.assertNotEqual(res_dup.returncode, 0)
+        self.assertIn("FAIL journald_dropin:", res_dup.stdout)
+        self.assertIn("found 2", res_dup.stdout)
+
+        # 6. Later-sorting sibling override in drop-in dir fails loudly.
+        fx_ov = self._make_journald_fixture()
+        (fx_ov["etc_dir"] / "99-zz-override.conf").write_text(
+            "[Journal]\nSystemMaxUse=64M\n", encoding="utf-8"
+        )
+        res_ov = self._run_cli(base_args(fx_ov))
+        self.assertNotEqual(res_ov.returncode, 0)
+        self.assertIn("FAIL journald_dropin:", res_ov.stdout)
+        self.assertIn("99-zz-override.conf(SystemMaxUse)", res_ov.stdout)
+
+        # 7. Unreadable installed drop-in (PermissionError) fails loudly.
+        fx_perm = self._make_journald_fixture()
+        with mock.patch("pathlib.Path.read_text", side_effect=PermissionError("denied")):
+            status, detail, meta = gate.check_journald_dropin_gate(
+                fx_perm["repo"], fx_perm["next"], fx_perm["sync"], fx_perm["installed"]
+            )
+            self.assertEqual(status, "FAIL")
+            self.assertIn("unreadable", detail)
+
+        # 8. Broken symlink fails loudly.
+        fx_sym = self._make_journald_fixture(installed_max=None)
+        fx_sym["installed"].symlink_to(fx_sym["etc_dir"] / "nonexistent.conf")
+        status_sym, detail_sym, meta_sym = gate.check_journald_dropin_gate(
+            fx_sym["repo"], fx_sym["next"], fx_sym["sync"], fx_sym["installed"]
+        )
+        self.assertEqual(status_sym, "FAIL")
+        self.assertEqual(meta_sym["installed_state"], "broken_symlink")
+        self.assertIn("broken symlink", detail_sym)
 
 
 if __name__ == "__main__":

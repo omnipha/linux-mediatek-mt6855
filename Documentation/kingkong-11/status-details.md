@@ -4617,3 +4617,45 @@ Built via `OUT_DIR=out OUT_MOD_DIR=out/wifi-modules-stage11 SCRATCH=/tmp/mt6855-
   2. Owner-approved flash + separate reboot window for `out/dist-next-119-stage11` (`ramoops` dedup + `ecc=1`, optional stage-11 `wlan_drv_gen4m_6855.ko`; [ISSUE-119-NEXT-CYCLE-RUNBOOK.md](ISSUE-119-NEXT-CYCLE-RUNBOOK.md)).
   3. Owner sign-off on `journald-persistent-next.conf` (`SyncIntervalSec`) + `systemd-journald` restart post-soak.
   4. MT6363 `PONSTS`/`POFFSTS` datasheet decode and LK `bootreason`/`WDT_STA` debug window.
+
+
+## 2026-12-30 — `#119` stage 12: post-soak maintenance gate, `journald` parity audit & hand-off (repo-only, no flash, no reboot, no service change)
+
+Repo-only preparation for post-soak gates 2 and 3 (no flash, no reboot, no module load/unload, no service/timer change, no install into `/lib/modules`, `/usr/local/sbin`, `/etc`, or `/var/lib`, no restart of `systemd-journald`). Issue `#119` remains **OPEN**.
+
+### 1. Read-only live soak check (clean)
+
+- **Host:** boot `c0ec119f`, kernel `7.3.8-g7422c739310e`, booted `2026-12-30 08:16:32 CET` (`2026-12-30T07:16:32Z`), `wwan0` `rx_bytes=2507313` / `rx_errors=0`, `systemctl --failed` `0`.
+- **Units:** `kingkong-11-modem`, `kingkong-11-speech`, `ModemManager`, `NetworkManager`, `deck` (system and `--user`), and `kingkong-11-soak-monitor.timer` all `active`.
+- **pstore & soak monitor:** `/sys/fs/pstore` empty (`0`), `/var/lib/systemd/pstore` unchanged (`3` pre-existing entries), `9/9` soak-monitor samples clean (`2026-12-30T07:28:33Z`..`2026-12-30T09:30:52Z`, latest `uptime_s=8059` / `2.24h`, `reset_detected=false`, `alert=false`, `alert_reasons=none`, `wdt_bootstatus=0`, `wdt_sta=0x00000000`, `wdt_live_sta=0x00000000`, `boot_diag_alerts=0`).
+- **Installed updater parity:** `/usr/local/sbin/kingkong-11-kernel-update` matches `Documentation/kingkong-11/kingkong-11-kernel-update` (`diff -q` OK).
+
+### 2. Read-only `journald` drop-in chain audit & repo-only alignment
+
+- **Installed config (untouched):** `/etc/systemd/journald.conf.d/99-kingkong11-persistent.conf` (`0644 root:root`, dir `0755 root:root`) has `Storage=persistent`, `SystemMaxUse=512M`, `SystemKeepFree=4G`, `RuntimeMaxUse=64M`, `SyncIntervalSec=5s` — byte-identical to `Documentation/kingkong-11/journald-persistent.conf`. `/etc/systemd/journald.conf` defines no overrides; `/run/systemd/journald.conf.d/` is absent; `/usr/lib/systemd/journald.conf.d/syslog.conf` sets only `ForwardToSyslog=yes` (no overlap with managed keys).
+- **Divergence found:** `Documentation/kingkong-11/journald-persistent-next.conf` proposed `SystemMaxUse=2G`, while `Documentation/kingkong-11/kingkong-11-rootfs-sync` heredoc still carried `SystemMaxUse=512M` (all other 4 directives identical: `Storage=persistent`, `SystemKeepFree=4G`, `RuntimeMaxUse=64M`, `SyncIntervalSec=5s`).
+- **Repo-only resolution:** updated `kingkong-11-rootfs-sync`'s `99-kingkong11-persistent.conf` heredoc from `SystemMaxUse=512M` to `SystemMaxUse=2G` with an explicit warning comment not to execute `kingkong-11-rootfs-sync` against live `/` during the active `#119` soak, and updated `journald-persistent-next.conf` step 2 comment to reflect the in-repo alignment. `journald-persistent.conf` and live `/etc/systemd/journald.conf.d/99-kingkong11-persistent.conf` stay untouched at `SystemMaxUse=512M`.
+- **Live journal usage (counts/sizes only):** `469.2M` allocated per `journalctl --disk-usage` (`470M` `du -sh`, `721420288 B` apparent `du -sb`) against `512M` cap (`91.6%`, `warn`); `44` `*.journal` + `10` `*.journal~` = `54` files; `32` boots retained (`-31` `2026-12-20 21:28:42 CET`..`22:09:13 CET` to `0` `2026-12-30 08:16:48 CET`..`10:29:53 CET`; identifiers omitted). Root filesystem `/`: `205G` total, `41G` used, `154G` avail (`21%`).
+
+### 3. Pre-flight gate `journald_dropin` extension (read-only)
+
+- Extended `Documentation/kingkong-11/kingkong-11-preflight-gate` with the 8th gate `journald_dropin` (explicit states `PASS`, `MISSING_INSTALLED`, `FAIL`; strictly read-only, zero writes, zero service restarts). Checks `[Journal]` directive parity between `journald-persistent.conf` and the installed drop-in (plus later-sorting sibling `*.conf` override detection), and consistency between `journald-persistent-next.conf` and `kingkong-11-rootfs-sync`'s single heredoc.
+- **Live dry-run (`out/dist-next-119-stage11`, `sudo -n`):** `8/8` `PASS`, `PREFLIGHT_RESULT=PASS failed_gates=none`, `RC=0` (`byte_identical=True`, `0 overrides`, `pending_next_diff=SystemMaxUse(repo=512M != next=2G)`).
+- **Synthetic divergent fixture (temp dir, never `/etc`, `installed=SystemMaxUse=128M`):** `FAIL journald_dropin: journald-persistent.conf vs installed 99-kingkong11-persistent.conf mismatch: SystemMaxUse(repo=512M != installed=128M)`, `PREFLIGHT_RESULT=FAIL failed_gates=journald_dropin`, `RC=1`.
+- **Synthetic absent-installed fixture (temp dir):** `MISSING_INSTALLED journald_dropin: installed_absent: ...`, `INFO absent_gates=journald_dropin (non-fatal; documented state)`, `PREFLIGHT_RESULT=PASS failed_gates=none`, `RC=0`.
+
+### 4. Post-soak maintenance runbook & soak-milestone hand-off
+
+- Added `## 8. Post-soak maintenance sequence (separate owner approvals)` to [ISSUE-119-NEXT-CYCLE-RUNBOOK.md](ISSUE-119-NEXT-CYCLE-RUNBOOK.md) documenting individual owner-approved steps in order: `(a)` `journald` drop-in install + `systemd-journald` restart, `(b)` optional standalone `wlan_drv_gen4m_6855.ko` swap + reload (non-Wi-Fi fallback mandatory), `(c)` `boot_a` flash of `out/dist-next-119-stage11` (explicit note that `modules.tar.gz` carries pre-patch `wlan_drv_gen4m_6855.ko`), and `(d)` separate reboot decision — each with its own approval requirement, verification command, and rollback. Existing owner-approval warnings and section `6` rollback preserved verbatim in meaning.
+- Extended `Documentation/kingkong-11/kingkong-11-soak-report` with `--handoff` / `--with-preflight` / `--target-milestone-utc` (in-process read-only invocation of `kingkong-11-preflight-gate`, zero services/timers installed). Maps verdicts into `PASS` / `INCONCLUSIVE` / `RESET_ATTRIBUTED` / `FAIL` and marks `ready_for_owner_window=True` only when pre-flight passes and either `PASS` at/after the milestone or `RESET_ATTRIBUTED` fires.
+- **Live one-command hand-off (`--dry-run --with-preflight --target-milestone-utc 2027-01-01T07:16:32Z --exit-code`):** `verdict: INCONCLUSIVE`, `handoff_soak_outcome: INCONCLUSIVE`, `handoff_milestone_target: 2027-01-01T07:16:32Z reached=False checked_at=2026-12-30T09:32:42Z`, `handoff_preflight_result: PASS failed_gates=none` (`8/8`), `handoff_ready_for_owner_window: False`, `RC=2`.
+
+### 5. Host unit tests & remaining gates
+
+- Extended `test_kingkong_11_preflight_gate.py`, `test_kingkong_11_soak_report.py`, `test_build_script_staging.py`, and `test_rootfs_sync.py`.
+- Full host test suite (`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s Documentation/kingkong-11/tests -p 'test_*.py' -t .`): **`364/364 OK`** (`87.291s`, `+3` tests vs stage 11's `361`).
+- Remaining gates (issue `#119` stays **OPEN**):
+  1. Live soak `>= 48 h` uninterrupted uptime (`>= 2027-01-01T07:16:32Z`) or an attributed reset cause.
+  2. Owner-approved flash + separate reboot window for `out/dist-next-119-stage11` (`ramoops` dedup + `ecc=1`, optional stage-11 `wlan_drv_gen4m_6855.ko`; [ISSUE-119-NEXT-CYCLE-RUNBOOK.md](ISSUE-119-NEXT-CYCLE-RUNBOOK.md)).
+  3. Owner sign-off on `journald-persistent-next.conf` (`SystemMaxUse=2G`, `SyncIntervalSec=5s`) + post-soak `systemd-journald` restart.
+  4. MT6363 `PONSTS`/`POFFSTS` datasheet decode and LK `bootreason`/`WDT_STA` debug window.

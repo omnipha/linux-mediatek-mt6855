@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import importlib.machinery
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -35,6 +37,23 @@ DEFAULT_JOURNALD_CONF = Path("/etc/systemd/journald.conf.d/99-kingkong11-persist
 DEFAULT_JOURNAL_DIR = Path("/var/log/journal")
 DEFAULT_PSTORE_FS_DIR = Path("/sys/fs/pstore")
 DEFAULT_PSTORE_SYSTEMD_DIR = Path("/var/lib/systemd/pstore")
+DEFAULT_PREFLIGHT_GATE = Path(__file__).resolve().parent / "kingkong-11-preflight-gate"
+DEFAULT_HANDOFF_MILESTONE_UTC = "2027-01-01T07:16:32Z"
+RESET_ATTRIBUTION_PREFIXES = (
+    "reset_detected",
+    "multiple_boot_ids",
+    "alert_samples",
+    "inline_soak_alerts",
+    "external_soak_alerts",
+    "uptime_regression",
+    "wdt_nonzero",
+    "pstore_fs_nonzero",
+    "pstore_systemd_increased",
+    "boot_diag_alerts",
+    "boot_diag_latest_alerts",
+    "boot_diag_newer_boot",
+    "live_pstore_fs_present",
+)
 
 DEFAULT_MIN_HOURS = 48.0
 DEFAULT_EXPECTED_INTERVAL_S = 900.0
@@ -1046,7 +1065,107 @@ def format_human_report(report: dict) -> str:
         f"inconclusive_reasons: {','.join(report['inconclusive_reasons']) if report['inconclusive_reasons'] else 'none'}"
     )
     lines.append(f"warnings: {','.join(report['warnings']) if report['warnings'] else 'none'}")
+    handoff = report.get("handoff")
+    if isinstance(handoff, dict):
+        lines.append("---")
+        lines.append(f"handoff_soak_outcome: {handoff['soak_outcome']}")
+        if handoff.get("attribution_codes"):
+            lines.append(f"handoff_attribution_codes: {','.join(handoff['attribution_codes'])}")
+        if handoff.get("milestone_target_utc") is not None:
+            lines.append(
+                f"handoff_milestone_target: {handoff['milestone_target_utc']}"
+                f" reached={handoff['milestone_reached']}"
+                f" checked_at={handoff['checked_at_utc']}"
+            )
+        pf = handoff.get("preflight")
+        if isinstance(pf, dict):
+            failed = pf.get("failed_gates") or []
+            lines.append(
+                f"handoff_preflight_result: {pf['result']}"
+                f" failed_gates={','.join(failed) if failed else 'none'}"
+            )
+            for item in pf.get("gates") or []:
+                lines.append(f"  preflight {item['status']} {item['gate']}: {item['detail']}")
+        lines.append(f"handoff_ready_for_owner_window: {handoff['ready_for_owner_window']}")
     return "\n".join(lines)
+
+
+def classify_soak_outcome(report: dict) -> tuple[str, list[str]]:
+    """Map verdict into hand-off states: PASS / INCONCLUSIVE / RESET_ATTRIBUTED / FAIL."""
+    verdict = report.get("verdict")
+    if verdict == "PASS":
+        return "PASS", []
+    if verdict == "INCONCLUSIVE":
+        return "INCONCLUSIVE", []
+    fail_reasons = list(report.get("fail_reasons") or [])
+    matched = [
+        r for r in fail_reasons
+        if any(r.startswith(prefix) for prefix in RESET_ATTRIBUTION_PREFIXES)
+    ]
+    if matched:
+        return "RESET_ATTRIBUTED", matched
+    return "FAIL", fail_reasons
+
+
+def load_preflight_gate_module(path: Path = DEFAULT_PREFLIGHT_GATE):
+    """Load kingkong-11-preflight-gate read-only without emitting bytecode."""
+    loader = importlib.machinery.SourceFileLoader("kk11_preflight_gate_handoff", str(path))
+    spec = importlib.util.spec_from_loader("kk11_preflight_gate_handoff", loader)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load preflight gate module: {path}")
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def attach_handoff_verdict(
+    report: dict,
+    *,
+    target_milestone_utc: dt.datetime | None = None,
+    with_preflight: bool = False,
+    preflight_argv: list[str] | None = None,
+    preflight_gate_path: Path = DEFAULT_PREFLIGHT_GATE,
+    now: dt.datetime | None = None,
+) -> dict:
+    """Attach soak-milestone hand-off outcome and optional pre-flight result."""
+    ref_now = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+    milestone_reached: bool | None = None
+    target_str: str | None = None
+    if target_milestone_utc is not None:
+        target_utc = target_milestone_utc.astimezone(dt.timezone.utc)
+        target_str = fmt_utc(target_utc)
+        milestone_reached = ref_now >= target_utc
+        if not milestone_reached:
+            reason = f"before_milestone_utc({target_str})"
+            if reason not in report["inconclusive_reasons"]:
+                report["inconclusive_reasons"].append(reason)
+            if not report["fail_reasons"]:
+                report["verdict"] = "INCONCLUSIVE"
+
+    soak_outcome, attribution_codes = classify_soak_outcome(report)
+    pf_report: dict | None = None
+    if with_preflight:
+        gate_mod = load_preflight_gate_module(preflight_gate_path)
+        pf_args = gate_mod.build_parser().parse_args(preflight_argv or ["--dry-run"])
+        pf_report = gate_mod.evaluate_gates(pf_args)
+
+    ready = (
+        (
+            (soak_outcome == "PASS" and milestone_reached is not False)
+            or soak_outcome == "RESET_ATTRIBUTED"
+        )
+        and (pf_report is None or pf_report["result"] == "PASS")
+    )
+    report["handoff"] = {
+        "checked_at_utc": fmt_utc(ref_now),
+        "milestone_target_utc": target_str,
+        "milestone_reached": milestone_reached,
+        "soak_outcome": soak_outcome,
+        "attribution_codes": attribution_codes,
+        "preflight": pf_report,
+        "ready_for_owner_window": ready,
+    }
+    return report
 
 
 def _parse_ts_arg(raw: str) -> dt.datetime:
@@ -1081,9 +1200,61 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no-extras", action="store_true")
     p.add_argument("--check-staleness", action="store_true")
     p.add_argument("--dry-run", action="store_true", help="Explicit read-only mode (default behavior).")
+    p.add_argument(
+        "--handoff",
+        action="store_true",
+        help=(
+            "Emit post-soak hand-off summary (with pre-flight gate and default "
+            f"target milestone {DEFAULT_HANDOFF_MILESTONE_UTC})."
+        ),
+    )
+    p.add_argument(
+        "--with-preflight",
+        action="store_true",
+        help="Run kingkong-11-preflight-gate --dry-run in-process and attach its result.",
+    )
+    p.add_argument(
+        "--target-milestone-utc",
+        type=_parse_ts_arg,
+        default=None,
+        help="Require checked UTC time >= this ISO-8601 milestone before reporting PASS.",
+    )
+    p.add_argument("--preflight-dist-dir", type=Path, default=None)
+    p.add_argument("--preflight-out-dir", type=Path, default=None)
+    p.add_argument("--preflight-modules-dir", type=Path, default=None)
+    p.add_argument("--preflight-rollback-dir", type=Path, default=None)
+    p.add_argument("--preflight-slot", choices=("a", "b"), default="a")
+    p.add_argument("--preflight-no-boot-img", action="store_true")
+    p.add_argument("--preflight-journald-repo-conf", type=Path, default=None)
+    p.add_argument("--preflight-journald-next-conf", type=Path, default=None)
+    p.add_argument("--preflight-journald-rootfs-sync", type=Path, default=None)
+    p.add_argument("--preflight-journald-installed-conf", type=Path, default=None)
+    p.add_argument("--preflight-running-release", type=str, default=None)
+    p.add_argument("--preflight-expected-release", type=str, default=None)
     p.add_argument("--json", action="store_true", dest="as_json")
-    p.add_argument("--exit-code", action="store_true", help="Exit 0=PASS, 1=FAIL, 2=INCONCLUSIVE.")
+    p.add_argument("--exit-code", action="store_true", help="Exit 0=PASS, 1=FAIL/preflight-FAIL, 2=INCONCLUSIVE.")
     return p.parse_args(argv)
+
+
+def _build_preflight_argv(args: argparse.Namespace) -> list[str]:
+    argv = ["--dry-run", "--slot", args.preflight_slot]
+    for flag, val in (
+        ("--dist-dir", args.preflight_dist_dir),
+        ("--out-dir", args.preflight_out_dir),
+        ("--modules-dir", args.preflight_modules_dir),
+        ("--rollback-dir", args.preflight_rollback_dir),
+        ("--journald-repo-conf", args.preflight_journald_repo_conf),
+        ("--journald-next-conf", args.preflight_journald_next_conf),
+        ("--journald-rootfs-sync", args.preflight_journald_rootfs_sync),
+        ("--journald-installed-conf", args.preflight_journald_installed_conf),
+        ("--running-release", args.preflight_running_release),
+        ("--expected-release", args.preflight_expected_release),
+    ):
+        if val is not None:
+            argv.extend([flag, str(val)])
+    if args.preflight_no_boot_img:
+        argv.append("--no-boot-img")
+    return argv
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1110,11 +1281,25 @@ def main(argv: list[str] | None = None) -> int:
         include_extras=not args.no_extras,
         check_staleness=args.check_staleness,
     )
+    with_pf = bool(args.with_preflight or args.handoff)
+    target_ms = args.target_milestone_utc
+    if args.handoff and target_ms is None:
+        target_ms = parse_utc_ts(DEFAULT_HANDOFF_MILESTONE_UTC)
+    if with_pf or target_ms is not None:
+        attach_handoff_verdict(
+            report,
+            target_milestone_utc=target_ms,
+            with_preflight=with_pf,
+            preflight_argv=_build_preflight_argv(args) if with_pf else None,
+        )
     if args.as_json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
         print(format_human_report(report))
     if args.exit_code:
+        pf = (report.get("handoff") or {}).get("preflight")
+        if isinstance(pf, dict) and pf.get("result") != "PASS":
+            return 1
         if report["verdict"] == "PASS":
             return 0
         if report["verdict"] == "FAIL":
