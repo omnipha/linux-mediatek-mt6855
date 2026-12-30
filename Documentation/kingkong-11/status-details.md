@@ -4560,3 +4560,60 @@ Corrected the unauthorized stage-9 close of issue `#119`, staged an owner-ready 
   3. Owner sign-off on `journald-persistent-next.conf` (`SyncIntervalSec`) + `systemd-journald` restart post-soak.
   4. Wi-Fi `WLAN_QUIET_RX_REPLAY=1` module rebuild + reload/reboot (owner flash window, [wlan-quiet-rx-replay.diff](wlan-quiet-rx-replay.diff)).
   5. MT6363 `PONSTS`/`POFFSTS` datasheet decode and LK `bootreason`/`WDT_STA` debug window.
+
+## 2026-12-30 — `#119` stage 11: gated WLAN quiet-RX-replay module scratch build & verified staging (no install, no load, no flash, no reboot)
+
+Built the out-of-tree MT6631 Wi-Fi/BT module stack with `WLAN_QUIET_RX_REPLAY=1` against the existing `out/` kernel tree into a new scratch directory (`out/wifi-modules-stage11/`), proved the `WARN→TRACE` patch landed in `wlan_drv_gen4m_6855.ko`, staged a new scratch-only next-cycle bundle (`out/dist-next-119-stage11/`) carrying stage-10 `boot.img` and `modules.tar.gz` unchanged plus the `6/6` rebuilt vermagic-verified Wi-Fi/BT `.ko` modules, updated the runbook, and extended host tests. No flash, no reboot, no partition write, no module load/unload, no service/timer change, no install into `/lib/modules`, `/usr/local/sbin`, or `/etc`, and no access to `nvdata`, `protect_f`, `protect_s`, `md1img_a`, or `nvcfg`. `out/wifi-modules/`, `out/dist-next-119-stage10/`, `stash@{0}..stash@{10}`, and every `/root/boot_a-rollback-*.img` (including `boot_a-rollback-7.3.8-g76551e4c9508.img` and `boot_a-rollback-7.3.8-g7422c739310e.img`) remain untouched. All full boot UUIDs, machine-ids, MAC/IP addresses, SSIDs/BSSIDs, IMEI/IMSI/ICCID, serials, APN/PLMN, phone numbers, partition contents, and checksums are omitted.
+
+### 1. Read-only live soak check (`2026-12-30T09:10:07Z`)
+
+- **Verdict:** **Soak is still clean** (`7/7` monitor samples clean, `0` resets, `0` alerts, `0` new `pstore`, `0` failed units).
+- `boot_id` prefix: `c0ec119f` (unchanged) · kernel: `7.3.8-g7422c739310e` · uptime: `6814.97 s` (`~1.89 h`; milestone `>= 48 h` at `2027-01-01T07:16:32Z`).
+- `wwan0`: `rx_bytes=2507313`, `rx_errors=0` · `systemctl --failed`: `0`.
+- Active: `kingkong-11-modem=active`, `kingkong-11-speech=active`, `ModemManager=active`, `NetworkManager=active`, `deck=active` (system and user), `kingkong-11-soak-monitor.timer=active`.
+- `pstore`: `/sys/fs/pstore` empty (`0`); `/var/lib/systemd/pstore` unchanged (`3` entries from boot `-3` `416ba9a0`, `2026-12-29 23:05`); `/var/lib/kingkong-11/pstore-archive` unchanged (`416ba9a0<redacted>-20261229T2205Z`).
+- `soak-monitor.log`: `7` lines, `soak-monitor-alerts.log` absent, all `reset_detected=false` and `alert=false` (latest `2026-12-30T09:00:22Z`: `uptime_s=6229`, `wdt_bootstatus=0`, `wdt_sta=0x00000000`, `wdt_nonrst2=0x40002000`, `wdt_live_sta=0x00000000`, `failed_units=0`, `wwan0_rx_bytes=2507313`, `wwan0_rx_errors=0`, `mm_registered=true`, `pstore_fs_count=0`, `pstore_systemd_count=3`, `boot_diag_match=true`, `boot_diag_alerts=0`, `alert_reasons=none`).
+
+### 2. Scratch build of gated WLAN module stack (`WLAN_QUIET_RX_REPLAY=1`)
+
+Built via `OUT_DIR=out OUT_MOD_DIR=out/wifi-modules-stage11 SCRATCH=/tmp/mt6855-wifi-build-stage11 WLAN_QUIET_RX_REPLAY=1 JOBS=4 timeout 600 nice -n 10 bash scripts/build-mt6855-wifi.sh </dev/null` (`verify_ko_vermagic` against `EXPECTED_VERMAGIC` passed for `6/6` `.ko`; `hci_mtk_stp.ko` built with `W=1` and `0` warnings; `beryl-mainline-linux` stayed clean):
+
+| Module | Size (B) | Full `vermagic` | Diff vs live (`out/wifi-modules/`) |
+|---|---:|---|---|
+| `btif_drv.ko` | `188008` | `7.3.8-g7422c739310e SMP preempt mod_unload aarch64` | `.note.gnu.build-id` only |
+| `hci_mtk_stp.ko` | `14288` | `7.3.8-g7422c739310e SMP preempt mod_unload aarch64` | `.note.gnu.build-id` only |
+| `mtk_wifi_shim.ko` | `13568` | `7.3.8-g7422c739310e SMP preempt mod_unload aarch64` | `.note.gnu.build-id` only |
+| `wlan_drv_gen4m_6855.ko` | `5188416` | `7.3.8-g7422c739310e SMP preempt mod_unload aarch64` | `.text` (`1 B`) + `.rodata` (`WARN→TRACE`) |
+| `wmt_chrdev_wifi.ko` | `37680` | `7.3.8-g7422c739310e SMP preempt mod_unload aarch64` | `.note.gnu.build-id` only |
+| `wmt_drv.ko` | `1600192` | `7.3.8-g7422c739310e SMP preempt mod_unload aarch64` | `.note.gnu.build-id` only |
+
+(All `6` live modules remain untouched; `/lib/modules/7.3.8-g7422c739310e/extra/wlan_drv_gen4m_6855.ko` is still byte-identical to pre-patch `out/wifi-modules/wlan_drv_gen4m_6855.ko`, timestamp `2026-12-30 08:02:55`.)
+
+### 3. Pre-patch vs post-patch verification (`wlan_drv_gen4m_6855.ko`)
+
+- **Source diff:** `diff -u` of staged `/tmp/mt6855-wifi-build-stage11/wifi_port/wlan_gen4m/nic/que_mgt.c` vs read-only `beryl-mainline-linux` matches [wlan-quiet-rx-replay.diff](wlan-quiet-rx-replay.diff) (`nic/que_mgt.c:10017`: `DBGLOG_LIMITED(QM, WARN, "Drop BC replay packet!\n");` → `TRACE`, `return TRUE;` unchanged).
+- **`strings` counts (`Drop BC replay packet`):**
+  - Pre-patch (`out/wifi-modules/wlan_drv_gen4m_6855.ko`, identical to live): `total=1`, `WARN=1`, `TRACE=0`, `other=0` (`6[wlan][%u]%s:(QM WARN) Drop BC replay packet!`).
+  - Post-patch (`out/wifi-modules-stage11/wlan_drv_gen4m_6855.ko`): `total=1`, `WARN=0`, `TRACE=1`, `other=0` (`6[wlan][%u]%s:(QM TRACE) Drop BC replay packet!`).
+  - Unpatched follow-up strings remain intact in both (`grat_arp=1`, `mark_null=1`).
+- **Disassembly / `.text` check:** `4344/4344` text symbol names identical, `.text` size `1603336 B` unchanged, **exactly `1` byte differs** across the entire `.text` section — `qmHandleRxReplay+0x242` (offset `0x5d9b2`): `tbz w8, #0x1` (`DBG_CLASS_WARN = BIT(1)`, `0x0f`) → `tbz w8, #0x4` (`DBG_CLASS_TRACE = BIT(4)`, `0x27`), reading `aucDebugModule[0x17]` (`DBG_QM_IDX = 0x17`).
+- **`WLAN_QUIET_RX_REPLAY=0` dry source check:** executed the exact `case` + `if` guard from `scripts/build-mt6855-wifi.sh` with `WLAN_QUIET_RX_REPLAY=0` against a scratch copy of read-only `beryl` `que_mgt.c` (`rc=0`, `stderr=''`, `byte_identical_to_beryl=True`; second full build skipped because the first took `4m21s` on-device).
+
+### 4. Stage-11 scratch bundle & pre-flight gate (never installed, never flashed)
+
+- **Bundle path:** `out/dist-next-119-stage11/` (gitignored via `out/.gitignore:2:*`; `out/dist-next-119-stage10/` and `out/wifi-modules/` untouched).
+- **Contents:** byte-identical copies of stage-10 `Image`, `Image.gz`, `boot.img`, `initramfs.cpio.lz4`, `kernel-release`, and `modules.tar.gz` (`117/117` `.ko`, pre-patch Wi-Fi module preserved inside the tarball), plus `wifi-modules-stage11/` (`6/6` `.ko`, mode `0644`, individually verified via `build-kingkong11.sh` `verify_module_vermagic`), plus `SHA256SUMS` (`12/12` `OK` via `sha256sum -c`; hashes omitted).
+- **Pre-flight gate dry-run (`sudo -n`, read-only, `--dist-dir out/dist-next-119-stage11 --out-dir out --modules-dir /lib/modules/7.3.8-g7422c739310e --rollback-dir /root --slot a`):** `PREFLIGHT_RESULT=PASS failed_gates=none` (`7/7` gates: `build_script_helpers`, `modules_tar` `117/117`, `modules_dir` `117/117`, `rollback_image` `present`, `cmdline_ramoops` `6` keys/`ecc=1`, `boot_img` AVB v4/`ecc=1`, `dts_ramoops`).
+- **Wi-Fi-only `--modules-dir` check (`--modules-dir out/dist-next-119-stage11/wifi-modules-stage11`):** exited `1` with `PREFLIGHT_RESULT=FAIL failed_gates=modules_dir` solely for missing required GPU modules `mt6855-mfg-pwr.ko, pvrsrvkm_mt6855.ko` (`#98`), with the other `6/6` gates `PASS` (expected for a Wi-Fi-only directory).
+- **OTA verifier (`kingkong-11-kernel-update --verify-only` against stage-11 `boot.img`, `modules.tar.gz`, `SHA256SUMS`):** `VERIFY-ONLY OK: boot.img release '7.3.8-g7422c739310e' matches expected and all staged .ko modules` (`117/117`).
+- **Runbook:** updated [ISSUE-119-NEXT-CYCLE-RUNBOOK.md](ISSUE-119-NEXT-CYCLE-RUNBOOK.md) to reference `out/dist-next-119-stage11/`, add optional section `3b` (backup + install `wlan_drv_gen4m_6855.ko` + `depmod` + `--verify-only`), and state clearly that a standalone `wlan_drv_gen4m_6855.ko` swap requires only a module reload (with non-Wi-Fi fallback) while pairing with `boot_a` (`ramoops.ecc=1`) uses a reboot (both reload and reboot remain separate owner decisions).
+
+### 5. Host unit tests & remaining gates
+
+- Extended `Documentation/kingkong-11/tests/test_build_script_staging.py` (`test_wifi_quiet_rx_replay_diff_and_flag_validation` for invalid values `2`/`yes`/`true`/`-1`/`01`/`false`/` `, default-unset/`=1` apply-once + loud failure on re-apply, and loud post-patch verification failure via no-op `python3` stub; `test_issue119_next_cycle_runbook_contract` for stage-11 bundle, reload-vs-reboot guidance, and backup path).
+- Full host test suite (`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s Documentation/kingkong-11/tests -p 'test_*.py' -t .`): **`361/361 OK`** (`83.783s`).
+- Remaining gates (issue `#119` stays **OPEN**):
+  1. Live soak `>= 48 h` uninterrupted uptime (`>= 2027-01-01T07:16:32Z`) or an attributed reset cause.
+  2. Owner-approved flash + separate reboot window for `out/dist-next-119-stage11` (`ramoops` dedup + `ecc=1`, optional stage-11 `wlan_drv_gen4m_6855.ko`; [ISSUE-119-NEXT-CYCLE-RUNBOOK.md](ISSUE-119-NEXT-CYCLE-RUNBOOK.md)).
+  3. Owner sign-off on `journald-persistent-next.conf` (`SyncIntervalSec`) + `systemd-journald` restart post-soak.
+  4. MT6363 `PONSTS`/`POFFSTS` datasheet decode and LK `bootreason`/`WDT_STA` debug window.

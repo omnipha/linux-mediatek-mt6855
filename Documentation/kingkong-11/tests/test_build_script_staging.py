@@ -549,7 +549,7 @@ class TestBuildScriptStaging(unittest.TestCase):
         # scripts/build-mt6855-wifi.sh must reject invalid WLAN_QUIET_RX_REPLAY values.
         wifi_text = WIFI_BUILDER.read_text(encoding="utf-8")
         self.assertIn("Documentation/kingkong-11/wlan-quiet-rx-replay.diff", wifi_text)
-        for bad_val in ("2", "yes", "true"):
+        for bad_val in ("2", "yes", "true", "-1", "01", "false", " "):
             env = os.environ.copy()
             env["WLAN_QUIET_RX_REPLAY"] = bad_val
             res = subprocess.run(
@@ -564,17 +564,26 @@ class TestBuildScriptStaging(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0, f"expected rejection for {bad_val!r}")
             self.assertIn("ERROR: WLAN_QUIET_RX_REPLAY must be 0 or 1", res.stderr)
 
-        # WLAN_QUIET_RX_REPLAY=0 must leave que_mgt.c untouched.
+        # WLAN_QUIET_RX_REPLAY=0 leaves que_mgt.c untouched; =1 and unset apply exactly once.
+        case_m = re.search(
+            r'^case "\$\{WLAN_QUIET_RX_REPLAY\}" in.*?^esac$',
+            wifi_text,
+            re.M | re.S,
+        )
         guard_m = re.search(
             r'^if \[ "\$\{WLAN_QUIET_RX_REPLAY\}" = "1" \]; then.*?^fi$',
             wifi_text,
             re.M | re.S,
         )
+        self.assertIsNotNone(case_m)
         self.assertIsNotNone(guard_m)
         guard_harness = self.root / "wifi_guard.sh"
         guard_harness.write_text(
             "#!/usr/bin/env bash\nset -euo pipefail\n"
             'SCRATCH="$1"\n'
+            'WLAN_QUIET_RX_REPLAY="${WLAN_QUIET_RX_REPLAY:-1}"\n'
+            + case_m.group(0)
+            + "\n"
             + self._extract_shell_func(WIFI_BUILDER, "patch_wlan_quiet_rx_replay")
             + "\n"
             + guard_m.group(0)
@@ -582,9 +591,6 @@ class TestBuildScriptStaging(unittest.TestCase):
             encoding="utf-8",
         )
         os.chmod(guard_harness, 0o755)
-        staged = self.root / "scratch-zero"
-        qm = staged / "wifi_port/wlan_gen4m/nic/que_mgt.c"
-        qm.parent.mkdir(parents=True)
         orig_snippet = (
             '\t\tprDetRplyInfo->arReplayPNInfo[ucKeyID].auPN[5]);\n'
             '\tif (qmRxDetectReplay(pucPN,\n'
@@ -593,6 +599,14 @@ class TestBuildScriptStaging(unittest.TestCase):
             '\t\treturn TRUE;\n'
             '\t}\n\n'
         )
+        expected_patched = orig_snippet.replace(
+            'DBGLOG_LIMITED(QM, WARN, "Drop BC replay packet!\\n");',
+            'DBGLOG_LIMITED(QM, TRACE, "Drop BC replay packet!\\n");',
+            1,
+        )
+        staged = self.root / "scratch-zero"
+        qm = staged / "wifi_port/wlan_gen4m/nic/que_mgt.c"
+        qm.parent.mkdir(parents=True)
         qm.write_text(orig_snippet, encoding="utf-8")
         env0 = os.environ.copy()
         env0["WLAN_QUIET_RX_REPLAY"] = "0"
@@ -606,6 +620,67 @@ class TestBuildScriptStaging(unittest.TestCase):
         )
         self.assertEqual(res0.returncode, 0, res0.stderr)
         self.assertEqual(qm.read_text(encoding="utf-8"), orig_snippet)
+
+        # Unset (default=1) and explicit =1 each apply the patch once; re-running fails loudly.
+        for label, flag_val in (("default_unset", None), ("explicit_one", "1")):
+            d = self.root / f"scratch-{label}"
+            target = d / "wifi_port/wlan_gen4m/nic/que_mgt.c"
+            target.parent.mkdir(parents=True)
+            target.write_text(orig_snippet, encoding="utf-8")
+            env_i = os.environ.copy()
+            if flag_val is None:
+                env_i.pop("WLAN_QUIET_RX_REPLAY", None)
+            else:
+                env_i["WLAN_QUIET_RX_REPLAY"] = flag_val
+            first = subprocess.run(
+                ["bash", str(guard_harness), str(d)],
+                env=env_i,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(first.returncode, 0, f"{label}: {first.stderr}")
+            after = target.read_text(encoding="utf-8")
+            self.assertEqual(after, expected_patched)
+            self.assertEqual(after.count('DBGLOG_LIMITED(QM, TRACE, "Drop BC replay packet!\\n");'), 1)
+            self.assertEqual(after.count('DBGLOG_LIMITED(QM, WARN, "Drop BC replay packet!\\n");'), 0)
+
+            second = subprocess.run(
+                ["bash", str(guard_harness), str(d)],
+                env=env_i,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(second.returncode, 0, f"{label}: second apply must fail loudly")
+            self.assertIn("ERROR: expected qmHandleRxReplay WARN log line not found", second.stderr)
+            self.assertEqual(target.read_text(encoding="utf-8"), expected_patched)
+
+        # If the rewrite step silently does nothing, post-patch verification must fail loudly.
+        noop_bin = self.root / "noop-bin"
+        noop_bin.mkdir()
+        fake_py = noop_bin / "python3"
+        fake_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(fake_py, 0o755)
+        d_noop = self.root / "scratch-noop-verify"
+        t_noop = d_noop / "wifi_port/wlan_gen4m/nic/que_mgt.c"
+        t_noop.parent.mkdir(parents=True)
+        t_noop.write_text(orig_snippet, encoding="utf-8")
+        env_noop = os.environ.copy()
+        env_noop["WLAN_QUIET_RX_REPLAY"] = "1"
+        env_noop["PATH"] = f"{noop_bin}:{env_noop['PATH']}"
+        r_noop = subprocess.run(
+            ["bash", str(guard_harness), str(d_noop)],
+            env=env_noop,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(r_noop.returncode, 0, "post-patch verification must fail loudly")
+        self.assertIn("ERROR: failed to verify WLAN_QUIET_RX_REPLAY patch", r_noop.stderr)
 
         # Against real read-only beryl source (when present), diff and helper must match byte-for-byte.
         beryl_qm = Path.home() / "github_repos/beryl-mainline-linux/drivers/wlan_gen4m/nic/que_mgt.c"
@@ -644,19 +719,24 @@ class TestBuildScriptStaging(unittest.TestCase):
             self.assertEqual(copy_diff.read_bytes(), copy_fn.read_bytes())
 
     def test_issue119_next_cycle_runbook_contract(self):
-        """#119 stage 10: runbook documents bundle, preconditions, separate owner
-        approval for flash and reboot, single flash command without --reboot,
-        post-flash checks, rollback path, and zero checksums/raw dd writes."""
+        """#119 stage 10/11: runbook documents bundle, stage-11 Wi-Fi module,
+        reload-vs-reboot guidance, separate owner approvals, single flash command
+        without --reboot, post-flash checks, rollback path, and zero checksums/raw dd."""
         runbook = REPO_ROOT / "Documentation/kingkong-11/ISSUE-119-NEXT-CYCLE-RUNBOOK.md"
         self.assertTrue(runbook.is_file(), f"missing {runbook}")
         text = runbook.read_text(encoding="utf-8")
         self.assertIn("out/dist-next-119-stage10/", text)
+        self.assertIn("out/dist-next-119-stage11/", text)
+        self.assertIn("wifi-modules-stage11/wlan_drv_gen4m_6855.ko", text)
+        self.assertIn("module reload only", text)
+        self.assertIn("reboot required", text)
         self.assertIn("OWNER APPROVAL REQUIRED", text)
         self.assertIn("SEPARATE OWNER APPROVAL REQUIRED", text)
         self.assertIn("PREFLIGHT_RESULT=PASS failed_gates=none", text)
         self.assertIn("/usr/local/sbin/kingkong-11-kernel-update", text)
         self.assertIn("/root/boot_a-rollback-7.3.8-g7422c739310e.img", text)
         self.assertIn("/var/backups/kingkong11-ota/boot_a.prev.img", text)
+        self.assertIn("wlan_drv_gen4m_6855.ko.pre-stage11", text)
         self.assertIn("wlan-quiet-rx-replay.diff", text)
         self.assertIn("journald-persistent-next.conf", text)
         self.assertIn("mtk-wdt/status", text)
@@ -665,6 +745,7 @@ class TestBuildScriptStaging(unittest.TestCase):
             r"## 3\. Single flash command.*?```sh\n(.*?)```", text, re.S
         ).group(1)
         self.assertNotIn("--reboot", flash_block)
+        self.assertIn("out/dist-next-119-stage11/boot.img", flash_block)
         self.assertNotRegex(text, r"\b[0-9a-f]{64}\b")
         self.assertNotIn("dd if=", text)
 
