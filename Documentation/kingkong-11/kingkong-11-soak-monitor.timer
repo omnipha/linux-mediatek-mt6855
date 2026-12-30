@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Cubot KingKong 11 #119 unattended soak monitor every 15 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=15min
+AccuracySec=30s
+Unit=kingkong-11-soak-monitor.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,19 @@
+[Unit]
+Description=Cubot KingKong 11 #119 read-only unattended soak monitor sample
+After=local-fs.target kingkong-11-boot-diag.service
+Wants=kingkong-11-boot-diag.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kingkong-11-soak-monitor
+TimeoutStartSec=30
+Nice=10
+ProtectSystem=strict
+ReadWritePaths=/var/lib/kingkong-11
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+StandardOutput=journal
+StandardError=journal

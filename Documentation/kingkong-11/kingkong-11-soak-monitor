@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""Read-only unattended soak monitor for MT6855 issue #119 (>= 48 h uptime).
+
+Samples boot/reset, watchdog, systemd, wwan0 counters, numeric ModemManager
+state, pstore counts, and kingkong-11-boot-diag alert count on a 15-minute
+systemd timer.
+
+Complements Documentation/kingkong-11/kingkong-11-soak (the legacy active
+Wi-Fi curl/ping/SSH soak loop for #23/#22) without modifying or deleting it.
+
+Safety & privacy:
+- Strictly read-only with respect to hardware, modem stack, systemd services,
+  and protected partitions (writes only its own log/alert/state/lock files).
+- Never restarts ModemManager, NetworkManager, modem, speech, deck, or wdt.
+- Never attempts automatic recovery, reboot, or reflash on alert.
+- Never records SSID, BSSID, MAC, IP, IMEI, IMSI, ICCID, serial, APN, PLMN,
+  full boot_id UUID, partition contents, or checksums.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from typing import Callable
+
+DEFAULT_LOG_PATH = Path("/var/lib/kingkong-11/soak-monitor.log")
+DEFAULT_ALERT_PATH = Path("/var/lib/kingkong-11/soak-monitor-alerts.log")
+DEFAULT_STATE_PATH = Path("/var/lib/kingkong-11/soak-monitor-state.json")
+DEFAULT_LOCK_PATH = Path("/var/lib/kingkong-11/soak-monitor.lock")
+DEFAULT_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+DEFAULT_UPTIME_PATH = Path("/proc/uptime")
+DEFAULT_WDT_DIR = Path("/sys/class/watchdog/watchdog0")
+DEFAULT_WWAN_DIR = Path("/sys/class/net/wwan0")
+DEFAULT_PSTORE_FS_DIR = Path("/sys/fs/pstore")
+DEFAULT_PSTORE_SYSTEMD_DIR = Path("/var/lib/systemd/pstore")
+DEFAULT_BOOT_DIAG_LOG = Path("/var/lib/kingkong-11/boot-diag.log")
+DEFAULT_CMD_TIMEOUT_S = 5.0
+DEFAULT_MAX_LOG_LINES = 10000
+
+MODEM_PATH_RE = re.compile(r"^/org/freedesktop/ModemManager1/Modem/[0-9]+$")
+GDBUS_INT_RE = re.compile(r"<\s*(?:u?int(?:16|32|64)\s+)?(-?\d+)\s*>")
+
+# MMModem3gppRegistrationState values representing registered service.
+MM_REGISTERED_STATES = frozenset({1, 5, 6, 7, 9, 10})
+
+
+def read_text_safe(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def parse_int_safe(raw: str | None) -> int | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        return int(raw, 0)
+    except ValueError:
+        return None
+
+
+def sanitize_token(raw: str | None, fallback: str = "na") -> str:
+    if raw is None:
+        return fallback
+    cleaned = re.sub(r"[^A-Za-z0-9._:-]", "_", raw.strip())
+    return cleaned or fallback
+
+
+def read_boot_id_prefix(path: Path) -> str:
+    raw = read_text_safe(path)
+    if not raw:
+        return "unknown"
+    prefix = re.sub(r"[^0-9a-fA-F]", "", raw.split("-", 1)[0])[:8].lower()
+    return prefix if prefix else "unknown"
+
+
+def read_uptime_s(path: Path) -> int:
+    raw = read_text_safe(path)
+    if not raw:
+        return -1
+    try:
+        return int(float(raw.split()[0]))
+    except (ValueError, IndexError):
+        return -1
+
+
+def read_watchdog(wdt_dir: Path) -> dict[str, int | str | None]:
+    return {
+        "wdt_bootstatus": parse_int_safe(read_text_safe(wdt_dir / "bootstatus")),
+        "wdt_state": sanitize_token(read_text_safe(wdt_dir / "state")),
+        "wdt_timeleft": parse_int_safe(read_text_safe(wdt_dir / "timeleft")),
+    }
+
+
+def read_wwan(wwan_dir: Path) -> dict[str, int | str]:
+    if not wwan_dir.exists():
+        return {
+            "wwan0_rx_bytes": -1,
+            "wwan0_tx_bytes": -1,
+            "wwan0_rx_errors": -1,
+            "wwan0_tx_errors": -1,
+            "wwan0_operstate": "absent",
+        }
+    stats = wwan_dir / "statistics"
+
+    def _stat(name: str) -> int:
+        val = parse_int_safe(read_text_safe(stats / name))
+        return val if val is not None else -1
+
+    return {
+        "wwan0_rx_bytes": _stat("rx_bytes"),
+        "wwan0_tx_bytes": _stat("tx_bytes"),
+        "wwan0_rx_errors": _stat("rx_errors"),
+        "wwan0_tx_errors": _stat("tx_errors"),
+        "wwan0_operstate": sanitize_token(read_text_safe(wwan_dir / "operstate"), "unknown"),
+    }
+
+
+def count_dir_entries(path: Path) -> tuple[int, int]:
+    """Return (entry_count, max_mtime_s) or (-1, -1) if unreadable."""
+    try:
+        entries = [p for p in path.iterdir() if p.is_file() or p.is_symlink()]
+    except OSError:
+        return -1, -1
+    max_mtime = 0
+    for entry in entries:
+        try:
+            mt = int(entry.stat().st_mtime)
+            if mt > max_mtime:
+                max_mtime = mt
+        except OSError:
+            pass
+    return len(entries), max_mtime
+
+
+def read_latest_boot_diag_alerts(path: Path) -> int:
+    text = read_text_safe(path)
+    if not text:
+        return -1
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            return -1
+        alerts = rec.get("alerts")
+        if isinstance(alerts, list):
+            return len(alerts)
+        return -1
+    return -1
+
+
+def parse_gdbus_int(output: str) -> int | None:
+    m = GDBUS_INT_RE.search(output)
+    if not m:
+        return None
+    val_str = m.group(1) if m.group(1) is not None else m.group(2)
+    try:
+        return int(val_str)
+    except ValueError:
+        return None
+
+
+def default_run_cmd(argv: list[str], timeout_s: float) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        return proc.returncode, proc.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return -1, ""
+
+
+def read_failed_units_count(
+    run_cmd: Callable[[list[str], float], tuple[int, str]] = default_run_cmd,
+    timeout_s: float = DEFAULT_CMD_TIMEOUT_S,
+) -> int:
+    rc, out = run_cmd(["systemctl", "--failed", "--no-pager", "--no-legend"], timeout_s)
+    if rc != 0:
+        return -1
+    return sum(1 for line in out.splitlines() if line.strip())
+
+
+def read_modem_status(
+    run_cmd: Callable[[list[str], float], tuple[int, str]] = default_run_cmd,
+    timeout_s: float = DEFAULT_CMD_TIMEOUT_S,
+) -> dict[str, int | bool]:
+    """Query ModemManager for numeric/boolean count and registration state only.
+
+    Uses `mmcli -L -J` solely to obtain modem D-Bus object paths, then fetches
+    only scalar `State` and `RegistrationState` properties via `gdbus`, so
+    IMEI/IMSI/ICCID/PLMN/APN/operator strings are never even retrieved.
+    """
+    fail: dict[str, int | bool] = {
+        "mm_ok": False,
+        "mm_modems": -1,
+        "mm_state": -1,
+        "mm_reg_state": -1,
+        "mm_registered": False,
+    }
+    rc, out = run_cmd(["mmcli", "-L", "-J"], timeout_s)
+    if rc != 0 or not out:
+        return fail
+    try:
+        payload = json.loads(out)
+    except json.JSONDecodeError:
+        return fail
+    raw_list = payload.get("modem-list")
+    if not isinstance(raw_list, list):
+        return fail
+    paths = [p for p in raw_list if isinstance(p, str) and MODEM_PATH_RE.match(p)]
+    if len(paths) != len(raw_list):
+        return fail
+    if not paths:
+        return {
+            "mm_ok": True,
+            "mm_modems": 0,
+            "mm_state": -1,
+            "mm_reg_state": -1,
+            "mm_registered": False,
+        }
+
+    chosen_state = -1
+    chosen_reg = -1
+    chosen_registered = False
+    all_ok = True
+
+    for idx, obj_path in enumerate(paths):
+        rc_s, out_s = run_cmd(
+            [
+                "gdbus",
+                "call",
+                "--system",
+                "--dest",
+                "org.freedesktop.ModemManager1",
+                "--object-path",
+                obj_path,
+                "--method",
+                "org.freedesktop.DBus.Properties.Get",
+                "org.freedesktop.ModemManager1.Modem",
+                "State",
+            ],
+            timeout_s,
+        )
+        rc_r, out_r = run_cmd(
+            [
+                "gdbus",
+                "call",
+                "--system",
+                "--dest",
+                "org.freedesktop.ModemManager1",
+                "--object-path",
+                obj_path,
+                "--method",
+                "org.freedesktop.DBus.Properties.Get",
+                "org.freedesktop.ModemManager1.Modem.Modem3gpp",
+                "RegistrationState",
+            ],
+            timeout_s,
+        )
+        st = parse_gdbus_int(out_s) if rc_s == 0 else None
+        reg = parse_gdbus_int(out_r) if rc_r == 0 else None
+        if st is None or reg is None:
+            all_ok = False
+        is_reg = reg in MM_REGISTERED_STATES if reg is not None else False
+        if idx == 0 or (is_reg and not chosen_registered):
+            chosen_state = st if st is not None else -1
+            chosen_reg = reg if reg is not None else -1
+            chosen_registered = is_reg
+
+    return {
+        "mm_ok": all_ok,
+        "mm_modems": len(paths),
+        "mm_state": chosen_state,
+        "mm_reg_state": chosen_reg,
+        "mm_registered": chosen_registered,
+    }
+
+
+def load_prev_state(path: Path) -> dict | None:
+    text = read_text_safe(path)
+    if not text:
+        return None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    return data
+
+
+def evaluate_sample(sample: dict, prev_state: dict | None) -> tuple[bool, list[str]]:
+    """Compute reset_detected and loud-failure alert reasons."""
+    prev_boot = prev_state.get("boot_id") if isinstance(prev_state, dict) else None
+    cur_boot = sample.get("boot_id")
+    reset_detected = bool(
+        isinstance(prev_boot, str)
+        and prev_boot
+        and prev_boot != "unknown"
+        and cur_boot != "unknown"
+        and prev_boot != cur_boot
+    )
+
+    reasons: list[str] = []
+    if reset_detected:
+        reasons.append("reset_detected")
+
+    pstore_fs = sample.get("pstore_fs_count")
+    if isinstance(pstore_fs, int) and pstore_fs > 0:
+        reasons.append("pstore_fs_present")
+
+    if isinstance(prev_state, dict):
+        prev_sys_cnt = prev_state.get("pstore_systemd_count")
+        prev_sys_mt = prev_state.get("pstore_systemd_max_mtime_s")
+        cur_sys_cnt = sample.get("pstore_systemd_count")
+        cur_sys_mt = sample.get("pstore_systemd_max_mtime_s")
+        new_count = (
+            isinstance(prev_sys_cnt, int)
+            and prev_sys_cnt >= 0
+            and isinstance(cur_sys_cnt, int)
+            and cur_sys_cnt > prev_sys_cnt
+        )
+        new_mtime = (
+            isinstance(prev_sys_mt, int)
+            and prev_sys_mt >= 0
+            and isinstance(cur_sys_mt, int)
+            and cur_sys_mt > prev_sys_mt
+        )
+        if new_count or new_mtime:
+            reasons.append("pstore_systemd_new")
+
+    bootstatus = sample.get("wdt_bootstatus")
+    if isinstance(bootstatus, int) and bootstatus != 0:
+        reasons.append(f"wdt_bootstatus_nonzero({bootstatus})")
+
+    boot_diag_alerts = sample.get("boot_diag_alerts")
+    if isinstance(boot_diag_alerts, int) and boot_diag_alerts > 0:
+        reasons.append(f"boot_diag_alerts({boot_diag_alerts})")
+
+    return reset_detected, reasons
+
+
+def _fmt_bool(val: bool) -> str:
+    return "true" if val else "false"
+
+
+def _fmt_opt_int(val: int | None) -> str:
+    return str(val) if isinstance(val, int) else "na"
+
+
+def format_sample_line(sample: dict) -> str:
+    reasons = sample.get("alert_reasons") or []
+    reasons_str = ",".join(reasons) if reasons else "none"
+    return (
+        f"ts_utc={sample['ts_utc']}"
+        f" boot_id={sample['boot_id']}"
+        f" uptime_s={sample['uptime_s']}"
+        f" wdt_bootstatus={_fmt_opt_int(sample['wdt_bootstatus'])}"
+        f" wdt_state={sample['wdt_state']}"
+        f" wdt_timeleft={_fmt_opt_int(sample['wdt_timeleft'])}"
+        f" failed_units={sample['failed_units']}"
+        f" wwan0_rx_bytes={sample['wwan0_rx_bytes']}"
+        f" wwan0_tx_bytes={sample['wwan0_tx_bytes']}"
+        f" wwan0_rx_errors={sample['wwan0_rx_errors']}"
+        f" wwan0_tx_errors={sample['wwan0_tx_errors']}"
+        f" wwan0_operstate={sample['wwan0_operstate']}"
+        f" mm_ok={_fmt_bool(bool(sample['mm_ok']))}"
+        f" mm_modems={sample['mm_modems']}"
+        f" mm_state={sample['mm_state']}"
+        f" mm_reg_state={sample['mm_reg_state']}"
+        f" mm_registered={_fmt_bool(bool(sample['mm_registered']))}"
+        f" pstore_fs_count={sample['pstore_fs_count']}"
+        f" pstore_systemd_count={sample['pstore_systemd_count']}"
+        f" boot_diag_alerts={sample['boot_diag_alerts']}"
+        f" prev_boot_id={sample['prev_boot_id']}"
+        f" reset_detected={_fmt_bool(bool(sample['reset_detected']))}"
+        f" alert={_fmt_bool(bool(reasons))}"
+        f" alert_reasons={reasons_str}"
+    )
+
+
+def format_alert_line(sample: dict) -> str:
+    reasons = ",".join(sample.get("alert_reasons") or ["unknown"])
+    return (
+        f"SOAK_ALERT ts_utc={sample['ts_utc']}"
+        f" boot_id={sample['boot_id']}"
+        f" prev_boot_id={sample['prev_boot_id']}"
+        f" uptime_s={sample['uptime_s']}"
+        f" reasons={reasons}"
+        f" wdt_bootstatus={_fmt_opt_int(sample['wdt_bootstatus'])}"
+        f" pstore_fs_count={sample['pstore_fs_count']}"
+        f" pstore_systemd_count={sample['pstore_systemd_count']}"
+        f" boot_diag_alerts={sample['boot_diag_alerts']}"
+    )
+
+
+def append_lines_bounded(path: Path, lines: list[str], max_lines: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if max_lines > 0 and path.exists():
+        existing = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if len(existing) + len(lines) > max_lines:
+            kept = (existing + lines)[-max_lines:]
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            with tmp.open("w", encoding="utf-8") as f:
+                f.write("\n".join(kept) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, path)
+            return
+    with path.open("a", encoding="utf-8") as f:
+        for line in lines:
+            f.write(line + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(path, 0o644)
+
+
+def save_state_atomic(path: Path, sample: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    state = {
+        "ts_utc": sample["ts_utc"],
+        "boot_id": sample["boot_id"],
+        "pstore_fs_count": sample["pstore_fs_count"],
+        "pstore_systemd_count": sample["pstore_systemd_count"],
+        "pstore_systemd_max_mtime_s": sample["pstore_systemd_max_mtime_s"],
+        "boot_diag_alerts": sample["boot_diag_alerts"],
+    }
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        f.write(json.dumps(state, sort_keys=True) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def collect_sample(
+    args: argparse.Namespace,
+    *,
+    now: dt.datetime | None = None,
+    run_cmd: Callable[[list[str], float], tuple[int, str]] = default_run_cmd,
+) -> dict:
+    ts = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+    pstore_fs_count, _ = count_dir_entries(args.pstore_fs_dir)
+    pstore_sys_count, pstore_sys_max_mtime = count_dir_entries(args.pstore_systemd_dir)
+
+    sample: dict = {
+        "ts_utc": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "boot_id": read_boot_id_prefix(args.boot_id_path),
+        "uptime_s": read_uptime_s(args.uptime_path),
+        "failed_units": read_failed_units_count(run_cmd, args.cmd_timeout_s),
+        "pstore_fs_count": pstore_fs_count,
+        "pstore_systemd_count": pstore_sys_count,
+        "pstore_systemd_max_mtime_s": pstore_sys_max_mtime,
+        "boot_diag_alerts": read_latest_boot_diag_alerts(args.boot_diag_log),
+    }
+    sample.update(read_watchdog(args.wdt_dir))
+    sample.update(read_wwan(args.wwan_dir))
+    sample.update(read_modem_status(run_cmd, args.cmd_timeout_s))
+    return sample
+
+
+def run_once(
+    args: argparse.Namespace,
+    *,
+    now: dt.datetime | None = None,
+    run_cmd: Callable[[list[str], float], tuple[int, str]] = default_run_cmd,
+) -> dict:
+    lock_fd = -1
+    try:
+        if not args.dry_run:
+            args.lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_fd = os.open(str(args.lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+        prev_state = load_prev_state(args.state_path)
+        sample = collect_sample(args, now=now, run_cmd=run_cmd)
+        reset_detected, reasons = evaluate_sample(sample, prev_state)
+        prev_boot = prev_state.get("boot_id") if isinstance(prev_state, dict) else None
+        sample["prev_boot_id"] = sanitize_token(prev_boot, "none") if prev_boot else "none"
+        sample["reset_detected"] = reset_detected
+        sample["alert_reasons"] = reasons
+
+        sample_line = format_sample_line(sample)
+        log_lines = [sample_line]
+        alert_line = None
+        if reasons:
+            alert_line = format_alert_line(sample)
+            log_lines.append(alert_line)
+
+        if not args.dry_run:
+            append_lines_bounded(args.log_path, log_lines, args.max_log_lines)
+            if alert_line is not None:
+                append_lines_bounded(args.alert_path, [alert_line], args.max_log_lines)
+            save_state_atomic(args.state_path, sample)
+
+        print(sample_line)
+        if alert_line is not None:
+            print(alert_line, file=sys.stderr)
+        return sample
+    finally:
+        if lock_fd >= 0:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Sample read-only MT6855 #119 soak metrics and flag resets/pstore/bootstatus."
+    )
+    p.add_argument("--log-path", type=Path, default=DEFAULT_LOG_PATH)
+    p.add_argument("--alert-path", type=Path, default=DEFAULT_ALERT_PATH)
+    p.add_argument("--state-path", type=Path, default=DEFAULT_STATE_PATH)
+    p.add_argument("--lock-path", type=Path, default=DEFAULT_LOCK_PATH)
+    p.add_argument("--boot-id-path", type=Path, default=DEFAULT_BOOT_ID_PATH)
+    p.add_argument("--uptime-path", type=Path, default=DEFAULT_UPTIME_PATH)
+    p.add_argument("--wdt-dir", type=Path, default=DEFAULT_WDT_DIR)
+    p.add_argument("--wwan-dir", type=Path, default=DEFAULT_WWAN_DIR)
+    p.add_argument("--pstore-fs-dir", type=Path, default=DEFAULT_PSTORE_FS_DIR)
+    p.add_argument("--pstore-systemd-dir", type=Path, default=DEFAULT_PSTORE_SYSTEMD_DIR)
+    p.add_argument("--boot-diag-log", type=Path, default=DEFAULT_BOOT_DIAG_LOG)
+    p.add_argument("--cmd-timeout-s", type=float, default=DEFAULT_CMD_TIMEOUT_S)
+    p.add_argument("--max-log-lines", type=int, default=DEFAULT_MAX_LOG_LINES)
+    p.add_argument("--dry-run", action="store_true")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    run_once(args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
