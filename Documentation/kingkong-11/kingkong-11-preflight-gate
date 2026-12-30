@@ -54,6 +54,7 @@ REQUIRED_BUILD_HELPERS = (
     "verify_module_vermagic",
     "expected_vermagic",
     "pack_modules_tar",
+    "pack_boot_img",
     "validate_cmdline_ramoops",
     "validate_cmdline_root",
 )
@@ -133,6 +134,11 @@ def check_build_script_helpers(build_script: Path) -> tuple[bool, str, dict]:
         contract_gaps.append("pack_modules_tar missing full *.ko vermagic loop")
     if 'validate_cmdline_ramoops "${CMDLINE}"' not in text:
         contract_gaps.append("build script does not invoke validate_cmdline_ramoops")
+    pack_boot_body = funcs["pack_boot_img"]
+    if 'validate_cmdline_ramoops "${CMDLINE}"' not in pack_boot_body:
+        contract_gaps.append("pack_boot_img missing pre-pack validate_cmdline_ramoops")
+    if 'validate_cmdline_ramoops "${boot_cmdline}"' not in pack_boot_body:
+        contract_gaps.append("pack_boot_img missing post-pack boot_cmdline validate_cmdline_ramoops")
     if contract_gaps:
         return False, "; ".join(contract_gaps), {"contract_gaps": contract_gaps}
 

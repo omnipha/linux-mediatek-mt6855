@@ -506,6 +506,45 @@ class TestPreflightGate(unittest.TestCase):
         self.assertIn("FAIL boot_img:", res_cmd.stdout)
         self.assertIn("duplicate", res_cmd.stdout)
 
+        # Pre-stage-7 boot.img with redundant vendor_boot_a keys fails.
+        bad_boot_redundant = _write_fake_boot_v4_avb(
+            self.root / "bad-redundant-boot.img",
+            self.next_krel,
+            VALID_RAMOOPS_CMDLINE + " ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000",
+        )
+        res_red = self._run_cli([
+            "--dry-run",
+            "--dist-dir", str(self.dist),
+            "--out-dir", str(self.out_dir),
+            "--boot-img", str(bad_boot_redundant),
+            "--rollback-dir", str(self.rollback_dir),
+            "--running-release", self.running_krel,
+        ])
+        self.assertNotEqual(res_red.returncode, 0)
+        self.assertIn("FAIL boot_img:", res_red.stdout)
+        self.assertIn("redundant", res_red.stdout)
+
+        # boot.img built from build-kingkong11.sh DEFAULT_CMDLINE passes cleanly.
+        default_cmd = gate.extract_default_cmdline(
+            BUILD_SCRIPT.read_text(encoding="utf-8"), BUILD_SCRIPT
+        )
+        good_boot_default = _write_fake_boot_v4_avb(
+            self.root / "good-default-boot.img",
+            self.next_krel,
+            f"{default_cmd} root=PARTLABEL=linux rootfstype=ext4 rw rootwait",
+        )
+        res_def = self._run_cli([
+            "--dry-run",
+            "--dist-dir", str(self.dist),
+            "--out-dir", str(self.out_dir),
+            "--boot-img", str(good_boot_default),
+            "--rollback-dir", str(self.rollback_dir),
+            "--running-release", self.running_krel,
+        ])
+        self.assertEqual(res_def.returncode, 0, res_def.stdout)
+        self.assertIn("PASS boot_img:", res_def.stdout)
+        self.assertIn("PREFLIGHT_RESULT=PASS failed_gates=none", res_def.stdout)
+
     def test_dts_and_build_helper_gates_fail_loudly(self):
         self._make_passing_fixture()
         dts_text = DTS_PATH.read_text(encoding="utf-8")
@@ -541,6 +580,28 @@ class TestPreflightGate(unittest.TestCase):
         ])
         self.assertNotEqual(res_bld.returncode, 0)
         self.assertIn("FAIL build_script_helpers:", res_bld.stdout)
+
+        # build-kingkong11.sh missing post-pack boot_cmdline check in pack_boot_img must fail.
+        bld_text = BUILD_SCRIPT.read_text(encoding="utf-8")
+        weak_build = self.root / "build-weak.sh"
+        weak_build.write_text(
+            bld_text.replace(
+                'validate_cmdline_ramoops "${boot_cmdline}" "${RAMOOPS_CFG_CHECK}"',
+                "# removed post-pack check",
+            ),
+            encoding="utf-8",
+        )
+        res_weak = self._run_cli([
+            "--dry-run",
+            "--build-script", str(weak_build),
+            "--dist-dir", str(self.dist),
+            "--out-dir", str(self.out_dir),
+            "--rollback-dir", str(self.rollback_dir),
+            "--running-release", self.running_krel,
+        ])
+        self.assertNotEqual(res_weak.returncode, 0)
+        self.assertIn("FAIL build_script_helpers:", res_weak.stdout)
+        self.assertIn("pack_boot_img", res_weak.stdout)
 
 
 if __name__ == "__main__":

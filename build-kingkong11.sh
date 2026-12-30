@@ -221,17 +221,49 @@ STOCK_MEM_SIZE = 0xE0000
 HDR_SIZE = 12  # sizeof(struct persistent_ram_buffer) = sig + start + size
 ECC_BLOCK_SIZE = 128
 
+REQUIRED_KEYS = (
+    "ramoops.record_size",
+    "ramoops.console_size",
+    "ramoops.pmsg_size",
+    "ramoops.ftrace_size",
+    "ramoops.max_reason",
+    "ramoops.ecc",
+)
+# Supplied by untouched stock vendor_boot_a; never duplicate in boot.img cmdline.
+FORBIDDEN_KEYS = (
+    "ramoops.mem_address",
+    "ramoops.mem_size",
+)
+
 vals = {}
 counts = {}
+malformed = []
 for tok in cmdline.split():
-    if tok.startswith("ramoops.") and "=" in tok:
-        key, val = tok.split("=", 1)
-        counts[key] = counts.get(key, 0) + 1
-        vals[key] = val
+    if not tok.startswith("ramoops."):
+        continue
+    if "=" not in tok:
+        malformed.append(tok)
+        continue
+    key, val = tok.split("=", 1)
+    counts[key] = counts.get(key, 0) + 1
+    vals[key] = val
+
+if malformed:
+    sys.exit(
+        "ERROR: malformed ramoops.* token(s) without '=' in boot.img cmdline: "
+        + ", ".join(malformed)
+    )
 
 dups = sorted(k for k, c in counts.items() if c > 1)
 if dups:
     sys.exit(f"ERROR: duplicate ramoops.* keys in boot.img cmdline: {', '.join(dups)}")
+
+redundant = [k for k in FORBIDDEN_KEYS if k in counts]
+if redundant:
+    sys.exit(
+        "ERROR: redundant vendor_boot_a key(s) in boot.img cmdline: "
+        + ", ".join(redundant)
+    )
 
 def parse_int(key, default=None):
     if key not in vals:
@@ -244,14 +276,7 @@ def parse_int(key, default=None):
 def is_pow2_or_zero(n):
     return n == 0 or (n > 0 and (n & (n - 1)) == 0)
 
-mem_addr = parse_int("ramoops.mem_address")
-if mem_addr is not None and mem_addr <= 0:
-    sys.exit(f"ERROR: invalid ramoops.mem_address={vals['ramoops.mem_address']!r}")
-
-mem_size = parse_int("ramoops.mem_size", STOCK_MEM_SIZE)
-if mem_size <= 0:
-    sys.exit(f"ERROR: invalid ramoops.mem_size={mem_size}")
-
+mem_size = STOCK_MEM_SIZE
 rec_sz = parse_int("ramoops.record_size", 0)
 con_sz = parse_int("ramoops.console_size", 0)
 pmsg_sz = parse_int("ramoops.pmsg_size", 0)
@@ -309,6 +334,15 @@ if ecc_size > 0:
         ecc_total = (ecc_blocks + 1) * ecc_size
         if ecc_total >= buf_sz:
             sys.exit(f"ERROR: ramoops {name} ECC overhead {ecc_total} >= buffer {buf_sz}")
+
+missing = [k for k in REQUIRED_KEYS if k not in counts]
+if missing:
+    sys.exit(
+        "ERROR: missing required ramoops.* key(s) in boot.img cmdline: "
+        + ", ".join(missing)
+    )
+if ecc_size <= 0:
+    sys.exit(f"ERROR: ramoops.ecc={ecc_raw} disables ECC in boot.img cmdline (expected ecc=1)")
 PY
 }
 
@@ -1363,6 +1397,7 @@ pack_boot_img() {
 		dtb_args=(--dtb "${OUT_DIR}/arch/arm64/boot/dts/${DTB_REL}")
 	fi
 	validate_cmdline_root "${CMDLINE}"
+	validate_cmdline_ramoops "${CMDLINE}" "${RAMOOPS_CFG_CHECK}"
 	rm -f "${DIST_DIR}/boot.img"
 	mkbootimg \
 		--kernel "${kernel}" \
@@ -1375,6 +1410,28 @@ pack_boot_img() {
 		--pagesize "${BOOT_PAGE_SIZE}" \
 		--output "${DIST_DIR}/boot.img"
 	unpack_bootimg --boot_img "${DIST_DIR}/boot.img" --out "${OUT_DIR}/boot-verify" >/dev/null
+	local boot_cmdline
+	boot_cmdline="$(python3 - "${DIST_DIR}/boot.img" <<'PY'
+import struct, sys
+with open(sys.argv[1], "rb") as f:
+    hdr = f.read(4096)
+if hdr[:8] != b"ANDROID!":
+    sys.exit("ERROR: packed boot.img missing ANDROID! magic")
+hdr_ver, = struct.unpack_from("<I", hdr, 40)
+if hdr_ver in (3, 4):
+    raw = hdr[44:44 + 1536]
+    print(raw.split(b"\x00", 1)[0].decode("utf-8", "replace"))
+elif hdr_ver == 2:
+    base = hdr[64:64 + 512].split(b"\x00", 1)[0].decode("utf-8", "replace")
+    extra = hdr[608:608 + 1024].split(b"\x00", 1)[0].decode("utf-8", "replace")
+    print(" ".join(p for p in (base, extra) if p))
+else:
+    sys.exit(f"ERROR: unsupported Android boot header version {hdr_ver}")
+PY
+)"
+	validate_cmdline_root "${boot_cmdline}"
+	validate_cmdline_ramoops "${boot_cmdline}" "${RAMOOPS_CFG_CHECK}"
+	echo "== Verified boot.img cmdline: single stage-7 ramoops.* key set =="
 	if [ -f "${OUT_DIR}/include/config/kernel.release" ]; then
 		local expected_krel boot_krel
 		expected_krel="$(kernel_release)"

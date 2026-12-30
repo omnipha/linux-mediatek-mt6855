@@ -371,6 +371,12 @@ class TestBuildScriptStaging(unittest.TestCase):
 
         bad_cases = [
             ("dup_key", "ramoops.ecc=1 ramoops.ecc=1 ramoops.record_size=0x10000", cfg_no_ftrace),
+            ("redundant_mem_addr", default_cmd + " ramoops.mem_address=0x48090000", cfg_no_ftrace),
+            ("redundant_mem_size", default_cmd + " ramoops.mem_size=0xe0000", cfg_no_ftrace),
+            ("malformed_valueless", default_cmd + " ramoops.ecc", cfg_no_ftrace),
+            ("ecc_zero", default_cmd.replace("ramoops.ecc=1", "ramoops.ecc=0"), cfg_no_ftrace),
+            ("missing_ecc", default_cmd.replace(" ramoops.ecc=1", ""), cfg_no_ftrace),
+            ("missing_max_reason", default_cmd.replace(" ramoops.max_reason=4", ""), cfg_no_ftrace),
             ("non_pow2", "ramoops.record_size=0x10000 ramoops.console_size=0x30000", cfg_no_ftrace),
             ("ftrace_off", "ramoops.record_size=0x10000 ramoops.ftrace_size=0x10000", cfg_no_ftrace),
             ("bad_ecc_val", "ramoops.record_size=0x10000 ramoops.ecc=2", cfg_no_ftrace),
@@ -392,6 +398,36 @@ class TestBuildScriptStaging(unittest.TestCase):
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(res_ft.returncode, 0, res_ft.stderr)
+
+    def test_build_script_rejects_redundant_ramoops_and_verifies_packed_cmdline(self):
+        """#119 stage 9: build-kingkong11.sh rejects redundant/non-ECC ramoops
+        overrides and validates the packed boot.img cmdline inside pack_boot_img."""
+        text = BUILD_SCRIPT.read_text(encoding="utf-8")
+        m_cmd = re.search(r'^DEFAULT_CMDLINE="([^"]+)"$', text, re.M)
+        self.assertIsNotNone(m_cmd)
+        default_cmd = m_cmd.group(1)
+
+        pack_boot = self._extract_shell_func(BUILD_SCRIPT, "pack_boot_img")
+        self.assertIn('validate_cmdline_ramoops "${CMDLINE}"', pack_boot)
+        self.assertIn('validate_cmdline_ramoops "${boot_cmdline}"', pack_boot)
+        self.assertIn("Verified boot.img cmdline: single stage-7 ramoops.* key set", pack_boot)
+
+        for label, bad_cmd in (
+            ("mem_address", default_cmd + " ramoops.mem_address=0x48090000"),
+            ("mem_size", default_cmd + " ramoops.mem_size=0xe0000"),
+            ("ecc_zero", default_cmd.replace("ramoops.ecc=1", "ramoops.ecc=0")),
+            ("missing_ecc", default_cmd.replace(" ramoops.ecc=1", "")),
+        ):
+            proc = subprocess.run(
+                ["bash", str(BUILD_SCRIPT), "--root", "PARTLABEL=linux", "--cmdline", bad_cmd],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0, f"expected non-zero for {label}")
+            self.assertIn("ERROR:", proc.stderr, f"expected ERROR for {label}")
 
     def test_dts_ramoops_aligned_and_not_duplicated_in_bootargs(self):
         """#119 stage 7: chosen/bootargs must not duplicate ramoops@48090000."""
