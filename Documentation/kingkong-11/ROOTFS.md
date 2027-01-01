@@ -131,6 +131,15 @@ explicitly ignores).
     rootfs grower with primary/backup GPT backup, disjoint SHA-256 verified
     relocation, `e2fsck`, and `resize2fs`).
 
+### Hostname (`KK11_HOSTNAME`, `#121`)
+
+- Default: `mb017` (live device renamed from `kingkong-11` on `2027-01-01`).
+- Single env var `KK11_HOSTNAME="${KK11_HOSTNAME:-mb017}"` in:
+  - `build-kingkong11.sh`: initramfs `/etc/hostname` and `/init.omnipha` `hostname` call (validated against `^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$`).
+  - [kingkong-11-rootfs-sync](kingkong-11-rootfs-sync): `/etc/hostname` and `/etc/hosts` loopback alias entry.
+- Unchanged project names: `DTB_REL`, `DTB_BASENAME`, service names, package names, and `kingkong-11-*` unit/helper names.
+- Verification: `python3 -B -m unittest Documentation/kingkong-11/tests/test_rootfs_sync.py -v`.
+
 ### Session Stability (PAM/logind Readiness & VT7 Recovery)
 
 - Reconciled by [kingkong-11-rootfs-sync](kingkong-11-rootfs-sync) and checked

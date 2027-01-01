@@ -4751,3 +4751,16 @@ Measured on Cubot KingKong 11 (`KINGKONG_11`, hostname `mb017`), kernel `7.3.8-g
   - `title='Example Domain'`, `webgl2=true`, `unmaskedRenderer="ANGLE (Imagination Technologies, PowerVR B-Series BXM-8-256, OpenGL ES 3.2)"`, `px=[51,153,204,255]`, `err=0`, `screenshot=31190B`, `gpu_errors=0` (`0` hits for `CREATE_DUMB`, `gbm_pixmap_wayland`, `exit_code=`, `GPU process exited`, `Restarting GPU process`, `PVRSRVFreeAppHintState`, `PVRFDSyncOpen`, `falling back to Mesa`).
   - `/proc/pvr/status`: `Driver Status: OK`, `Firmware Status: OK`, `Server Errors: 0`, `HWR Event Count: 0`, `APM Event Count: 5457`, `GPU Utilisation: 0%`.
   - Services untouched: `deck.service` system (`active`, `MainPID=1002`, `NRestarts=0`), `deck.service` user (`active`, `MainPID=1158`, `NRestarts=0`), `chromium-cdp.service` user (`active`, `MainPID=1211302`, `NRestarts=0`; picks up `pvr_gbm.so` + `libEGL.so.1` on next natural restart).
+
+---
+
+## Issue #121 — Single `KK11_HOSTNAME` Variable in Build & Rootfs-Sync (2027-01-01)
+
+- Live device hostname: `mb017` (owner rename from `kingkong-11`, `2027-01-01`; prior backup in `/root/hostname-rename-20270101`).
+- `build-kingkong11.sh`: added `KK11_HOSTNAME="${KK11_HOSTNAME:-mb017}"`, validated in `prepare_initramfs()` (`^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$`), used for `${stage}/etc/hostname` and `${stage}/init.omnipha` `hostname` call (only the 14-line header heredoc is unquoted; remainder stays `<<'EOF'`).
+- `Documentation/kingkong-11/kingkong-11-rootfs-sync`: added `KK11_HOSTNAME="${KK11_HOSTNAME:-mb017}"`, used for `${ROOT}/etc/hostname` and `${ROOT}/etc/hosts`; rest of script byte-identical.
+- Project names unchanged: `DTB_REL`, `DTB_BASENAME`, service/package/unit/helper names (`kingkong-11-*`).
+- No `DOWNSTREAM.md` present in `omnipha/linux-mediatek-mt6855`.
+- Tests (`Documentation/kingkong-11/tests/test_rootfs_sync.py`): extended with default `mb017`, `KK11_HOSTNAME=test-host-42` override, invalid-hostname rejection, quoted-heredoc non-expansion check, and grep-style check rejecting hard-coded `kingkong-11` hostname writes in both files while keeping project names.
+- Installed `/usr/local/sbin/kingkong-11-rootfs-sync` (`0755 root:root`, backup `/root/kingkong-11-rootfs-sync.pre-issue121-20270101`); no rootfs sync run, live `/etc/hostname`, `/etc/hosts`, `hostnamectl`, NetworkManager, `journald`, and services untouched. Note: the installed script now matches the repo copy, which also contains the staged `#119` stage 12 `SystemMaxUse=2G` journald stanza (inactive until a rootfs sync runs; live `/etc/systemd/journald.conf.d/99-kingkong11-persistent.conf` remains `SystemMaxUse=512M`).
+- Issue `#121` left open pending next image build or rootfs sync.

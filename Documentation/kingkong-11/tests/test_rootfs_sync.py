@@ -8,6 +8,8 @@ and --src pointing at Documentation/kingkong-11/. Never runs against /.
 
 import hashlib
 import os
+import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -18,6 +20,8 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 DOC_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = DOC_DIR.parents[1]
+BUILD_SCRIPT = REPO_ROOT / "build-kingkong11.sh"
 SYNC_SCRIPT = DOC_DIR / "kingkong-11-rootfs-sync"
 GETTY_SCRIPT = DOC_DIR / "kingkong-11-ttygs0-getty"
 GPU_INIT_SCRIPT = DOC_DIR / "kingkong11-gpu-init"
@@ -67,7 +71,7 @@ class TestRootfsSyncIsolated(unittest.TestCase):
         self.assertNotEqual(str(self.root), "/")
         self.assertTrue(self.root.is_dir())
 
-    def _run_sync(self, *extra_args, umask=0o022):
+    def _run_sync(self, *extra_args, umask=0o022, env=None):
         cmd = [
             "sh",
             str(SYNC_SCRIPT),
@@ -85,6 +89,7 @@ class TestRootfsSyncIsolated(unittest.TestCase):
             text=True,
             timeout=15,
             umask=umask,
+            env=env,
         )
 
     def test_idempotent_under_restrictive_umask_and_stages_issue79_files(self):
@@ -184,6 +189,157 @@ class TestRootfsSyncIsolated(unittest.TestCase):
         self.assertEqual(res.returncode, 1)
         self.assertIn("Usage:", res.stderr)
         self.assertEqual(_snapshot_tree(self.root), [])
+
+    def test_hostname_default_and_override(self):
+        """Issue #121: KK11_HOSTNAME defaults to mb017 and honors override."""
+        env_default = {k: v for k, v in os.environ.items() if k != "KK11_HOSTNAME"}
+        res_def = self._run_sync(env=env_default)
+        self.assertEqual(res_def.returncode, 0, res_def.stderr)
+        self.assertEqual(
+            (self.root / "etc/hostname").read_text(encoding="utf-8"),
+            "mb017\n",
+        )
+        hosts_def = (self.root / "etc/hosts").read_text(encoding="utf-8")
+        self.assertIn("127.0.1.1\tmb017\n", hosts_def)
+        self.assertNotIn("kingkong-11", hosts_def)
+
+        env_override = dict(env_default)
+        env_override["KK11_HOSTNAME"] = "test-host-42"
+        res_ovr = self._run_sync(env=env_override)
+        self.assertEqual(res_ovr.returncode, 0, res_ovr.stderr)
+        self.assertEqual(
+            (self.root / "etc/hostname").read_text(encoding="utf-8"),
+            "test-host-42\n",
+        )
+        hosts_ovr = (self.root / "etc/hosts").read_text(encoding="utf-8")
+        self.assertIn("127.0.1.1\ttest-host-42\n", hosts_ovr)
+        self.assertNotIn("mb017", hosts_ovr)
+        self.assertNotIn("kingkong-11", hosts_ovr)
+
+
+class TestHostnameConfig(unittest.TestCase):
+    """Issue #121: single KK11_HOSTNAME variable across build + rootfs-sync."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory(prefix="kk11-hostname-test-")
+        self.addCleanup(self.tmpdir.cleanup)
+        self.root = Path(self.tmpdir.name).resolve()
+
+    def _run_prepare_initramfs(self, hostname_override=None):
+        text = BUILD_SCRIPT.read_text(encoding="utf-8")
+        var_m = re.search(r'^KK11_HOSTNAME="[^"]+"$', text, re.M)
+        fn_m = re.search(
+            r'^prepare_initramfs\(\) \{.*?\n\t\)\n\}',
+            text,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(var_m, "KK11_HOSTNAME assignment missing in build-kingkong11.sh")
+        self.assertIsNotNone(fn_m, "prepare_initramfs() missing in build-kingkong11.sh")
+
+        fake_bb = self.root / "busybox"
+        fake_bb.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(fake_bb, 0o755)
+        fake_bin = self.root / "bin"
+        fake_bin.mkdir(exist_ok=True)
+        fake_lz4 = fake_bin / "lz4"
+        fake_lz4.write_text(
+            "#!/bin/sh\n"
+            "out=''\n"
+            "for a in \"$@\"; do out=\"$a\"; done\n"
+            "cat > \"$out\"\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_lz4, 0o755)
+
+        tmp_work = self.root / "work"
+        if tmp_work.exists():
+            shutil.rmtree(tmp_work)
+        tmp_work.mkdir()
+        harness = self.root / "harness.sh"
+        harness.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            f'REPO_ROOT="{REPO_ROOT}"\n'
+            f'TMP_DIR="{tmp_work}"\n'
+            'INITRAMFS=""\n'
+            'WITH_DROPBEAR=0\n'
+            'SSH_AUTHORIZED_KEYS=""\n'
+            'SOURCE_DATE_EPOCH=0\n'
+            f'resolve_busybox_aarch64() {{ printf "%s\\n" "{fake_bb}"; }}\n'
+            + var_m.group(0)
+            + "\n"
+            + fn_m.group(0)
+            + f'\nprepare_initramfs "{self.root}/out.cpio.lz4"\n',
+            encoding="utf-8",
+        )
+        os.chmod(harness, 0o755)
+
+        env = {k: v for k, v in os.environ.items() if k != "KK11_HOSTNAME"}
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+        if hostname_override is not None:
+            env["KK11_HOSTNAME"] = hostname_override
+        res = subprocess.run(
+            ["bash", str(harness)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+            env=env,
+        )
+        return res, tmp_work / "initramfs_root"
+
+    def test_build_script_hostname_default_override_and_validation(self):
+        res_def, stage = self._run_prepare_initramfs(hostname_override=None)
+        self.assertEqual(res_def.returncode, 0, res_def.stderr)
+        self.assertEqual((stage / "etc/hostname").read_text(encoding="utf-8"), "mb017\n")
+        init_def = (stage / "init.omnipha").read_text(encoding="utf-8")
+        self.assertIn('hostname "mb017" 2>/dev/null || true\n', init_def)
+        # Ensure later quoted heredoc body was not prematurely expanded.
+        self.assertIn('echo "$1" > /dev/kmsg 2>/dev/null || true', init_def)
+
+        res_ovr, stage_ovr = self._run_prepare_initramfs(hostname_override="test-host-42")
+        self.assertEqual(res_ovr.returncode, 0, res_ovr.stderr)
+        self.assertEqual((stage_ovr / "etc/hostname").read_text(encoding="utf-8"), "test-host-42\n")
+        init_ovr = (stage_ovr / "init.omnipha").read_text(encoding="utf-8")
+        self.assertIn('hostname "test-host-42" 2>/dev/null || true\n', init_ovr)
+        self.assertNotIn('hostname "mb017"', init_ovr)
+
+        res_bad, _ = self._run_prepare_initramfs(hostname_override="bad$(id)")
+        self.assertNotEqual(res_bad.returncode, 0)
+        self.assertIn("invalid KK11_HOSTNAME", res_bad.stderr)
+
+    def test_no_hardcoded_kingkong_11_hostname_writes(self):
+        """Grep-style check: no hard-coded kingkong-11 hostname writes; project names kept."""
+        build_text = BUILD_SCRIPT.read_text(encoding="utf-8")
+        sync_text = SYNC_SCRIPT.read_text(encoding="utf-8")
+
+        self.assertEqual(
+            len(re.findall(r'^KK11_HOSTNAME="\$\{KK11_HOSTNAME:-mb017\}"$', build_text, re.M)),
+            1,
+        )
+        self.assertEqual(
+            len(re.findall(r'^KK11_HOSTNAME="\$\{KK11_HOSTNAME:-mb017\}"$', sync_text, re.M)),
+            1,
+        )
+
+        bad_patterns = (
+            re.compile(r"(?i)(etc/hostname|etc/hosts|127\.0\.1\.1|\bhostname\s+).*kingkong-11"),
+            re.compile(r"(?i)kingkong-11.*(etc/hostname|etc/hosts)"),
+        )
+        for label, text in (("build-kingkong11.sh", build_text), ("kingkong-11-rootfs-sync", sync_text)):
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                for pat in bad_patterns:
+                    self.assertIsNone(
+                        pat.search(line),
+                        f"{label}:{lineno}: hard-coded kingkong-11 hostname write: {line}",
+                    )
+
+        # Project names must remain unchanged.
+        self.assertIn('DTB_REL="mediatek/mt6855-cubot-kingkong-11.dtb"', build_text)
+        self.assertIn('DTB_BASENAME="mt6855-cubot-kingkong-11.dtb"', build_text)
+        self.assertIn("kingkong-11-early-setup.service", sync_text)
+        self.assertIn("kingkong-11-watchdog.service", sync_text)
 
 
 if __name__ == "__main__":

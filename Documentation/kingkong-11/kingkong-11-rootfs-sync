@@ -13,6 +13,7 @@ umask 022
 
 ROOT="${ROOT:-}"
 SRC_DIR="${SRC_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}"
+KK11_HOSTNAME="${KK11_HOSTNAME:-mb017}"
 
 while [ "$#" -gt 0 ]; do
 	case "$1" in
@@ -42,12 +43,12 @@ mkdir -p \
 	"${ROOT}/usr/local/sbin" \
 	"${ROOT}/var/log/journal"
 
-echo "kingkong-11" > "${ROOT}/etc/hostname"
+echo "${KK11_HOSTNAME}" > "${ROOT}/etc/hostname"
 chmod 0644 "${ROOT}/etc/hostname"
 
-cat > "${ROOT}/etc/hosts" <<'EOF'
+cat > "${ROOT}/etc/hosts" <<EOF
 127.0.0.1	localhost
-127.0.1.1	kingkong-11
+127.0.1.1	${KK11_HOSTNAME}
 ::1		localhost ip6-localhost ip6-loopback
 ff02::1		ip6-allnodes
 ff02::2		ip6-allrouters

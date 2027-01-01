@@ -21,6 +21,7 @@ REPO_ROOT="${SCRIPT_DIR}"
 DEFCONFIG="omnipha_mt6855_defconfig"
 DTB_REL="mediatek/mt6855-cubot-kingkong-11.dtb"
 DTB_BASENAME="mt6855-cubot-kingkong-11.dtb"
+KK11_HOSTNAME="${KK11_HOSTNAME:-mb017}"
 
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out}"
 DIST_DIR="${DIST_DIR:-}"
@@ -634,7 +635,11 @@ EOF
 passwd: files
 group: files
 EOF
-	echo "kingkong-11" > "${stage}/etc/hostname"
+	if [[ ! "${KK11_HOSTNAME}" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+		echo "ERROR: invalid KK11_HOSTNAME: ${KK11_HOSTNAME}" >&2
+		exit 1
+	fi
+	printf '%s\n' "${KK11_HOSTNAME}" > "${stage}/etc/hostname"
 
 	if [ "${WITH_DROPBEAR}" = "1" ]; then
 		local dropbear_overlay
@@ -652,7 +657,7 @@ EOF
 		install -m 0600 "${SSH_AUTHORIZED_KEYS}" "${stage}/root/.ssh/authorized_keys"
 	fi
 
-	cat > "${stage}/init.omnipha" <<'EOF'
+	cat > "${stage}/init.omnipha" <<EOF
 #!/bin/sh
 export PATH=/sbin:/bin:/usr/sbin:/usr/bin
 export HOME=/root
@@ -666,7 +671,9 @@ mkdir -p /dev/pts /run/pstore /tmp /mnt /sys/kernel/config /sys/fs/pstore /etc/d
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 mount -t configfs none /sys/kernel/config 2>/dev/null || true
 mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
-hostname kingkong-11 2>/dev/null || true
+hostname "${KK11_HOSTNAME}" 2>/dev/null || true
+EOF
+	cat >> "${stage}/init.omnipha" <<'EOF'
 
 log_msg() {
 	echo "$1" > /dev/kmsg 2>/dev/null || true
