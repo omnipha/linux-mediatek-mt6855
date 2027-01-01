@@ -1437,6 +1437,96 @@ EGLBoolean eglTerminate(EGLDisplay dpy) {
     return g_pvr.eglTerminate ? g_pvr.eglTerminate(dpy) : EGL_FALSE;
 }
 
+static int pvr_hide_native_fence_sync(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+
+    const char *env = getenv("PVR_DISABLE_NATIVE_FENCE_SYNC");
+    if (env && env[0]) {
+        cached = (strcmp(env, "0") != 0);
+        return cached;
+    }
+
+    /*
+     * Inside Chromium's sandboxed GPU child process, eglQueryString() runs
+     * before InitializeSandbox() (so open("/dev/pvr_sync") still succeeds),
+     * while libsrv_um.so's PVRFDSyncOpen() opens /dev/pvr_sync lazily on the
+     * first EGL_ANDROID_native_fence_sync call after seccomp activates and
+     * fails with EACCES -> eglDupNativeFenceFDANDROID() = -1 -> exit_code=5.
+     * Hide EGL_ANDROID_native_fence_sync only for Chromium's sandboxed GPU
+     * process so it uses EGL_KHR_fence_sync, leaving keel and all other
+     * unsandboxed callers untouched.
+     */
+    int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        cached = 0;
+        return 0;
+    }
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) {
+        cached = 0;
+        return 0;
+    }
+    buf[n] = '\0';
+
+    const char *argv0 = buf;
+    const char *base = strrchr(argv0, '/');
+    base = base ? (base + 1) : argv0;
+    if (strcmp(base, "chromium") != 0 &&
+        strcmp(base, "chromium-browser") != 0 &&
+        strcmp(base, "chrome") != 0) {
+        cached = 0;
+        return 0;
+    }
+
+    int is_gpu = 0;
+    int sandbox_off = 0;
+    ssize_t pos = 0;
+    while (pos < n) {
+        const char *arg = buf + pos;
+        if (strcmp(arg, "--type=gpu-process") == 0)
+            is_gpu = 1;
+        else if (strcmp(arg, "--no-sandbox") == 0 ||
+                 strcmp(arg, "--disable-gpu-sandbox") == 0)
+            sandbox_off = 1;
+        pos += (ssize_t)strlen(arg) + 1;
+    }
+    cached = (is_gpu && !sandbox_off) ? 1 : 0;
+    return cached;
+}
+
+static const char *pvr_strip_egl_ext(const char *exts, const char *tok) {
+    if (!exts || !tok || !tok[0]) return exts;
+    size_t tlen = strlen(tok);
+    const char *p = exts;
+    while ((p = strstr(p, tok)) != NULL) {
+        int left_ok = (p == exts || p[-1] == ' ');
+        int right_ok = (p[tlen] == '\0' || p[tlen] == ' ');
+        if (left_ok && right_ok) break;
+        p += tlen;
+    }
+    if (!p) return exts;
+
+    static char filtered[2048];
+    size_t pre = (size_t)(p - exts);
+    const char *after = p + tlen;
+    if (pre > 0 && exts[pre - 1] == ' ' && *after == ' ')
+        pre--;
+    else if (pre == 0 && *after == ' ')
+        after++;
+    else if (pre > 0 && exts[pre - 1] == ' ' && *after == '\0')
+        pre--;
+
+    size_t alen = strlen(after);
+    if (pre + alen + 1 > sizeof(filtered))
+        return exts;
+    memcpy(filtered, exts, pre);
+    memcpy(filtered + pre, after, alen + 1);
+    return filtered;
+}
+
 const char *eglQueryString(EGLDisplay dpy, EGLint name) {
     ensure_egl_loaded();
     const char *base = g_pvr.eglQueryString ? g_pvr.eglQueryString(dpy, name) : NULL;
@@ -1449,6 +1539,8 @@ const char *eglQueryString(EGLDisplay dpy, EGLint name) {
                  base ? base : "", (base && base[0]) ? " " : "");
         return ext_buf;
     }
+    if (dpy != EGL_NO_DISPLAY && name == EGL_EXTENSIONS && pvr_hide_native_fence_sync())
+        return pvr_strip_egl_ext(base, "EGL_ANDROID_native_fence_sync");
     return base;
 }
 

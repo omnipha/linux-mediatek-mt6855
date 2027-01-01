@@ -2,18 +2,21 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Regression tests for the PowerVR DDK 1.15 / Mesa libgbm boundary (#93).
 
-Verifies the measured ABI boundary behind Chromium Wayland GPU-child GBM failure:
+Verifies the measured ABI boundary and pvr_gbm.so fix behind the Chromium
+Wayland GPU-child GBM failure:
 1. pvr_egl_bridge.c does not advertise unsupported EGL GBM / DMA-BUF export
    extensions (EGL_KHR_platform_gbm, EGL_MESA_platform_gbm,
    EGL_MESA_image_dma_buf_export).
 2. On the live device, libIMGegl.so exposes import-only DMA-BUF extensions
    (16 formats, DRM_FORMAT_MOD_LINEAR only) with NULL export entry points,
-   /dev/dri/renderD128 ("pvr") supports PRIME import/export on /dev/dma_heap/system
-   DMA-BUFs while rejecting DRM_IOCTL_MODE_CREATE_DUMB with EACCES, and Mesa
-   libgbm.so.1 falls back to dri_gbm.so ("drm" / kms_swrast) and fails
-   gbm_bo_create(..., GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING) with EACCES.
-3. GPU-STATUS.md records the missing interfaces and keeps the omnipha-browser
-   Mesa workaround (4f849ab) enabled.
+   /dev/dri/renderD128 ("pvr") still rejects raw DRM_IOCTL_MODE_CREATE_DUMB
+   with EACCES (DRM core !DRM_RENDER_ALLOW) while supporting PRIME
+   import/export on /dev/dma_heap/system, and Mesa libgbm.so.1 loads
+   pvr_gbm.so ("pvr") on /dev/dri/renderD128 and allocates AR24
+   SCANOUT|RENDERING buffers cleanly while keeping dri_gbm.so ("drm") on
+   /dev/dri/card0.
+3. GPU-STATUS.md records the missing vendor interfaces, the pvr_gbm.so fix,
+   and keeps the omnipha-browser Mesa workaround (4f849ab) referenced.
 """
 
 from __future__ import annotations
@@ -133,7 +136,9 @@ try:
 finally:
     egl.eglTerminate(dpy)
 
-# 3. Verify Mesa libgbm falls back to dri_gbm.so ("drm") and fails bo_create with EACCES.
+# 3. Verify Mesa libgbm loads pvr_gbm.so ("pvr") on renderD128 and allocates
+#    AR24 SCANOUT|RENDERING buffers cleanly, while keeping dri_gbm.so ("drm")
+#    on card0 (if accessible).
 gbm = ctypes.CDLL("/usr/lib/aarch64-linux-gnu/libgbm.so.1", use_errno=True)
 gbm.gbm_create_device.argtypes = [ctypes.c_int]
 gbm.gbm_create_device.restype = ctypes.c_void_p
@@ -141,6 +146,7 @@ gbm.gbm_device_get_backend_name.argtypes = [ctypes.c_void_p]
 gbm.gbm_device_get_backend_name.restype = ctypes.c_char_p
 gbm.gbm_bo_create.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
 gbm.gbm_bo_create.restype = ctypes.c_void_p
+gbm.gbm_bo_destroy.argtypes = [ctypes.c_void_p]
 gbm.gbm_device_destroy.argtypes = [ctypes.c_void_p]
 
 fd = os.open("/dev/dri/renderD128", os.O_RDWR | os.O_CLOEXEC)
@@ -149,15 +155,27 @@ try:
     assert dev, "gbm_create_device failed"
     try:
         bname = gbm.gbm_device_get_backend_name(dev)
-        assert bname == b"drm", f"unexpected gbm backend {bname!r}"
-        ctypes.set_errno(0)
-        bo = gbm.gbm_bo_create(dev, 64, 64, 0x34324241, 5)
-        err = ctypes.get_errno()
-        assert bo is None and err == errno.EACCES, f"expected None/EACCES, got bo={bo} errno={err}"
+        assert bname == b"pvr", f"unexpected gbm backend {bname!r}"
+        bo = gbm.gbm_bo_create(dev, 64, 64, 0x34325241, 5)
+        assert bo is not None, "gbm_bo_create(AR24, SCANOUT|RENDERING) failed on pvr_gbm.so"
+        gbm.gbm_bo_destroy(bo)
     finally:
         gbm.gbm_device_destroy(dev)
 finally:
     os.close(fd)
+
+if os.path.exists("/dev/dri/card0") and os.access("/dev/dri/card0", os.R_OK | os.W_OK):
+    cfd = os.open("/dev/dri/card0", os.O_RDWR | os.O_CLOEXEC)
+    try:
+        cdev = gbm.gbm_create_device(cfd)
+        assert cdev, "gbm_create_device(card0) failed"
+        try:
+            cbname = gbm.gbm_device_get_backend_name(cdev)
+            assert cbname == b"drm", f"unexpected card0 gbm backend {cbname!r}"
+        finally:
+            gbm.gbm_device_destroy(cdev)
+    finally:
+        os.close(cfd)
 
 print("LIVE_PVR_GBM_BOUNDARY_OK")
 """
@@ -190,7 +208,7 @@ class TestPvrGbmAudit(unittest.TestCase):
                 self.skipTest(f"missing live runtime prerequisite: {path}")
 
         self.assertTrue((GBM_BACKENDS_DIR / "dri_gbm.so").exists())
-        self.assertFalse((GBM_BACKENDS_DIR / "pvr_gbm.so").exists())
+        self.assertTrue((GBM_BACKENDS_DIR / "pvr_gbm.so").exists())
 
         env = os.environ.copy()
         env["PVR_DDK_ROOT"] = str(PVR_ROOT)

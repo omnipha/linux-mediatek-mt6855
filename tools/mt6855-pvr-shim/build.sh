@@ -163,6 +163,14 @@ $CC $CFLAGS -shared \
     -o "$OUT/glibc-gl/libGLESv2.so.2" -ldl
 ln -sf libGLESv2.so.2 "$OUT/glibc-gl/libGLESv2.so"
 
+# 9b. Build Mesa GBM backend (pvr_gbm.so, ABI v1) for /dev/dri/renderD128
+# backed by /dev/dma_heap/system (issue #93; zero vendor blob dependency).
+mkdir -p "$OUT/gbm"
+$CC $CFLAGS -Werror -shared \
+    -Wl,-soname,pvr_gbm.so \
+    "$DIR/pvr_gbm.c" \
+    -o "$OUT/gbm/pvr_gbm.so"
+
 # 10. Helper launcher for Wayland EGL/GLES2 & Vulkan apps on PowerVR DDK 1.15
 cat > "$OUT/pvr-wayland-run" << 'EOF'
 #!/usr/bin/env bash

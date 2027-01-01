@@ -4700,3 +4700,45 @@ Repo-only plus read-only live verification; **zero** flashes, reboots, partition
   3. Runbook §8 `(c)`: `boot_a` flash of `out/dist-next-119-stage11` (no `--reboot`).
   4. Runbook §8 `(d)`: separate reboot decision.
   5. `#113` repeated cold boots, and MT6363 `PONSTS`/`POFFSTS` decode (vendor datasheet) / LK `bootreason`.
+
+
+---
+
+## Issue #93 — Minimal `pvr_gbm.so` Backend & Chromium GPU-Sandbox `/dev/pvr_sync` Fix (2027-01-01)
+
+Measured on Cubot KingKong 11 (`KINGKONG_11`, hostname `mb017`), kernel `7.3.8-g7422c739310e`, start commit `dec2b9ed8931a1b69cbd20abee368a4f318d74d2`, Debian `libgbm1 26.3.2-2`, `mesa-libgallium 26.3.2-2`, `chromium 156.0.8078.129-1`.
+
+### 1. Minimal C reproducer & root owner
+- `open("/dev/dri/renderD128")` + `gbm_create_device()` + `gbm_bo_create(64, 64, AR24, GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING)`:
+  - `strace`: `openat("/usr/lib/aarch64-linux-gnu/gbm/pvr_gbm.so") = -1 ENOENT`, loads `dri_gbm.so` (`backend=drm`), `gbm_device_is_format_supported = 1`, `ioctl(5, DRM_IOCTL_MODE_CREATE_DUMB, ...) = -1 EACCES` (`errno=13`), `DRM_IOCTL_MODE_DESTROY_DUMB = -1 EACCES`.
+  - Root owner: Linux DRM core `drivers/gpu/drm/drm_ioctl.c:628-630,708` (`DRM_IOCTL_MODE_CREATE_DUMB` has flags `0`, missing `DRM_RENDER_ALLOW`). On `/dev/dri/card1` (`pvrsrvkm`), it reaches the driver and returns `-ENOSYS` (`DRIVER_RENDER | DRIVER_GEM`, no `DRIVER_MODESET`, no `.dumb_create`).
+  - `/dev/dri/card0` (`mediatek-drm`, `root:video 0660`): `DUMB_BUFFER=1`, `PRIME=3`, `ADDFB2_MODIFIERS=1`, `create_dumb=OK`, `PRIME_EXP=OK`.
+  - `/dev/dri/card2` (`hxytech-spi-lcd`): `DUMB_BUFFER=1`, `PRIME=3`.
+  - Note on `chromium-cdp.service` (2027-01-01 comment): `systemctl --user show-environment` sets `LD_LIBRARY_PATH=/opt/pvr-ddk-1.15/shim/glibc-gl:/opt/pvr-ddk-1.15/shim:/opt/pvr-ddk-1.15/lib64` and `VK_ICD_FILENAMES=/opt/pvr-ddk-1.15/shim/pvr_ddk115_icd.json`, so that unit inherited the vendor EGL/Vulkan shim (explaining its `[alog/6 IMGSRV]` log lines). Plain `/usr/bin/chromium` with those vars unset falls back to Mesa `llvmpipe` (`WEBGL: NO_WEBGL`, no `CREATE_DUMB` `EACCES`).
+
+### 2. Option comparison (measured)
+- **Option 3a (`--render-node-override=/dev/dri/card0`):** imports into `renderD128` + `libIMGegl.so` cleanly (`AR24 64x64`, `AR24-odd 13x17`, `AB24 524x360`, `XR24 1080x2400`, `AB24-1x1`), `fbo=0x8cd5`, `ge=(0x0,0x0)`, coherent `MAP_DUMB` readback; Chromium WebGL works (`ANGLE ... PowerVR B-Series BXM-8-256`). However, `mediatek-drm` uses `DRM_GEM_DMA_DRIVER_OPS` (CMA): `CmaTotal=397312 kB`, `CmaFree=14-29 MiB` live, 3rd `1080x2400` dumb buffer fails `errno=12 (ENOMEM)` (`CmaFree=656 kB`), Chromium 3-canvas run drops `CmaFree` to `9736 kB`, and `card0` requires group `video`.
+- **Option 3c (flags):** `--disable-gpu-memory-buffer-compositor-resources --disable-gpu-memory-buffer-video-frames` and `--use-gl=angle --use-angle=gles` both still fail with `CREATE_DUMB` `EACCES` -> `gbm_pixmap_wayland.cc:104` -> `exit_code=8704`.
+- **Option 3b (`tools/mt6855-pvr-shim/pvr_gbm.c`, selected):** Mesa `GBM_BACKEND_ABI_VERSION 1` backend backed by `/dev/dma_heap/system` (`root:render 0660`, non-CMA, 6× `1080x2400` = `60 MiB` allocated cleanly; `card0` rejects scatter-gather `PRIME_FD_TO_HANDLE` with `EIO`, so `keel` composites via GLES2 on `renderD128`). Supports the 6 non-external-only `libIMGegl.so` packed RGB formats (`AB30`, `AR24`, `AB24`, `XR24`, `XB24`, `RG16`) with `DRM_FORMAT_MOD_LINEAR`. `ldd` shows `libc.so.6` + `ld-linux-aarch64.so.1` only.
+  - Installed `/opt/pvr-ddk-1.15/shim/gbm/pvr_gbm.so` (`0755`) and `/usr/lib/aarch64-linux-gnu/gbm/pvr_gbm.so` (`0644`), SHA-256 `11186dba98167a1a02c3696cedf6f3c5f92c7ecb336dfb26535118438d35754a`.
+
+### 3. `/dev/pvr_sync` GPU-sandbox failure (`exit_code=5`)
+- Repro on both `card0` override and `pvr_gbm.so` during `example.com` `Page.captureScreenshot` / 3-canvas stress: `PVRFDSyncOpen: Failed to open /dev/pvr_sync (Permission denied)` -> `hSWTimeline invalid` -> `eglDupNativeFenceFDANDROID` `-1` -> `exit_code=5`.
+- Disassembly of `libsrv_um.so:0xabd58` confirms `PVRFDSyncOpen` calls `__open_2("/dev/pvr_sync", O_RDWR|O_CLOEXEC)` per timeline.
+- Timing probe during Chromium `eglQueryString(dpy, EGL_EXTENSIONS)`: `open("/dev/pvr_sync")=21 errno=0 seccomp=0` (runs before `InitializeSandbox()`).
+- Diagnostic `--disable-gpu-sandbox` eliminated `exit_code=5`.
+- `/usr/bin/keel` imports `EGL_ANDROID_native_fence_sync` / `eglDupNativeFenceFDANDROID`, so `pvr_egl_bridge.c` strips `EGL_ANDROID_native_fence_sync` only for sandboxed Chromium `--type=gpu-process` (overridable via `PVR_DISABLE_NATIVE_FENCE_SYNC`).
+- Backed up `/opt/pvr-ddk-1.15/shim/glibc-gl/libEGL.so.1` (`7e800803a317d8b2c5fbb1ddd5538bda43ca49f9232627898aa032826a3b3b8f`) to `/opt/pvr-ddk-1.15/shim.bak-20270101/glibc-gl/libEGL.so.1`; installed new `libEGL.so.1` (`96060a5694ac40a32ef6d1c844d43f6b124a7b8c583eff5b9c9d847351393dba`).
+
+### 4. Post-install live verification (no `GBM_BACKENDS_PATH`, no `LD_PRELOAD`, no `--render-node-override`, no `--disable-gpu-sandbox`)
+- `/tmp/gbm_repro_93 /dev/dri/renderD128`: `backend=pvr`, `gbm_bo_create OK: stride=256`; `/dev/dri/card0`: `backend=drm`.
+- `omnipha-browser` (`OMNIPHA_CHROMIUM_ALLOW_VENDOR_GL=1`, `--temp-profile`, `https://example.com/`): `title='Example Domain'`, `screenshot=31190B`, `webgl2=true`, `ur="ANGLE (Imagination Technologies, PowerVR B-Series BXM-8-256, OpenGL ES 3.2)"`, `px=[51,153,204,255]`, `err=0`, `gpu_errors=0`.
+- Plain `/usr/bin/chromium --ozone-platform=wayland --temp-profile` with deck env: `title='Example Domain'`, `screenshot=31190B`, `webgl2=true`, `PowerVR B-Series BXM-8-256`, `px=[51,153,204,255]`, `err=0`, `gpu_errors=0`.
+- Plain `/usr/bin/chromium` without deck env: `title='Example Domain'`, `screenshot=31364B`, `webgl=NO_WEBGL`, `gpu_errors=0` (Mesa `llvmpipe`).
+- `vulkaninfo --summary`: `PowerVR BXM-8-256`, `apiVersion=1.1.170`, `driverInfo=1.15@6133110`.
+- `vkcube --wsi wayland --present_mode 2 --c 60`: `Selected GPU 0: PowerVR BXM-8-256`, exit 0.
+- `glmark2-es2-wayland -b build:duration=2.0`: `GL_RENDERER: PowerVR B-Series BXM-8-256`, `627 FPS`, `Score: 626`.
+- `/proc/pvr/status`: `Driver Status: OK`, `Firmware Status: OK`, `Server Errors: 0`, `HWR Event Count: 0`, `APM Event Count: 5309`, `GPU Utilisation: 1%`.
+- `deck.service`: `active`, `MainPID=1002`, `NRestarts=0`.
+- `chromium-cdp.service`: untouched, `active`, `MainPID=1211302`, `NRestarts=0`.
+- PVR regression tests (`test_pvr_shim_alloc.py`, `test_pvr_egl_device_query.py`, `test_pvr_gbm_audit.py`, `test_pvr_gbm_backend.py`): **`10/10 OK`** (`14.858s`).
