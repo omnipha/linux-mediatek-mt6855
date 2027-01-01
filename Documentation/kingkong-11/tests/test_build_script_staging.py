@@ -805,6 +805,32 @@ class TestBuildScriptStaging(unittest.TestCase):
         cp_sync.read_string(m.group(1))
         self.assertEqual(dict(cp_prop["Journal"]), dict(cp_sync["Journal"]))
 
+    def test_issue119_stage13_milestone_note_and_warnings(self):
+        """#119 stage 13: runbook records reached >=48h milestone, journal
+        pressure rationale for step (a), default-bundle warning, and preserves
+        separate ordered owner approvals and rollback safety."""
+        runbook = REPO_ROOT / "Documentation/kingkong-11/ISSUE-119-NEXT-CYCLE-RUNBOOK.md"
+        text = runbook.read_text(encoding="utf-8")
+        self.assertIn("Milestone reached (`2027-01-01T07:16:32Z` passed", text)
+        self.assertIn("soak acceptance criterion of `#119` is **met**", text)
+        self.assertIn("Issue `#119` stays **OPEN**", text)
+        self.assertIn("`190`", text)
+        self.assertIn("172869", text)
+        self.assertIn("48.02h", text)
+        self.assertIn("reset_detected=0", text)
+        self.assertIn("alert_samples=0", text)
+        self.assertIn("8/8", text)
+        self.assertIn("Default-bundle warning:", text)
+        self.assertIn("out/dist-next-119-stage11", text)
+        self.assertIn("out/dist", text)
+        self.assertIn("517.8MiB/512M", text)
+        self.assertIn("101.1%", text)
+        self.assertIn("unclean=5", text)
+        self.assertIn("Why step (a) matters", text)
+        self.assertIn("`(a) -> (b) -> (c) -> (d)`", text)
+        self.assertIn("## 6. Rollback path", text)
+        self.assertNotRegex(text, r"\b[0-9a-f]{64}\b")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

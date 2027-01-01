@@ -4659,3 +4659,44 @@ Repo-only preparation for post-soak gates 2 and 3 (no flash, no reboot, no modul
   2. Owner-approved flash + separate reboot window for `out/dist-next-119-stage11` (`ramoops` dedup + `ecc=1`, optional stage-11 `wlan_drv_gen4m_6855.ko`; [ISSUE-119-NEXT-CYCLE-RUNBOOK.md](ISSUE-119-NEXT-CYCLE-RUNBOOK.md)).
   3. Owner sign-off on `journald-persistent-next.conf` (`SystemMaxUse=2G`, `SyncIntervalSec=5s`) + post-soak `systemd-journald` restart.
   4. MT6363 `PONSTS`/`POFFSTS` datasheet decode and LK `bootreason`/`WDT_STA` debug window.
+
+## Issue #119 stage 13 — `>= 48 h` soak milestone reached, default-bundle warning & journal pressure record (2027-01-01)
+
+Repo-only plus read-only live verification; **zero** flashes, reboots, partition writes, module loads/unloads, service/timer changes, `systemd-journald` restarts, or installs into `/lib/modules`, `/usr/local/sbin`, `/etc`, or `/var/lib`. Rollback dumps (all 15 `/root/boot_a-rollback-*.img`, including `7.3.8-g7422c739310e` and `7.3.8-g76551e4c9508`), scratch directories (`out/wifi-modules/`, `out/wifi-modules-stage11/`, `out/dist-next-119-stage10/`, `out/dist-next-119-stage11/`), and all `11` git stashes remain untouched. Issue `#119` stays **OPEN**.
+
+### 1. Read-only live soak re-verification (`2027-01-01T07:27:53Z`)
+
+- **Kernel & boot identity:** `7.3.8-g7422c739310e`, boot id prefix `c0ec119f` (unchanged), `/proc/uptime` `173480.63 s` (`up 2 days, 11 minutes`).
+- **Network & services:** `wwan0` `rx_bytes=2507313` (`rx_errors=0`), `tx_bytes=37452` (`tx_errors=0`); `systemctl --failed` count `0`; `kingkong-11-modem.service`, `kingkong-11-speech.service`, `ModemManager.service`, `NetworkManager.service`, `deck.service` (system and `--user`), and `kingkong-11-soak-monitor.timer` all `active` (`kingkong-11-soak-monitor.service` `inactive` between timer ticks).
+- **pstore & soak log:** `/sys/fs/pstore` empty (`0` entries); `/var/lib/systemd/pstore` unchanged (`3` pre-soak files dated `Dec 29 23:05` / `Jan 1 1970`); `/var/lib/kingkong-11/soak-monitor.log` has `190` lines ending at `ts_utc=2027-01-01T07:17:42Z boot_id=c0ec119f uptime_s=172869 wdt_bootstatus=0 wdt_sta=0x00000000 wdt_nonrst2=0x40002000 wdt_live_sta=0x00000000 failed_units=0 pstore_fs_count=0 pstore_systemd_count=3 boot_diag_match=true boot_diag_alerts=0 prev_boot_id=c0ec119f reset_detected=false alert=false alert_reasons=none`. Soak state is **clean**.
+
+### 2. Milestone hand-off comparison (explicit stage-11 flags vs default `out/dist`)
+
+- **Documented runbook §8.0 command** (`--dry-run --with-preflight --target-milestone-utc 2027-01-01T07:16:32Z --preflight-dist-dir out/dist-next-119-stage11 --preflight-out-dir out --preflight-modules-dir /lib/modules/7.3.8-g7422c739310e --preflight-rollback-dir /root --preflight-slot a --exit-code`, checked `2027-01-01T07:28:01Z` and re-verified after the stage-13 helper change at `2027-01-01T07:31:03Z`; supervisor also independently verified at `2027-01-01T07:25Z`):
+  - `verdict: PASS`, `RC=0`, empty `stderr`.
+  - `samples: 190 (stage4=3, stage5=187, parse_errors=0, out_of_order=0)`, `distinct_boot_ids: 1 (c0ec119f)`.
+  - `longest_run: boot_id=c0ec119f samples=190 max_uptime_s=172869 (48.02h) wall_span_s=172149 (47.82h) range=2026-12-30T07:28:33Z..2027-01-01T07:17:42Z`.
+  - `milestone: boot_start_est=2026-12-30T07:16:33Z target=2027-01-01T07:16:33Z remaining=0s (0.0h)`, `handoff_milestone_target: 2027-01-01T07:16:32Z reached=True`.
+  - `resets_alerts: reset_detected=0 alert_samples=0 inline_alerts=0 external_alerts=0 wdt_nonzero=0 pstore_fs_nonzero=0 pstore_systemd_inc=0 boot_diag_alerts=0 boot_diag_stale=0 uptime_regressions=0`.
+  - `gaps: min=901s median=910s max=930s allowed=1800s large=0 drift=0`.
+  - `health: failed_units_max=0 mm_not_ok=0 mm_unregistered=0 wwan0_rx=2507089->2507313 (delta=224) wwan0_tx=37052->37452 (delta=400) wwan0_errs=rx:0,tx:0`.
+  - `pstore_live: fs=0 systemd=3`, `boot_diag: entries=2 latest_boot=c0ec119f alerts=0 prev_end=None`.
+  - `journal_pressure: status=crit used=517.8MiB/512M (101.1%) source=journalctl unclean=5 keep_free_ok=True sync=5s` (`warnings: journal_disk_crit(101.1%)`).
+  - `handoff_soak_outcome: PASS`, `handoff_preflight_dist_dir: out/dist-next-119-stage11 (explicit=True)`, `handoff_preflight_result: PASS failed_gates=none` (`8/8`), `handoff_ready_for_owner_window: True`.
+- **Default pre-flight invocation** (`--dry-run --with-preflight --target-milestone-utc 2027-01-01T07:16:32Z --exit-code`, without `--preflight-dist-dir`, checked `2027-01-01T07:28:10Z` and re-verified at `2027-01-01T07:31:12Z`):
+  - Resolves to stale `out/dist` (`modules.tar.gz` carries `7.3.8-g207d2909935a`, `modules_dir` omitted -> `7` gates instead of `8`, `boot.img` carries redundant `vendor_boot_a` keys `ramoops.mem_address, ramoops.mem_size`).
+  - `handoff_soak_outcome: PASS`, `handoff_preflight_result: FAIL failed_gates=boot_img`, `handoff_ready_for_owner_window: False`, `RC=1`.
+  - After the stage-13 change, emits `handoff_preflight_dist_dir: out/dist (explicit=False)`, `preflight_default_dist_dir(out/dist)` in `warnings`, and a loud `WARNING:` line on both `stdout` (human output) and `stderr` naming `out/dist` and `out/dist-next-119-stage11` — without altering which bundle is checked or breaking `--json` stdout validity.
+
+### 3. Findings, repo updates & host unit tests
+
+- **Default-bundle guardrail:** updated `Documentation/kingkong-11/kingkong-11-soak-report` (`_resolve_preflight_dist_info`, `preflight_dist_*` fields on `report["handoff"]`, call-time `DEFAULT_PREFLIGHT_GATE` resolution in `attach_handoff_verdict`, and `--preflight-dist-dir` help text). Explicit `out/dist-next-119-stage11` runs cleanly with zero extra warnings and `8/8` `PASS`.
+- **Live journal pressure (owner decision, NOT applied):** `status=crit used=517.8MiB/512M (101.1%) unclean=5 keep_free_ok=True sync=5s`. Live `/etc/systemd/journald.conf.d/99-kingkong11-persistent.conf` remains `SystemMaxUse=512M`; proposed `SystemMaxUse=2G` (`journald-persistent-next.conf`) is NOT installed, capping retention for any future reset at `512M`.
+- **Runbook update:** added the default-bundle warning and reached-milestone note to [ISSUE-119-NEXT-CYCLE-RUNBOOK.md](ISSUE-119-NEXT-CYCLE-RUNBOOK.md) §8.0, added the journal-pressure rationale to §8 step `(a)`, restated `#119` soak acceptance met / issue **OPEN** / separate ordered `(a) -> (b) -> (c) -> (d)` owner approvals, and preserved existing owner-approval warnings and §6 rollback.
+- **Host unit tests:** extended `test_kingkong_11_soak_report.py` (`test_handoff_default_dist_dir_warning_and_explicit_stage11_clean`) and `test_build_script_staging.py` (`test_issue119_stage13_milestone_note_and_warnings`). Full suite (`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s Documentation/kingkong-11/tests -p 'test_*.py' -t .`): **`366/366 OK`** (`87.124s`, `+2` tests vs stage 12's `364`).
+- **Remaining owner-gated items (`#119` stays OPEN):**
+  1. Runbook §8 `(a)`: `journald-persistent-next.conf` (`SystemMaxUse=2G`, `SyncIntervalSec=5s`) install + `systemd-journald` restart.
+  2. Runbook §8 `(b)`: optional standalone `wlan_drv_gen4m_6855.ko` swap + reload (non-Wi-Fi fallback mandatory).
+  3. Runbook §8 `(c)`: `boot_a` flash of `out/dist-next-119-stage11` (no `--reboot`).
+  4. Runbook §8 `(d)`: separate reboot decision.
+  5. `#113` repeated cold boots, and MT6363 `PONSTS`/`POFFSTS` decode (vendor datasheet) / LK `bootreason`.

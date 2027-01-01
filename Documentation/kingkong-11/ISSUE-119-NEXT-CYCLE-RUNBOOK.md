@@ -182,8 +182,22 @@ sudo -n env PYTHONDONTWRITEBYTECODE=1 python3 Documentation/kingkong-11/kingkong
 
 Add `--json` for machine parsing or `--exit-code` (`0=PASS`, `1=FAIL`/`RESET_ATTRIBUTED`/preflight-`FAIL`, `2=INCONCLUSIVE`). Proceed to step `(a)` only after reviewing `handoff_soak_outcome`, `handoff_preflight_result`, and `handoff_ready_for_owner_window=True`.
 
+> **Default-bundle warning:** always pass the explicit `--preflight-dist-dir out/dist-next-119-stage11` flag (and `--preflight-modules-dir /lib/modules/7.3.8-g7422c739310e`). Omitting `--preflight-dist-dir` silently falls back to the stale `out/dist` bundle (`7.3.8-g207d2909935a` `modules.tar.gz`, `boot.img` carrying redundant `ramoops.mem_address` / `ramoops.mem_size`, and omits `modules_dir`), returning `handoff_preflight_result: FAIL failed_gates=boot_img` (`handoff_ready_for_owner_window: False`) even when the staged bundle passes `8/8`. `kingkong-11-soak-report` now prints a loud warning when `--preflight-dist-dir` is omitted or does not point to `out/dist-next-119-stage11`.
+
+> **Milestone reached (`2027-01-01T07:16:32Z` passed; `#119` soak acceptance criterion met):**
+>
+> Re-verified read-only on `7.3.8-g7422c739310e` (boot id prefix `c0ec119f`) at `2027-01-01T07:28:01Z` (after supervisor verification at `2027-01-01T07:25Z`):
+> - **Verdict:** `PASS` (`handoff_soak_outcome: PASS`, `handoff_milestone_target: 2027-01-01T07:16:32Z reached=True`, `remaining=0s`).
+> - **Samples & uptime:** `190` (`stage4=3`, `stage5=187`, `parse_errors=0`, `out_of_order=0`), `distinct_boot_ids: 1 (c0ec119f)`, `longest_run: max_uptime_s=172869 (48.02h)`, `wall_span_s=172149 (47.82h)`, `2026-12-30T07:28:33Z..2027-01-01T07:17:42Z`, `gaps: large=0 drift=0`.
+> - **Reset & alert counters:** `reset_detected=0`, `alert_samples=0`, `inline_alerts=0`, `external_alerts=0`, `wdt_nonzero=0`, `pstore_fs_nonzero=0`, `pstore_systemd_inc=0`, `boot_diag_alerts=0`, `boot_diag_stale=0`, `uptime_regressions=0`, `pstore_live: fs=0 systemd=3`.
+> - **Health:** `failed_units_max=0`, `mm_not_ok=0`, `mm_unregistered=0`, `wwan0_rx=2507089->2507313` (`delta=224`, `rx_errors=0`), `wwan0_tx=37052->37452` (`delta=400`, `tx_errors=0`).
+> - **Pre-flight (explicit §8.0 flags):** `handoff_preflight_result: PASS failed_gates=none` (`8/8`), `handoff_ready_for_owner_window: True`.
+> - **Warning:** `journal_disk_crit(101.1%)` (`used=517.8MiB/512M`, `unclean=5`, `keep_free_ok=True`, `sync=5s`).
+> - **Status:** the `>= 48 h` soak acceptance criterion of `#119` is **met**. Issue `#119` stays **OPEN** until the owner decides closure alongside the maintenance window. Steps `(a) -> (b) -> (c) -> (d)` below each remain a **separate explicit owner approval** and **must execute in order**.
+
 ### Step (a): `journald` drop-in install + `systemd-journald` restart
 
+- **Why step (a) matters (journal pressure finding):** live persistent journal usage has reached critical pressure — `status=crit used=517.8MiB/512M (101.1%) source=journalctl unclean=5 keep_free_ok=True sync=5s`. The live drop-in is still `SystemMaxUse=512M`; the proposed `SystemMaxUse=2G` (`journald-persistent-next.conf`) is **not** installed. Evidence retention for any future reset is therefore capped at the current `512M` window until the owner approves step `(a)`.
 - **Approval requirement:** **SEPARATE OWNER APPROVAL REQUIRED** for `SystemMaxUse=2G` / `SyncIntervalSec=5s` (UFS write wear) **and** restarting `systemd-journald`.
 - **Apply commands:**
   ```sh

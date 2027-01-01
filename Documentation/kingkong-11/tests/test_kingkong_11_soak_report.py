@@ -543,6 +543,132 @@ class SoakReportTests(unittest.TestCase):
             self.assertIn("reset_detected(1)", r_rst["handoff"]["attribution_codes"])
             self.assertTrue(r_rst["handoff"]["ready_for_owner_window"])
 
+    def test_handoff_default_dist_dir_warning_and_explicit_stage11_clean(self):
+        """#119 stage 13: omitting --preflight-dist-dir (or using a non-staged
+        bundle) emits a loud warning naming both the resolved bundle and
+        out/dist-next-119-stage11 without altering the pre-flight result; an
+        explicit stage-11 bundle emits no warning."""
+        import contextlib
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_repo = t / "repo"
+            staged = fake_repo / "out" / "dist-next-119-stage11"
+            stale = fake_repo / "out" / "dist"
+            staged.mkdir(parents=True)
+            stale.mkdir(parents=True)
+            start = dt.datetime(2026, 12, 30, 7, 28, 33, tzinfo=dt.timezone.utc)
+            milestone = dt.datetime(2027, 1, 1, 7, 16, 32, tzinfo=dt.timezone.utc)
+            log_48h = t / "soak-48h.log"
+            log_48h.write_text("\n".join(make_clean_series(start, "c0ec119f", 193)) + "\n")
+
+            fake_gate = t / "gate_dist.py"
+            fake_gate.write_text(
+                "import argparse\n"
+                "from pathlib import Path\n"
+                "def build_parser():\n"
+                "    p = argparse.ArgumentParser()\n"
+                "    p.add_argument('--dry-run', action='store_true')\n"
+                "    p.add_argument('--slot', default='a')\n"
+                "    p.add_argument('--repo-root', type=Path, default=Path(" + repr(str(fake_repo)) + "))\n"
+                "    p.add_argument('--out-dir', type=Path, default=None)\n"
+                "    p.add_argument('--dist-dir', type=Path, default=None)\n"
+                "    return p\n"
+                "def evaluate_gates(args):\n"
+                "    out_dir = (args.out_dir or (args.repo_root / 'out')).resolve()\n"
+                "    dist_dir = (args.dist_dir or (out_dir / 'dist')).resolve()\n"
+                "    if dist_dir.name == 'dist-next-119-stage11':\n"
+                "        return {'result': 'PASS', 'failed_gates': [], 'gates': [{'gate': 'boot_img', 'status': 'PASS', 'detail': 'ok'}]}\n"
+                "    return {'result': 'FAIL', 'failed_gates': ['boot_img'], 'gates': [{'gate': 'boot_img', 'status': 'FAIL', 'detail': 'stale bundle'}]}\n",
+                encoding="utf-8",
+            )
+
+            # 1. Explicit stage-11 bundle: PASS, zero warning on stdout/stderr/warnings.
+            out_ok = io.StringIO()
+            err_ok = io.StringIO()
+            with mock.patch.object(rep, "DEFAULT_PREFLIGHT_GATE", fake_gate):
+                with contextlib.redirect_stdout(out_ok), contextlib.redirect_stderr(err_ok):
+                    rc_ok = rep.main([
+                        "--log-path", str(log_48h),
+                        "--no-extras",
+                        "--dry-run",
+                        "--with-preflight",
+                        "--preflight-dist-dir", str(staged),
+                        "--target-milestone-utc", rep.fmt_utc(milestone),
+                    ])
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(err_ok.getvalue(), "")
+            self.assertNotIn("handoff_preflight_dist_warning:", out_ok.getvalue())
+            self.assertNotIn("preflight_default_dist_dir", out_ok.getvalue())
+            self.assertNotIn("preflight_non_staged_dist_dir", out_ok.getvalue())
+            self.assertIn("handoff_preflight_dist_dir: out/dist-next-119-stage11 (explicit=True)", out_ok.getvalue())
+            self.assertIn("handoff_preflight_result: PASS failed_gates=none", out_ok.getvalue())
+            self.assertIn("handoff_ready_for_owner_window: True", out_ok.getvalue())
+
+            # 2. Default (omitted --preflight-dist-dir): warning emitted, FAIL unchanged.
+            out_def = io.StringIO()
+            err_def = io.StringIO()
+            with mock.patch.object(rep, "DEFAULT_PREFLIGHT_GATE", fake_gate):
+                with contextlib.redirect_stdout(out_def), contextlib.redirect_stderr(err_def):
+                    rc_def = rep.main([
+                        "--log-path", str(log_48h),
+                        "--no-extras",
+                        "--dry-run",
+                        "--with-preflight",
+                        "--target-milestone-utc", rep.fmt_utc(milestone),
+                        "--exit-code",
+                    ])
+            self.assertEqual(rc_def, 1)
+            self.assertIn("out/dist", err_def.getvalue())
+            self.assertIn("out/dist-next-119-stage11", err_def.getvalue())
+            self.assertIn("handoff_preflight_dist_dir: out/dist (explicit=False)", out_def.getvalue())
+            self.assertIn("handoff_preflight_dist_warning: WARNING:", out_def.getvalue())
+            self.assertIn("out/dist-next-119-stage11", out_def.getvalue())
+            self.assertIn("preflight_default_dist_dir(out/dist)", out_def.getvalue())
+            self.assertIn("handoff_preflight_result: FAIL failed_gates=boot_img", out_def.getvalue())
+            self.assertIn("handoff_ready_for_owner_window: False", out_def.getvalue())
+
+            # 3. Default with --json: stdout stays valid JSON and carries warning metadata.
+            out_json = io.StringIO()
+            err_json = io.StringIO()
+            with mock.patch.object(rep, "DEFAULT_PREFLIGHT_GATE", fake_gate):
+                with contextlib.redirect_stdout(out_json), contextlib.redirect_stderr(err_json):
+                    rc_json = rep.main([
+                        "--log-path", str(log_48h),
+                        "--no-extras",
+                        "--dry-run",
+                        "--with-preflight",
+                        "--target-milestone-utc", rep.fmt_utc(milestone),
+                        "--json",
+                    ])
+            self.assertEqual(rc_json, 0)
+            payload = json.loads(out_json.getvalue())
+            self.assertEqual(payload["handoff"]["preflight_dist_dir"], "out/dist")
+            self.assertFalse(payload["handoff"]["preflight_dist_dir_explicit"])
+            self.assertEqual(payload["handoff"]["preflight_expected_dist_dir"], "out/dist-next-119-stage11")
+            self.assertIn("out/dist-next-119-stage11", payload["handoff"]["preflight_dist_warning"])
+            self.assertEqual(payload["handoff"]["preflight"]["result"], "FAIL")
+            self.assertIn("out/dist-next-119-stage11", err_json.getvalue())
+
+            # 4. Explicit non-staged bundle: warns clearly, keeps preflight result unchanged.
+            out_ns = io.StringIO()
+            err_ns = io.StringIO()
+            with mock.patch.object(rep, "DEFAULT_PREFLIGHT_GATE", fake_gate):
+                with contextlib.redirect_stdout(out_ns), contextlib.redirect_stderr(err_ns):
+                    rep.main([
+                        "--log-path", str(log_48h),
+                        "--no-extras",
+                        "--dry-run",
+                        "--with-preflight",
+                        "--preflight-dist-dir", str(stale),
+                        "--target-milestone-utc", rep.fmt_utc(milestone),
+                    ])
+            self.assertIn("handoff_preflight_dist_dir: out/dist (explicit=True)", out_ns.getvalue())
+            self.assertIn("preflight_non_staged_dist_dir(out/dist)", out_ns.getvalue())
+            self.assertIn("out/dist-next-119-stage11", err_ns.getvalue())
+            self.assertIn("handoff_preflight_result: FAIL failed_gates=boot_img", out_ns.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
