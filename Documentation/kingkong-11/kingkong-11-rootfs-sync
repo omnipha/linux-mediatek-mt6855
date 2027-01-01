@@ -512,9 +512,19 @@ if [ -f "${ROOT}/usr/lib/systemd/system/systemd-networkd.service" ]; then
 	ln -sf /usr/lib/systemd/system/systemd-networkd.service \
 		"${ROOT}/etc/systemd/system/multi-user.target.wants/systemd-networkd.service"
 fi
-if [ -f "${ROOT}/usr/lib/systemd/system/systemd-timesyncd.service" ]; then
+if [ -f "${ROOT}/usr/lib/systemd/system/chrony.service" ]; then
+	ln -sf /usr/lib/systemd/system/chrony.service \
+		"${ROOT}/etc/systemd/system/multi-user.target.wants/chrony.service"
+elif [ -f "${ROOT}/usr/lib/systemd/system/chronyd.service" ]; then
+	ln -sf /usr/lib/systemd/system/chronyd.service \
+		"${ROOT}/etc/systemd/system/multi-user.target.wants/chronyd.service"
+elif [ -f "${ROOT}/usr/lib/systemd/system/systemd-timesyncd.service" ]; then
 	ln -sf /usr/lib/systemd/system/systemd-timesyncd.service \
 		"${ROOT}/etc/systemd/system/sysinit.target.wants/systemd-timesyncd.service"
+fi
+if [ -L "${ROOT}/etc/systemd/system/sysinit.target.wants/systemd-timesyncd.service" ] && \
+   [ ! -f "${ROOT}/usr/lib/systemd/system/systemd-timesyncd.service" ]; then
+	rm -f "${ROOT}/etc/systemd/system/sysinit.target.wants/systemd-timesyncd.service"
 fi
 if [ -f "${ROOT}/usr/lib/systemd/system/seatd.service" ]; then
 	ln -sf /usr/lib/systemd/system/seatd.service \

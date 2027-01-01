@@ -4797,3 +4797,24 @@ Measured on Cubot KingKong 11 (`KINGKONG_11`, hostname `mb017`), kernel `7.3.8-g
   - `openclaw.json`, `/opt/pvr-ddk-1.15`, and global session env left untouched; OpenClaw keeps CPU `llama-server`.
   - Services: `deck.service` `active` (`MainPID=1414489`, `NRestarts=2` — restarted by HWR cascade, not manually), `kingkong11-gpu-init.service` `active`, `chromium-cdp.service` `active` (`MainPID=1415012`, `NRestarts=0`), `openclaw-gateway.service` `active` (`MainPID=1169180`, `NRestarts=0`, `/health` `{"ok":true,"status":"live"}`), `pvr-wayland-run vulkaninfo --summary` OK (`PowerVR BXM-8-256`, `1.1.170`, `1.15@6133110`), `/proc/pvr/status` `Driver/Firmware Status: OK`, `GPU Utilisation: 0%` (historical `HWR Event Count: 46` / `CRR: 2` / `Server Errors: 1` from the two test runs; not climbing).
   - Issue `#122` left **OPEN**; safe non-CDM regression test added at `Documentation/kingkong-11/tests/test_llama_vulkan_pvr.py`.
+
+## Issue #120 — `chrony` Time Sync & `kingkong-11-rootfs-sync` (2027-01-01)
+
+- **Measured on:** `mb017` (Cubot KingKong 11, `KINGKONG_11`), `7.3.8-g7422c739310e`, boot `c0ec119f-5218-464e-893e-1e2dfa0f3136`, start commit `4d3f7205026037cfcdd3afcbe3b603debce1d7b0`.
+- **Root cause:** `systemd-timesyncd` stayed unsynced (`NTPSynchronized=no`) because it waited on `systemd-networkd` online state while `wlan0` is managed by NetworkManager; `openclaw-gateway.service` `ExecStartPre` time gate timed out.
+- **Live state (read-only verified, `2027-01-01T20:54:21Z`, no services touched):**
+  - Packages: `chrony 4.9-3` (`ii`), `systemd-timesyncd 262.2-1` (`rc`, unit file absent in `/usr/lib/systemd/system/`).
+  - `chrony.service`: `enabled` (`/etc/systemd/system/multi-user.target.wants/chrony.service -> /usr/lib/systemd/system/chrony.service`), `active`.
+  - `systemctl is-enabled systemd-timesyncd`: `not-found`.
+  - `timedatectl show -p NTPSynchronized -p NTP -p CanNTP -p Timezone`: `NTPSynchronized=yes`, `NTP=yes`, `CanNTP=yes`, `Timezone=Europe/Berlin`.
+  - `chronyc tracking`: `Stratum : 3`, `Leap status : Normal`, `System time : 0.000148077 seconds slow of NTP time`, `Update interval : 1031.5 seconds` (reference ID/address omitted).
+  - **Dangling symlink (left untouched on live `/`):** `/etc/systemd/system/sysinit.target.wants/systemd-timesyncd.service -> /usr/lib/systemd/system/systemd-timesyncd.service` (target unit file removed).
+- **Repo changes:**
+  - `Documentation/kingkong-11/kingkong-11-rootfs-sync`: chrony-first block (`chrony.service`, then `chronyd.service` into `multi-user.target.wants`, fallback to `systemd-timesyncd.service` only when chrony is absent) + removal of dangling `sysinit.target.wants/systemd-timesyncd.service` symlink strictly when `${ROOT}/usr/lib/systemd/system/systemd-timesyncd.service` is absent.
+  - `Documentation/kingkong-11/tests/test_rootfs_sync_chrony.py`: 5 isolated temporary-root tests (chrony+timesyncd, timesyncd-only fallback, chrony+dangling symlink, `chronyd.service` unit name, dangling symlink with both absent), each run twice for idempotency.
+  - `Documentation/kingkong-11/ROOTFS.md`, `Documentation/kingkong-11/AGENT-RUNTIME.md`, `Documentation/kingkong-11/STATUS.md` updated. `DOWNSTREAM.md` absent in repo.
+- **Install (live rootfs sync NOT run):**
+  - Prior `/usr/local/sbin/kingkong-11-rootfs-sync` backed up to `/root/kingkong-11-rootfs-sync.bak-2027-01-01`.
+  - Updated script installed to `/usr/local/sbin/kingkong-11-rootfs-sync` (`0755`, `root:root`), read back and verified byte-identical to repo copy.
+  - `/etc` untouched, no services stopped/restarted, no reboot.
+- **Remaining to close `#120`:** reboot persistence (`chrony.service` auto-start, `NTPSynchronized=yes` post-boot, `openclaw-gateway.service` `ExecStartPre` pass without timeout) requires the next owner-approved reboot (out of scope for this package). `#120` stays **OPEN**.

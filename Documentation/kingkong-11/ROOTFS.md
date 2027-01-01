@@ -231,8 +231,14 @@ explicitly ignores).
   before network. Measured 2026-12-21: time survived a reboot correctly;
   earlier `no RTC` notes from 2026-12-13 were wrong (the RTC driver was
   likely not yet up in that kernel).
-- `systemd-timesyncd` (active) does fine sync via NTP pool. No custom NTP
-  server needed on the build host.
+- `chrony` (`4.9-3`, `chrony.service` enabled + active) does NTP sync
+  (`NTPSynchronized=yes`, stratum 3); `systemd-timesyncd` removed (`rc`,
+  `not-found`) because it stayed unsynced with `wlan0` managed by
+  NetworkManager (`#120`). `kingkong-11-rootfs-sync` enables
+  `chrony.service`/`chronyd.service` (`multi-user.target.wants`), falls back
+  to `systemd-timesyncd.service` only if chrony is absent, and removes a
+  dangling `sysinit.target.wants/systemd-timesyncd.service` symlink inside
+  `${ROOT}`. No custom NTP server needed on the build host.
 - Legacy on-device helper: `kingkong11-time-sync.service` (SNTP client with
   `last-epoch` cache, hosts `172.16.42.18:12323`/`192.168.178.173:12323`)
   is enabled but redundant; the host NTP server it depended on was removed
