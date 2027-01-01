@@ -4818,3 +4818,36 @@ Measured on Cubot KingKong 11 (`KINGKONG_11`, hostname `mb017`), kernel `7.3.8-g
   - Updated script installed to `/usr/local/sbin/kingkong-11-rootfs-sync` (`0755`, `root:root`), read back and verified byte-identical to repo copy.
   - `/etc` untouched, no services stopped/restarted, no reboot.
 - **Remaining to close `#120`:** reboot persistence (`chrony.service` auto-start, `NTPSynchronized=yes` post-boot, `openclaw-gateway.service` `ExecStartPre` pass without timeout) requires the next owner-approved reboot (out of scope for this package). `#120` stays **OPEN**.
+
+## Issue #122 Continuation — PowerVR CDM HWR Root Cause & `ggml-vulkan` Fix (2027-01-01)
+
+- **Measured on:** `mb017` (`KINGKONG_11`), `7.3.8-g7422c739310e`, start commit `9bddb5a20`, DDK `1.15@6133110` (Vulkan `1.1.170`), `pvr_vk_icd.c` unchanged.
+- **Standalone bisector (`Documentation/kingkong-11/tests/pvr_cdm_runner.c`, `pvr_cdm_bisect.py`):**
+  - `42/42` basic compute tests passed (`dHWR=0 dCRR=0 dERR=0`, ~`0.8 ms`): `noop`, `write42` (ICD + `--direct-hal`), `local_size_x=1..512`, `memType 0/1/2`, `fence`/`queue`/`device`/`timeline`, `queue_idx=1`, `gx=1024/16384`, `push_constant`, `dispatches=16` ± barrier, `submits=32`, `shmem` `256..16384 B`, subgroup ops, `fp16`, `int8`, `all_vk11`, `128 MiB` buffer.
+  - `spin_16M_iters` ran `1,180.45 ms` (`dHWR=0`); `ov.c` overlapping submits (`q0_back2back`, `q0q1_tl_chain`, `q0_tl_chain`, `q0_fences_end`, `32` submits) ran `dHWR=0`.
+  - Confirmed DDK `1.15` compiler bug: `subgroupAdd(1u)` with `local_size_x = 16/32/64/96` (`< subgroupSize=128`) returns `128` (inactive lanes unmasked).
+- **Pipeline isolation in `ggml-vulkan` (`GGML_VK_ONLY_PIPE` across all 11 EmbeddingGemma pipelines):** every single pipeline passed alone with `dHWR=0`.
+- **Factorial ablation (live `llama-server`, `"hello world test"`):**
+  - `nosg_async_mn8` (dual-queue): `dHWR=185`, `cos=0.728907`, `cold=923.6 ms`, `warm=363.1 ms`.
+  - `nosg_async_sq_mn8` (`single_queue=1`): `dHWR=185`, `cos=0.728907`, `cold=922.1 ms`, `warm=363.0 ms`.
+  - `nosg_noasync_noser_mn8`: `dHWR=0`, `cos=0.999924`, `cold=1,008.8 ms`, `warm=387.6 ms`.
+  - `nosg_noasync_sq_noser`: `dHWR=0`, `cos=0.999924`, `cold=1,002.5 ms`, `warm=391.9 ms`.
+  - `nosg_async_ser_mn8`: `dHWR=0`, `cos=0.999924`, `cold=1,109.8 ms`, `warm=501.5 ms`.
+  - `nosg_sync_mn1/4/8/16/32/100/250`: `dHWR=0`, `cos=0.999924`, `warm=475.2–515.8 ms`.
+  - `sg_sync_mn1`: `dHWR=0`, `cos=0.999924`, `cold=2,092.1 ms`.
+  - `sg_sync_mn32`: `dHWR=9`, `cos=0.799692`, `cold=2,237.6 ms`, `warm=1,566.7 ms`.
+  - `nosg_sync_mn32_nof16`: refused load (`IQ2_S` shared memory `16,640 > 16,384 B`).
+  - `GGML_VK_FORCE_SUBGROUP_SIZE` on `S1`: `128 → 745.1 ms`, `64 → 3,207.2 ms`, `32 → 19,069.4 ms`, `16 → timeout` (`Server Errors: 1 → 2`, `HWR=425` unchanged).
+- **20-string + `S19` root causes:**
+  - `S1..S19` switched to `matmul_q8_0_f32_f16acc_aligned_{s,m}` (`cos=0.970549–0.987210`); `S19` hit `11,667 ms` lazy compile (`rep2=7.0 ms` max0) + `7,319 ms` warm `aligned_m` runtime (`19,434–19,642 ms` total).
+  - `S2` `cos=0.998577` vs `cpu_fa_auto` is deterministic (`1.00000000` repeat) and matches `cpu_fa_off` vs `cpu_fa_auto` (`0.998527`); partial `-ngl 1/12/20/24` gave `cos=0.454/0.697/0.832/0.830`.
+- **Clean patch & rebuild (`tools/mt6855-llama-vulkan/0001-ggml-vulkan-vk11-khr-features.patch`, `386` lines, reverse-check OK):**
+  - `VK_VENDOR_ID_IMAGINATION (0x1010)` + `apiVersion < VK_API_VERSION_1_2`: `support_async=false`, disable `subgroup_*` (keep `subgroup_size=128`), `force_f32acc=true` (matmul, matmul_id, flash_attn; keep `device->fp16=true`), disable `mul_mat_{m,l}` / `mul_mat_id_{m,l}`.
+  - Staged `libggml-vulkan.so`: `56,392,784 B`, SHA-256 `34d4e138f5fd82e7bbc34fe88854e0f76fd8a829c1196bce9938c654973a943a`.
+- **Acceptance (`Documentation/kingkong-11/tests/test_llama_vulkan_embeddings.py`, zero extra env vars):**
+  - CPU `fa=auto`: ready `1.82 s`, cold `37.7 ms`, warm med `53.2 ms` (`22.6–124.4 ms`), batch(4) `275.6 ms`, deltas `0/0/0`.
+  - CPU `fa=off`: ready `1.77 s`, cold `36.8 ms`, warm med `53.1 ms` (`22.7–124.5 ms`), batch(4) `274.8 ms`, deltas `0/0/0`.
+  - GPU fixed (`-ngl 99`): ready `5.07 s`, cold `1,028.3 ms`, warm med `289.7 ms` (`278.9–809.8 ms`, `5.45×`), batch(4) `1,223.8 ms` (`4.44×`), `S19` `583.4 ms`, deltas `0/0/0`.
+  - Cosine vs CPU `fa=off`: `0.999841–0.999948` (med `0.999912`, `mad_max=0.002672`, **20/20 `> 0.999`**); vs CPU `fa=auto`: `0.998577–0.999947` (med `0.999914`). All finite, norm `1.000000`.
+  - Regression suite `test_llama_vulkan_pvr.py`: `6/6 OK` (`0.538 s`).
+- **Post-test state:** historical `/proc/pvr/status` counters `HWR=425`, `CRR=2`, `Server Errors=2` (from pre-fix bisection runs; flat `0/0/0` during all acceptance runs); `Driver/Firmware Status: OK`, `GPU Utilisation: 0%`. `deck.service` `active` (`pid=1414489`, `nr=2` unchanged), `kingkong11-gpu-init.service` `active`, `chromium-cdp.service` `active` (`pid=1415012`, `nr=0`), `openclaw-gateway.service` `active` (`pid=1169180`, `nr=0`, `/health` `{"ok":true,"status":"live"}`), `pvr-wayland-run vulkaninfo --summary` OK. CPU stays default; GPU opt-in.

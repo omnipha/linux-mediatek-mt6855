@@ -1,8 +1,24 @@
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index a04a6b2..a7ec3cc 100644
+index a04a6b2..8f70e50 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -6326,6 +6326,7 @@ static vk_device ggml_vk_get_device(size_t idx) {
+@@ -180,6 +180,7 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
+ 
+ #define VK_VENDOR_ID_AMD 0x1002
+ #define VK_VENDOR_ID_APPLE 0x106b
++#define VK_VENDOR_ID_IMAGINATION 0x1010
+ #define VK_VENDOR_ID_INTEL 0x8086
+ #define VK_VENDOR_ID_NVIDIA 0x10de
+ #define VK_VENDOR_ID_QUALCOMM 0x5143
+@@ -829,6 +830,7 @@ struct vk_device_struct {
+     std::unique_ptr<vk_queue> transfer_queue;
+     bool single_queue;
+     bool support_async;
++    bool force_f32acc {};
+     bool async_use_transfer_queue;
+     bool has_internally_synchronized_queues = false;
+     uint32_t subgroup_size;
+@@ -6326,6 +6328,7 @@ static vk_device ggml_vk_get_device(size_t idx) {
          bool coopmat2_decode_vector_support = false;
          bool pipeline_executable_properties_support = false;
          bool internally_sync_support = false;
@@ -10,7 +26,7 @@ index a04a6b2..a7ec3cc 100644
          device->coopmat_support = false;
          device->integer_dot_product = false;
          device->shader_64b_indexing = false;
-@@ -6399,11 +6400,15 @@ static vk_device ggml_vk_get_device(size_t idx) {
+@@ -6399,11 +6402,15 @@ static vk_device ggml_vk_get_device(size_t idx) {
  #endif
              } else if (strcmp(VK_KHR_INTERNALLY_SYNCHRONIZED_QUEUES_EXTENSION_NAME, properties.extensionName) == 0) {
                  internally_sync_support = true;
@@ -26,7 +42,7 @@ index a04a6b2..a7ec3cc 100644
          vk::PhysicalDeviceProperties2 props2;
          vk::PhysicalDeviceMaintenance3Properties props3;
          vk::PhysicalDeviceMaintenance4Properties props4;
-@@ -6411,8 +6416,8 @@ static vk_device ggml_vk_get_device(size_t idx) {
+@@ -6411,8 +6418,8 @@ static vk_device ggml_vk_get_device(size_t idx) {
          vk::PhysicalDeviceDriverProperties driver_props;
          vk::PhysicalDeviceShaderSMBuiltinsPropertiesNV sm_props;
          vk::PhysicalDeviceShaderCoreProperties2AMD amd_shader_core_properties2_props;
@@ -37,7 +53,7 @@ index a04a6b2..a7ec3cc 100644
          vk::PhysicalDeviceSubgroupSizeControlPropertiesEXT subgroup_size_control_props;
          vk::PhysicalDeviceShaderIntegerDotProductPropertiesKHR shader_integer_dot_product_props;
          vk::PhysicalDeviceExternalMemoryHostPropertiesEXT external_memory_host_props;
-@@ -6420,10 +6425,13 @@ static vk_device ggml_vk_get_device(size_t idx) {
+@@ -6420,10 +6427,13 @@ static vk_device ggml_vk_get_device(size_t idx) {
          props2.pNext = &props3;
          props3.pNext = &subgroup_props;
          subgroup_props.pNext = &driver_props;
@@ -54,7 +70,27 @@ index a04a6b2..a7ec3cc 100644
  
          if (maintenance4_support) {
              last_struct->pNext = (VkBaseOutStructure *)&props4;
-@@ -6526,31 +6534,34 @@ static vk_device ggml_vk_get_device(size_t idx) {
+@@ -6473,12 +6483,17 @@ static vk_device ggml_vk_get_device(size_t idx) {
+ 
+         // Implementing the async backend interfaces seems broken on older Intel HW,
+         // see https://github.com/ggml-org/llama.cpp/issues/17302.
+-        device->support_async = (device->vendor_id != VK_VENDOR_ID_INTEL ||
++        const bool is_pvr_vk11 = (device->vendor_id == VK_VENDOR_ID_IMAGINATION) &&
++                                 (device->properties.apiVersion < VK_API_VERSION_1_2);
++        device->force_f32acc = is_pvr_vk11 || (getenv("GGML_VK_FORCE_F32ACC") != nullptr);
++
++        device->support_async = !is_pvr_vk11 &&
++                                (device->vendor_id != VK_VENDOR_ID_INTEL ||
+                                  std::string(device->properties.deviceName.data()).find("(DG1)") == std::string::npos) &&
+                                 getenv("GGML_VK_DISABLE_ASYNC") == nullptr;
+ 
+         if (!device->support_async) {
+-            GGML_LOG_DEBUG("ggml_vulkan: WARNING: Async execution disabled on certain Intel devices.\n");
++            GGML_LOG_DEBUG("ggml_vulkan: WARNING: Async execution disabled on this device.\n");
+         }
+ 
+         const char* GGML_VK_FORCE_MAX_ALLOCATION_SIZE = getenv("GGML_VK_FORCE_MAX_ALLOCATION_SIZE");
+@@ -6526,31 +6541,45 @@ static vk_device ggml_vk_get_device(size_t idx) {
          device->float_controls_rte_fp16 = vk12_props.shaderRoundingModeRTEFloat16;
          device->float_controls_denorm_preserve_fp16 = vk12_props.shaderDenormPreserveFloat16;
  
@@ -86,22 +122,35 @@ index a04a6b2..a7ec3cc 100644
  #endif
 -        device->subgroup_clustered = (vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eCompute) &&
 -                                     (vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eClustered);
-+        device->subgroup_clustered = (sg_stages & vk::ShaderStageFlagBits::eCompute) &&
-+                                     (sg_ops & vk::SubgroupFeatureFlagBits::eClustered);
- 
+-
 -        device->subgroup_ballot = (vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eCompute) &&
 -                                  (vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eBallot);
-+        device->subgroup_ballot = (sg_stages & vk::ShaderStageFlagBits::eCompute) &&
-+                                  (sg_ops & vk::SubgroupFeatureFlagBits::eBallot);
- 
+-
 -        device->subgroup_vote = (vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eCompute) &&
 -                                (vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eVote);
++        device->subgroup_clustered = (sg_stages & vk::ShaderStageFlagBits::eCompute) &&
++                                     (sg_ops & vk::SubgroupFeatureFlagBits::eClustered);
++
++        device->subgroup_ballot = (sg_stages & vk::ShaderStageFlagBits::eCompute) &&
++                                  (sg_ops & vk::SubgroupFeatureFlagBits::eBallot);
++
 +        device->subgroup_vote = (sg_stages & vk::ShaderStageFlagBits::eCompute) &&
 +                                (sg_ops & vk::SubgroupFeatureFlagBits::eVote);
++        // PowerVR DDK 1.15 (Vulkan 1.1.170, subgroupSize=128) does not mask inactive lanes
++        // for subgroupAdd when local_size_x < 128 and hits CDM Guilty Lockup HWR under
++        // batched subgroup dispatches.
++        if (is_pvr_vk11 || getenv("GGML_VK_DISABLE_SUBGROUPS") != nullptr) {
++            device->subgroup_basic = false;
++            device->subgroup_arithmetic = false;
++            device->subgroup_shuffle = false;
++            device->subgroup_clustered = false;
++            device->subgroup_ballot = false;
++            device->subgroup_vote = false;
++        }
  
          // Submit at least every 100 nodes, in case there are workloads without as much matmul.
          device->max_nodes_per_submit = 100;
-@@ -6596,17 +6607,34 @@ static vk_device ggml_vk_get_device(size_t idx) {
+@@ -6596,17 +6625,34 @@ static vk_device ggml_vk_get_device(size_t idx) {
          device_features2.pNext = nullptr;
          device_features2.features = (VkPhysicalDeviceFeatures)device_features;
  
@@ -145,7 +194,7 @@ index a04a6b2..a7ec3cc 100644
  
          VkPhysicalDeviceInternallySynchronizedQueuesFeaturesKHR internally_synchronized_queues_features{};
          internally_synchronized_queues_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INTERNALLY_SYNCHRONIZED_QUEUES_FEATURES_KHR;
-@@ -6786,7 +6814,7 @@ static vk_device ggml_vk_get_device(size_t idx) {
+@@ -6786,7 +6832,7 @@ static vk_device ggml_vk_get_device(size_t idx) {
  
          device->pipeline_executable_properties_support = pipeline_executable_properties_support;
  
@@ -154,7 +203,7 @@ index a04a6b2..a7ec3cc 100644
  
  #if defined(VK_KHR_shader_bfloat16)
          device->bf16 = bfloat16_support && bfloat16_features.shaderBFloat16Type;
-@@ -6930,7 +6958,7 @@ static vk_device ggml_vk_get_device(size_t idx) {
+@@ -6930,7 +6976,7 @@ static vk_device ggml_vk_get_device(size_t idx) {
  #endif
          }
  
@@ -163,7 +212,7 @@ index a04a6b2..a7ec3cc 100644
              std::cerr << "ggml_vulkan: device " << GGML_VK_NAME << idx << " does not support 16-bit storage." << std::endl;
              throw std::runtime_error("Unsupported device");
          }
-@@ -6943,6 +6971,8 @@ static vk_device ggml_vk_get_device(size_t idx) {
+@@ -6943,6 +6989,8 @@ static vk_device ggml_vk_get_device(size_t idx) {
  
          if (device->fp16) {
              device_extensions.push_back("VK_KHR_shader_float16_int8");
@@ -172,7 +221,25 @@ index a04a6b2..a7ec3cc 100644
          }
  
  #if defined(VK_KHR_cooperative_matrix)
-@@ -7308,18 +7338,26 @@ static void ggml_vk_print_gpu_info(size_t idx) {
+@@ -7108,6 +7156,17 @@ static vk_device ggml_vk_get_device(size_t idx) {
+                 device->mul_mat_id_m[i] = true;
+                 device->mul_mat_id_s[i] = true;
+                 break;
++            case VK_VENDOR_ID_IMAGINATION: {
++                const bool allow_m = (device->properties.apiVersion >= VK_API_VERSION_1_2) &&
++                                     (getenv("GGML_VK_FORCE_MM_S") == nullptr);
++                device->mul_mat_l[i] = false;
++                device->mul_mat_m[i] = allow_m;
++                device->mul_mat_s[i] = true;
++                device->mul_mat_id_l[i] = false;
++                device->mul_mat_id_m[i] = allow_m;
++                device->mul_mat_id_s[i] = true;
++                break;
++            }
+ #endif
+             default:
+                 device->mul_mat_l[i] = true;
+@@ -7308,18 +7367,26 @@ static void ggml_vk_print_gpu_info(size_t idx) {
      device_features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
      device_features2.pNext = nullptr;
  
@@ -208,7 +275,7 @@ index a04a6b2..a7ec3cc 100644
  
  #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
      VkPhysicalDeviceCooperativeMatrixFeaturesKHR coopmat_features;
-@@ -7389,7 +7427,7 @@ static void ggml_vk_print_gpu_info(size_t idx) {
+@@ -7389,7 +7456,7 @@ static void ggml_vk_print_gpu_info(size_t idx) {
  
      vkGetPhysicalDeviceFeatures2(physical_device, &device_features2);
  
@@ -217,7 +284,62 @@ index a04a6b2..a7ec3cc 100644
  
  #if defined(VK_KHR_shader_bfloat16)
      bool bf16 = bfloat16_support && bfloat16_features.shaderBFloat16Type;
-@@ -19272,7 +19310,18 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
+@@ -7806,7 +7873,7 @@ static vk_matmul_pipeline ggml_vk_get_mul_mat_mat_pipeline(ggml_backend_vk_conte
+     if (src0_type == GGML_TYPE_BF16 && src1_type == GGML_TYPE_BF16) {
+         return ctx->device->pipeline_matmul_bf16;
+     }
+-    if (prec == GGML_PREC_DEFAULT && ctx->device->fp16 && !(ctx->device->coopmat_support && !ctx->device->coopmat_acc_f16_support)) {
++    if (prec == GGML_PREC_DEFAULT && ctx->device->fp16 && !ctx->device->force_f32acc && !(ctx->device->coopmat_support && !ctx->device->coopmat_acc_f16_support)) {
+         if (src0_type == GGML_TYPE_F16 && src1_type == GGML_TYPE_F32) {
+             return ctx->device->pipeline_matmul_f16_f32.f16acc;
+         }
+@@ -7867,14 +7934,15 @@ static vk_matmul_pipeline ggml_vk_get_mul_mat_mat_pipeline(ggml_backend_vk_conte
+             return nullptr;
+     }
+ 
++    const bool allow_f16acc = !ctx->device->force_f32acc && prec == GGML_PREC_DEFAULT;
+     if (ctx->device->coopmat2) {
+         assert(src1_type == GGML_TYPE_F16);
+-        return prec == GGML_PREC_DEFAULT ? ctx->device->pipeline_dequant_mul_mat_mat_f16[src0_type].f16acc : ctx->device->pipeline_dequant_mul_mat_mat_f16[src0_type].f32acc;
++        return allow_f16acc ? ctx->device->pipeline_dequant_mul_mat_mat_f16[src0_type].f16acc : ctx->device->pipeline_dequant_mul_mat_mat_f16[src0_type].f32acc;
+     }
+     if (ctx->device->coopmat_support) {
+-        return (ctx->device->fp16 && ctx->device->coopmat_acc_f16_support && prec == GGML_PREC_DEFAULT) ? ctx->device->pipeline_dequant_mul_mat_mat[src0_type].f16acc : ctx->device->pipeline_dequant_mul_mat_mat[src0_type].f32acc;
++        return (ctx->device->fp16 && ctx->device->coopmat_acc_f16_support && allow_f16acc) ? ctx->device->pipeline_dequant_mul_mat_mat[src0_type].f16acc : ctx->device->pipeline_dequant_mul_mat_mat[src0_type].f32acc;
+     }
+-    return (ctx->device->fp16 && prec == GGML_PREC_DEFAULT) ? ctx->device->pipeline_dequant_mul_mat_mat[src0_type].f16acc : ctx->device->pipeline_dequant_mul_mat_mat[src0_type].f32acc;
++    return (ctx->device->fp16 && allow_f16acc) ? ctx->device->pipeline_dequant_mul_mat_mat[src0_type].f16acc : ctx->device->pipeline_dequant_mul_mat_mat[src0_type].f32acc;
+ }
+ 
+ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * ctx, ggml_type a_type, ggml_type b_type, uint32_t num_cols, uint32_t m, uint32_t k) {
+@@ -7972,7 +8040,7 @@ static vk_matmul_pipeline ggml_vk_get_mul_mat_mat_id_pipeline(ggml_backend_vk_co
+     if (src0_type == GGML_TYPE_BF16 && src1_type == GGML_TYPE_BF16) {
+         return ctx->device->pipeline_matmul_id_bf16;
+     }
+-    if (prec == GGML_PREC_DEFAULT && ctx->device->fp16 && !(ctx->device->coopmat_support && !ctx->device->coopmat_acc_f16_support)) {
++    if (prec == GGML_PREC_DEFAULT && ctx->device->fp16 && !ctx->device->force_f32acc && !(ctx->device->coopmat_support && !ctx->device->coopmat_acc_f16_support)) {
+         if (src0_type == GGML_TYPE_F16 && src1_type == GGML_TYPE_F32) {
+             return ctx->device->pipeline_matmul_id_f16_f32.f16acc;
+         }
+@@ -8033,7 +8101,7 @@ static vk_matmul_pipeline ggml_vk_get_mul_mat_mat_id_pipeline(ggml_backend_vk_co
+ 
+     vk_matmul_pipeline2& mmp = ctx->device->pipeline_dequant_mul_mat_mat_id[src0_type];
+     // XXX TODO 'prec' is not actually allowed in mul_mat_id.
+-    bool prefer_fp16acc = ctx->device->fp16 /*&& prec == GGML_PREC_DEFAULT*/;
++    bool prefer_fp16acc = ctx->device->fp16 && !ctx->device->force_f32acc /*&& prec == GGML_PREC_DEFAULT*/;
+     bool support_fp16acc = !mmp.f16acc->is_empty();
+     bool support_fp32acc = !mmp.f32acc->is_empty();
+ 
+@@ -10959,7 +11027,7 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
+     uint32_t workgroups_y = (uint32_t)neq2;
+     uint32_t workgroups_z = (uint32_t)neq3;
+ 
+-    const bool f32acc = !ctx->device->fp16 || dst->op_params[3] == GGML_PREC_F32 || k->type == GGML_TYPE_BF16;
++    const bool f32acc = !ctx->device->fp16 || ctx->device->force_f32acc || dst->op_params[3] == GGML_PREC_F32 || k->type == GGML_TYPE_BF16;
+ 
+     // dequant K/V once into an f16 scratch, reordered KV layout so FA can read without a stride
+     auto is_dense_kv_cache = [](const ggml_tensor * t) {
+@@ -19272,7 +19340,18 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
          vk::Semaphore sem = vkev->tl_semaphore.s;
          uint64_t val = vkev->tl_semaphore.value;
          vk::SemaphoreWaitInfo swi{vk::SemaphoreWaitFlags{}, sem, val};
@@ -237,7 +359,7 @@ index a04a6b2..a7ec3cc 100644
  
          // Reset and move submitted events
          for (auto& event : vkev->events_submitted) {
-@@ -19479,17 +19528,19 @@ static bool ggml_vk_instance_debug_utils_ext_available(
+@@ -19479,17 +19558,19 @@ static bool ggml_vk_instance_debug_utils_ext_available(
  }
  
  static bool ggml_vk_device_is_supported(const vk::PhysicalDevice & vkdev) {

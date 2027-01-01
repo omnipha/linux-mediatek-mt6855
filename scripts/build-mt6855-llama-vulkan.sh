@@ -7,10 +7,11 @@
 # Installs out of tree under $PREFIX (default: ~/.local/opt/llama-cpp-vulkan-b10809).
 # Does NOT touch OpenClaw config or /opt/pvr-ddk-1.15.
 #
-# Status (#122, 2027-01-01): enumerates Vulkan0: PowerVR BXM-8-256 and loads
-# EmbeddingGemma 300M Q8_0 (25/25 layers offloaded), but CDM compute execution
-# triggers PowerVR Guilty Lockup HWR resets on DDK 1.15@6133110. Do NOT wire
-# into live openclaw-gateway.service until the CDM HWR blocker is resolved.
+# Status (#122, 2027-01-01): fixed PowerVR DDK 1.15@6133110 CDM HWR,
+# subgroup-128 inactive-lane bug, f16acc drift, and m-tile slowdown via
+# vendor-gated Vulkan 1.1 quirks in ggml-vulkan.cpp. Verified 20/20 cosine
+# > 0.999 vs matched CPU (fa=off) with dHWR=0, but still 4.4-5.5x slower
+# than CPU. Opt-in only; openclaw-gateway.service keeps CPU llama-server.
 
 set -euo pipefail
 

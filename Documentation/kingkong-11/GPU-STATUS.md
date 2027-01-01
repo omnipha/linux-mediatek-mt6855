@@ -531,3 +531,29 @@ Enabled mainline MediaTek LVTS (`drivers/thermal/mediatek/lvts_thermal.c`, dual-
     - CPU `"hello world test"` (5 tok): **`26.5 ms`**; single 39 tok cold **`162.2 ms`**, warm median (5×) **`125.1 ms`** (`94.7–149.7 ms`); batch(4) 120 tok **`428.1 ms`**; ready **`1.77 s`**, `HWR=0`.
     - GPU `"hello world test"` (5 tok, `GGML_VK_DISABLE_ASYNC=1 GGML_VK_SERIALIZE_SUBMISSIONS=1`): **`2,403 ms`** (**91× slower**), corrupted vector (5-elem cosine **`0.777338`**, max abs diff **`0.051234`** vs CPU); ready **`7.13 s`**, `HWR +10` on that single request.
 - **Decision (`#122` stays OPEN):** `openclaw.json` left untouched on CPU `llama-server` (`models.providers.llama-cpp.localService.command`). Safe non-CDM test added: [test_llama_vulkan_pvr.py](tests/test_llama_vulkan_pvr.py).
+
+## 14. PowerVR CDM HWR Root Cause, `ggml-vulkan` Fix & Opt-In Result (`#122`, 2027-01-01)
+
+- **Measured on:** `mb017` (`KINGKONG_11`), `7.3.8-g7422c739310e`, start commit `9bddb5a20`, DDK `1.15@6133110` (Vulkan `1.1.170`), `pvr_vk_icd.c` unchanged (direct HAL identical).
+- **Standalone CDM bisector ([`pvr_cdm_runner.c`](tests/pvr_cdm_runner.c), [`pvr_cdm_bisect.py`](tests/pvr_cdm_bisect.py)):**
+  - `42/42` basic compute variants pass (`dHWR=0`, ~`0.8 ms`): `noop`, `write42` (ICD + direct HAL), `local_size_x=1..512`, `memType 0/1/2`, `fence`/`queue`/`device`/`timeline`, `queue_idx=1`, `gx=16384`, push constants, `16` dispatches ± barrier, `32` submits, `shmem` up to `16,384 B`, subgroup ops, `fp16`, `int8`, `128 MiB` buffer.
+  - `spin_16M_iters` runs **`1,180.45 ms`** with `dHWR=0`; overlapping `q0`/`q1` and timeline-chained `32`-submit tests run `dHWR=0` (not a simple watchdog timeout or ICD-shim bug).
+  - **Driver bug confirmed:** `subgroupAdd(1u)` with `local_size_x = 16/32/64/96` (`< subgroupSize=128`) returns **`128`** (inactive lanes unmasked).
+- **Four root causes isolated in `ggml-vulkan` on PowerVR DDK `1.15@6133110`:**
+  1. `support_async=true`: `dHWR=185`, `cos=0.728907` (identical dual-queue and single-queue). `GGML_VK_DISABLE_ASYNC=1` alone yields `dHWR=0`, `cos=0.999924`, `warm=387.6 ms` (`-23%` vs `SERIALIZE_SUBMISSIONS=1`).
+  2. `subgroup_*` enabled (`subgroupSize=128`): `sg_sync_mn32` `dHWR=9`, `cos=0.799692`, `warm=1,566.7 ms` vs `nosg_sync_mn100` `dHWR=0`, `cos=0.999924`, `warm=492.8 ms` (`3.2×` faster). Forcing `subgroup_size=64/32` slows `S1` `4.3×`/`25.6×` (`19,069 ms` at `32`); keep `subgroup_size=128` with ops disabled.
+  3. `f16acc` accumulator in `matmul_q8_0_f32_f16acc_aligned_{s,m}`: `S1..S19` drop from `cos=0.9999` to `0.970549–0.987210`.
+  4. `m`/`l` matmul tiles (`mm_warp_8=128`): `S19` hits `11.6 s` cold lazy compile + `7.3 s` warm runtime on `matmul_q8_0_f32_f16acc_aligned_m` vs `0.36 s` warm on `s`-tile.
+- **Fix ([`0001-ggml-vulkan-vk11-khr-features.patch`](../../tools/mt6855-llama-vulkan/0001-ggml-vulkan-vk11-khr-features.patch), `libggml-vulkan.so` SHA-256 `34d4e138f5fd82e7bbc34fe88854e0f76fd8a829c1196bce9938c654973a943a`, `56,392,784 B`):**
+  - Gate on `VK_VENDOR_ID_IMAGINATION (0x1010) && apiVersion < VK_API_VERSION_1_2`: `support_async=false`, disable `subgroup_*` (keep `subgroup_size=128`), `force_f32acc=true` (keep `device->fp16=true` for `IQ2_S` shmem), disable `mul_mat_{m,l}` / `mul_mat_id_{m,l}` (`s`-tile only). Optional env overrides: `GGML_VK_DISABLE_SUBGROUPS`, `GGML_VK_FORCE_F32ACC`, `GGML_VK_FORCE_MM_S`.
+- **20-string + batch(4) acceptance ([`test_llama_vulkan_embeddings.py`](tests/test_llama_vulkan_embeddings.py), `embeddinggemma-300m-qat-Q8_0.gguf`, `-t 2`, `-c 512`, zero extra env vars):**
+
+| Backend | Ready | Cold (S0) | Warm med (19×) | Range (warm) | Batch(4) | `dHWR/dCRR/dERR` |
+|---|---:|---:|---:|---:|---:|---:|
+| CPU `b10809` (`fa=auto`) | `1.82 s` | `37.7 ms` | **`53.2 ms`** | `22.6–124.4 ms` | **`275.6 ms`** | `0/0/0` |
+| CPU `b10809` (`fa=off`) | `1.77 s` | `36.8 ms` | **`53.1 ms`** | `22.7–124.5 ms` | **`274.8 ms`** | `0/0/0` |
+| GPU fixed (`-ngl 99`) | `5.07 s` | `1,028.3 ms` | `289.7 ms` (`5.45×`) | `278.9–809.8 ms` | `1,223.8 ms` (`4.44×`) | **`0/0/0`** |
+
+- **Cosine (768-dim, all finite, norm `1.000000`):** vs CPU `fa=off`: **`0.999841–0.999948`** (med **`0.999912`**, max abs diff **`0.002672`**, **20/20 `> 0.999`**). vs CPU `fa=auto`: `0.998577–0.999947` (med `0.999914`; `S2` `0.998577` matches `cpu_fa_off` vs `cpu_fa_auto` `0.998527`). `S19` (260 chars): `19,642 ms → 583.4 ms` (**`33.7×` speedup**).
+- **Note (partial `-ngl`):** `-ngl 1/12/20/24` gives `cos=0.454–0.832` on `S2`; use `-ngl 99` (full offload) for the opt-in GPU path.
+- **Decision:** HWR bug fixed and acceptance met; GPU remains `4.44–5.45×` slower than CPU, so OpenClaw keeps CPU `llama-server` as default and patched Vulkan `llama-server` stays opt-in under `/home/user/.local/opt/llama-cpp-vulkan-b10809/`.

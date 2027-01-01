@@ -166,6 +166,11 @@ class TestLlamaVulkanPatchAndScript(unittest.TestCase):
             "VK_KHR_timeline_semaphore",
             "vkWaitSemaphoresKHR",
             "subgroup_props.supportedStages",
+            "VK_VENDOR_ID_IMAGINATION",
+            "force_f32acc",
+            "device->support_async = !is_pvr_vk11",
+            "device->subgroup_basic = false;",
+            "device->mul_mat_m[i] = allow_m;",
         ):
             self.assertIn(needle, text, f"missing {needle} in patch")
 
