@@ -4764,3 +4764,36 @@ Measured on Cubot KingKong 11 (`KINGKONG_11`, hostname `mb017`), kernel `7.3.8-g
 - Tests (`Documentation/kingkong-11/tests/test_rootfs_sync.py`): extended with default `mb017`, `KK11_HOSTNAME=test-host-42` override, invalid-hostname rejection, quoted-heredoc non-expansion check, and grep-style check rejecting hard-coded `kingkong-11` hostname writes in both files while keeping project names.
 - Installed `/usr/local/sbin/kingkong-11-rootfs-sync` (`0755 root:root`, backup `/root/kingkong-11-rootfs-sync.pre-issue121-20270101`); no rootfs sync run, live `/etc/hostname`, `/etc/hosts`, `hostnamectl`, NetworkManager, `journald`, and services untouched. Note: the installed script now matches the repo copy, which also contains the staged `#119` stage 12 `SystemMaxUse=2G` journald stanza (inactive until a rootfs sync runs; live `/etc/systemd/journald.conf.d/99-kingkong11-persistent.conf` remains `SystemMaxUse=512M`).
 - Issue `#121` left open pending next image build or rootfs sync.
+
+---
+
+## Issue #122 — PowerVR GPU Acceleration for Local Embeddings (2027-01-01)
+
+- **Measured on:** `mb017` (Cubot KingKong 11), `7.3.8-g7422c739310e`, start commit `3faf0a8c8b8ed40ce6c0d188ab6b70c1530ec1d4`, PowerVR DDK `1.15@6133110` (Vulkan `1.1.170`, `maxComputeSharedMemorySize=16384`, `maxStorageBufferRange=134217728`, `subgroupSize=128`, `ops=0xff`, `stages=0x3f`).
+- **Existing embedding service:**
+  - `openclaw.json` `models.providers.llama-cpp.localService.command` = `/home/user/.openclaw/tools/llama.cpp/b10809/linux-arm64/llama-server` (`0.4.0-dev`, build `10809`, commit `5266f24da`).
+  - Installed dir contains `libggml-cpu-*.so` and `libggml-rpc.so` only (**no `libggml-vulkan.so`**); `--list-devices` returns `(none)` both raw and with deck PVR env.
+  - `openclaw-gateway.service` (`MainPID=1169180`) and live `llama-server` processes (`1396401` router on `127.0.0.1:42433`, `1396423` worker on `127.0.0.1:58153`) already inherit `LD_LIBRARY_PATH=/opt/pvr-ddk-1.15/shim/glibc-gl:/opt/pvr-ddk-1.15/shim:/opt/pvr-ddk-1.15/lib64`, `PVR_DDK_ROOT=/opt/pvr-ddk-1.15`, `VK_ICD_FILENAMES=/opt/pvr-ddk-1.15/shim/pvr_ddk115_icd.json` from `systemctl --user show-environment`.
+  - Model: `/home/user/.openclaw/models/llama.cpp/hf_ggml-org_embeddinggemma-300m-qat-Q8_0.gguf` (`314 MiB`).
+- **Upstream `b10809` arm64 Vulkan build:**
+  - Tarball: `llama-b10809-bin-ubuntu-vulkan-arm64.tar.gz`, SHA-256 `fc6cd3084aea0f63244a8a29231a8499642a0235958619cb80c3eedc0629fbaf` (matches GitHub release digest), staged out of tree in `/home/user/.local/opt/llama-cpp-vulkan-b10809/llama-b10809/`.
+  - Original `libggml-vulkan.so` SHA-256: `08d3d927727b9436dcd9c2cd72dd55c5ea02ac8d1853c2cb85fd1bc2e0a0fd96` (backed up as `.orig-upstream`).
+  - `--list-devices`: `(none)` without PVR env; `Vulkan0: PowerVR BXM-8-256 (15568 MiB, 15568 MiB free)` with PVR env.
+  - First model load failure: `ggml_vulkan: Error: Shared memory size too small for matrix multiplication.` (`rc=-11`), same with `GGML_VK_DISABLE_F16=1`, `GGML_VK_FORCE_MMVQ=1`.
+- **Vulkan 1.1 root causes & patch (`tools/mt6855-llama-vulkan/0001-ggml-vulkan-vk11-khr-features.patch`, `scripts/build-mt6855-llama-vulkan.sh`):**
+  - Feature probe on BXM-8-256: `vk12: fp16=0 int8=0 s8=0 bda=0 vmm=0` vs `khr: fp16=1 int8=1 s16=1 u16=1 s8=1 u8=1 bda=1 vmm=1 vmm_ds=1`; `timelineSemaphore=1`, `vkWaitSemaphores=(nil)`, `vkWaitSemaphoresKHR=0xffffb4d6b178`, `vkResetQueryPool=(nil)`, `vkResetQueryPoolEXT=(nil)`.
+  - Cause 1: with `fp16=0` (Vulkan 1.2 feature struct ignored by 1.1.170), `load_bufs = (32+32)*(32+1)*4 = 8,448 B`; `IQ2_S` (`lut_size=8,192 B`) sums to `16,640 B > 16,384 B`. Patch uses `VkPhysicalDeviceSubgroupProperties`, `VkPhysicalDevice16BitStorageFeaturesKHR`, `VkPhysicalDeviceShaderFloat16Int8FeaturesKHR`, `VkPhysicalDeviceTimelineSemaphoreFeaturesKHR` when `apiVersion < VK_API_VERSION_1_2` (plus zero-init and `GGML_VK_DISABLE_F16` clearing). Result: `25/25` layers offloaded (`103.13 MiB` model + `55 MiB` compute on `Vulkan0`; `204 MiB` `token_embd.weight` stays on `CPU_REPACK` due to 128 MiB `maxStorageBufferRange`).
+  - Cause 2: `ggml_backend_vk_device_event_synchronize()` called `vkWaitSemaphores` via `vulkan.hpp`'s dynamic dispatcher; Khronos loader `1.4.363` returned a non-NULL trampoline jumping to `NULL` (`SIG=11 pc=(nil) lr=libggml-vulkan.so+0x2265c4`). Patch gates on `apiVersion >= VK_API_VERSION_1_2` and calls `vkWaitSemaphoresKHR` via `vkGetDeviceProcAddr`. Result: `model loaded`, `listening`, `ready in 7.127s`.
+  - Patched `libggml-vulkan.so` SHA-256: `129093a7fb032af0ed92545001857a28933dda39095707817a02bb050dae62a8` (`56,074,432 B`, `RUNPATH: [$ORIGIN]`).
+- **Live blocker — PowerVR CDM `Guilty Lockup` HWR resets:**
+  - First embedding run (async) timed out (>25 s) during `/v1/embeddings`; `/proc/pvr/status` jumped `HWR Event Count: 0 → 36`, `CRR Event Count: 0 → 2`, `Server Errors: 0 → 1`. `Recovery 1` blamed `keel` (`PID 1002`, `Guilty Overrun`, `CyclesElapsed=5287421952`) + `Innocent Lockup` on `llama-server` (`PID 1412609`), followed by CDM `Guilty Lockup` resets (`CyclesElapsed=43M–60M`, ~0.37–0.40 s apart). `PVRSRVDebugRequest` logged a `WARNING` in `pvr_device_wdg` and `Failed to free resource (_CleanupThreadPurgeConnectionData)`.
+  - `deck.service` exited `SIGSEGV` twice (`21:39:42`, `21:39:57`) and systemd restarted it (`NRestarts=2`, `MainPID=1414489`; `chromium-cdp.service` restarted to `MainPID=1415012`).
+  - Second run (`GGML_VK_DISABLE_ASYNC=1 GGML_VK_SERIALIZE_SUBMISSIONS=1`, `"hello world test"`, 5 tok): returned HTTP 200 in **`2,403 ms`** (`0.09.370 → 0.11.773`), triggering `HWR Event Count: 36 → 46` (Recoveries `28–35` `Guilty Lockup`, `CyclesElapsed=52.7M–68.7M`, ~93–150 ms apart).
+  - CPU baseline (`b10809` no-vulkan, while live `1396423` was also running):
+    - `"hello world test"` (5 tok): **`26.5 ms`** (CPU `[0.075434, 0.044513, -0.033965, 0.04634, -0.025496]` vs GPU `[0.037405, 0.070534, 0.017269, 0.054138, -0.044334]`; 5-elem cosine **`0.777338`**, max abs diff **`0.051234`**).
+    - Single 39 tok cold: **`162.2 ms`**, warm median (5×): **`125.1 ms`** (`[148.7, 149.7, 125.1, 116.0, 94.7]`); batch(4) 120 tok: **`428.1 ms`**; ready **`1.767 s`**, `dim=768`, `norm=1.000000`, `finite=True`, `HWR=0`.
+    - Prior idle/less-contended CPU run: single cold `199.8 ms`, warm median `177.6 ms`, batch(4) `535.9 ms`, ready `1.898 s`.
+- **Post-test state & decision:**
+  - `openclaw.json`, `/opt/pvr-ddk-1.15`, and global session env left untouched; OpenClaw keeps CPU `llama-server`.
+  - Services: `deck.service` `active` (`MainPID=1414489`, `NRestarts=2` — restarted by HWR cascade, not manually), `kingkong11-gpu-init.service` `active`, `chromium-cdp.service` `active` (`MainPID=1415012`, `NRestarts=0`), `openclaw-gateway.service` `active` (`MainPID=1169180`, `NRestarts=0`, `/health` `{"ok":true,"status":"live"}`), `pvr-wayland-run vulkaninfo --summary` OK (`PowerVR BXM-8-256`, `1.1.170`, `1.15@6133110`), `/proc/pvr/status` `Driver/Firmware Status: OK`, `GPU Utilisation: 0%` (historical `HWR Event Count: 46` / `CRR: 2` / `Server Errors: 1` from the two test runs; not climbing).
+  - Issue `#122` left **OPEN**; safe non-CDM regression test added at `Documentation/kingkong-11/tests/test_llama_vulkan_pvr.py`.
