@@ -24,6 +24,7 @@ TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parent.parent.parent
 BUILD_SCRIPT = REPO_ROOT / "scripts/build-mt6855-llama-vulkan.sh"
 PATCH_FILE = REPO_ROOT / "tools/mt6855-llama-vulkan/0001-ggml-vulkan-vk11-khr-features.patch"
+PATCH2_FILE = REPO_ROOT / "tools/mt6855-llama-vulkan/0002-ggml-vulkan-pvr-bk8-matmul.patch"
 CPU_LLAMA = Path("/home/user/.openclaw/tools/llama.cpp/b10809/linux-arm64/llama-server")
 VK_LLAMA = Path("/home/user/.local/opt/llama-cpp-vulkan-b10809/llama-b10809/llama-server")
 VK_LIB = VK_LLAMA.parent / "libggml-vulkan.so"
@@ -173,6 +174,24 @@ class TestLlamaVulkanPatchAndScript(unittest.TestCase):
             "device->mul_mat_m[i] = allow_m;",
         ):
             self.assertIn(needle, text, f"missing {needle} in patch")
+
+    def test_patch2_covers_pvr_bk8_mmv_and_perf_logger_guard(self) -> None:
+        self.assertTrue(PATCH2_FILE.is_file(), f"missing {PATCH2_FILE}")
+        text = PATCH2_FILE.read_text(encoding="utf-8")
+        for needle in (
+            "pvr_f32_bk8_spv.inc",
+            "timestampComputeAndGraphics",
+            "pvr_q8_s_wt = { 128, 64, 32, 8, 32, 32, 1, 2, 2, 1, 64 }",
+            "pvr_q8_m_wt = { 128, 64, 64, 8, 32, 64, 2, 4, 2, 1, 64 }",
+            "pvr_f32_s_wt = { 64, 32, 32, 8, 32, 32, 1, 4, 2, 1, 64 }",
+            "GGML_VK_PVR_KEEP_MMV",
+            "GGML_VK_PVR_DISABLE_Q8_OPT",
+            "GGML_VK_PVR_DISABLE_F32_BK8",
+        ):
+            self.assertIn(needle, text, f"missing {needle} in patch2")
+        script_text = BUILD_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("0002-ggml-vulkan-pvr-bk8-matmul.patch", script_text)
+        self.assertIn("pvr_f32_bk8_spv.inc", script_text)
 
 
 class TestLlamaVulkanDeviceEnumeration(unittest.TestCase):

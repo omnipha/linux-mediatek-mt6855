@@ -557,3 +557,34 @@ Enabled mainline MediaTek LVTS (`drivers/thermal/mediatek/lvts_thermal.c`, dual-
 - **Cosine (768-dim, all finite, norm `1.000000`):** vs CPU `fa=off`: **`0.999841–0.999948`** (med **`0.999912`**, max abs diff **`0.002672`**, **20/20 `> 0.999`**). vs CPU `fa=auto`: `0.998577–0.999947` (med `0.999914`; `S2` `0.998577` matches `cpu_fa_off` vs `cpu_fa_auto` `0.998527`). `S19` (260 chars): `19,642 ms → 583.4 ms` (**`33.7×` speedup**).
 - **Note (partial `-ngl`):** `-ngl 1/12/20/24` gives `cos=0.454–0.832` on `S2`; use `-ngl 99` (full offload) for the opt-in GPU path.
 - **Decision:** HWR bug fixed and acceptance met; GPU remains `4.44–5.45×` slower than CPU, so OpenClaw keeps CPU `llama-server` as default and patched Vulkan `llama-server` stays opt-in under `/home/user/.local/opt/llama-cpp-vulkan-b10809/`.
+
+## 15. Per-Op Profiling, Anomaly Root Causes & `BK=8` Matmul Optimization (`#122`, 2027-01-02)
+
+- **Measured on:** `mb017` (`KINGKONG_11`), `7.3.8-g7422c739310e`, start commit `f581a8947`, DDK `1.15@6133110` (Vulkan `1.1.170`), `embeddinggemma-300m-qat-Q8_0.gguf` (`-t 4`, `-c 512`, `-ngl 99`, `-fa off`).
+- **Why `GGML_VK_PERF_LOGGER=1` segfaulted:** `vulkaninfo` reports `timestampComputeAndGraphics=false`, `timestampPeriod=0`, `timestampValidBits=0`. Guarded `vk_perf_logger_enabled` on compute timestamp support (returns HTTP `200`, `rc=0`, `dHWR/dCRR/dERR=0/0/0`).
+- **Per-op profile (CPU wall-clock per-node submit/wait, `~0.4 ms/node` barrier overhead; `compile_profile`):**
+  - **Bench warm `287 ms` vs single-request `~600 ms` floor explained:** `n=12..25` fits in 1 `BN=32` tile (`~287 ms` warm); `n=15` on a fresh server paid `245 ms` lazy compile (`matmul_q8_0_f32_aligned_s` `136.3 ms` + `matmul_f32_f16_aligned_s` `108.2 ms`) plus `~317 ms` exec; `n=48..63` uses 2 `BN=32` tiles (`~580–608 ms`), `n=152` uses 5 tiles (`~1,519 ms`), `n=302` uses 10 tiles (`~3,146 ms`).
+  - **`S18` (11 chars, `4` tok, `819.9 ms`) & `S0` (5 tok, `1,030.7 ms`) outliers explained:** `mul_mat_vec_max_cols=8` routed `n<=8` to `mul_mat_vec_q8_0_f32_f32`, lazy-compiling a separate pipeline per `n`: `n=4` compiled `495.3–520.1 ms` + `351.3 ms` exec; `n=5` compiled `620.3–632.3 ms` + `481.5 ms` exec; `batch(4)` pooling (`mul_mat_vec_f32_f32_f32`, `n=4`) compiled `527.3 ms`.
+  - **Dominant op at `n=302` (`wall=3,146 ms`):** `matmul_q8_0_f32_aligned_s` `2,430.2 ms` (**`77.8%`**, `168` calls, `~23–25 GFLOPs/s`), `matmul_f32_f32_s` `178.3 ms` (`5.7%`), `rms_norm_mul_f32` `149.6 ms` (`4.8%`), `cpy_f32_f16+matmul_f32_f16_aligned_s` `146.5 ms` (`4.7%`), `soft_max_f32` `56.1 ms` (`1.8%`).
+- **Root cause in `mul_mm.comp` on PowerVR BXM-8-256:** measured real peak is **`192.9 GFLOPs/s` FP32** / **`203.7 GFLOPs/s` FP16×2** (`Q8_0` `BK=8` beats `F32×F32` and `F16×F16` in `mul_mm`, so dequant is free; `f16acc` was only `6%` faster than `f32acc` at `BK=32` while breaking cosine). `BK=32` with `[[unroll]]` inflates USC register pressure/spills (`matmul_q8_0_f32` `25 GFLOPs/s`). Switching to **`BK=8`** (`64×64` `TM=4,TN=2` for `Q8_0` `m`, `64×32` for `Q8_0` `s`, `32×32` 64t `TM=4,TN=2` for `F32`/`F16`) raised `Q8_0` to **`65.9 GFLOPs/s`** (`2.5–2.9×`) and `F32`/`F16` attention matmuls to **`42–46 GFLOPs/s`** (`2.1–2.6×`). Changing `rms_norm` `BLOCK_SIZE` `512→128` saved only `1.75 ms / 145 calls` (skipped).
+- **Fix ([`0002-ggml-vulkan-pvr-bk8-matmul.patch`](../../tools/mt6855-llama-vulkan/0002-ggml-vulkan-pvr-bk8-matmul.patch), `122` lines on top of `0001`, all `f581a8947` constraints preserved; `libggml-vulkan.so` SHA-256 `1ff647a0285047e604f8d1fc583b1240ed00dd571d8d7c6272a3e14adddf2bb6`, prior `.so` backed up as `.bak-f581a8947`):**
+  - `Q8_0` `f32acc`: `s={128,64,32,8,32,32,1,2,2,1,64}` (`align=32`), `m={128,64,64,8,32,64,2,4,2,1,64}` (`align=64`), `mul_mat_m[Q8_0]=true`.
+  - `F32`/`F16` attention matmuls: generated `pvr_f32_bk8_spv.inc` from upstream `mul_mm.comp` (`BK=8`), `s={64,32,32,8,32,32,1,4,2,1,64}` (`align=32`).
+  - Route `ne11 >= 2` away from `mul_mat_vec` on `is_pvr_vk11`.
+  - Guard `GGML_VK_PERF_LOGGER` on `timestampComputeAndGraphics && timestampPeriod > 0`.
+- **Installed acceptance & CPU/GPU comparison (`embeddinggemma-300m-qat-Q8_0.gguf`, `-c 512`, `-ngl 99`, zero extra env vars):**
+
+| Workload (`-t 4`, `-fa off`) | CPU `b10809` | Prior GPU (`f581a8947`) | New GPU (`0001`+`0002`) | Speedup vs prior | New GPU / CPU |
+|---|---:|---:|---:|---:|---:|
+| `S0` cold (5 tok) | `32.1 ms` | `1,149.9 ms` | **`200.7 ms`** | **`5.73×`** | `6.25×` |
+| `S18` (11 chars, 4 tok) | `19.2 ms` | `843.7 ms` | **`190.2 ms`** | **`4.44×`** | `9.91×` |
+| 20-str warm med (`12–25 tok`) | `53.8 ms` | `286.6 ms` | **`177.5 ms`** | **`1.61×`** | `3.30×` |
+| `S19` (48 tok, warm) | `133.7 ms` | `587.1 ms` | **`277.0 ms`** | **`2.12×`** | `2.07×` |
+| Batch(4) (`95 tok`) | `312.6 ms` | `1,326.4 ms` | **`555.8 ms`** | **`2.39×`** | **`1.78×`** |
+| `62 tok` warm | `192.5 ms` | `639.5 ms` | **`320.2 ms`** | **`2.00×`** | `1.66×` |
+| `152 tok` warm | `482.7 ms` | `1,496.1 ms` | **`880.8 ms`** | **`1.70×`** | `1.82×` |
+| `302 tok` warm / rep | `1,147.8 / 1,025.2 ms` | `3,073.9 / 2,993.0 ms` | **`1,581.7 / 1,509.0 ms`** | **`1.94–1.98×`** | **`1.38–1.47×`** |
+| `492 tok` warm | `1,991.1 ms` | `5,270.3 ms` | **`2,803.9 ms`** | **`1.88×`** | **`1.41×`** |
+
+- **Accuracy & stability:** `test_llama_vulkan_embeddings.py --threads 4`: `20/20` cosine vs CPU `fa=off` **`0.999843–0.999948`** (med **`0.999912`**, `mad_max=0.002672`), `dHWR/dCRR/dERR=0/0/0` (also `--threads 2`: warm med `178.2 ms`, batch4 `568.8 ms`, `warm_ratio=3.31×`, `batch4_ratio=1.99×`, `0/0/0`; edge lengths `n=1..64`: `min_cos=0.999441`, `0/0/0`; `test_llama_vulkan_pvr.py`: `7/7 OK`).
+- **Decision:** `1.61–5.73×` faster than `f581a8947`, but still `1.38–1.47×` slower than `-t 4` CPU at `302–492` tok (`3.27–3.30×` med on short strings). CPU stays default in OpenClaw; patched Vulkan stays opt-in. Details in [status-details.md](status-details.md).
